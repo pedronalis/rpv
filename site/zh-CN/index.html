@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rpv player | 用显卡清除压缩损伤的电影、剧集和动画视频播放器</title>
+  <meta name="description" content="rpv 是一款适用于 Windows 和 Linux 的免费本地视频播放器，用显卡清除电影、剧集和动画的压缩损伤并保留颗粒，还能把动画实时重绘到两倍尺寸。附 1440p 前后对比。">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/zh-CN/">
+  <link rel="alternate" hreflang="en" href="https://pedronalis.github.io/rpv/">
+  <link rel="alternate" hreflang="pt-BR" href="https://pedronalis.github.io/rpv/pt-BR/">
+  <link rel="alternate" hreflang="zh-CN" href="https://pedronalis.github.io/rpv/zh-CN/">
+  <link rel="alternate" hreflang="ja" href="https://pedronalis.github.io/rpv/ja/">
+  <link rel="alternate" hreflang="x-default" href="https://pedronalis.github.io/rpv/">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <meta name="google-site-verification" content="Rg0KQNUtUpZ5KAF1kW5YaAchc1JVBvzHSTTlW3v5wJs">
+  <meta property="og:title" content="rpv player | 用显卡修复电影、剧集和动画的视频播放器">
+  <meta property="og:description" content="在显卡上清除电影、剧集和动画的压缩损伤并保留颗粒，把 480p 和 720p 动画重绘到两倍尺寸。">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/zh-CN/">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rpv player | 用显卡修复电影、剧集和动画的视频播放器">
+  <meta name="twitter:description" content="在显卡上清除电影、剧集和动画的压缩损伤并保留颗粒，把 480p 和 720p 动画重绘到两倍尺寸。">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "rpv",
+        "alternateName": "rpv player",
+        "description": "rpv 是一款适用于 Windows 和 Linux 的免费本地视频播放器，用显卡清除电影、剧集和动画的压缩损伤并保留颗粒，还能把动画实时重绘到两倍尺寸。附 1440p 前后对比。",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "VideoPlayer",
+        "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
+        "softwareVersion": "0.2.1",
+        "dateModified": "2026-12-15",
+        "fileSize": "49.0 MiB",
+        "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
+        "inLanguage": [
+          "en",
+          "pt-BR",
+          "zh-CN",
+          "ja"
+        ],
+        "url": "https://pedronalis.github.io/rpv/zh-CN/",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.2.1",
+        "codeRepository": "https://github.com/pedronalis/rpv",
+        "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
+        "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "用着色器清除任何视频中的色块、色带和振铃，并保留颗粒",
+          "基于 Vulkan 的实时两倍动画神经网络修复，保留颗粒",
+          "跟随镜头的运动插帧，另有 RIFE 4.26 完整模式",
+          "自研 Rust 解复用器与软件解码器，以及 Vulkan Video 硬件解码",
+          "内置 ASS/SSA、SRT、WebVTT、PGS、VobSub 和 DVB 字幕渲染"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "rpv 和装了 Anime4K 或 AnimeJaNai 着色器的 mpv 有什么区别？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "rpv 只有一个 Windows 安装程序（49.0 MiB）或一个 Linux AppImage（41.6 MiB），内置自研的 Rust 和 WGSL 神经网络修复、颗粒保护、Vulkan Video 解码和 ASS 字幕渲染，不需要另外配置 AviSynth、VapourSynth 或着色器包。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "修复 480p 或 720p 动画时，rpv 会去掉颗粒吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "不会。rpv 针对的是压缩造成的色块、色带和振铃，动画原本的颗粒会原样保留。降噪默认关闭，画面不会变成光滑的塑料质感。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "运镜模式如何避免动画插帧的瑕疵？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "运镜模式会跟踪连续的镜头平移，并按显示器刷新率进行平滑，角色作画仍按原本的节拍切换。完整的神经网络插帧留给单独的完整模式（RIFE 4.26）。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "rpv 是开源的吗？免费吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "是的。rpv 是自由开源软件，采用 GNU 通用公共许可证 v3.0 或更高版本（GPL-3.0-or-later），无广告、无遥测、无需账号。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "为什么 Windows SmartScreen 会对 rpv-setup.exe 发出警告？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "安装程序目前还没有付费的 Authenticode 代码签名证书。每个版本都会在安装程序旁发布用 Ed25519 签名的 SHA256SUMS.txt（SHA256SUMS.txt.sig），你可以在运行前同时校验签名和文件哈希。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0b0c;
+      --surface: #131316;
+      --surface-2: #1a1a1f;
+      --border: #26262b;
+      --border-accent: #6b522c;
+      --text: #f3f1ec;
+      --muted: #a6a39d;
+      --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .wrap {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 28px 20px 56px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand svg { width: 108px; height: auto; display: block; }
+    .tagline {
+      color: var(--muted);
+      font-size: 20px;
+      font-weight: 500;
+      line-height: 1.35;
+      max-width: 660px;
+      margin-top: 8px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 15px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .btn:hover { border-color: #3f3f48; background: var(--surface-2); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0b0c;
+    }
+    .btn.primary:hover { background: #f2c480; border-color: #f2c480; }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .seg {
+      display: inline-flex;
+      gap: 6px;
+      padding: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .seg button {
+      appearance: none;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 7px 13px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .seg button[aria-pressed="true"] {
+      background: var(--surface-2);
+      border-color: var(--border-accent);
+      color: var(--accent);
+    }
+    .compare {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #050506;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      user-select: none;
+      touch-action: none;
+      cursor: ew-resize;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .layer img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      transition: transform 160ms ease;
+      transform-origin: 29.8% 37.5%;
+    }
+    .compare.zoomed .layer img {
+      transform: scale(2.4);
+      image-rendering: pixelated;
+    }
+    .layer.before {
+      clip-path: inset(0 calc(100% - var(--pos, 50%)) 0 0);
+    }
+    .handle {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: var(--pos, 50%);
+      width: 2px;
+      background: var(--accent);
+      transform: translateX(-1px);
+      pointer-events: none;
+    }
+    .knob {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 34px;
+      height: 34px;
+      transform: translate(-50%, -50%);
+      border-radius: 999px;
+      background: #0b0b0c;
+      border: 1px solid var(--accent);
+      display: grid;
+      place-items: center;
+      color: var(--accent);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .badge {
+      position: absolute;
+      top: 14px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: rgba(11, 11, 12, 0.85);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      pointer-events: none;
+    }
+    .badge.left { left: 14px; color: #e2dfd7; }
+    .badge.right { right: 14px; color: var(--accent); border-color: var(--border-accent); }
+    @media (max-width: 480px) {
+      .badge { top: 8px; padding: 3px 6px; font-size: 10px; }
+      .badge.left { left: 8px; }
+      .badge.right { right: 8px; }
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+      gap: 12px;
+      margin-top: 22px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 15px 16px;
+    }
+    .card h2 {
+      font-size: 14px;
+      color: var(--accent);
+      margin-bottom: 5px;
+    }
+    .card p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .panel-section {
+      margin-top: 28px;
+    }
+    .section-title {
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 12px;
+    }
+    .specs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+      gap: 10px;
+    }
+    .spec-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 15px;
+      min-width: 0;
+    }
+    .spec-item dt {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    .spec-item dd {
+      font-size: 13px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    @media (min-width: 960px) {
+      .spec-item.wide { grid-column: span 2; }
+    }
+    .spec-item code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 5px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .code-box {
+      margin-top: 8px;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.45;
+    }
+    .faq-list {
+      display: grid;
+      gap: 10px;
+    }
+    .faq-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .faq-item h3 {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 5px;
+    }
+    .faq-item p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .langs {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 14px;
+      margin-bottom: 10px;
+      font-size: 12px;
+    }
+    .langs a { color: var(--muted); text-decoration: none; }
+    .langs a:hover { color: var(--text); }
+    .langs a[aria-current="page"] { color: var(--accent); }
+    footer {
+      margin-top: 22px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    footer a { color: var(--text); }
+    .langs a:focus-visible,
+    .btn:focus-visible,
+    .seg button:focus-visible,
+    .compare:focus-visible,
+    footer a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav class="langs" aria-label="语言">
+      <a href="/rpv/" hreflang="en" lang="en">English</a>
+      <a href="/rpv/pt-BR/" hreflang="pt-BR" lang="pt-BR">Português</a>
+      <a href="/rpv/zh-CN/" hreflang="zh-CN" lang="zh-CN" aria-current="page">简体中文</a>
+      <a href="/rpv/ja/" hreflang="ja" lang="ja">日本語</a>
+    </nav>
+    <header>
+      <div>
+        <div class="brand">
+          <svg viewBox="0 0 112 36" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="rpv">
+            <rect x="1.5" y="7.5" width="27" height="21" rx="3.5" stroke="#F3F1EC" stroke-width="2"/>
+            <path d="M12.2 13.8V22.2L19.4 18Z" fill="#F3F1EC"/>
+            <line x1="6" y1="28.5" x2="17" y2="28.5" stroke="#ECB86E" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="17" cy="28.5" r="2.2" fill="#ECB86E"/>
+            <text x="38" y="25.5" fill="#F3F1EC" font-family="Georgia, 'Times New Roman', serif" font-size="25">rpv</text>
+          </svg>
+        </div>
+        <h1 class="tagline">适用于 Windows 和 Linux 的电影、剧集与动画本地视频播放器，基于 Vulkan 实时修复画面。</h1>
+      </div>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows 安装程序</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv">GitHub 仓库</a>
+        <a class="btn" href="https://ko-fi.com/pedronalis">在 Ko-fi 支持</a>
+      </div>
+    </header>
+
+    <main>
+    <div class="toolbar">
+      <div class="seg" role="group" aria-label="对比场景">
+        <button type="button" data-scene="480p" aria-pressed="true">480p 压缩动画</button>
+        <button type="button" data-scene="720p" aria-pressed="false">720p 动画 + 颗粒</button>
+      </div>
+      <div class="seg" role="group" aria-label="缩放">
+        <button type="button" data-zoom="fit" aria-pressed="true">1440p 全图</button>
+        <button type="button" data-zoom="2x" aria-pressed="false">2.4 倍像素放大</button>
+      </div>
+    </div>
+
+    <div class="compare" id="compare" tabindex="0" role="slider" aria-label="前后对比滑块" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+      <div class="layer after"><img id="img-after" src="../assets/480p-rpv.webp" alt="rpv 重绘后的 1440p 画面" width="2560" height="1440" draggable="false"></div>
+      <div class="layer before"><img id="img-before" src="../assets/480p-orig.webp" alt="线性放大的原始 1440p 画面" width="2560" height="1440" draggable="false"></div>
+      <div class="handle"><div class="knob">&harr;</div></div>
+      <span class="badge left">原始 · 线性</span>
+      <span class="badge right">rpv · 重绘 2x</span>
+    </div>
+
+    <section class="cards">
+      <div class="card">
+        <h2>原生 Rust + Vulkan 管线</h2>
+        <p>自研 Rust 解复用器和软件解码器，搭配 H.264、HEVC、AV1、VP9 的 Vulkan Video 硬件解码，不需要任何外部解码包。</p>
+      </div>
+      <div class="card">
+        <h2>保留颗粒的画面清理</h2>
+        <p>着色器会减轻电影、剧集和动画中的色块、色带和振铃，并保留颗粒。在动画上，自研的 Rust 和 WGSL 神经网络还能把画面重绘到两倍尺寸。</p>
+        <p><a href="../vs/anime4k.html" style="color: var(--accent)">与 mpv + Anime4K 对比</a></p>
+      </div>
+      <div class="card">
+        <h2>跟随镜头的运动补偿</h2>
+        <p>平滑镜头平移，不扭曲角色作画；另有 RIFE 4.26 完整模式和 ASS 字幕。</p>
+        <p><a href="../vs/svp.html" style="color: var(--accent)">与 SVP 对比</a></p>
+      </div>
+    </section>
+
+    <section class="panel-section" aria-labelledby="specs-heading">
+      <h2 class="section-title" id="specs-heading">技术规格 (v0.2.1)</h2>
+      <dl class="specs-grid">
+        <div class="spec-item">
+          <dt>版本与安装包</dt>
+          <dd>v0.2.1 (2026-12-15)，附 SHA256SUMS.txt 和 Ed25519 签名（<code>SHA256SUMS.txt.sig</code>）：Windows 安装程序 49.0 MiB，Windows 便携版 zip 42.1 MiB，Linux AppImage 41.6 MiB。</dd>
+        </div>
+        <div class="spec-item">
+          <dt>封装与视频格式</dt>
+          <dd>MKV、WebM、MP4、AVI、TS、VOB、WMV、FLV、Ogg；H.264（含 10-bit Hi10p）、HEVC、AV1、VP9、MPEG-2、DivX 和 Xvid。</dd>
+        </div>
+        <div class="spec-item">
+          <dt>音频与字幕</dt>
+          <dd>AAC、AC-3、DTS、TrueHD、FLAC、Opus；GPU 渲染带样式的 ASS/SSA，以及 SRT、WebVTT、PGS、VobSub 和 DVB。</dd>
+        </div>
+        <div class="spec-item">
+          <dt>GPU 管线与实测速度</dt>
+          <dd>Vulkan 1.3 + 线性 rgba16f WGSL/SPIR-V 着色器（可选 INT8 协同矩阵）；在 RTX 3080 Ti（Linux Wayland）上实测热启动 0.6 至 1.0 秒，每次 2 倍修复 4.3 ms。</dd>
+        </div>
+        <div class="spec-item">
+          <dt>系统要求与语言</dt>
+          <dd>Windows 10/11（64 位）或 Linux x86_64（glibc 2.35+），支持 Vulkan 1.3 的显卡。界面语言：English、Português、简体中文、日本語。</dd>
+        </div>
+        <div class="spec-item">
+          <dt>授权与隐私</dt>
+          <dd>自由开源软件（GPL-3.0-or-later），无广告、无遥测、无需账号。<a href="https://github.com/pedronalis/rpv#code-signing-policy" style="color: var(--accent)">代码签名政策</a>.</dd>
+        </div>
+        <div class="spec-item wide">
+          <dt>验证版本签名</dt>
+          <dd>每个版本都用 Ed25519 对 <code>SHA256SUMS.txt</code> 签名（<code>SHA256SUMS.txt.sig</code>，固定公钥 <code>MCowBQYDK2VwAyEAc8Nx4iWH1BA0Ft6QHx1b8Q4crQyF2TD/KbBuHjAZFuA=</code>）。
+            <pre class="code-box">openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
+          </dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="panel-section" aria-labelledby="faq-heading">
+      <h2 class="section-title" id="faq-heading">常见问题</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>rpv 和装了 Anime4K 或 AnimeJaNai 着色器的 mpv 有什么区别？</h3>
+          <p>rpv 只有一个 Windows 安装程序（49.0 MiB）或一个 Linux AppImage（41.6 MiB），内置自研的 Rust 和 WGSL 神经网络修复、颗粒保护、Vulkan Video 解码和 ASS 字幕渲染，不需要另外配置 AviSynth、VapourSynth 或着色器包。</p>
+        </article>
+        <article class="faq-item">
+          <h3>修复 480p 或 720p 动画时，rpv 会去掉颗粒吗？</h3>
+          <p>不会。rpv 针对的是压缩造成的色块、色带和振铃，动画原本的颗粒会原样保留。降噪默认关闭，画面不会变成光滑的塑料质感。</p>
+        </article>
+        <article class="faq-item">
+          <h3>运镜模式如何避免动画插帧的瑕疵？</h3>
+          <p>运镜模式会跟踪连续的镜头平移，并按显示器刷新率进行平滑，角色作画仍按原本的节拍切换。完整的神经网络插帧留给单独的完整模式（RIFE 4.26）。</p>
+        </article>
+        <article class="faq-item">
+          <h3>rpv 是开源的吗？免费吗？</h3>
+          <p>是的。rpv 是自由开源软件，采用 GNU 通用公共许可证 v3.0 或更高版本（GPL-3.0-or-later），无广告、无遥测、无需账号。</p>
+        </article>
+        <article class="faq-item">
+          <h3>为什么 Windows SmartScreen 会对 rpv-setup.exe 发出警告？</h3>
+          <p>安装程序目前还没有付费的 Authenticode 代码签名证书。每个版本都会在安装程序旁发布用 Ed25519 签名的 <code>SHA256SUMS.txt</code>（<code>SHA256SUMS.txt.sig</code>），你可以在运行前同时校验签名和文件哈希。</p>
+        </article>
+      </div>
+    </section>
+    </main>
+
+    <footer>
+      <span>以 GPL-3.0-or-later 开源。演示画面直接截取自 rpv 的 1440p GPU 输出。</span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">版本与 SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">使用指南（英文）</a> · <a href="../blog/psnr-and-gpu-clocks.html">技术博客</a> · <a href="../vs/svp.html">vs SVP</a> · <a href="../vs/anime4k.html">vs Anime4K</a> · <a href="../vs/madvr.html">vs madVR</a> · <a href="../vs/vlc-mpv.html">vs VLC 与 mpv</a> · <a href="https://github.com/pedronalis/rpv/discussions">讨论区</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const SCENES = {
+      "480p": { before: "../assets/480p-orig.webp", after: "../assets/480p-rpv.webp", origin: "29.8% 37.5%" },
+      "720p": { before: "../assets/720p-orig.webp", after: "../assets/720p-rpv.webp", origin: "52.6% 25.3%" }
+    };
+    const compare = document.getElementById("compare");
+    const imgBefore = document.getElementById("img-before");
+    const imgAfter = document.getElementById("img-after");
+    function applyOrigin(origin) {
+      imgBefore.style.transformOrigin = origin;
+      imgAfter.style.transformOrigin = origin;
+    }
+    applyOrigin(SCENES["480p"].origin);
+    let pct = 50;
+    let dragging = false;
+
+    function setPos(next) {
+      pct = Math.max(0, Math.min(100, next));
+      compare.style.setProperty("--pos", pct + "%");
+      const rounded = Math.round(pct);
+      compare.setAttribute("aria-valuenow", rounded);
+      compare.setAttribute("aria-valuetext", rounded + "% 原始，" + (100 - rounded) + "% rpv");
+    }
+    function updateFromClientX(clientX) {
+      const rect = compare.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      setPos(((clientX - rect.left) / rect.width) * 100);
+    }
+    compare.addEventListener("pointerdown", e => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      compare.focus();
+      dragging = true;
+      compare.setPointerCapture(e.pointerId);
+      updateFromClientX(e.clientX);
+    });
+    compare.addEventListener("pointermove", e => {
+      if (dragging) updateFromClientX(e.clientX);
+    });
+    compare.addEventListener("pointerup", () => { dragging = false; });
+    compare.addEventListener("pointercancel", () => { dragging = false; });
+    compare.addEventListener("keydown", e => {
+      const step = e.shiftKey ? 10 : 4;
+      if (e.key === "ArrowLeft") { e.preventDefault(); setPos(pct - step); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); setPos(pct + step); }
+      else if (e.key === "PageDown") { e.preventDefault(); setPos(pct - 10); }
+      else if (e.key === "PageUp") { e.preventDefault(); setPos(pct + 10); }
+      else if (e.key === "Home") { e.preventDefault(); setPos(0); }
+      else if (e.key === "End") { e.preventDefault(); setPos(100); }
+    });
+
+    document.querySelectorAll("button[data-scene]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const s = SCENES[btn.dataset.scene];
+        imgBefore.src = s.before;
+        imgAfter.src = s.after;
+        applyOrigin(s.origin);
+        document.querySelectorAll("button[data-scene]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+      });
+    });
+
+    document.querySelectorAll("button[data-zoom]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const zoomed = btn.dataset.zoom === "2x";
+        compare.classList.toggle("zoomed", zoomed);
+        document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+      });
+    });
+  </script>
+</body>
+</html>

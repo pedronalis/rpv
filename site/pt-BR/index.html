@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rpv player: player de vídeo para filmes, séries e animes no Windows e Linux</title>
+  <meta name="description" content="O rpv é um player de vídeo grátis para Windows e Linux que limpa a compressão de filmes, séries e animes na placa de vídeo, mantém o grão e redesenha anime em 2x. Tem comparador antes e depois em 1440p.">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/pt-BR/">
+  <link rel="alternate" hreflang="en" href="https://pedronalis.github.io/rpv/">
+  <link rel="alternate" hreflang="pt-BR" href="https://pedronalis.github.io/rpv/pt-BR/">
+  <link rel="alternate" hreflang="zh-CN" href="https://pedronalis.github.io/rpv/zh-CN/">
+  <link rel="alternate" hreflang="ja" href="https://pedronalis.github.io/rpv/ja/">
+  <link rel="alternate" hreflang="x-default" href="https://pedronalis.github.io/rpv/">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <meta name="google-site-verification" content="Rg0KQNUtUpZ5KAF1kW5YaAchc1JVBvzHSTTlW3v5wJs">
+  <meta property="og:title" content="rpv player: filmes, séries e animes limpos na placa de vídeo">
+  <meta property="og:description" content="Limpa a compressão de filmes, séries e animes na placa de vídeo sem tirar o grão e redesenha anime 480p e 720p em 2x.">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="pt_BR">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/pt-BR/">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rpv player: filmes, séries e animes limpos na placa de vídeo">
+  <meta name="twitter:description" content="Limpa a compressão de filmes, séries e animes na placa de vídeo sem tirar o grão e redesenha anime 480p e 720p em 2x.">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "rpv",
+        "alternateName": "rpv player",
+        "description": "O rpv é um player de vídeo grátis para Windows e Linux que limpa a compressão de filmes, séries e animes na placa de vídeo, mantém o grão e redesenha anime em 2x. Tem comparador antes e depois em 1440p.",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "VideoPlayer",
+        "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
+        "softwareVersion": "0.2.1",
+        "dateModified": "2026-12-15",
+        "fileSize": "49.0 MiB",
+        "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
+        "inLanguage": [
+          "en",
+          "pt-BR",
+          "zh-CN",
+          "ja"
+        ],
+        "url": "https://pedronalis.github.io/rpv/pt-BR/",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.2.1",
+        "codeRepository": "https://github.com/pedronalis/rpv",
+        "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
+        "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "Limpeza por shaders de blocos, faixas e halos em qualquer vídeo, com o grão mantido",
+          "Restauração de anime em 2x por rede neural, em tempo real no Vulkan, mantendo o grão",
+          "Interpolação de movimento que acompanha a câmera, além do modo Completa com RIFE 4.26",
+          "Demuxers e decodificadores próprios em Rust, com decodificação na placa via Vulkan Video",
+          "Legendas ASS/SSA, SRT, WebVTT, PGS, VobSub e DVB desenhadas pelo próprio player"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Qual a diferença entre o rpv e o mpv com shaders Anime4K ou AnimeJaNai?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "O rpv vem num instalador único para Windows (49,0 MiB) ou num AppImage para Linux (41,6 MiB), com restauração neural própria em Rust e WGSL, proteção do grão, decodificação Vulkan Video e legendas ASS já dentro dele. Não precisa configurar AviSynth, VapourSynth nem pacote de shaders."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "O rpv tira o grão quando restaura anime 480p ou 720p?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Não. O rpv mira os blocos, as faixas e os halos da compressão e deixa o grão da animação como está. A redução de ruído vem desligada por padrão para o episódio não ficar com textura de plástico."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Como o modo Câmera evita os defeitos de interpolação em anime?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "O modo Câmera acompanha as panorâmicas contínuas e suaviza o movimento na taxa de atualização da sua tela, enquanto o desenho dos personagens continua trocando no tempo original. A interpolação completa pela rede fica no modo Completa (RIFE 4.26)."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "O rpv é de código aberto? É grátis?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Sim. O rpv é software livre e de código aberto sob a GNU General Public License v3.0 ou posterior (GPL-3.0-or-later), sem anúncio, sem telemetria e sem conta."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Por que o SmartScreen do Windows avisa no rpv-setup.exe?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "O instalador ainda não tem certificado Authenticode pago. Toda versão publica o SHA256SUMS.txt assinado com Ed25519 (SHA256SUMS.txt.sig) junto do instalador, para você conferir a assinatura e o hash antes de rodar. No aviso, clique em Mais informações e depois em Executar assim mesmo."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0b0c;
+      --surface: #131316;
+      --surface-2: #1a1a1f;
+      --border: #26262b;
+      --border-accent: #6b522c;
+      --text: #f3f1ec;
+      --muted: #a6a39d;
+      --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .wrap {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 28px 20px 56px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand svg { width: 108px; height: auto; display: block; }
+    .tagline {
+      color: var(--muted);
+      font-size: 20px;
+      font-weight: 500;
+      line-height: 1.35;
+      max-width: 660px;
+      margin-top: 8px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 15px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .btn:hover { border-color: #3f3f48; background: var(--surface-2); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0b0c;
+    }
+    .btn.primary:hover { background: #f2c480; border-color: #f2c480; }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .seg {
+      display: inline-flex;
+      gap: 6px;
+      padding: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .seg button {
+      appearance: none;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 7px 13px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .seg button[aria-pressed="true"] {
+      background: var(--surface-2);
+      border-color: var(--border-accent);
+      color: var(--accent);
+    }
+    .compare {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #050506;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      user-select: none;
+      touch-action: none;
+      cursor: ew-resize;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .layer img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      transition: transform 160ms ease;
+      transform-origin: 29.8% 37.5%;
+    }
+    .compare.zoomed .layer img {
+      transform: scale(2.4);
+      image-rendering: pixelated;
+    }
+    .layer.before {
+      clip-path: inset(0 calc(100% - var(--pos, 50%)) 0 0);
+    }
+    .handle {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: var(--pos, 50%);
+      width: 2px;
+      background: var(--accent);
+      transform: translateX(-1px);
+      pointer-events: none;
+    }
+    .knob {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 34px;
+      height: 34px;
+      transform: translate(-50%, -50%);
+      border-radius: 999px;
+      background: #0b0b0c;
+      border: 1px solid var(--accent);
+      display: grid;
+      place-items: center;
+      color: var(--accent);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .badge {
+      position: absolute;
+      top: 14px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: rgba(11, 11, 12, 0.85);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      pointer-events: none;
+    }
+    .badge.left { left: 14px; color: #e2dfd7; }
+    .badge.right { right: 14px; color: var(--accent); border-color: var(--border-accent); }
+    @media (max-width: 480px) {
+      .badge { top: 8px; padding: 3px 6px; font-size: 10px; }
+      .badge.left { left: 8px; }
+      .badge.right { right: 8px; }
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+      gap: 12px;
+      margin-top: 22px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 15px 16px;
+    }
+    .card h2 {
+      font-size: 14px;
+      color: var(--accent);
+      margin-bottom: 5px;
+    }
+    .card p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .panel-section {
+      margin-top: 28px;
+    }
+    .section-title {
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 12px;
+    }
+    .specs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+      gap: 10px;
+    }
+    .spec-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 15px;
+      min-width: 0;
+    }
+    .spec-item dt {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    .spec-item dd {
+      font-size: 13px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    @media (min-width: 960px) {
+      .spec-item.wide { grid-column: span 2; }
+    }
+    .spec-item code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 5px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .code-box {
+      margin-top: 8px;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.45;
+    }
+    .faq-list {
+      display: grid;
+      gap: 10px;
+    }
+    .faq-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .faq-item h3 {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 5px;
+    }
+    .faq-item p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .langs {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 14px;
+      margin-bottom: 10px;
+      font-size: 12px;
+    }
+    .langs a { color: var(--muted); text-decoration: none; }
+    .langs a:hover { color: var(--text); }
+    .langs a[aria-current="page"] { color: var(--accent); }
+    footer {
+      margin-top: 22px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    footer a { color: var(--text); }
+    .langs a:focus-visible,
+    .btn:focus-visible,
+    .seg button:focus-visible,
+    .compare:focus-visible,
+    footer a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav class="langs" aria-label="Idioma">
+      <a href="/rpv/" hreflang="en" lang="en">English</a>
+      <a href="/rpv/pt-BR/" hreflang="pt-BR" lang="pt-BR" aria-current="page">Português</a>
+      <a href="/rpv/zh-CN/" hreflang="zh-CN" lang="zh-CN">简体中文</a>
+      <a href="/rpv/ja/" hreflang="ja" lang="ja">日本語</a>
+    </nav>
+    <header>
+      <div>
+        <div class="brand">
+          <svg viewBox="0 0 112 36" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="rpv">
+            <rect x="1.5" y="7.5" width="27" height="21" rx="3.5" stroke="#F3F1EC" stroke-width="2"/>
+            <path d="M12.2 13.8V22.2L19.4 18Z" fill="#F3F1EC"/>
+            <line x1="6" y1="28.5" x2="17" y2="28.5" stroke="#ECB86E" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="17" cy="28.5" r="2.2" fill="#ECB86E"/>
+            <text x="38" y="25.5" fill="#F3F1EC" font-family="Georgia, 'Times New Roman', serif" font-size="25">rpv</text>
+          </svg>
+        </div>
+        <h1 class="tagline">O rpv é um player de filmes, séries e animes para Windows e Linux que limpa a compressão em tempo real na placa de vídeo.</h1>
+      </div>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Instalador para Windows</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">AppImage para Linux</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv">Repositório no GitHub</a>
+        <a class="btn" href="https://ko-fi.com/pedronalis">Apoiar no Ko-fi</a>
+      </div>
+    </header>
+
+    <main>
+    <div class="toolbar">
+      <div class="seg" role="group" aria-label="Cena da comparação">
+        <button type="button" data-scene="480p" aria-pressed="true">Anime 480p comprimido</button>
+        <button type="button" data-scene="720p" aria-pressed="false">Anime 720p com grão</button>
+      </div>
+      <div class="seg" role="group" aria-label="Zoom">
+        <button type="button" data-zoom="fit" aria-pressed="true">Imagem 1440p</button>
+        <button type="button" data-zoom="2x" aria-pressed="false">Zoom de pixel 2,4x</button>
+      </div>
+    </div>
+
+    <div class="compare" id="compare" tabindex="0" role="slider" aria-label="Comparador antes e depois" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+      <div class="layer after"><img id="img-after" src="../assets/480p-rpv.webp" alt="Quadro 1440p redesenhado pelo rpv" width="2560" height="1440" draggable="false"></div>
+      <div class="layer before"><img id="img-before" src="../assets/480p-orig.webp" alt="Quadro original com ampliação linear em 1440p" width="2560" height="1440" draggable="false"></div>
+      <div class="handle"><div class="knob">&harr;</div></div>
+      <span class="badge left">Original · Linear</span>
+      <span class="badge right">rpv · Redesenhada 2x</span>
+    </div>
+
+    <section class="cards">
+      <div class="card">
+        <h2>Rust e Vulkan, sem FFmpeg</h2>
+        <p>Demuxers e decodificadores próprios em Rust, com decodificação na placa via Vulkan Video para H.264, HEVC, AV1 e VP9. Não precisa instalar pacote de codecs.</p>
+      </div>
+      <div class="card">
+        <h2>Limpeza que mantém o grão</h2>
+        <p>Os shaders limpam blocos, faixas e halos de filmes, séries e animes sem tirar o grão. Em anime, redes neurais próprias em Rust e WGSL também redesenham a imagem em 2x.</p>
+        <p><a href="../vs/anime4k.html" style="color: var(--accent)">Comparar com mpv + Anime4K</a></p>
+      </div>
+      <div class="card">
+        <h2>Movimento que acompanha a câmera</h2>
+        <p>Suaviza as panorâmicas sem deformar o desenho dos personagens. Também tem o modo Completa, com RIFE 4.26.</p>
+        <p><a href="../vs/svp.html" style="color: var(--accent)">Comparar com o SVP</a></p>
+      </div>
+    </section>
+
+    <section class="panel-section" aria-labelledby="specs-heading">
+      <h2 class="section-title" id="specs-heading">Especificações técnicas (v0.2.1)</h2>
+      <dl class="specs-grid">
+        <div class="spec-item">
+          <dt>Versão e instaladores</dt>
+          <dd>v0.2.1 (2026-12-15) com SHA256SUMS.txt e assinatura Ed25519 (<code>SHA256SUMS.txt.sig</code>): instalador para Windows de 49,0 MiB, zip portátil para Windows de 42,1 MiB e AppImage para Linux de 41,6 MiB.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Contêineres e formatos de vídeo</dt>
+          <dd>MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg; H.264 (inclusive Hi10p de 10 bits), HEVC, AV1, VP9, MPEG-2, DivX e Xvid.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Áudio e legendas</dt>
+          <dd>AAC, AC-3, DTS, TrueHD, FLAC, Opus; legendas ASS/SSA com estilos desenhadas na placa de vídeo, SRT, WebVTT, PGS, VobSub e DVB.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Placa de vídeo e velocidade medida</dt>
+          <dd>Vulkan 1.3 com shaders WGSL/SPIR-V em rgba16f linear (matriz cooperativa INT8 opcional); abertura a quente de 0,6 a 1,0 s e 4,3 ms por passada de restauração 2x, medidos numa RTX 3080 Ti (Linux Wayland).</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Requisitos e idiomas</dt>
+          <dd>Windows 10/11 (64 bits) ou Linux x86_64 (glibc 2.35+), placa com Vulkan 1.3. Interface em English, Português, 简体中文 e 日本語.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Licença e privacidade</dt>
+          <dd>Software livre e de código aberto (GPL-3.0-or-later), sem anúncio, sem telemetria e sem conta. <a href="https://github.com/pedronalis/rpv#code-signing-policy" style="color: var(--accent)">Política de assinatura de código</a>.</dd>
+        </div>
+        <div class="spec-item wide">
+          <dt>Verificar a assinatura da versão</dt>
+          <dd>Toda versão assina o <code>SHA256SUMS.txt</code> com Ed25519 (<code>SHA256SUMS.txt.sig</code>, chave pública fixa <code>MCowBQYDK2VwAyEAc8Nx4iWH1BA0Ft6QHx1b8Q4crQyF2TD/KbBuHjAZFuA=</code>).
+            <pre class="code-box">openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
+          </dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="panel-section" aria-labelledby="faq-heading">
+      <h2 class="section-title" id="faq-heading">Perguntas frequentes</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>Qual a diferença entre o rpv e o mpv com shaders Anime4K ou AnimeJaNai?</h3>
+          <p>O rpv vem num instalador único para Windows (49,0 MiB) ou num AppImage para Linux (41,6 MiB), com restauração neural própria em Rust e WGSL, proteção do grão, decodificação Vulkan Video e legendas ASS já dentro dele. Não precisa configurar AviSynth, VapourSynth nem pacote de shaders.</p>
+        </article>
+        <article class="faq-item">
+          <h3>O rpv tira o grão quando restaura anime 480p ou 720p?</h3>
+          <p>Não. O rpv mira os blocos, as faixas e os halos da compressão e deixa o grão da animação como está. A redução de ruído vem desligada por padrão para o episódio não ficar com textura de plástico.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Como o modo Câmera evita os defeitos de interpolação em anime?</h3>
+          <p>O modo Câmera acompanha as panorâmicas contínuas e suaviza o movimento na taxa de atualização da sua tela, enquanto o desenho dos personagens continua trocando no tempo original. A interpolação completa pela rede fica no modo Completa (RIFE 4.26).</p>
+        </article>
+        <article class="faq-item">
+          <h3>O rpv é de código aberto? É grátis?</h3>
+          <p>Sim. O rpv é software livre e de código aberto sob a GNU General Public License v3.0 ou posterior (GPL-3.0-or-later), sem anúncio, sem telemetria e sem conta.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Por que o SmartScreen do Windows avisa no rpv-setup.exe?</h3>
+          <p>O instalador ainda não tem certificado Authenticode pago. Toda versão publica o <code>SHA256SUMS.txt</code> assinado com Ed25519 (<code>SHA256SUMS.txt.sig</code>) junto do instalador, para você conferir a assinatura e o hash antes de rodar. No aviso, clique em Mais informações e depois em Executar assim mesmo.</p>
+        </article>
+      </div>
+    </section>
+    </main>
+
+    <footer>
+      <span>Código aberto sob GPL-3.0-or-later. Quadros capturados direto da saída 1440p do rpv na placa de vídeo, para demonstração.</span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">Versões e SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guia</a> · <a href="../blog/psnr-and-gpu-clocks.html">Blog de engenharia</a> · <a href="../vs/svp.html">vs SVP</a> · <a href="../vs/anime4k.html">vs Anime4K</a> · <a href="../vs/madvr.html">vs madVR</a> · <a href="../vs/vlc-mpv.html">vs VLC e mpv</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussões</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const SCENES = {
+      "480p": { before: "../assets/480p-orig.webp", after: "../assets/480p-rpv.webp", origin: "29.8% 37.5%" },
+      "720p": { before: "../assets/720p-orig.webp", after: "../assets/720p-rpv.webp", origin: "52.6% 25.3%" }
+    };
+    const compare = document.getElementById("compare");
+    const imgBefore = document.getElementById("img-before");
+    const imgAfter = document.getElementById("img-after");
+    function applyOrigin(origin) {
+      imgBefore.style.transformOrigin = origin;
+      imgAfter.style.transformOrigin = origin;
+    }
+    applyOrigin(SCENES["480p"].origin);
+    let pct = 50;
+    let dragging = false;
+
+    function setPos(next) {
+      pct = Math.max(0, Math.min(100, next));
+      compare.style.setProperty("--pos", pct + "%");
+      const rounded = Math.round(pct);
+      compare.setAttribute("aria-valuenow", rounded);
+      compare.setAttribute("aria-valuetext", rounded + "% Original, " + (100 - rounded) + "% rpv");
+    }
+    function updateFromClientX(clientX) {
+      const rect = compare.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      setPos(((clientX - rect.left) / rect.width) * 100);
+    }
+    compare.addEventListener("pointerdown", e => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      compare.focus();
+      dragging = true;
+      compare.setPointerCapture(e.pointerId);
+      updateFromClientX(e.clientX);
+    });
+    compare.addEventListener("pointermove", e => {
+      if (dragging) updateFromClientX(e.clientX);
+    });
+    compare.addEventListener("pointerup", () => { dragging = false; });
+    compare.addEventListener("pointercancel", () => { dragging = false; });
+    compare.addEventListener("keydown", e => {
+      const step = e.shiftKey ? 10 : 4;
+      if (e.key === "ArrowLeft") { e.preventDefault(); setPos(pct - step); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); setPos(pct + step); }
+      else if (e.key === "PageDown") { e.preventDefault(); setPos(pct - 10); }
+      else if (e.key === "PageUp") { e.preventDefault(); setPos(pct + 10); }
+      else if (e.key === "Home") { e.preventDefault(); setPos(0); }
+      else if (e.key === "End") { e.preventDefault(); setPos(100); }
+    });
+
+    document.querySelectorAll("button[data-scene]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const s = SCENES[btn.dataset.scene];
+        imgBefore.src = s.before;
+        imgAfter.src = s.after;
+        applyOrigin(s.origin);
+        document.querySelectorAll("button[data-scene]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+      });
+    });
+
+    document.querySelectorAll("button[data-zoom]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const zoomed = btn.dataset.zoom === "2x";
+        compare.classList.toggle("zoomed", zoomed);
+        document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+      });
+    });
+  </script>
+</body>
+</html>

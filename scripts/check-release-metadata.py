@@ -14,6 +14,10 @@ PUBLISHER = "Pedro Guina Saltareli"
 PRODUCT_GUID = "{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}"
 PRODUCT_CODE = f"{PRODUCT_GUID}_is1"
 HOME_PATH_RE = re.compile(r"/home/[A-Za-z0-9._-]+/")
+# The English page first: the translations must match its version, date and sizes.
+SITE_PAGES = ["site/index.html", "site/pt-BR/index.html", "site/ja/index.html", "site/zh-CN/index.html"]
+SPECS_RE = r'id="specs-heading">[^<(]*\(v([0-9.]+)\)'
+RELEASE_DD_RE = r"<dd>v([0-9.]+) \(([0-9]{4}-[0-9]{2}-[0-9]{2})\)([^<]*<code>[^<]*</code>[^<]*)</dd>"
 
 
 def repo_root() -> Path:
@@ -44,7 +48,7 @@ def check_all(root: Path) -> list[str]:
     wg_inst = (
         root / "packaging/windows/winget/pedronalis.rpv/pedronalis.rpv.installer.yaml"
     ).read_text(encoding="utf-8")
-    site_html = (root / "site/index.html").read_text(encoding="utf-8")
+    site_pages = {rel: (root / rel).read_text(encoding="utf-8") for rel in SITE_PAGES}
     sitemap = (root / "site/sitemap.xml").read_text(encoding="utf-8")
     update_rs = (root / "crates/rpv/src/update.rs").read_text(encoding="utf-8")
     controls_rs = (root / "crates/rpv/src/controls.rs").read_text(encoding="utf-8")
@@ -82,15 +86,6 @@ def check_all(root: Path) -> list[str]:
             "winget InstallerUrl",
             errors,
         ),
-        "site specs heading": req_match(
-            r"Technical specifications \(v([0-9.]+)\)", site_html, "site specs heading", errors
-        ),
-        "site release dd": req_match(
-            r"<dd>v([0-9.]+) \(([0-9]{4}-[0-9]{2}-[0-9]{2})\) with SHA256SUMS\.txt",
-            site_html,
-            "site release spec",
-            errors,
-        ),
     }
 
     dates: dict[str, str | None] = {
@@ -101,8 +96,19 @@ def check_all(root: Path) -> list[str]:
             r"<lastmod>([0-9]{4}-[0-9]{2}-[0-9]{2})</lastmod>", sitemap, "sitemap lastmod", errors
         ),
     }
-    dd_date = re.search(r"<dd>v[0-9.]+ \(([0-9]{4}-[0-9]{2}-[0-9]{2})\) with SHA256SUMS\.txt", site_html)
-    dates["site release dd"] = dd_date.group(1) if dd_date else None
+    sizes: dict[str, list[str]] = {}
+    for rel, html in site_pages.items():
+        versions[f"{rel} specs heading"] = req_match(SPECS_RE, html, f"{rel} specs heading", errors)
+        m_dd = re.search(RELEASE_DD_RE, html)
+        if not m_dd:
+            errors.append(f"missing expected pattern ({rel} release spec)")
+        else:
+            versions[f"{rel} release dd"] = m_dd.group(1)
+            dates[f"{rel} release dd"] = m_dd.group(2)
+            # pt-BR writes 49,0 MiB where the others write 49.0 MiB
+            sizes[rel] = [n.replace(",", ".") for n in re.findall(r"([0-9]+[.,][0-9]) MiB", m_dd.group(3))]
+    if len({tuple(v) for v in sizes.values()}) > 1:
+        errors.append(f"release sizes differ between site languages: {sizes}")
 
     # Parse appdata XML
     try:
@@ -119,32 +125,33 @@ def check_all(root: Path) -> list[str]:
     except ET.ParseError as exc:
         errors.append(f"rpv.appdata.xml invalid XML: {exc}")
 
-    # Parse site JSON-LD
-    ld_match = re.search(
-        r'<script type="application/ld\+json">\s*(\{.*?\})\s*</script>', site_html, re.S
-    )
-    if not ld_match:
-        errors.append("site/index.html missing application/ld+json block")
-    else:
-        try:
-            ld = json.loads(ld_match.group(1))
-            app_node = next(
-                (n for n in ld.get("@graph", []) if n.get("@type") == "SoftwareApplication"),
-                None,
-            )
-            if not app_node:
-                errors.append("site/index.html JSON-LD missing SoftwareApplication")
-            else:
-                versions["site JSON-LD softwareVersion"] = app_node.get("softwareVersion")
-                dates["site JSON-LD dateModified"] = app_node.get("dateModified")
-                dl_url = app_node.get("downloadUrl", "")
-                m_dl = re.match(r"^https://github\.com/pedronalis/rpv/releases/tag/v([0-9.]+)$", dl_url)
-                if not m_dl:
-                    errors.append(f"site JSON-LD unexpected downloadUrl: {dl_url!r}")
+    # Parse each site page's JSON-LD
+    for rel, html in site_pages.items():
+        ld_match = re.search(
+            r'<script type="application/ld\+json">\s*(\{.*?\})\s*</script>', html, re.S
+        )
+        if not ld_match:
+            errors.append(f"{rel} missing application/ld+json block")
+        else:
+            try:
+                ld = json.loads(ld_match.group(1))
+                app_node = next(
+                    (n for n in ld.get("@graph", []) if n.get("@type") == "SoftwareApplication"),
+                    None,
+                )
+                if not app_node:
+                    errors.append(f"{rel} JSON-LD missing SoftwareApplication")
                 else:
-                    versions["site JSON-LD downloadUrl"] = m_dl.group(1)
-        except json.JSONDecodeError as exc:
-            errors.append(f"site/index.html invalid JSON-LD: {exc}")
+                    versions[f"{rel} JSON-LD softwareVersion"] = app_node.get("softwareVersion")
+                    dates[f"{rel} JSON-LD dateModified"] = app_node.get("dateModified")
+                    dl_url = app_node.get("downloadUrl", "")
+                    m_dl = re.match(r"^https://github\.com/pedronalis/rpv/releases/tag/v([0-9.]+)$", dl_url)
+                    if not m_dl:
+                        errors.append(f"{rel} JSON-LD unexpected downloadUrl: {dl_url!r}")
+                    else:
+                        versions[f"{rel} JSON-LD downloadUrl"] = m_dl.group(1)
+            except json.JSONDecodeError as exc:
+                errors.append(f"{rel} invalid JSON-LD: {exc}")
 
     non_null_versions = {k: v for k, v in versions.items() if v is not None}
     if len(set(non_null_versions.values())) > 1:
@@ -242,7 +249,7 @@ def check_all(root: Path) -> list[str]:
             ).decode("ascii")
             if pk_hex not in update_rs:
                 errors.append("RELEASE_SIGNING_PUBKEY doc comment hex does not match byte array")
-            for doc in ["README.md", "README.pt-BR.md", "README.zh-CN.md", "README.ja.md", "site/index.html"]:
+            for doc in ["README.md", "README.pt-BR.md", "README.zh-CN.md", "README.ja.md", *SITE_PAGES]:
                 doc_text = (root / doc).read_text(encoding="utf-8")
                 if "BEGIN PUBLIC KEY" in doc_text and spki_b64 not in doc_text:
                     errors.append(f"{doc} Ed25519 PEM public key does not match RELEASE_SIGNING_PUBKEY")
@@ -271,7 +278,7 @@ def check_all(root: Path) -> list[str]:
         "scripts/smoke-appimage.py",
         "scripts/release-checksums.sh",
         "scripts/release-bump.py",
-        "site/index.html",
+        *SITE_PAGES,
         "site/sitemap.xml",
     ]
     for rel in scan_files:
