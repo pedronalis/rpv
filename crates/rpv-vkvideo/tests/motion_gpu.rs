@@ -1590,7 +1590,8 @@ fn a_clean_pan_in_padded_storage_is_not_held() {
 /// camera, and inside a 5-8 px stroke one of them lands on the same stroke, so the credits of a
 /// 1080p opening rode with the pan and tore. The legacy camera path is the yardstick. Then the
 /// scenery around the lock dragged pieces of the strokes, their shadow and rim along, each back in
-/// place at the next real frame: the credits flickered at 24 Hz.
+/// place at the next real frame: the credits flickered at 24 Hz. A band holding a around them fixed
+/// that, but it held the moving scenery by the letters too: that scenery juddered at 24 Hz.
 #[test]
 #[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
 fn big_credits_over_a_pan_stay_whole() {
@@ -1605,12 +1606,12 @@ fn big_credits_over_a_pan_stay_whole() {
     let legacy = credit_errors(&ctx, &frames, false);
     unsafe { std::env::remove_var("RPV_CAMFLOW") };
     let camflow = credit_errors(&ctx, &frames, true);
-    let worst = |v: &[(usize, f64, f64, usize)], k: usize| {
+    let worst = |v: &[(usize, f64, f64, usize, f64)], k: usize| {
         v.iter()
             .map(|p| if k == 0 { p.1 } else { p.2 })
             .fold(0.0f64, f64::max)
     };
-    let mean = |v: &[(usize, f64, f64, usize)], k: usize| {
+    let mean = |v: &[(usize, f64, f64, usize, f64)], k: usize| {
         v.iter()
             .map(|p| if k == 0 { p.1 } else { p.2 })
             .sum::<f64>()
@@ -1637,7 +1638,7 @@ fn big_credits_over_a_pan_stay_whole() {
             "credits tore against the legacy camera (measure {k})"
         );
     }
-    let pieces = |v: &[(usize, f64, f64, usize)]| v.iter().map(|p| p.3).max().unwrap_or(0);
+    let pieces = |v: &[(usize, f64, f64, usize, f64)]| v.iter().map(|p| p.3).max().unwrap_or(0);
     println!(
         "stroke pieces per in-between: legacy worst {}; camflow worst {}",
         pieces(&legacy),
@@ -1648,18 +1649,35 @@ fn big_credits_over_a_pan_stay_whole() {
         "the scenery dragged {} pieces of the credits",
         pieces(&camflow)
     );
+    let stuck = |v: &[(usize, f64, f64, usize, f64)]| {
+        let mut s: Vec<f64> = v.iter().map(|p| p.4).collect();
+        s.sort_by(f64::total_cmp);
+        s[s.len() / 2]
+    };
+    println!(
+        "stuck scenery by the credits, median: legacy {:.2}%; camflow {:.2}%",
+        100.0 * stuck(&legacy),
+        100.0 * stuck(&camflow)
+    );
+    assert!(
+        stuck(&camflow) <= 0.02,
+        "the scenery by the credits stuck to a: {:.2}%",
+        100.0 * stuck(&camflow)
+    );
 }
 
 /// Per pan pair with credits: its index, the mean error of the credits at t = 0.5 against a, the
 /// ghost around them (light the middle adds over both pictures within 3 px of a credit stroke) and
 /// the stroke pieces: the most pixels within 8 px of a stroke that one of the in-betweens at t =
-/// 0.25, 0.5 and 0.75 lights more than 50 levels over both pictures.
+/// 0.25, 0.5 and 0.75 lights more than 50 levels over both pictures; and the stuck scenery: of the
+/// scenery within 8 px of a stroke that rides the camera, the worst fraction an in-between keeps
+/// within 5 levels of a where the camera takes it at least 15 away (a 24 Hz judder by the letters).
 /// `RPV_TEST_DUMP=<dir>` keeps the worst pair's a, middle and stroke lock as PGM.
 fn credit_errors(
     ctx: &Arc<DeviceContext>,
     frames: &[GpuFrame],
     camflow: bool,
-) -> Vec<(usize, f64, f64, usize)> {
+) -> Vec<(usize, f64, f64, usize, f64)> {
     let mut motion = Motion::new(ctx, 1920, 1080, 41_708_333).unwrap();
     motion.prepare(false, Some(frames[0].extent())).unwrap();
     motion.set_hold_above(1.8);
@@ -1753,11 +1771,46 @@ fn credit_errors(
             })
             .max()
             .unwrap_or(0);
+        // Stuck: b carries a here by the camera and differs from a in place, so the scenery moves;
+        // the camera's in-between at alpha shows a from alpha * g back.
+        let at_a = |x: f32, y: f32| {
+            let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+            let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+            let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+            let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+            let row = |y: usize| a[y * w + x0] * (1.0 - fx) + a[y * w + x1] * fx;
+            row(y0) * (1.0 - fy) + row(y1) * fy
+        };
+        let stuck = [0.5f32, 0.25, 0.75]
+            .iter()
+            .zip(&mids)
+            .map(|(&alpha, m)| {
+                let (mut moving, mut held) = (0usize, 0usize);
+                for y in 16..h - 16 {
+                    for x in 16..w - 16 {
+                        let at = y * w + x;
+                        let moved = ((y as isize + gy) as usize) * w + (x as isize + gx) as usize;
+                        let cam = at_a(x as f32 - alpha * g[0], y as f32 - alpha * g[1]);
+                        if near[at]
+                            && !credit[at]
+                            && (a[at] - b[moved]).abs() < 6.0
+                            && (a[at] - b[at]).abs() >= 15.0
+                            && (cam - a[at]).abs() >= 15.0
+                        {
+                            moving += 1;
+                            held += usize::from((m[at] - a[at]).abs() <= 5.0);
+                        }
+                    }
+                }
+                held as f64 / moving.max(1) as f64
+            })
+            .fold(0.0f64, f64::max);
         println!(
-            "camflow {camflow} pair {i}: g ({:.1}, {:.1}), {n} credit px, error {err:.2}, locked {:.0}%, ghost {ghost:.2} over {rn} px, pieces {pieces}",
+            "camflow {camflow} pair {i}: g ({:.1}, {:.1}), {n} credit px, error {err:.2}, locked {:.0}%, ghost {ghost:.2} over {rn} px, pieces {pieces}, stuck {:.2}%",
             g[0],
             g[1],
-            100.0 * locked as f64 / n as f64
+            100.0 * locked as f64 / n as f64,
+            100.0 * stuck
         );
         if let Some(dir) = dump.as_ref().filter(|_| err > worst) {
             let pgm = |name: &str, v: &dyn Fn(usize) -> u8| {
@@ -1775,7 +1828,7 @@ fn credit_errors(
             }
         }
         worst = worst.max(err);
-        out.push((i, err, ghost, pieces));
+        out.push((i, err, ghost, pieces, stuck));
     }
     out
 }
