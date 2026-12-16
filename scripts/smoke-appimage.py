@@ -73,6 +73,13 @@ def verify_extracted(appdir: Path, root: Path, expect_version: str | None) -> No
     required = [
         appdir / "AppRun",
         appdir / "usr/bin/rpv",
+        appdir / "usr/lib/libxkbcommon-x11.so.0",
+        appdir / "usr/lib/libxkbcommon-x11.so",
+        appdir / "usr/lib/libxkbcommon.so.0",
+        appdir / "usr/lib/libxkbcommon.so",
+        appdir / "usr/lib/libxcb-xkb.so.1",
+        appdir / "usr/lib/libXcursor.so.1",
+        appdir / "usr/lib/libXcursor.so",
         appdir / "rpv.desktop",
         appdir / "usr/share/metainfo/rpv.appdata.xml",
         appdir / "usr/share/rpv/rpv.conf",
@@ -82,6 +89,26 @@ def verify_extracted(appdir: Path, root: Path, expect_version: str | None) -> No
     for path in required:
         if not path.exists():
             raise RuntimeError(f"AppImage missing required path: {path.relative_to(appdir)}")
+
+    apprun_text = (appdir / "AppRun").read_text(encoding="utf-8")
+    if "LD_LIBRARY_PATH=" not in apprun_text or "$here/usr/lib" not in apprun_text:
+        raise RuntimeError("AppImage AppRun missing LD_LIBRARY_PATH fallback to $here/usr/lib")
+
+    forbidden_lib_prefixes = (
+        "libc.so",
+        "libm.so",
+        "libpthread.so",
+        "libdl.so",
+        "libgcc_s.so",
+        "libX11.so",
+        "libxcb.so",
+        "libvulkan.so",
+        "libasound.so",
+        "libwayland-client.so",
+    )
+    for lib_entry in (appdir / "usr/lib").iterdir():
+        if lib_entry.name.startswith(forbidden_lib_prefixes):
+            raise RuntimeError(f"AppImage usr/lib must not bundle host/driver library: {lib_entry.name}")
 
     binary = appdir / "usr/bin/rpv"
     readelf = shutil.which("readelf")

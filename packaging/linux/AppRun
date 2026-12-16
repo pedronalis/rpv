@@ -1,6 +1,10 @@
 #!/bin/sh
 # First run without a settings file: start from the shipped one (restoration on), as the Windows setup does.
 here=$(dirname "$(readlink -f "$0")")
+# Append bundled fallback libraries (e.g. libxkbcommon-x11) so host libraries win when present.
+if [ -d "$here/usr/lib" ]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$here/usr/lib"
+fi
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/rpv/rpv.conf
 if [ ! -e "$conf" ] && [ ! -L "$conf" ]; then
     mkdir -p "${conf%/*}" && cp "$here/usr/share/rpv/rpv.conf" "$conf" || true

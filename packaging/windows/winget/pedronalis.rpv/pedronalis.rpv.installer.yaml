@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 
 PackageIdentifier: pedronalis.rpv
-PackageVersion: "2026.12.12"
+PackageVersion: "0.2.1"
 InstallerLocale: en-US
 InstallerType: inno
 Scope: user
@@ -31,13 +31,13 @@ ProductCode: '{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1'
 AppsAndFeaturesEntries:
   - DisplayName: rpv
     Publisher: Pedro Guina Saltareli
-    DisplayVersion: "2026.12.12"
+    DisplayVersion: "0.2.1"
     ProductCode: '{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1'
     InstallerType: inno
-ReleaseDate: 2026-12-14
+ReleaseDate: 2026-12-15
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/pedronalis/rpv/releases/download/v2026.12.12/rpv-inno.exe
-    InstallerSha256: 693D6529303C17C5B35C40B16F62D0C662923B0E1893A8376AF9A5EDFAD02665
+    InstallerUrl: https://github.com/pedronalis/rpv/releases/download/v0.2.1/rpv-inno.exe
+    InstallerSha256: 4B523138B01B44308D882AD223A570B45463594861E8133EEC508D6AD0EAAA89
 ManifestType: installer
 ManifestVersion: 1.28.0

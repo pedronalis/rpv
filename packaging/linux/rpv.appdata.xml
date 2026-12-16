@@ -36,15 +36,7 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
-    <release version="2026.12.12" date="2026-12-14" />
-    <release version="2026.12.11" date="2026-12-14" />
-    <release version="2026.12.10" date="2026-12-13" />
-    <release version="2026.12.9" date="2026-12-11" />
-    <release version="2026.12.8" date="2026-12-10" />
-    <release version="2026.12.7" date="2026-12-10" />
-    <release version="2026.12.6" date="2026-12-09" />
-    <release version="2026.12.5" date="2026-12-07" />
-    <release version="2026.12.4" date="2026-12-07" />
-    <release version="2026.12.3" date="2026-12-04" />
+    <release version="0.2.1" date="2026-12-15" />
+    <release version="0.2.0" date="2026-12-15" />
   </releases>
 </component>
