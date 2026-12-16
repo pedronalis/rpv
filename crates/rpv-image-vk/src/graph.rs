@@ -571,12 +571,24 @@ pub(crate) fn filter_table(
     )?
     .params;
     let mut low = vec![0; table.len()];
-    for (i, row) in weights.rows.iter().enumerate() {
-        let start = table[8 + 4 * i] as usize;
-        for (k, tap) in row.taps.iter().enumerate() {
-            let at = start + 2 * k + 1;
-            low[at] = ((tap.weight - f64::from(f32::from_bits(table[at]))) as f32).to_bits();
+    for (block, rows) in weights.rows.chunks(16).enumerate() {
+        let header = 8 + 4 * (block * 16);
+        let mut min_index = u32::MAX;
+        let mut max_index = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let start = table[header + 4 * i] as usize;
+            min_index = min_index.min(row.central[0]).min(row.central[1]);
+            max_index = max_index.max(row.central[0]).max(row.central[1]);
+            for (k, tap) in row.taps.iter().enumerate() {
+                let at = start + 2 * k + 1;
+                low[at] = ((tap.weight - f64::from(f32::from_bits(table[at]))) as f32).to_bits();
+                min_index = min_index.min(tap.index);
+                max_index = max_index.max(tap.index);
+            }
         }
+        // The residual plane has no weights in row headers. The 16-sample scaler
+        // workgroups read their inclusive bounds at the first header of the block.
+        low[header..header + 2].copy_from_slice(&[min_index, max_index]);
     }
     table[7] = table.len() as u32;
     table.extend(low);
@@ -735,6 +747,46 @@ pub(crate) mod tests {
             }
         }
         assert!(nonzero > 0, "fixture no longer distinguishes FP32 rounding");
+    }
+    #[test]
+    fn scale_table_bounds_cover_shifted_taps_and_antiring_centers() {
+        let plan = Plan::new(settings([21, 193], [33, 19]), 0).unwrap();
+        let mut shifted = plan.scale_weights([-2.75, 3.5]).unwrap();
+        assert!(shifted[0].antiring_enabled());
+        assert_ne!(shifted[0].rows[16].central, plan.scale_x.rows[16].central);
+        assert_ne!(shifted[1].rows[16].central, plan.scale_y.rows[16].central);
+        let mut spans = [false; 2];
+        for weights in &mut shifted {
+            let last = weights.rows.last_mut().unwrap();
+            assert!(last.taps.iter().all(|tap| tap.index != 0));
+            last.central[0] = 0;
+            let table = filter_table(weights, 1.0).unwrap();
+            let low = table[7] as usize;
+            assert_eq!(table.len(), 2 * low);
+            for (block, rows) in weights.rows.chunks(16).enumerate() {
+                let indices = rows
+                    .iter()
+                    .flat_map(|row| row.taps.iter().map(|tap| tap.index).chain(row.central));
+                let min = indices.clone().min().unwrap();
+                let max = indices.max().unwrap();
+                let header = low + 8 + 4 * (block * 16);
+                assert_eq!(&table[header..header + 2], &[min, max]);
+                let span = max - min + 1;
+                spans[usize::from(span > 48)] = true;
+            }
+            for (i, row) in weights.rows.iter().enumerate() {
+                let start = table[8 + 4 * i] as usize;
+                for (k, tap) in row.taps.iter().enumerate() {
+                    let at = start + 2 * k;
+                    let hi = tap.weight as f32;
+                    let residual = (tap.weight - f64::from(hi)) as f32;
+                    assert_eq!(table[at], tap.index);
+                    assert_eq!(table[at + 1], hi.to_bits());
+                    assert_eq!(table[low + at + 1], residual.to_bits());
+                }
+            }
+        }
+        assert_eq!(spans, [true, true]);
     }
     #[test]
     fn neural_off_keeps_the_restore_buffer_and_on_counts_one_stage_for_cleanup_and_contour() {

@@ -105,6 +105,7 @@ fn main() {
         "kernels",
     );
     println!("cargo:rerun-if-changed=src/production.wgsl");
+    println!("cargo:rerun-if-changed=src/scale_tile.wgsl");
     println!("cargo:rerun-if-changed=shader_source.rs");
     println!("cargo:rerun-if-changed=../rpv-vkvideo/src/grain.wgsl");
     let kernels = std::fs::read_to_string("src/kernels.wgsl").unwrap();

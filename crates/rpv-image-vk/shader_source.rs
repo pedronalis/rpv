@@ -539,9 +539,18 @@ pub fn specialized_pass1_polar(production: &str) -> String {
             "polar_tile:array<vec4<f32>,576>",
         )
 }
+// Keep unrelated shader programs on the common source. Only these two
+// separable workgroup layouts use the precomputed tap bounds.
+fn precomputed_scale_tile(production: &str) -> String {
+    let start = production.find("fn scale_tiled(").unwrap();
+    let end = start + production[start..].find("fn wide_scaled(").unwrap();
+    let mut source = production.to_owned();
+    source.replace_range(start..end, include_str!("src/scale_tile.wgsl"));
+    source
+}
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn specialized_pass1_sep(production: &str) -> String {
-    specialized(production, 1, 1)
+    specialized(&precomputed_scale_tile(production), 1, 1)
         .replace("params[16u]", "0u")
         .replace(
             "fn scale_tiled()->bool {return false;}",
@@ -551,7 +560,7 @@ pub fn specialized_pass1_sep(production: &str) -> String {
 }
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn specialized_pass2(production: &str) -> String {
-    specialized(production, 2, 1)
+    specialized(&precomputed_scale_tile(production), 2, 1)
         .replace(
             "fn scale_tiled()->bool {return false;}",
             "fn scale_tiled()->bool {return true;}",
