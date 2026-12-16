@@ -867,12 +867,12 @@ fn open_in_background(
         .and_then(|cache| rpv::cadence::open(&path, cache));
     let mut removal = cadence.is_some();
     let defer_video = !removal && hwdec && video_ctx.is_none();
-    let device_ctx = (!removal && hwdec).then_some(video_ctx).flatten();
+    let device_ctx = (!removal && hwdec).then_some(video_ctx.as_ref()).flatten();
     let mut p = rpv::playback::Playback::open_with_options(
         &path,
         &prefs,
         defer_video,
-        device_ctx.as_ref(),
+        device_ctx,
     )
     .map_err(e)?;
     let frame_step_ns = cadence
@@ -888,11 +888,12 @@ fn open_in_background(
             match cache {
                 Some(cache) if rpv::cadence::refuse(&path, &cache) => {
                     drop(p);
+                    let device_ctx = hwdec.then_some(video_ctx.as_ref()).flatten();
                     p = rpv::playback::Playback::open_with_options(
                         &path,
                         &prefs,
                         hwdec && device_ctx.is_none(),
-                        hwdec.then_some(device_ctx).flatten().as_ref(),
+                        device_ctx,
                     )
                     .map_err(e)?;
                     removal = false;

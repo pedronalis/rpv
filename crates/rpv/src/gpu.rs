@@ -1283,6 +1283,7 @@ impl Gpu {
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
         self.black_drawn = false;
         self.draw_fill_with(0.08, Some(bar_x), None)
+            .map(|(rows, _)| rows)
     }
     /// Presents one black frame at the swapchain's size. Used at Hyprland startup bootstrap before
     /// the first video frame exists (until a window gets a buffer of its new size the compositor
@@ -1311,11 +1312,13 @@ impl Gpu {
             self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
         }
-        let rows = self.draw_fill_with(0.0, None, overlay)?;
-        self.overlay_dirty = false;
-        self.osd_changed = false;
-        self.black_drawn = true;
-        self.black_had_overlay = overlay.is_some();
+        let (rows, presented) = self.draw_fill_with(0.0, None, overlay)?;
+        if presented {
+            self.overlay_dirty = false;
+            self.osd_changed = false;
+            self.black_drawn = true;
+            self.black_had_overlay = overlay.is_some();
+        }
         Ok(rows)
     }
     /// Re-presents the last rendered video canvas scaled into the new swapchain extent so live
@@ -1525,14 +1528,15 @@ impl Gpu {
         background: f32,
         bar_x: Option<u32>,
         overlay: Option<&[u32]>,
-    ) -> Res<Vec<Row>> {
+    ) -> Res<(Vec<Row>, bool)> {
         let f = self.frame;
         self.wait_slot_fence(f)?;
         if let Some(words) = overlay {
+            self.ensure_osd_format()?;
             self.upload_osd(Some(words))?;
         }
         let Some(index) = self.acquire_image(f)? else {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         };
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];
@@ -1643,7 +1647,7 @@ impl Gpu {
             return Err(err);
         }
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
-        self.present(index)
+        self.present(index).map(|rows| (rows, true))
     }
 
     pub fn presentation_target_ns(&self) -> u64 {
