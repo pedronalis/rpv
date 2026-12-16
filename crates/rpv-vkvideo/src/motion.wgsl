@@ -633,6 +633,19 @@ fn camflow_uv_meta(q_src: vec2<f32>) -> vec2<f32> {
  return (q_src * inv_s) / vec2<f32>(textureDimensions(cam_meta_tex));
 }
 
+// The gaps and rims of a fixed stroke stay with it, as the legacy camera's bend keeps them: the flow
+// there is torn between the still stroke and the moving scenery, so scenery within 2 px of a stroke
+// would drag pieces of it along. Four bilinear taps read a 2x2 mean each; two locked texels of four
+// are enough, one alone is noise.
+fn stroke_halo(q: vec2<f32>) -> f32 {
+ var m = 0.0;
+ for (var k = 0u; k < 4u; k++) {
+  let o = vec2<f32>(select(-1.5, 1.5, (k & 1u) != 0u), select(-1.5, 1.5, (k & 2u) != 0u));
+  m = max(m, textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(q + o), 0.0).w);
+ }
+ return clamp(2.0 * m, 0.0, 1.0);
+}
+
 fn camflow_eval(p_src: vec2<f32>, t: f32) -> CamSample {
  let la = (2.0 * t - 1.0) * (t - 1.0);
  let lb = t * (2.0 * t - 1.0);
@@ -652,7 +665,16 @@ fn camflow_eval(p_src: vec2<f32>, t: f32) -> CamSample {
  if (abs(t - 0.5) > 1e-4) {
   fixed_stroke = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(p_src), 0.0).w;
  }
+ fixed_stroke = max(fixed_stroke, stroke_halo(p_src));
  return CamSample(fl.xy - delta - shift, fl.zw - delta - shift, cm.x, cm.y, fixed_stroke);
+}
+
+// A fixed stroke sits in front of the scenery: a side whose sample lands on it would carry the stroke
+// into the moving picture, so the a side's weight `w0` goes to whichever side sees the scenery.
+fn behind_stroke(w0: f32, q0: vec2<f32>, q1: vec2<f32>) -> f32 {
+ let k0 = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(q0), 0.0).w;
+ let k1 = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(q1), 0.0).w;
+ return w0 + (1.0 - w0) * k1 * (1.0 - k0) - w0 * k0 * (1.0 - k1);
 }
 
 fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
@@ -667,7 +689,7 @@ fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
  } else {
   let lo_t = select(0.68, 0.12, t < 0.5);
   let u = clamp((cs.m_pm - lo_t) * 5.0, 0.0, 1.0);
-  let w_sharp = u * u * (3.0 - 2.0 * u);
+  let w_sharp = behind_stroke(u * u * (3.0 - 2.0 * u), p_src + cs.d0, p_src + cs.d1);
   if (w_sharp >= 1.0 - 1e-4) {
    out_v = sample_ar(0u, plane, p_src + cs.d0);
   } else if (w_sharp <= 1e-4) {
@@ -728,9 +750,10 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  }
  return cell_moves_alone(frame, c);
 }
-// Luma of t at source point q, hardware bilinear.
+// Luma of t at source point q, hardware bilinear. Normalised by the storage, not the picture: a
+// 1080p H.264 picture lives in 1920x1088, and the picture's height stretched b by 0.7%.
 fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
- return textureSampleLevel(t, lin_sampler, q / vec2<f32>(f32(pc.w), f32(pc.h)), 0.0).x;
+ return textureSampleLevel(t, lin_sampler, q / vec2<f32>(textureDimensions(t)), 0.0).x;
 }
 fn hold_cell_quant(cell: vec2<u32>) -> vec2<u32> {
  let side = f32(pc.grid * pc.scale);
@@ -857,7 +880,7 @@ fn classify(
   }
   workgroupBarrier();
   if (in_bounds) {
-   let csize = vec2<f32>(f32((pc.w + 1u) / 2u), f32((pc.h + 1u) / 2u));
+   let csize = vec2<f32>(textureDimensions(n2_uv)); // the storage, as in `bilinear`
    var bits = 0u;
    if (pc.scale == 1u) {
     let base_cc = vec2<i32>(id.xy) * 2;
@@ -2893,7 +2916,7 @@ fn camflow_synth_rgb(
   } else {
    let lo_t = select(0.68, 0.12, t < 0.5);
    let u = clamp((cs.m_pm - lo_t) * 5.0, 0.0, 1.0);
-   let w_sharp = u * u * (3.0 - 2.0 * u);
+   let w_sharp = behind_stroke(u * u * (3.0 - 2.0 * u), p_src + cs.d0, p_src + cs.d1);
    if (w_sharp >= 1.0 - 1e-4) {
     rigid_out = camflow_sample_rgb(0u, cs.d0 * to_out, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
    } else if (w_sharp <= 1e-4) {

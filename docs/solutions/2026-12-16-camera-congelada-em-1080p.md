@@ -1,0 +1,15 @@
+# Camera froze every 1080p H.264 pan (16/12/2026)
+
+From 11/12 (db0d7059, hw-sampled classify) to 16/12, Camera showed picture a for every in-between of a 1080p H.264 pan, and CamFlow (added 14/12) never ran on one.
+
+- **Normalised sampling divides by the texture, never by the picture.** A 1080p H.264 picture decodes into 1920x1088 storage (`GpuFrame::extent()`); `pc.w`/`pc.h` are 1920x1080. The classify's `bilinear()` and the chroma `far` sample divided by the picture size, so b was stretched 0.7% (8 px at the bottom). The camera then never explained a pan, the hold measure passed 1.8 on all of them, and `HOLD_CARRY` latched it to the cut. Integer `textureLoad` and anything dividing by `textureDimensions` were right.
+- **Exact-extent uploads hide it.** `Motion::upload` makes pictures of the exact size, so every synthetic proof passed. `a_clean_pan_in_padded_storage_is_not_held` decodes real 1080p H.264 (Orb S01E01 at 49.9 s): 18 of 18 pan pairs over the limit before (worst 2.11), 0 after (worst 1.10).
+- **Reading it in the player:** `RPV_CAMFLOW_STATS=1` prints `skip_held`; in the Orb opening it was 372 of 372 before, 0 after. An engine dump (`RPV_INTERP_DUMP_ENCODED`) at a pair midpoint that matches source a at shift (0,0) is a held pair.
+## Big credits over a pan tore once CamFlow ran
+
+The legacy camera bends around still text and keeps every credit clean; CamFlow kept only part of each letter still, and the rest rode the pan. Three causes, each measured by `big_credits_over_a_pan_stay_whole` (Orb 49.9 s, 18 pan pairs, mean |mid - a| over the credits):
+
+- **The camera gate took `min(e_fwd, e_bwd)`.** Inside a stroke wider than the camera step, one direction lands on the same stroke and the gate dropped the lock: 78% locked, error 16-27. With `max`: 94-97%, error 5.1.
+- **Stillness had an absolute 7-level ramp.** Compressed white credits shimmer 6-10 levels between frames, while the pan misses them by 150 and more. Stillness now also counts relative to the camera error (`still_rel`): 99-100% locked, error 1.05.
+- **The gaps between strokes took the moving picture.** The flow next to still text is torn, so counters and rims dragged stroke pieces (ghost 6.2 against legacy 0.05). Synthesis now widens the lock 2 px (`stroke_halo`) and gives a side's weight to the other side when its sample lands on a stroke (`behind_stroke`): ghost 0.30, error 0.42 (legacy 0.05 and 0.10). Horizontal strokes under a horizontal pan cannot be told apart from scenery by motion alone, so a speck can remain there.
+- **The wider lock does not freeze moving pictures.** On three other shows the new lock adds locks only where a and b agree (median 3 levels), but its 2 px halo reaches lines that move (character hair and eyes in GNOSIA 1136). Measured against the skipped frame (middle of f0..f2 against f1, 28 CamFlow pan pairs of GNOSIA 677 and 1136 and Orb 49.9), the halo build beat both the installed one and the same build without the halo on every pair: error within 3 px of a lock 12.8 against 16.3 and 19.5 on GNOSIA 1136, 2.3 against 5.8 and 20.3 on Orb.
