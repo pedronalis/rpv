@@ -558,6 +558,21 @@ impl SliceSlots {
             .filter_map(|(&f, ok)| ok.then_some(f))
             .collect()
     }
+
+    fn wait_then_take(
+        &mut self,
+        fail_on_error: bool,
+        wait: impl FnOnce(&[vk::Fence]) -> Result<(), vk::Result>,
+    ) -> Result<Option<(usize, SliceOwner)>, vk::Result> {
+        let fences = self.waitable_fences();
+        if !fences.is_empty()
+            && let Err(error) = wait(&fences)
+            && fail_on_error
+        {
+            return Err(error);
+        }
+        Ok(self.pending.take())
+    }
 }
 const SLICE_SLOTS: usize = 3;
 // `FrameIn` rewrites one of its `FRAME_IN_SETS` descriptor sets per recording, in turn, so the set it
@@ -2036,12 +2051,14 @@ impl Gpu {
     }
     /// Waits for every slice in flight: before anything they use is replaced or destroyed.
     fn wait_slices(&mut self) {
+        let _ = self.wait_slices_with(false);
+    }
+
+    fn wait_slices_with(&mut self, fail_on_error: bool) -> Result<(), vk::Result> {
         let was = if let Some(slots) = self.quality_neural.slices.as_mut() {
-            let fences = slots.waitable_fences();
-            if !fences.is_empty() {
-                let _ = unsafe { self.device.wait_for_fences(&fences, true, u64::MAX) };
-            }
-            slots.pending.take()
+            slots.wait_then_take(fail_on_error, |fences| unsafe {
+                self.device.wait_for_fences(fences, true, u64::MAX)
+            })?
         } else {
             None
         };
@@ -2049,6 +2066,7 @@ impl Gpu {
         if matches!(was, Some((_, SliceOwner::Paired))) {
             self.finish_slice(SliceOwner::Paired, self.present_id, "wait");
         }
+        Ok(())
     }
     /// Records the refresh's slice, if the scheduler has one, in a command buffer of its own and
     /// submits it after the present submit. Nothing waits for it here.
@@ -3245,8 +3263,8 @@ impl Gpu {
     }
 
     /// Applies image-quality and restoration options in place without tearing down the Vulkan
-    /// device, audio stream, or demuxer. Drains in-flight slices and device work before dropping
-    /// the active graph so the next frame builds only the passes needed for the new mode.
+    /// device, audio stream, or demuxer. Waits for work that uses the active graph before the
+    /// next frame builds the passes needed for the new mode.
     pub fn apply_image_options(
         &mut self,
         requested: bool,
@@ -3263,8 +3281,15 @@ impl Gpu {
         let old_neural = self.quality_options.neural;
         let old_edge = self.quality_options.edge_upscale;
 
-        self.wait_slices();
-        self.wait_idle()?;
+        if was_enabled && new_enabled && self.quality_neural.paired.is_none() {
+            // Presentation and slice slots retain the restoration graphs; the decode and
+            // motion queues and plan workers own separate resources.
+            self.wait_all_fences()?;
+            self.wait_slices_with(true)?;
+        } else {
+            self.wait_slices();
+            self.wait_idle()?;
+        }
 
         if was_enabled && !new_enabled {
             self.restore_hdr()?;
@@ -6229,6 +6254,29 @@ mod tests {
         n.present_ns = Some(6_060_606);
         assert_eq!(Gpu::co_fits_from_state(&n), None);
         assert_eq!(Gpu::co_net(&n), Some(Net::Restore1xAnime));
+    }
+
+    #[test]
+    fn failed_slice_wait_preserves_the_graph_only_for_a_cancelled_mode_change() {
+        let pending = Some((0, SliceOwner::Restore));
+        let mut slots = SliceSlots {
+            cmds: Vec::new(),
+            fences: vec![vk::Fence::null(); SLICE_SLOTS],
+            next: 1,
+            pending,
+            waitable: [true, false, false],
+        };
+        let fail = |fences: &[vk::Fence]| {
+            assert_eq!(fences.len(), 1);
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        };
+        assert_eq!(
+            slots.wait_then_take(true, fail),
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        );
+        assert_eq!(slots.pending, pending);
+        assert_eq!(slots.wait_then_take(false, fail), Ok(pending));
+        assert_eq!(slots.pending, None);
     }
 
     #[test]
