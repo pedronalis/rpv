@@ -27,6 +27,7 @@ pub struct SliceParams {
 
 /// Per-macroblock state used by prediction, the CAVLC coefficient
 /// context, the CABAC context derivations and deblocking.
+#[derive(Clone, Copy)]
 pub struct MbState {
     pub qp: u8,
     pub slice: u32,
@@ -220,6 +221,18 @@ impl Picture {
     /// A picture whose sample planes reuse `recycled` when their sizes
     /// match; their old samples are not cleared (see [`PlanePool`]).
     pub fn with_planes(sps: &Sps, recycled: Option<Planes>) -> Self {
+        Self::shaped(sps, Some(recycled))
+    }
+
+    /// The macroblock state of a picture without sample planes or motion:
+    /// all the parsing of I slices reads.
+    pub fn syntax_only(sps: &Sps) -> Self {
+        Self::shaped(sps, None)
+    }
+
+    /// With `samples`, a full picture as `with_planes` builds it; without,
+    /// empty sample, motion and mvd arrays.
+    fn shaped(sps: &Sps, samples: Option<Option<Planes>>) -> Self {
         let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
         let stride = width_mbs * 16;
         let chroma444 = sps.chroma == 3;
@@ -249,10 +262,13 @@ impl Picture {
             chroma_stride * height_mbs * chroma_mb_height,
             chroma_stride * height_mbs * chroma_mb_height,
         ];
-        let [luma, cb, cr] = match recycled {
-            Some(planes) if planes.iter().zip(sizes).all(|(p, n)| p.len() == n) => planes,
-            _ => sizes.map(|n| vec![0u16; n]),
+        let full = samples.is_some();
+        let [luma, cb, cr] = match samples {
+            None => Default::default(),
+            Some(Some(planes)) if planes.iter().zip(sizes).all(|(p, n)| p.len() == n) => planes,
+            Some(_) => sizes.map(|n| vec![0u16; n]),
         };
+        let blocks = if full { width_mbs * height_mbs * 16 } else { 0 };
         Self {
             width_mbs,
             height_mbs,
@@ -268,8 +284,8 @@ impl Picture {
             cr,
             mb,
             slices: Vec::new(),
-            motion: vec![Motion::default(); width_mbs * height_mbs * 16],
-            mvd: vec![[[0; 2]; 2]; width_mbs * height_mbs * 16],
+            motion: vec![Motion::default(); blocks],
+            mvd: vec![[[0; 2]; 2]; blocks],
             constrained: false,
             bypass: sps.qp_bypass,
             x264_old: false,
@@ -659,9 +675,50 @@ impl<'a> RowProgress<'a> {
     }
 }
 
+/// The NAL unit of slice `index` of a picture's bitstream.
+fn slice_nal<'b>(bitstream: &'b [u8], offsets: &[u32], index: usize) -> Result<&'b [u8]> {
+    let start = *offsets
+        .get(index)
+        .ok_or_else(|| invalid("slice without bitstream offset"))? as usize
+        + 3;
+    let end = offsets
+        .get(index + 1)
+        .map(|next| *next as usize)
+        .unwrap_or(bitstream.len());
+    bitstream
+        .get(start..end)
+        .ok_or_else(|| invalid("slice NAL out of bitstream"))
+}
+
+fn slice_params(slice: &Slice) -> SliceParams {
+    SliceParams {
+        disable: slice.disable_deblock,
+        alpha: slice.alpha_offset,
+        beta: slice.beta_offset,
+        b_slice: slice.kind % 5 == 1,
+    }
+}
+
+/// Fails when a macroblock lies outside every slice.
+fn check_covered(pic: &Picture, slices: &[Slice]) -> Result<()> {
+    if let Some(first_missing) = pic.mb.iter().position(|m| m.slice == u32::MAX) {
+        return Err(invalid(&format!(
+            "picture has macroblocks outside every slice: first={first_missing}, slices={:?}",
+            slices
+                .iter()
+                .map(|s| (s.first_mb, s.kind, s.qp_delta, s.header_bits))
+                .collect::<Vec<_>>()
+        )));
+    }
+    Ok(())
+}
+
 /// Decode ordered slices, returning the reconstructed picture before
 /// deblocking of rows `progress` has not handled. `inter` supplies
-/// reference lists per slice; intra-only slices use None.
+/// reference lists per slice; intra-only slices use None. With `split`,
+/// a picture of I slices only is parsed on a second thread a row ahead
+/// of its reconstruction (see [`decode_split`]); the result, the errors
+/// and the calls to `progress` are those of one thread.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_picture(
     sps: &Sps,
@@ -673,6 +730,7 @@ pub fn decode_picture(
     progress: &mut RowProgress,
     x264_build: Option<u32>,
     recycled: Option<Planes>,
+    split: bool,
 ) -> Result<Picture> {
     let bounds = slice_bounds(
         slices,
@@ -681,24 +739,19 @@ pub fn decode_picture(
     let mut pic = Picture::with_planes(sps, recycled);
     pic.constrained = pps.constrained_intra;
     pic.x264_old = x264_build.is_some_and(|build| build < 151);
+    if split && pic.height_mbs > 1 && slices.iter().all(|s| s.kind % 5 == 2) {
+        return decode_split(
+            pic, sps, pps, slices, bitstream, offsets, &bounds, progress, x264_build,
+        );
+    }
+    let mut sink = Sink::Inline(Inline {
+        progress,
+        residual: Box::new(Residual::zero()),
+        pcm: Box::new([0; PCM_SAMPLES]),
+    });
     for (index, slice) in slices.iter().enumerate() {
-        let start = *offsets
-            .get(index)
-            .ok_or_else(|| invalid("slice without bitstream offset"))? as usize
-            + 3;
-        let end = offsets
-            .get(index + 1)
-            .map(|next| *next as usize)
-            .unwrap_or(bitstream.len());
-        let nal = bitstream
-            .get(start..end)
-            .ok_or_else(|| invalid("slice NAL out of bitstream"))?;
-        pic.slices.push(SliceParams {
-            disable: slice.disable_deblock,
-            alpha: slice.alpha_offset,
-            beta: slice.beta_offset,
-            b_slice: slice.kind % 5 == 1,
-        });
+        let nal = slice_nal(bitstream, offsets, index)?;
+        pic.slices.push(slice_params(slice));
         // The oracle's `next_slice_idx`: a slice decodes up to the first
         // macroblock of the next slice starting at or after this one, or
         // to the picture end when it is the last one.
@@ -711,19 +764,283 @@ pub fn decode_picture(
             index as u32,
             bound,
             inter.get(index).copied().flatten(),
-            progress,
+            &mut sink,
         )?;
     }
-    if let Some(first_missing) = pic.mb.iter().position(|m| m.slice == u32::MAX) {
-        return Err(invalid(&format!(
-            "picture has macroblocks outside every slice: first={first_missing}, slices={:?}",
-            slices
-                .iter()
-                .map(|s| (s.first_mb, s.kind, s.qp_delta, s.header_bits))
-                .collect::<Vec<_>>()
-        )));
-    }
+    check_covered(&pic, slices)?;
     Ok(pic)
+}
+
+/// Where the macroblocks of an I slice go once parsed.
+enum Sink<'p, 'a> {
+    /// Reconstructed right away on this thread.
+    Inline(Inline<'p, 'a>),
+    /// Handed to the reconstruction thread of `decode_split`.
+    Ahead(&'p mut Ahead),
+}
+
+struct Inline<'p, 'a> {
+    progress: &'p mut RowProgress<'a>,
+    /// Residual levels, reused by every macroblock of the picture.
+    residual: Box<Residual>,
+    pcm: Box<[u16; PCM_SAMPLES]>,
+}
+
+impl Sink<'_, '_> {
+    /// The buffers the next macroblock parses into.
+    fn buffers(&mut self) -> (&mut Residual, &mut [u16; PCM_SAMPLES]) {
+        match self {
+            Sink::Inline(inline) => (&mut inline.residual, &mut *inline.pcm),
+            Sink::Ahead(ahead) => {
+                let slot = ahead.slot();
+                let pcm = slot.pcm.get_or_insert_with(|| Box::new([0; PCM_SAMPLES]));
+                (&mut slot.residual, pcm)
+            }
+        }
+    }
+
+    /// Takes the macroblock just parsed into `buffers` and `pic.mb[addr]`.
+    fn parsed(
+        &mut self,
+        pic: &mut Picture,
+        pps: &Pps,
+        scaling: &Scaling,
+        addr: usize,
+        kind: IntraKind,
+    ) -> Result<()> {
+        match self {
+            Sink::Inline(inline) => {
+                recon_intra(pic, pps, scaling, addr, kind, &inline.residual, &inline.pcm)?;
+                inline.progress.mb_done(pic, addr)
+            }
+            Sink::Ahead(ahead) => ahead.parsed(pic, addr, kind),
+        }
+    }
+}
+
+/// One macroblock parsed ahead of its reconstruction.
+struct ParsedMb {
+    addr: usize,
+    state: MbState,
+    kind: IntraKind,
+    residual: Box<Residual>,
+    /// Allocated the first time the slot holds an I_PCM macroblock.
+    pcm: Option<Box<[u16; PCM_SAMPLES]>>,
+}
+
+/// Parsed macroblocks handed over together: `mbs[..len]` are valid, the
+/// rest are spare slots kept with their buffers for reuse.
+#[derive(Default)]
+struct Batch {
+    mbs: Vec<ParsedMb>,
+    len: usize,
+}
+
+/// From the parsing thread to the reconstruction thread, in bitstream
+/// order. The channel closing without `Fail` ends the picture.
+enum Msg {
+    Slice(SliceParams),
+    Mbs(Batch),
+    Fail(Error),
+}
+
+/// Pictures `decode_split` decoded in two threads, for the tests.
+#[cfg(test)]
+pub(crate) static SPLIT_PICTURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Batches in flight between the two threads, besides the one being
+/// filled and the one being reconstructed.
+const SPLIT_DEPTH: usize = 2;
+
+/// Macroblock rows per hand-off: fewer wake-ups between the two threads.
+const SPLIT_ROWS: usize = 4;
+
+/// The parsing thread's side of `decode_split`.
+struct Ahead {
+    batch_mbs: usize,
+    batch: Batch,
+    tx: std::sync::mpsc::SyncSender<Msg>,
+    /// Batches the reconstruction thread is done with.
+    spare: std::sync::mpsc::Receiver<Batch>,
+}
+
+impl Ahead {
+    /// The slot of the next macroblock.
+    fn slot(&mut self) -> &mut ParsedMb {
+        let batch = &mut self.batch;
+        if batch.len == batch.mbs.len() {
+            batch.mbs.push(ParsedMb {
+                addr: 0,
+                state: MbState {
+                    qp: 0,
+                    slice: u32::MAX,
+                    intra: false,
+                    intra4x4: false,
+                    pred4x4: [2; 16],
+                    nnz: [0; 48],
+                    skip: false,
+                    cbp: 0,
+                    cbf_dc: 0,
+                    chroma_mode: 0,
+                    direct16: false,
+                    transform8: false,
+                    pcm: false,
+                    cbp8: 0,
+                },
+                kind: IntraKind::I4x4,
+                residual: Box::new(Residual::zero()),
+                pcm: None,
+            });
+        }
+        &mut batch.mbs[batch.len]
+    }
+
+    fn parsed(&mut self, pic: &Picture, addr: usize, kind: IntraKind) -> Result<()> {
+        let state = pic.mb[addr];
+        let slot = self.slot();
+        slot.addr = addr;
+        slot.state = state;
+        slot.kind = kind;
+        self.batch.len += 1;
+        if (addr + 1).is_multiple_of(self.batch_mbs) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Hands the macroblocks parsed so far over.
+    fn flush(&mut self) -> Result<()> {
+        if self.batch.len == 0 {
+            return Ok(());
+        }
+        let mut next = self.spare.try_recv().unwrap_or_default();
+        next.len = 0;
+        let full = std::mem::replace(&mut self.batch, next);
+        self.send(Msg::Mbs(full))
+    }
+
+    fn send(&self, msg: Msg) -> Result<()> {
+        // The reconstruction thread only leaves early with an error of
+        // its own, which is the one the picture reports.
+        self.tx
+            .send(msg)
+            .map_err(|_| invalid("picture reconstruction stopped"))
+    }
+}
+
+/// Decodes a picture of I slices in two threads: a scoped thread parses
+/// the slices a macroblock row ahead while this thread reconstructs, in
+/// macroblock order, and calls `progress` as one thread would. The first
+/// error in bitstream order wins: parsing stops at its first error after
+/// handing over everything before it, and an error of the reconstruction
+/// stops it there.
+#[allow(clippy::too_many_arguments)]
+fn decode_split(
+    mut pic: Picture,
+    sps: &Sps,
+    pps: &Pps,
+    slices: &[Slice],
+    bitstream: &[u8],
+    offsets: &[u32],
+    bounds: &[usize],
+    progress: &mut RowProgress,
+    x264_build: Option<u32>,
+) -> Result<Picture> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(SPLIT_DEPTH);
+    let (spare_tx, spare_rx) = std::sync::mpsc::channel();
+    let (constrained, x264_old) = (pic.constrained, pic.x264_old);
+    let scaling = Scaling::new(pps, pic.chroma444);
+    let result = std::thread::scope(|scope| {
+        let parse = move || {
+            let mut syntax = Picture::syntax_only(sps);
+            syntax.constrained = constrained;
+            syntax.x264_old = x264_old;
+            let mut ahead = Ahead {
+                batch_mbs: syntax.width_mbs * SPLIT_ROWS,
+                batch: Batch::default(),
+                tx,
+                spare: spare_rx,
+            };
+            let parsed = (|| -> Result<()> {
+                for (index, slice) in slices.iter().enumerate() {
+                    let nal = slice_nal(bitstream, offsets, index)?;
+                    ahead.send(Msg::Slice(slice_params(slice)))?;
+                    decode_slice(
+                        &mut syntax,
+                        pps,
+                        slice,
+                        nal,
+                        index as u32,
+                        bounds[index],
+                        None,
+                        &mut Sink::Ahead(&mut ahead),
+                    )?;
+                }
+                ahead.flush()
+            })();
+            if let Err(error) = parsed
+                && ahead.flush().is_ok()
+            {
+                let _ = ahead.send(Msg::Fail(error));
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("h264sw-parse".into())
+            .spawn_scoped(scope, parse);
+        // Without a second thread the picture decodes on this one.
+        spawned.ok()?;
+        #[cfg(test)]
+        SPLIT_PICTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(reconstruct_behind(&mut pic, pps, &scaling, rx, spare_tx, progress))
+    });
+    match result {
+        Some(result) => {
+            result?;
+            check_covered(&pic, slices)?;
+            Ok(pic)
+        }
+        None => {
+            let planes = [pic.luma, pic.cb, pic.cr];
+            decode_picture(
+                sps, pps, slices, bitstream, offsets, &[], progress, x264_build, Some(planes),
+                false,
+            )
+        }
+    }
+}
+
+/// The reconstruction side of `decode_split`; returns when the parsing
+/// thread is done, with the first error of either side.
+fn reconstruct_behind(
+    pic: &mut Picture,
+    pps: &Pps,
+    scaling: &Scaling,
+    rx: std::sync::mpsc::Receiver<Msg>,
+    spare: std::sync::mpsc::Sender<Batch>,
+    progress: &mut RowProgress,
+) -> Result<()> {
+    // A closed channel without `Fail`: everything was parsed.
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            Msg::Slice(params) => pic.slices.push(params),
+            Msg::Mbs(batch) => {
+                for mb in &batch.mbs[..batch.len] {
+                    pic.mb[mb.addr] = mb.state;
+                    let pcm = match (mb.kind, &mb.pcm) {
+                        (IntraKind::Pcm, Some(pcm)) => &**pcm,
+                        (IntraKind::Pcm, None) => return Err(invalid("I_PCM without samples")),
+                        _ => &[0; PCM_SAMPLES],
+                    };
+                    recon_intra(pic, pps, scaling, mb.addr, mb.kind, &mb.residual, pcm)?;
+                    progress.mb_done(pic, mb.addr)?;
+                }
+                let _ = spare.send(batch);
+            }
+            Msg::Fail(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,7 +1052,7 @@ fn decode_slice(
     slice_idx: u32,
     bound: usize,
     inter: Option<&crate::inter::InterCtx<'_>>,
-    progress: &mut RowProgress,
+    sink: &mut Sink,
 ) -> Result<()> {
     let scaling = Scaling::new(pps, pic.chroma444);
     let bd = pic.qp_bd_offset();
@@ -770,8 +1087,6 @@ fn decode_slice(
         return Err(invalid("first_mb_in_slice beyond the picture"));
     }
     let mut qp = (slice_qp + bd) as u8;
-    // Residual levels, reused by every macroblock of the slice.
-    let mut residual = Box::new(Residual::zero());
     if kind == 2 {
         // I slices: every macroblock is coded in the bitstream, one
         // per step, until the slice data runs out.
@@ -783,31 +1098,11 @@ fn decode_slice(
                 break;
             }
             let mb_type = front.mb_type(&*pic, mb_addr)?;
-            // transform_size_8x8_flag of an I_NxN macroblock comes
-            // right after mb_type, before the intra prediction modes
-            // (clause 7.3.5.3); CABAC derives its context from the
-            // left and top macroblocks' transform sizes.
-            let transform8 = if mb_type == 0 && pps.transform8 {
-                front.transform8_flag(pic.transform8_context(mb_addr, slice_idx))?
-            } else {
-                false
-            };
-            match mb_type {
-                25 => decode_pcm(pic, &mut front, mb_addr, slice_idx)?,
-                0 if transform8 => decode_intra8x8(
-                    pic, &mut front, pps, mb_addr, slice_idx, cabac, &scaling, &mut qp,
-                    &mut residual,
-                )?,
-                0 => decode_intra4x4(
-                    pic, &mut front, pps, mb_addr, slice_idx, cabac, &scaling, &mut qp,
-                    &mut residual,
-                )?,
-                _ => decode_intra16x16(
-                    pic, &mut front, pps, mb_addr, slice_idx, cabac, &scaling, &mut qp, mb_type,
-                    &mut residual,
-                )?,
-            }
-            progress.mb_done(pic, mb_addr)?;
+            let (residual, pcm) = sink.buffers();
+            let kind = parse_intra(
+                pic, &mut front, pps, mb_addr, slice_idx, cabac, &mut qp, mb_type, residual, pcm,
+            )?;
+            sink.parsed(pic, pps, &scaling, mb_addr, kind)?;
             mb_addr += 1;
             if !front.end_mb()? {
                 break;
@@ -817,6 +1112,15 @@ fn decode_slice(
     }
     let Some(ctx) = inter else {
         return Err(invalid("inter slice without reference lists"));
+    };
+    let Sink::Inline(Inline {
+        progress,
+        residual,
+        pcm,
+    }) = sink
+    else {
+        // `decode_split` takes pictures of I slices only.
+        return Err(invalid("inter slice parsed ahead"));
     };
     let mut mb = inter::InterMb::new();
     // slice_data() of clause 7.3.5, unified over the two codings: the
@@ -857,7 +1161,7 @@ fn decode_slice(
                     // inter parser.
                     decode_intra_mb(
                         pic, &mut front, pps, mb_addr, slice_idx, cabac, &scaling, &mut qp,
-                        intra_type, &mut residual,
+                        intra_type, residual, pcm,
                     )?;
                 } else {
                     let (cbp_luma, cbp_chroma) =
@@ -896,7 +1200,7 @@ fn decode_slice(
                         cbp_chroma,
                         false,
                         Some(transform8),
-                        &mut residual,
+                        residual,
                     )?;
                     if !cabac && transform8 {
                         // The per-8x8 "any coefficient" bits the
@@ -932,7 +1236,7 @@ fn decode_slice(
                         &mb,
                         cbp_luma,
                         cbp_chroma,
-                        Some(&*residual),
+                        Some(&**residual),
                         qp,
                         slice_idx,
                         &scaling,
@@ -964,25 +1268,90 @@ fn decode_intra_mb(
     qp: &mut u8,
     mb_type: u32,
     residual: &mut Residual,
+    pcm: &mut [u16; PCM_SAMPLES],
 ) -> Result<()> {
+    let kind = parse_intra(
+        pic, front, pps, mb_addr, slice_idx, cabac, qp, mb_type, residual, pcm,
+    )?;
+    recon_intra(pic, pps, scaling, mb_addr, kind, residual, pcm)
+}
+
+/// The macroblock type of a parsed intra macroblock, as reconstruction
+/// needs it; the rest of its syntax is in its `MbState`.
+#[derive(Clone, Copy)]
+enum IntraKind {
+    Pcm,
+    I4x4,
+    I8x8,
+    /// Intra_16x16 with its luma prediction mode.
+    I16x16(u8),
+}
+
+/// Parses one intra macroblock after its mb_type: the transform size
+/// flag, then the macroblock syntax into the picture state, `residual`
+/// and, for I_PCM, `pcm`.
+#[allow(clippy::too_many_arguments)]
+fn parse_intra(
+    pic: &mut Picture,
+    front: &mut Front,
+    pps: &Pps,
+    mb_addr: usize,
+    slice_idx: u32,
+    cabac: bool,
+    qp: &mut u8,
+    mb_type: u32,
+    residual: &mut Residual,
+    pcm: &mut [u16; PCM_SAMPLES],
+) -> Result<IntraKind> {
+    // transform_size_8x8_flag of an I_NxN macroblock comes right after
+    // mb_type, before the intra prediction modes (clause 7.3.5.3); CABAC
+    // derives its context from the left and top macroblocks' transform
+    // sizes.
     let transform8 = if mb_type == 0 && pps.transform8 {
         front.transform8_flag(pic.transform8_context(mb_addr, slice_idx))?
     } else {
         false
     };
-    match mb_type {
-        25 => decode_pcm(pic, front, mb_addr, slice_idx)?,
-        0 if transform8 => {
-            decode_intra8x8(pic, front, pps, mb_addr, slice_idx, cabac, scaling, qp, residual)?
+    Ok(match mb_type {
+        25 => {
+            parse_pcm(pic, front, mb_addr, slice_idx, pcm)?;
+            IntraKind::Pcm
         }
-        0 => decode_intra4x4(
-            pic, front, pps, mb_addr, slice_idx, cabac, scaling, qp, residual,
-        )?,
-        _ => decode_intra16x16(
-            pic, front, pps, mb_addr, slice_idx, cabac, scaling, qp, mb_type, residual,
-        )?,
+        0 if transform8 => {
+            parse_intra8x8(pic, front, mb_addr, slice_idx, cabac, qp, residual)?;
+            IntraKind::I8x8
+        }
+        0 => {
+            parse_intra4x4(pic, front, mb_addr, slice_idx, cabac, qp, residual)?;
+            IntraKind::I4x4
+        }
+        _ => IntraKind::I16x16(parse_intra16x16(
+            pic, front, mb_addr, slice_idx, cabac, qp, mb_type, residual,
+        )?),
+    })
+}
+
+/// Reconstructs one intra macroblock from its parsed state in
+/// `pic.mb[mb_addr]`, `residual` and, for I_PCM, `pcm`.
+fn recon_intra(
+    pic: &mut Picture,
+    pps: &Pps,
+    scaling: &Scaling,
+    mb_addr: usize,
+    kind: IntraKind,
+    residual: &Residual,
+    pcm: &[u16; PCM_SAMPLES],
+) -> Result<()> {
+    inter::store_intra_motion(pic, mb_addr);
+    match kind {
+        IntraKind::Pcm => {
+            recon_pcm(pic, mb_addr, pcm);
+            Ok(())
+        }
+        IntraKind::I4x4 => recon_intra4x4(pic, pps, mb_addr, scaling, residual),
+        IntraKind::I8x8 => recon_intra8x8(pic, pps, mb_addr, scaling, residual),
+        IntraKind::I16x16(mode) => recon_intra16x16(pic, pps, mb_addr, scaling, mode, residual),
     }
-    Ok(())
 }
 
 /// Reconstructs one inter macroblock from its prediction and residual and
@@ -1316,42 +1685,33 @@ fn clip_sample(max: i32, pred: u16, residual: i32) -> u16 {
     (i32::from(pred) + residual).clamp(0, max) as u16
 }
 
-fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u32) -> Result<()> {
+/// Samples of one I_PCM macroblock: 256 luma plus at most 2 x 256 chroma.
+pub(crate) const PCM_SAMPLES: usize = 768;
+
+/// Parses one I_PCM macroblock (clause 7.3.5) into `out` and the picture
+/// state.
+fn parse_pcm(
+    pic: &mut Picture,
+    front: &mut Front,
+    mb_addr: usize,
+    slice_idx: u32,
+    out: &mut [u16; PCM_SAMPLES],
+) -> Result<()> {
     // Clause 7.3.5.3: PCM samples use exactly BitDepthY/C bits,
     // packed consecutively after byte alignment, not padded to u16.
     // The scope requires equal component depths.
     let depth = pic.depth as usize;
     let (cw, ch) = (pic.chroma_mb_width, pic.chroma_mb_height);
+    let count = 256 + 2 * cw * ch;
     let mut samples = [0u8; 1024];
-    front.pcm(&mut samples[..(256 + 2 * cw * ch) * depth / 8])?;
+    front.pcm(&mut samples[..count * depth / 8])?;
     front.note_qp_absent();
-    let sample = |i: usize| -> u16 {
-        let mut value = 0;
+    for (i, value) in out[..count].iter_mut().enumerate() {
+        let mut v = 0;
         for bit in i * depth..(i + 1) * depth {
-            value = (value << 1) | u16::from((samples[bit / 8] >> (7 - bit % 8)) & 1);
+            v = (v << 1) | u16::from((samples[bit / 8] >> (7 - bit % 8)) & 1);
         }
-        value
-    };
-    let mb_x = mb_addr % pic.width_mbs;
-    let mb_y = mb_addr / pic.width_mbs;
-    let (x0, y0) = (mb_x * 16, mb_y * 16);
-    for y in 0..16 {
-        let at = (y0 + y) * pic.stride + x0;
-        for x in 0..16 {
-            pic.luma[at + x] = sample(y * 16 + x);
-        }
-    }
-    let (cx, cy) = (mb_x * cw, mb_y * ch);
-    let stride = pic.chroma_stride;
-    for comp in 0..2 {
-        let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-        let base = 256 + comp * cw * ch;
-        for y in 0..ch {
-            let at = (cy + y) * stride + cx;
-            for x in 0..cw {
-                plane[at + x] = sample(base + y * cw + x);
-            }
-        }
+        *value = v;
     }
     let state = &mut pic.mb[mb_addr];
     state.slice = slice_idx;
@@ -1366,8 +1726,29 @@ fn decode_pcm(pic: &mut Picture, front: &mut Front, mb_addr: usize, slice_idx: u
     state.cbp = 0x0f | (2 << 4);
     state.cbf_dc = 0b111;
     state.chroma_mode = 0;
-    inter::store_intra_motion(pic, mb_addr);
     Ok(())
+}
+
+/// Writes the samples `parse_pcm` read.
+fn recon_pcm(pic: &mut Picture, mb_addr: usize, samples: &[u16; PCM_SAMPLES]) {
+    let (cw, ch) = (pic.chroma_mb_width, pic.chroma_mb_height);
+    let mb_x = mb_addr % pic.width_mbs;
+    let mb_y = mb_addr / pic.width_mbs;
+    let (x0, y0) = (mb_x * 16, mb_y * 16);
+    for y in 0..16 {
+        let at = (y0 + y) * pic.stride + x0;
+        pic.luma[at..at + 16].copy_from_slice(&samples[y * 16..y * 16 + 16]);
+    }
+    let (cx, cy) = (mb_x * cw, mb_y * ch);
+    let stride = pic.chroma_stride;
+    for comp in 0..2 {
+        let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
+        let base = 256 + comp * cw * ch;
+        for y in 0..ch {
+            let at = (cy + y) * stride + cx;
+            plane[at..at + cw].copy_from_slice(&samples[base + y * cw..base + y * cw + cw]);
+        }
+    }
 }
 
 fn chroma_dc(
@@ -1693,29 +2074,27 @@ impl IntraModes for Intra4x4Modes<'_> {
     }
 }
 
+/// Parses one Intra_4x4 macroblock (clause 7.3.5) into the picture state
+/// and `residual`.
 #[allow(clippy::too_many_arguments)]
-fn decode_intra4x4(
+fn parse_intra4x4(
     pic: &mut Picture,
     front: &mut Front,
-    pps: &Pps,
     mb_addr: usize,
     slice_idx: u32,
     cabac: bool,
-    scaling: &Scaling,
     qp: &mut u8,
     residual: &mut Residual,
 ) -> Result<()> {
     let mb_x = mb_addr % pic.width_mbs;
     let mb_y = mb_addr / pic.width_mbs;
     let bd = pic.qp_bd_offset();
-    let max = pic.sample_max();
     {
         let state = &mut pic.mb[mb_addr];
         state.slice = slice_idx;
         state.intra = true;
         state.intra4x4 = true;
     }
-    inter::store_intra_motion(pic, mb_addr);
     // The predicted mode of each block follows the luma4x4BlkIdx order
     // of Figure 6-10 (clause 8.3.1.1): blocks already derived this
     // macroblock come from `modes`, the neighbours from the picture.
@@ -1759,12 +2138,29 @@ fn decode_intra4x4(
         pic.mb[mb_addr].cbf_dc |= dc;
     }
     pic.mb[mb_addr].nnz = nnz;
+    Ok(())
+}
+
+/// Reconstructs the Intra_4x4 macroblock `parse_intra4x4` parsed.
+fn recon_intra4x4(
+    pic: &mut Picture,
+    pps: &Pps,
+    mb_addr: usize,
+    scaling: &Scaling,
+    residual: &Residual,
+) -> Result<()> {
+    let mb_x = mb_addr % pic.width_mbs;
+    let mb_y = mb_addr / pic.width_mbs;
+    let max = pic.sample_max();
+    let state = &pic.mb[mb_addr];
+    let (modes, qp, chroma_mode) = (state.pred4x4, state.qp, state.chroma_mode);
+    let (cbp_luma, cbp_chroma) = (state.cbp & 15, state.cbp >> 4);
     // Luma reconstruction (clause 8.3.1): predict each block, add residual.
     // 4:4:4 predicts Cb and Cr with the same modes (clause 8.3.4.5).
-    let bypass = pic.transform_bypass(*qp);
+    let bypass = pic.transform_bypass(qp);
     for plane in 0..luma_planes(pic) {
         let levels = residual.plane(plane);
-        let qp_p = plane_qp(pic, pps, *qp, plane);
+        let qp_p = plane_qp(pic, pps, qp, plane);
         for blk in 0..16 {
             let (bx, by) = LUMA_BLOCK_POS[blk];
             let pred = intra::predict_4x4(pic, plane, mb_x, mb_y, blk, modes[blk]);
@@ -1806,7 +2202,7 @@ fn decode_intra4x4(
         cbp_chroma,
         residual,
         scaling,
-        *qp,
+        qp,
     )?;
     Ok(())
 }
@@ -1814,14 +2210,12 @@ fn decode_intra4x4(
 /// Decodes one Intra_8x8 macroblock: four 8x8 blocks predicted from the
 /// filtered references of clause 8.3.2, with the 8x8 transform residual.
 #[allow(clippy::too_many_arguments)]
-fn decode_intra8x8(
+fn parse_intra8x8(
     pic: &mut Picture,
     front: &mut Front,
-    pps: &Pps,
     mb_addr: usize,
     slice_idx: u32,
     cabac: bool,
-    scaling: &Scaling,
     qp: &mut u8,
     residual: &mut Residual,
 ) -> Result<()> {
@@ -1835,7 +2229,6 @@ fn decode_intra8x8(
         state.intra4x4 = true;
         state.transform8 = true;
     }
-    inter::store_intra_motion(pic, mb_addr);
     // The four prev_intra8x8_pred_mode pairs resolve against the
     // predicted mode of each 8x8 block (the 4x4 derivation at its
     // top-left block); the mode spreads over the block's 4x4 slots.
@@ -1884,13 +2277,30 @@ fn decode_intra8x8(
         pic.mb[mb_addr].cbf_dc |= dc;
     }
     pic.mb[mb_addr].nnz = nnz;
+    Ok(())
+}
+
+/// Reconstructs the Intra_8x8 macroblock `parse_intra8x8` parsed.
+fn recon_intra8x8(
+    pic: &mut Picture,
+    pps: &Pps,
+    mb_addr: usize,
+    scaling: &Scaling,
+    residual: &Residual,
+) -> Result<()> {
+    let mb_x = mb_addr % pic.width_mbs;
+    let mb_y = mb_addr / pic.width_mbs;
+    let state = &pic.mb[mb_addr];
+    // The 8x8 mode of block `blk` sits in all four of its 4x4 slots.
+    let (modes, qp, chroma_mode) = (state.pred4x4, state.qp, state.chroma_mode);
+    let (cbp_luma, cbp_chroma) = (state.cbp & 15, state.cbp >> 4);
     // Luma reconstruction: predict each 8x8 block, add the residual;
     // 4:4:4 repeats it for Cb and Cr with the same modes.
     let max = pic.sample_max();
-    let bypass = pic.transform_bypass(*qp);
+    let bypass = pic.transform_bypass(qp);
     for plane in 0..luma_planes(pic) {
         let levels = residual.plane(plane);
-        let qp_p = plane_qp(pic, pps, *qp, plane);
+        let qp_p = plane_qp(pic, pps, qp, plane);
         for blk in 0..4usize {
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
             let mode = modes[4 * blk];
@@ -1936,28 +2346,25 @@ fn decode_intra8x8(
         cbp_chroma,
         residual,
         scaling,
-        *qp,
+        qp,
     )?;
     Ok(())
 }
 
+/// Parses one Intra_16x16 macroblock (clause 7.3.5) into the picture
+/// state and `residual`; returns its luma prediction mode.
 #[allow(clippy::too_many_arguments)]
-fn decode_intra16x16(
+fn parse_intra16x16(
     pic: &mut Picture,
     front: &mut Front,
-    pps: &Pps,
     mb_addr: usize,
     slice_idx: u32,
     cabac: bool,
-    scaling: &Scaling,
     qp: &mut u8,
     mb_type: u32,
     residual: &mut Residual,
-) -> Result<()> {
-    let mb_x = mb_addr % pic.width_mbs;
-    let mb_y = mb_addr / pic.width_mbs;
+) -> Result<u8> {
     let bd = pic.qp_bd_offset();
-    let max = pic.sample_max();
     let mode = ((mb_type - 1) % 4) as u8;
     // Clause 7.4.5: 4:4:4 derives no chroma pattern. The oracle decodes
     // an mb_type that carries one anyway, ignoring that part, so a
@@ -1977,7 +2384,6 @@ fn decode_intra16x16(
         // pattern is (mb_type - 1) / 4 % 3.
         state.cbp = (u8::from(cbp_luma) * 15) | (cbp_chroma << 4);
     }
-    inter::store_intra_motion(pic, mb_addr);
     // intra_chroma_pred_mode is absent with 4:4:4 (clause 7.3.5.1).
     let chroma_mode = if pic.chroma444 {
         0
@@ -2002,10 +2408,28 @@ fn decode_intra16x16(
         pic.mb[mb_addr].cbf_dc |= dc;
     }
     pic.mb[mb_addr].nnz = nnz;
-    let bypass = pic.transform_bypass(*qp);
+    Ok(mode)
+}
+
+/// Reconstructs the Intra_16x16 macroblock `parse_intra16x16` parsed.
+fn recon_intra16x16(
+    pic: &mut Picture,
+    pps: &Pps,
+    mb_addr: usize,
+    scaling: &Scaling,
+    mode: u8,
+    residual: &Residual,
+) -> Result<()> {
+    let mb_x = mb_addr % pic.width_mbs;
+    let mb_y = mb_addr / pic.width_mbs;
+    let max = pic.sample_max();
+    let state = &pic.mb[mb_addr];
+    let (qp, chroma_mode) = (state.qp, state.chroma_mode);
+    let (cbp_luma, cbp_chroma) = (state.cbp & 15 != 0, state.cbp >> 4);
+    let bypass = pic.transform_bypass(qp);
     for plane in 0..luma_planes(pic) {
         let levels = residual.plane(plane);
-        let qp_p = plane_qp(pic, pps, *qp, plane);
+        let qp_p = plane_qp(pic, pps, qp, plane);
         let scale = scaling.list4(plane, false);
         let mut out = intra::predict_16x16(pic, plane, mb_x, mb_y, mode);
         let dc = if bypass {
@@ -2062,7 +2486,7 @@ fn decode_intra16x16(
         cbp_chroma,
         residual,
         scaling,
-        *qp,
+        qp,
     )?;
     Ok(())
 }
@@ -2247,19 +2671,10 @@ mod high_depth_tests {
         let data = [0b1111_1000u8, 0];
         let mut front = Front::Cavlc(crate::entropy::CavlcFront::new(&data, 0, 2).unwrap());
         let mut qp = 38;
-        decode_intra16x16(
-            &mut pic,
-            &mut front,
-            &pps,
-            0,
-            0,
-            false,
-            &Scaling::new(&pps, true),
-            &mut qp,
-            7,
-            &mut Residual::zero(),
-        )
-        .unwrap();
+        let mut residual = Residual::zero();
+        let mode =
+            parse_intra16x16(&mut pic, &mut front, 0, 0, false, &mut qp, 7, &mut residual).unwrap();
+        recon_intra16x16(&mut pic, &pps, 0, &Scaling::new(&pps, true), mode, &residual).unwrap();
         for plane in [&pic.luma, &pic.cb, &pic.cr] {
             assert!(plane.iter().all(|&v| v == 512));
         }
@@ -2293,7 +2708,9 @@ mod high_depth_tests {
             } else {
                 Front::Cavlc(crate::entropy::CavlcFront::new(&data, 0, 2).unwrap())
             };
-            decode_pcm(&mut pic, &mut front, 0, 0).unwrap();
+            let mut samples = [0; PCM_SAMPLES];
+            parse_pcm(&mut pic, &mut front, 0, 0, &mut samples).unwrap();
+            recon_pcm(&mut pic, 0, &samples);
             assert_eq!(pic.luma, values[..256], "CABAC={cabac}");
             assert_eq!(pic.cb, values[256..320]);
             assert_eq!(pic.cr, values[320..]);

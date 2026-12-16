@@ -536,6 +536,9 @@ struct Job {
     cancel: Arc<AtomicBool>,
     /// Sample planes of finished pictures, reused by later ones.
     planes: Arc<picture::PlanePool>,
+    /// The picture runs on a frame thread: a picture of I slices may
+    /// parse on a second thread (`picture::decode_picture`).
+    split: bool,
     #[cfg(test)]
     gate: Option<Arc<Gate>>,
 }
@@ -677,6 +680,7 @@ fn prepare(
         out: Completion(out.clone()),
         cancel: cancel.clone(),
         planes: planes.clone(),
+        split: false,
         #[cfg(test)]
         gate: None,
     };
@@ -705,6 +709,7 @@ impl Job {
             out,
             cancel,
             planes,
+            split,
             ..
         } = self;
         let (sps, pps, out) = (&*sps, &*pps, &*out.0);
@@ -796,6 +801,7 @@ impl Job {
             &mut progress,
             x264_build,
             planes.take(),
+            split,
         )?;
         let rows = frame.height_mbs;
         let qp_bd = 6 * i32::from(sps.depth_luma.saturating_sub(8));
@@ -1680,7 +1686,8 @@ impl Decoder {
 
     /// Starts a picture on a worker thread, first waiting for the oldest
     /// running picture when every thread is busy.
-    fn spawn(&mut self, #[allow(unused_mut)] mut job: Job, scratch: usize) {
+    fn spawn(&mut self, mut job: Job, scratch: usize) {
+        job.split = true;
         #[cfg(test)]
         {
             job.gate = Some(self.gate.clone());
@@ -3355,6 +3362,161 @@ mod tests {
         // 2 sample sets x 400 blocks per format and depth: 4:2:0 and 4:2:2 check luma and two
         // chroma components, 4:4:4 three luma-geometry planes.
         assert_eq!(cases, 2 * (2 * 800 * 3) + 2 * 800 * 3);
+    }
+
+    /// The pictures of I slices only in `packets`, with their parameter
+    /// sets, as the parser hands them over; references dropped (I slices
+    /// predict from none).
+    fn intra_pictures(
+        info: &rpv_core::StreamInfo,
+        packets: &[rpv_core::Packet],
+    ) -> Vec<(Arc<Sps>, Arc<Pps>, ParserPicture)> {
+        let mut parser = Parser::new(info).unwrap();
+        let mut events = Vec::new();
+        for packet in packets {
+            events.extend(parser.push(packet).unwrap());
+        }
+        events.extend(parser.flush());
+        let (mut sps, mut pps) = (HashMap::new(), HashMap::new());
+        let mut out = Vec::new();
+        for event in events {
+            match event {
+                Event::Params(Params { sps: s, pps: p }) => {
+                    sps.insert(s.id, s);
+                    pps.insert(p.id, p);
+                }
+                Event::Decode(mut pic) if !pic.missing && pic.slices.iter().all(|s| s.kind % 5 == 2) => {
+                    pic.references.clear();
+                    let s = sps[&pic.header.seq_parameter_set_id].clone();
+                    let p = pps[&pic.header.pic_parameter_set_id].clone();
+                    out.push((s, p, pic));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Reconstructs one picture through a job, split or not: every sample
+    /// row of the three planes, or the error.
+    fn run_job(sps: &Arc<Sps>, pps: &Arc<Pps>, pic: ParserPicture, split: bool) -> Result<Vec<Vec<u16>>> {
+        let (decoded, job) = prepare(
+            &HashMap::new(),
+            sps,
+            pps,
+            pic,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+            &Arc::default(),
+        )?;
+        let mut job = job.expect("a coded picture");
+        job.split = split;
+        job.run()?;
+        let rows = decoded.height_mbs * 16;
+        let chroma_rows = decoded.height_mbs * decoded.chroma_mb_height;
+        let mut out = Vec::new();
+        for p in 0..3 {
+            for y in 0..if p == 0 { rows } else { chroma_rows } {
+                out.push(decoded.row(p, y).to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs `body` on its own thread and fails if it does not return
+    /// within `secs` (a deadlock between the two threads of a key frame).
+    fn within<T: Send + 'static>(secs: u64, body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("decode hung or panicked")
+    }
+
+    /// Key frames parsed a row ahead on a second thread reconstruct the
+    /// same samples as on one thread, over every intra tool the fixtures
+    /// cover (4x4, 8x8, 16x16, CAVLC and CABAC, lossless with the old
+    /// x264 prediction, 4:2:0, 4:2:2 and 4:4:4, 8 and 10 bits).
+    #[test]
+    fn split_key_frames_match_one_thread() {
+        let names = [
+            "synth-high10-cabac.h264",
+            "synth-high8-cavlc.h264",
+            "high8-intra8-cabac.h264",
+            "high8-intra8-cavlc.h264",
+            "hi10-cabac-4x4.h264",
+            "yuv420p10le-cabac-lossless-x264old.h264",
+            "yuv420p10le-cavlc-cqm.h264",
+            "yuv422p10le-cabac-tools.h264",
+            "yuv444p-cavlc-lossless-x264old.h264",
+            "yuv444p-cabac-intra4x4.h264",
+            "yuv444p-cabac-odd.h264",
+        ];
+        let before = picture::SPLIT_PICTURES.load(Ordering::Relaxed);
+        let mut pictures = 0;
+        for name in names {
+            let (info, packets) = fixture(name);
+            for (sps, pps, pic) in intra_pictures(&info, &packets) {
+                let one = run_job(&sps, &pps, pic.clone(), false).unwrap();
+                let two = within(60, move || run_job(&sps, &pps, pic, true).unwrap());
+                assert!(one == two, "{name}: split key frame differs");
+                pictures += 1;
+            }
+        }
+        assert!(pictures >= names.len(), "{pictures} key frames");
+        assert!(picture::SPLIT_PICTURES.load(Ordering::Relaxed) - before >= pictures);
+    }
+
+    /// A truncated key frame fails in two threads with the error of one
+    /// thread and never hangs, wherever the cut falls: in the first
+    /// slice header's data, early, mid-picture or near the end.
+    #[test]
+    fn a_truncated_key_frame_fails_in_two_threads_like_in_one() {
+        let mut cases = 0;
+        for name in ["synth-high10-cabac.h264", "high8-intra8-cavlc.h264", "yuv444p-cabac-odd.h264"] {
+            let (info, packets) = fixture(name);
+            for (sps, pps, pic) in intra_pictures(&info, &packets).into_iter().take(2) {
+                let first = *pic.offsets.first().unwrap() as usize;
+                let len = pic.bitstream.len();
+                for cut in [first + 8, first + (len - first) / 8, first + (len - first) / 2, len - 4] {
+                    let mut bad = pic.clone();
+                    bad.bitstream.truncate(cut);
+                    let one = format!("{:?}", run_job(&sps, &pps, bad.clone(), false).err());
+                    let (s, p) = (sps.clone(), pps.clone());
+                    let two = within(60, move || format!("{:?}", run_job(&s, &p, bad, true).err()));
+                    assert_eq!(two, one, "{name} cut at {cut}/{len}");
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases >= 12);
+    }
+
+    /// The whole decoder on a stream whose key frame is cut: with frame
+    /// threads it reports an error and returns, like one thread.
+    #[test]
+    fn a_threaded_decoder_reports_a_truncated_key_frame() {
+        let (info, packets) = fixture("synth-high10-cabac.h264");
+        let mut cut = packets[0].clone();
+        let len = cut.data.len();
+        cut.data.truncate(len / 2);
+        let run = move |threads: usize| {
+            let (info, cut, next) = (info.clone(), cut.clone(), packets[1].clone());
+            within(60, move || {
+                let mut dec = Decoder::new(&info).unwrap();
+                dec.set_threads(threads).unwrap();
+                let mut failed = dec.send(&cut).is_err();
+                drain_pts(&mut dec);
+                failed |= dec.send(&next).is_err();
+                drain_pts(&mut dec);
+                failed |= dec.finish().is_err();
+                failed
+            })
+        };
+        assert!(run(1));
+        assert!(run(4));
+        assert!(run(8));
     }
 
     #[test]
