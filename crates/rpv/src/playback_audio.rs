@@ -1675,6 +1675,10 @@ mod tests {
         }
         let mut oracle = Decoder::from_demux(&expected, &reference, true).unwrap();
         oracle.inner = Decoder::oracle(&expected, reference.audio_coding(expected.index)).unwrap();
+        // Real library files: compare only the first RPV_PCM_MATRIX_SECONDS of sound.
+        let seconds: Option<i64> = std::env::var("RPV_PCM_MATRIX_SECONDS")
+            .ok()
+            .and_then(|value| value.parse().ok());
         let mut outputs = Vec::new();
         for (decoder, demux, index) in [
             (&mut actual, source.demux.as_mut(), info.index),
@@ -1690,6 +1694,18 @@ mod tests {
                 .map_err(|error| format!("read: {error}"))?
             {
                 if packet.stream == index {
+                    let tb = demux
+                        .streams()
+                        .iter()
+                        .find(|s| s.index == index)
+                        .unwrap()
+                        .time_base;
+                    if let (Some(limit), Some(pts)) = (seconds, packet.pts)
+                        && i128::from(pts) * i128::from(tb.num)
+                            > i128::from(limit) * i128::from(tb.den)
+                    {
+                        break;
+                    }
                     decoder
                         .send(&packet, None)
                         .map_err(|error| format!("decode: {error}"))?;
@@ -1711,6 +1727,10 @@ mod tests {
                 "{:?} falls back to FFmpeg while decoding",
                 info.codec
             ));
+        }
+        if seconds.is_some() {
+            let common = outputs[0].len().min(outputs[1].len());
+            outputs.iter_mut().for_each(|pcm| pcm.truncate(common));
         }
         let (native, bridge) = (&outputs[0], &outputs[1]);
         let codec = format!("{:?}", info.codec);
