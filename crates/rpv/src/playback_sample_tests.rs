@@ -244,6 +244,22 @@ fn check_tone(path: &Path, worker: bool, from: f64, ticks: usize) {
 }
 
 #[test]
+fn missing_mpeg_timestamps_do_not_rewind_video_on_seek() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/late-audio.vob");
+    let mut media = Decoder::open(&path).unwrap();
+    media.audio.pause(true);
+    for target in [2.04, 1.96, 0.25, 2.75] {
+        media.seek(target).unwrap();
+        for tick in 0..12 {
+            let at = target + tick as f64 / 30.0;
+            media.advance(at).unwrap();
+            let pts = seconds(media.current.as_ref().unwrap().pts(), media.time_base);
+            assert!((at - pts).abs() < 0.034, "at {at} showed {pts}");
+        }
+    }
+}
+
+#[test]
 fn late_audio_survives_a_full_video_queue() {
     // Generated 4 s testsrc2 64x48 at 30 Hz, MPEG-2 + 48 kHz AC-3 sine, 700 ms mux delay.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/late-audio.vob");

@@ -204,6 +204,113 @@ fn parse_psm_reads_stream_types_after_length_field() {
 }
 
 #[test]
+fn the_initial_sequence_header_is_available_after_a_long_seek() {
+    let sequence = [0, 0, 1, 0xb3, 4, 0, 0x30, 0x12, 0, 0, 0x20, 0];
+    let data = [
+        pack(),
+        pes_mpeg2(0xe0, Some(9000), None, &sequence),
+        pack(),
+        pes_mpeg2(0xe0, Some(10000), None, &[0, 0, 1, 0, 0, 8]),
+    ]
+    .concat();
+    let mut demux = PsDemuxer::from_bytes(data).unwrap();
+    assert_eq!(demux.streams()[0].extradata, sequence);
+    demux
+        .seek(Duration::from_secs(6), SeekMode::Keyframe)
+        .unwrap();
+    assert_eq!(
+        demux.tracks[0].timing.as_ref().unwrap().frame_duration,
+        3750
+    );
+}
+
+#[test]
+fn extended_sequence_rate_also_drives_unstamped_packets_after_seeking() {
+    let sequence = [
+        0, 0, 1, 0xb3, 4, 0, 0x40, 0x13, 0xff, 0xff, 0xe0, 0x18, 0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1,
+        0, 1,
+    ];
+    let picture = vec![0, 0, 1, 0, 0, 8];
+    let data = [
+        pack(),
+        pes_mpeg2(0xe0, Some(9000), None, &sequence),
+        pack(),
+        pes_mpeg2(0xe0, Some(10000), None, &picture),
+    ]
+    .concat();
+    let mut demux = PsDemuxer::from_bytes(data).unwrap();
+    for seek in [false, true] {
+        let first = if seek {
+            demux
+                .seek(Duration::from_secs(6), SeekMode::Keyframe)
+                .unwrap();
+            picture.clone()
+        } else {
+            [sequence.to_vec(), picture.clone()].concat()
+        };
+        let mut out = VecDeque::new();
+        demux.tracks[0].emit(
+            vec![
+                (first, Some(90000), Some(90000), None),
+                (picture.clone(), None, None, None),
+            ],
+            &mut out,
+        );
+        assert_eq!(out[1].pts, Some(97200));
+    }
+}
+
+#[test]
+fn a_timestamp_probe_can_use_audio_but_untimed_video_must_count_from_the_start() {
+    let data = [
+        pack(),
+        pes_mpeg2(0xe0, None, None, &[0, 0, 1, 0, 0, 8]),
+        pack(),
+        pes_mpeg2(0xc0, Some(90_000), None, &[1; 200]),
+        pack(),
+        pes_mpeg2(0xe0, None, None, &[0, 0, 1, 0, 0, 8]),
+        pack(),
+        pes_mpeg2(0xc0, Some(180_000), None, &[1; 200]),
+    ]
+    .concat();
+    let mut demux = PsDemuxer::from_bytes(data).unwrap();
+    assert_eq!(
+        demux.timestamp_after(0, Some(0x1e0)).unwrap().unwrap().1,
+        90_000
+    );
+    demux
+        .seek(Duration::from_secs(3), SeekMode::Keyframe)
+        .unwrap();
+    assert_eq!(demux.pos, 0);
+}
+
+#[test]
+fn a_second_video_stream_cannot_move_the_first_streams_seek_anchor() {
+    let header = [0, 0, 1, 0xb3, 0x04, 0x00, 0x30, 0x12, 0, 0, 1, 0, 0, 8];
+    let data = [
+        pack(),
+        pes_mpeg2(0xe0, Some(9000), None, &header),
+        pack(),
+        pes_mpeg2(0xe1, Some(90_000), None, &header),
+    ]
+    .concat();
+    let end = data.len() as u64;
+    let mut demux = PsDemuxer::from_bytes(data).unwrap();
+    assert_eq!(demux.keyframe_before(end), Some(pack().len() as u64));
+}
+
+#[test]
+fn keyframe_before_an_open_gop_keeps_the_past_reference_for_leading_b_pictures() {
+    let first = pes_mpeg2(0xe0, Some(9000), None, &[0, 0, 1, 0, 0, 8]);
+    // Temporal reference 2 puts two B pictures before this I picture.
+    let next = pes_mpeg2(0xe0, Some(90_000), None, &[0, 0, 1, 0, 0, 0x88]);
+    let bytes = [pack(), first, pack(), next].concat();
+    let end = bytes.len() as u64;
+    let mut demux = PsDemuxer::from_bytes(bytes).unwrap();
+    assert_eq!(demux.keyframe_before(end), Some(pack().len() as u64));
+}
+
+#[test]
 fn keyframe_before_picks_last_i_picture_and_false_sync_does_not_stall() {
     let i_pic = [0, 0, 1, 0x00, 0x00, 0x08];
     let p1 = pes_mpeg2(0xe0, Some(9000), None, &i_pic);

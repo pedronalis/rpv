@@ -279,7 +279,9 @@ impl Software {
         let decoder: Box<dyn Native> = match &info.codec {
             Codec::Other(codec) if codec == "mjpeg" => Box::new(Mjpeg(None)),
             Codec::Vp8 => Box::new(rpv_vp8::Decoder::new()),
-            Codec::Mpeg1 | Codec::Mpeg2 => Box::new(rpv_mpeg2v::Decoder::new()),
+            Codec::Mpeg1 | Codec::Mpeg2 => {
+                Box::new(rpv_mpeg2v::Decoder::with_time_base(info.time_base))
+            }
             Codec::Mpeg4Asp => Box::new(rpv_mpeg4v::Decoder::new()),
             Codec::Theora => match rpv_theora::Decoder::new(&info.extradata) {
                 Ok(d) => Box::new(d),
