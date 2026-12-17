@@ -326,6 +326,10 @@ pub(super) struct Decoder {
     pub time_base: Rational,
     pub current: Option<Frame>,
     pending: VecDeque<Frame>,
+    deferred_video: VecDeque<Packet>,
+    deferred_bytes: usize,
+    read_ahead: (usize, usize),
+    alternate_video: bool,
     pub eof: bool,
     decoded_end: f64,
     decoded_audio_end: f64,
@@ -356,7 +360,9 @@ pub(super) struct Decoder {
     demux_horizon: f64,
     demux_eof: bool,
     sidecar: Option<crate::subtitle::SidecarTrack>,
+    sidecar_paths: Vec<std::path::PathBuf>,
     pub audio: crate::audio::Audio,
+    refused_audio: Vec<u32>,
     pub audio_decoder: Option<AudioDecoder>,
     pub audio_index: Option<u32>,
     pub audio_time_base: Rational,
@@ -405,25 +411,64 @@ impl Decoder {
         let subtitle_source = source.matroska.then(|| path.to_owned());
         let demux = crate::playback_source::rebase(source.demux);
         // Cover art travels as an attached-picture video stream; it is never the main video.
-        let info = demux
+        let mut video = None;
+        let mut info = None;
+        let mut refusal = None;
+        for stream in demux
             .streams()
             .iter()
-            .find(|s| s.kind == StreamKind::Video && demux.attached_picture(s.index).is_none())
-            .cloned();
-        let video = info
-            .as_ref()
-            .map(|info| match (video_device, defer_video) {
-                (Some(ctx), _) => Video::new(info, Some(ctx)),
-                (None, true) => Video::new_deferred(info),
-                (None, false) => Video::new(info, None),
-            })
-            .transpose()?;
+            .filter(|s| s.kind == StreamKind::Video && demux.attached_picture(s.index).is_none())
+        {
+            let decoder = match (video_device, defer_video) {
+                (Some(ctx), _) => Video::new(stream, Some(ctx)),
+                (None, true) => Video::new_deferred(stream),
+                (None, false) => Video::new(stream, None),
+            };
+            match decoder {
+                Ok(ready) => {
+                    info = Some(stream.clone());
+                    video = Some(ready);
+                    break;
+                }
+                Err(e @ Error::Unsupported(_)) => {
+                    refusal.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let alternate_video = refusal.is_some();
+        if video.is_none()
+            && let Some(error) = refusal
+        {
+            return Err(error);
+        }
         let still = info.is_none().then(|| Still::of(demux.as_ref()));
-        let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
-        let audio_info = demux
-            .streams()
-            .iter()
-            .find(|s| Some(s.index) == audio_index);
+        let candidates = crate::tracks::ordered_audio(demux.streams(), &prefs.audio);
+        let mut audio_decoder = None;
+        let mut audio_info = None;
+        let mut refused_audio = Vec::new();
+        let mut first_error = None;
+        for stream in candidates {
+            match AudioDecoder::from_demux(stream, demux.as_ref(), true) {
+                Ok(ready) => {
+                    audio_decoder = Some(ready);
+                    audio_info = Some(stream);
+                    break;
+                }
+                Err(e @ Error::Unsupported(_)) => {
+                    eprintln!("rpv: audio stream {} skipped: {e}", stream.index);
+                    refused_audio.push(stream.index);
+                    first_error.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if video.is_none()
+            && audio_info.is_none()
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
         let subtitle_index = crate::tracks::choose_subtitle(
             demux.streams(),
             &prefs.subtitle,
@@ -431,9 +476,6 @@ impl Decoder {
                 .and_then(crate::tracks::track_language)
                 .as_deref(),
         );
-        let audio_decoder = audio_info
-            .map(|info| AudioDecoder::from_demux(info, demux.as_ref(), true))
-            .transpose()?;
         let audio_index = audio_info.map(|s| s.index);
         if video.is_none() && audio_index.is_none() {
             return Err(Error::Invalid("no video or audio stream".into()));
@@ -445,7 +487,7 @@ impl Decoder {
                 || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
         );
         // A sidecar that cannot be read never stops the video from opening.
-        let sidecar = crate::subtitle::discover_sidecar(path);
+        let (sidecar, sidecar_paths) = crate::subtitle::discover_ordered(path, &prefs.subtitle);
         Ok(Self {
             discard_audio_before: None,
             subtitle_cues: vec![],
@@ -462,10 +504,12 @@ impl Decoder {
             demux_horizon: 0.0,
             demux_eof: false,
             sidecar,
+            sidecar_paths,
             subtitle_index,
             subtitles_visible: true,
             audio,
             audio_decoder,
+            refused_audio,
             audio_index,
             audio_time_base,
             video_index: info.as_ref().map_or(u32::MAX, |info| info.index),
@@ -488,6 +532,10 @@ impl Decoder {
             still,
             current: None,
             pending: VecDeque::new(),
+            deferred_video: VecDeque::new(),
+            deferred_bytes: 0,
+            read_ahead: (0, 0),
+            alternate_video,
             eof: false,
             decoded_end: 0.0,
             decoded_audio_end: 0.0,
@@ -793,6 +841,38 @@ impl Decoder {
             {
                 self.current = self.pending.pop_front();
             }
+            let full = self.pending.len() >= limit
+                || present
+                    && self
+                        .pending
+                        .back()
+                        .is_some_and(|f| seconds(f.pts(), self.time_base) > time + reserve);
+            if !full {
+                self.read_ahead = (0, 0);
+            }
+            // Poorly interleaved program streams can put the next audio packet
+            // behind a whole GOP. Hold compressed packets, never GPU surfaces.
+            // A single final packet can cross the byte/time watermark.
+            let need_audio = full
+                && (present || output_stalled)
+                && !landing
+                && !self.demux_eof
+                && self.audio_decoder.is_some()
+                && (self.decoded_audio_end < time + 0.15
+                    || (self.decoded_audio_end < time + 0.45
+                        && self.audio.transient_gap_pending()))
+                && !self.demux.has_stream_segments()
+                // Count *every* packet, including unselected streams. Hold
+                // this budget until video actually has room again.
+                && self.read_ahead.0 < 256
+                && self.read_ahead.1 < 16 * 1024 * 1024
+                && self.deferred_video.len() < 128
+                && self.deferred_bytes < 16 * 1024 * 1024
+                && self
+                    .deferred_video
+                    .back()
+                    .and_then(|p| p.pts)
+                    .is_none_or(|pts| seconds(pts, self.time_base) < time + 2.0);
             if self.eof
                 // Audio and reordered video share demux order. An audio lace may
                 // cross the soft horizon before packets needed by the next video
@@ -802,12 +882,7 @@ impl Decoder {
                     && (self.decoded_end >= time + 0.5
                         || self.decoded_audio_end > time + 2.0
                         || self.audio.queued_duration() > 4.0)
-                || self.pending.len() >= limit
-                || present
-                    && self
-                        .pending
-                        .back()
-                        .is_some_and(|f| seconds(f.pts(), self.time_base) > time + reserve)
+                || full && !need_audio
                 || landing
                     && self
                         .current
@@ -824,8 +899,21 @@ impl Decoder {
                 return Ok(false);
             }
             read = true;
-            match self.demux.read_packet()? {
+            if !full && let Some(packet) = self.deferred_video.pop_front() {
+                self.deferred_bytes -= packet.data.len();
+                self.decode_video_packet(&packet)?;
+                continue;
+            }
+            match if self.demux_eof {
+                None
+            } else {
+                self.demux.read_packet()?
+            } {
                 Some(packet) => {
+                    if need_audio {
+                        self.read_ahead.0 += 1;
+                        self.read_ahead.1 += packet.data.len();
+                    }
                     if let Some(pts) = packet.pts
                         && let Some(tb) = self
                             .demux
@@ -839,16 +927,11 @@ impl Decoder {
                             self.demux_horizon = secs;
                         }
                     }
-                    if self.prepare_video_packet(&packet)? {
-                        let video = self.video.as_mut().unwrap();
-                        if recover_decode(video.send(&packet))?.is_none() {
-                            continue;
-                        }
-                        while let Some(frame) =
-                            recover_decode(self.video.as_mut().unwrap().receive())?.flatten()
-                        {
-                            self.queue_video(frame);
-                        }
+                    if need_audio && packet.stream == self.video_index {
+                        self.deferred_bytes += packet.data.len();
+                        self.deferred_video.push_back(packet);
+                    } else if self.prepare_video_packet(&packet)? {
+                        self.decode_video_packet(&packet)?;
                     } else if self.route_audio_packet(&packet)? {
                     } else if Some(packet.stream) == self.subtitle_index {
                         if self.subtitle_reader.is_some() {
@@ -877,6 +960,9 @@ impl Decoder {
                 }
                 None => {
                     self.demux_eof = true;
+                    if !self.deferred_video.is_empty() {
+                        continue;
+                    }
                     if let Some(mut decoder) = self.audio_decoder.take() {
                         let result = decoder.finish();
                         let result = recover_decode(result);
@@ -905,6 +991,36 @@ impl Decoder {
                 }
             }
         }
+    }
+    fn decode_video_packet(&mut self, packet: &Packet) -> Result<()> {
+        if recover_decode(self.video.as_mut().unwrap().send(packet))?.is_some() {
+            while let Some(frame) =
+                recover_decode(self.video.as_mut().unwrap().receive())?.flatten()
+            {
+                self.queue_video(frame);
+            }
+            // Empty Theora packets keep the previous picture on screen. The
+            // decoder emits no new surface, but the presentation still advances.
+            if self.video.as_ref().is_some_and(Video::is_theora)
+                && let Some(previous) = self.last_video_pts
+                && let Some((pts, duration)) = packet.pts.zip(packet.duration)
+                && duration > 0
+            {
+                let start = seconds(pts, self.video_time_base);
+                let step = seconds(duration, self.video_time_base);
+                let expected = if packet.data.is_empty() {
+                    previous + step
+                } else {
+                    previous
+                };
+                if (start - expected).abs() <= 1e-6 {
+                    self.last_video_pts = Some(start);
+                    self.frame_step = step;
+                    self.decoded_end = start + step;
+                }
+            }
+        }
+        Ok(())
     }
     fn prepare_video_packet(&mut self, packet: &Packet) -> Result<bool> {
         let Some(video) = &mut self.video else {
@@ -1064,14 +1180,11 @@ impl Decoder {
     }
     /// The saved position's tracks, where the file still has them; the caller then seeks.
     pub(crate) fn choose_saved_tracks(&mut self, saved: &crate::controls::Position) {
-        if let Some(info) = self
-            .demux
-            .streams()
-            .iter()
-            .find(|s| s.index as i32 == saved.audio_idx && s.kind == StreamKind::Audio)
+        if let Ok(index) = u32::try_from(saved.audio_idx)
+            && self.audio_index != Some(index)
+            && let Err(e) = self.choose_audio(index)
         {
-            self.audio_index = Some(info.index);
-            self.audio_time_base = info.time_base;
+            eprintln!("rpv: saved audio stream {index} skipped: {e}");
         }
         self.subtitle_index = self
             .demux
@@ -1139,8 +1252,13 @@ impl Decoder {
             video.set_seek_target(None);
         }
         self.seek_stats = None;
+        // Demux keyframe indexes belong to the first video track.
+        let anchor = if self.alternate_video { 0.0 } else { time };
         self.demux
-            .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
+            .seek(Duration::from_secs_f64(anchor), SeekMode::Keyframe)?;
+        self.deferred_video.clear();
+        self.deferred_bytes = 0;
+        self.read_ahead = (0, 0);
         if let Some(video) = &mut self.video {
             video.flush();
             video.take_packet_counts();
@@ -1254,6 +1372,9 @@ impl Decoder {
             .iter()
             .find(|s| s.index == index && s.kind == StreamKind::Audio)
             .ok_or_else(|| Error::Invalid("audio stream index".into()))?;
+        if self.audio_index != Some(index) {
+            AudioDecoder::check(info, self.demux.as_ref())?;
+        }
         self.audio_index = Some(index);
         self.audio_time_base = info.time_base;
         Ok(())
@@ -1766,6 +1887,44 @@ mod resume_eof_tests {
         assert_eq!((p.audio_index, p.subtitle_index), (Some(1), None));
     }
     #[test]
+    fn sidecars_follow_language_and_cycle_before_none() {
+        let dir = std::env::temp_dir().join(format!("rpv-languages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("ep.ogv");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ogg/a.ogv"),
+            &video,
+        )
+        .unwrap();
+        for (lang, text) in [("en", "English"), ("pt-BR", "Português")] {
+            std::fs::write(
+                dir.join(format!("ep.{lang}.srt")),
+                format!("1\n00:00:00,000 --> 00:00:05,000\n{text}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("ep.por.srt"), "").unwrap();
+        let prefs = crate::tracks::Preferences {
+            subtitle: vec!["pt".into(), "en".into()],
+            ..Default::default()
+        };
+        let mut playback = Playback::open_with(&video, &prefs).unwrap();
+        assert_eq!(playback.subtitle(1.0), "Português");
+        playback.cycle_subtitle().unwrap();
+        assert_eq!(playback.subtitle(1.0), "English");
+        playback.subtitles_visible = false;
+        let selected = playback.saved_subtitle();
+        let mut reopened = Playback::open_with(&video, &prefs).unwrap();
+        reopened.restore_subtitle(selected);
+        assert!(!reopened.subtitles_visible);
+        reopened.subtitles_visible = true;
+        assert_eq!(reopened.subtitle(1.0), "English");
+        playback.subtitles_visible = true;
+        playback.cycle_subtitle().unwrap();
+        assert!(!playback.sidecar_shown && playback.subtitle_index.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn the_subtitle_file_beside_the_video_is_a_track_of_its_own() {
         let dir = std::env::temp_dir().join(format!("rpv-sidecar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1988,6 +2147,97 @@ mod native_audio_tests {
 
     pub(crate) fn fixture(path: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
+    }
+
+    #[test]
+    fn theora_holds_at_sixty_hz_from_the_first_frame() {
+        let mut media = Decoder::open(&fixture("tests/fixtures/ogg/a.ogv")).unwrap();
+        let mut picture = loop {
+            let packet = media.demux.read_packet().unwrap().unwrap();
+            if media.prepare_video_packet(&packet).unwrap() {
+                break packet;
+            }
+        };
+        media.video_time_base = Rational { num: 1, den: 60 };
+        media.time_base = media.video_time_base;
+        picture.pts = Some(0);
+        media.decode_video_packet(&picture).unwrap();
+        assert!((media.decoded_end - 1.0 / 60.0).abs() < 1e-6);
+        let repeat = Packet {
+            pts: Some(1),
+            dts: Some(1),
+            data: Vec::new(),
+            keyframe: false,
+            ..picture.clone()
+        };
+        media.decode_video_packet(&repeat).unwrap();
+        assert_eq!(media.pending.len(), 1);
+        assert!((media.decoded_end - 2.0 / 60.0).abs() < 1e-6);
+        picture.pts = Some(2);
+        picture.dts = Some(2);
+        media.decode_video_packet(&picture).unwrap();
+        assert!((media.decoded_end - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn theora_holds_the_last_picture_for_repeat_packets() {
+        for (file, end) in [
+            ("tests/fixtures/ogg/a.ogv", 0.5),
+            ("tests/fixtures/audio/container.ogg", 0.25),
+        ] {
+            let mut media = Decoder::open(&fixture(file)).unwrap();
+            media.audio.pause(true);
+            for tick in 0..=48 {
+                media.advance(tick as f64 / 48.0).unwrap();
+                if media.eof && media.pending.is_empty() {
+                    break;
+                }
+            }
+            assert!(media.eof && media.last_video_pts.is_some());
+            assert!(
+                (media.decoded_end - end).abs() < 1e-6,
+                "{file} {}",
+                media.decoded_end
+            );
+            assert!((media.last_video_pts.unwrap() + media.frame_step - end).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "ffmpeg"))]
+    fn unsupported_preferred_audio_keeps_a_playable_alternative() {
+        let path = fixture("tests/fixtures/ogg/a.ogv");
+        let mut source = crate::playback_source::open(&path).unwrap();
+        let mut mux = WithDsd::open(&path, &fixture("tests/fixtures/audio/aac.mka"));
+        let mut bad = mux.streams.last().unwrap().clone();
+        bad.index = 99;
+        bad.language = Some("jpn".into());
+        bad.channels = 6;
+        bad.codec = Codec::Other("wavpack".into());
+        mux.streams.push(bad);
+        let mut unsupported = mux.streams[0].clone();
+        unsupported.index = 101;
+        unsupported.codec = Codec::Other("unavailable".into());
+        mux.streams.insert(0, unsupported);
+        source.demux = Box::new(mux);
+        let prefs = crate::tracks::Preferences {
+            audio: vec!["ja".into()],
+            subtitle: vec![],
+        };
+        let mut media = Decoder::from_source(&path, source, &prefs).unwrap();
+        assert!(media.alternate_video);
+        assert_eq!(media.audio_index, Some(100));
+        media.choose_saved_tracks(&crate::controls::Position {
+            path,
+            seconds: 0.0,
+            audio_idx: 99,
+            sub_idx: -1,
+        });
+        assert_eq!(media.audio_index, Some(100));
+        assert!(media.choose_audio(99).is_err());
+        assert_eq!(media.audio_index, Some(100));
+        media.advance(1.0).unwrap();
+        assert!(media.decoded_audio_end > 0.1);
     }
 
     #[test]
@@ -2368,6 +2618,47 @@ mod ogg_tail_tests {
 #[cfg(test)]
 mod audio_ahead_tests {
     use super::*;
+
+    #[test]
+    fn unselected_tail_cannot_drain_under_backpressure() {
+        struct LongTail(usize);
+        impl Demuxer for LongTail {
+            fn streams(&self) -> &[StreamInfo] {
+                &[]
+            }
+            fn attachments(&self) -> &[Attachment] {
+                &[]
+            }
+            fn duration(&self) -> Option<Duration> {
+                None
+            }
+            fn seek(&mut self, _: Duration, _: SeekMode) -> Result<()> {
+                unreachable!()
+            }
+            fn read_packet(&mut self) -> Result<Option<Packet>> {
+                self.0 += 1;
+                assert!(self.0 <= 256);
+                Ok(Some(Packet {
+                    stream: 999,
+                    pts: None,
+                    dts: None,
+                    duration: None,
+                    keyframe: false,
+                    data: vec![0; 2],
+                }))
+            }
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/late-audio.vob");
+        let mut media = Decoder::open(&path).unwrap();
+        media.pump(0.0, false, 1).unwrap();
+        assert!(!media.pending.is_empty());
+        media.decoded_audio_end = 0.0;
+        media.demux = Box::new(LongTail(0));
+        for _ in 0..3 {
+            media.pump_for(0.0, false, 1, None, true, false).unwrap();
+        }
+        assert_eq!(media.read_ahead.0, 256);
+    }
 
     struct NoPacketReads;
     impl Demuxer for NoPacketReads {

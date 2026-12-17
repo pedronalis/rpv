@@ -813,6 +813,41 @@ fn join_tolerance(rate: u32) -> u32 {
     rate / 200
 }
 
+// Some remuxers stamp a group of complete blocks late, then immediately
+// return to the sample timeline. Only repair a gap after that confirmation,
+// while all affected blocks are still queued. A lasting gap stays intact.
+fn join_transient_gap(s: &mut State, next: i64) {
+    let n = s.blocks.len();
+    let tolerance = u64::from(join_tolerance(s.rate));
+    if n < 2
+        || s.queued_end
+            .is_none_or(|end| end <= next || end.abs_diff(next) <= tolerance)
+    {
+        return;
+    }
+    for first in (n.saturating_sub(16).max(1)..n).rev() {
+        let (prev, len) = s.blocks[first - 1];
+        let start = prev.saturating_add(len as i64);
+        let gap = s.blocks[first].0.saturating_sub(start);
+        if gap <= tolerance as i64 || gap > i64::from(s.rate) / 25 || start < s.played as i64 {
+            continue;
+        }
+        let mut end = start;
+        for i in first..n {
+            end = end.saturating_add(s.blocks[i].1 as i64);
+        }
+        if end.abs_diff(next) <= tolerance {
+            let mut at = start;
+            for i in first..n {
+                s.blocks[i].0 = at;
+                at = at.saturating_add(s.blocks[i].1 as i64);
+            }
+            s.queued_end = Some(end);
+            break;
+        }
+    }
+}
+
 /// Queues device frames starting at device frame `start` of the timeline, capped at
 /// [`MAX_QUEUED_SECONDS`] so a stalled consumer cannot accumulate unbounded audio in RAM.
 fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
@@ -845,6 +880,18 @@ fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
     }
 }
 impl Audio {
+    // A TS PES can group 15 AAC frames under one late timestamp.
+    pub(crate) fn transient_gap_pending(&self) -> bool {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = s.blocks.len();
+        (n.saturating_sub(16).max(1)..n).rev().any(|i| {
+            let (prev, count) = s.blocks[i - 1];
+            let delta = s.blocks[i]
+                .0
+                .saturating_sub(prev.saturating_add(count as i64));
+            delta > i64::from(join_tolerance(s.rate)) && delta <= i64::from(s.rate) / 25
+        })
+    }
     pub fn new(force_test: bool) -> Self {
         let mut this = Self {
             state: Arc::new(Mutex::new(State {
@@ -948,6 +995,9 @@ impl Audio {
             // One reference for every decision: the exact device frame where the running segment
             // expects this block, against the block's own frame-rounded pts.
             let desired = ((pts - s.start) * (f64::from(self.rate) / speed)).round();
+            if eff_in_rate == self.rate && speed == 1.0 {
+                join_transient_gap(&mut s, desired as i64);
+            }
             let aligned = match (&converter.segment, s.queued_end) {
                 (Some(segment), Some(end)) => {
                     (desired - (end as f64 + segment.lag(self.rate))).abs() <= tolerance
@@ -1085,6 +1135,16 @@ impl Audio {
     #[cfg(test)]
     pub(crate) fn enable_test_buffer(&mut self) {
         self.simulated = false;
+    }
+    #[cfg(test)]
+    pub(crate) fn test_fill(&self, data: &mut [f32]) {
+        fill(
+            data,
+            &mut self.state.lock().unwrap(),
+            self.rate,
+            self.channels,
+            0.0,
+        );
     }
     pub fn clock(&self) -> f64 {
         self.control().clock()
@@ -1522,6 +1582,35 @@ mod pacing_regressions {
         a.pause(false);
         fill(&mut out, &mut a.state.lock().unwrap(), 48000, 2, 0.0);
         assert!((a.clock() - 16.9).abs() < 0.02);
+    }
+    #[test]
+    fn repair_only_transient_packet_timestamp_jumps() {
+        for (pts, expected) in [
+            (
+                vec![0, 1024, 3584, 3585, 4096],
+                vec![0, 1024, 2048, 3072, 4096],
+            ),
+            (
+                vec![0, 1024, 3584, 4608, 5632],
+                vec![0, 1024, 3584, 4608, 5632],
+            ),
+        ] {
+            let mut a = Audio::new(true);
+            a.enable_test_buffer();
+            for sample in pts {
+                a.enqueue(
+                    &AudioFrame {
+                        pts: 0,
+                        sample_rate: 48000,
+                        channels: 2,
+                        samples: vec![0.25; 2048],
+                    },
+                    sample as f64 / 48000.0,
+                );
+            }
+            let s = a.state.lock().unwrap();
+            assert_eq!(s.blocks.iter().map(|b| b.0).collect::<Vec<_>>(), expected);
+        }
     }
     #[test]
     fn conversion_preserves_fractional_frames_between_aac_blocks() {

@@ -228,7 +228,13 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
 /// The picture as a full-range BT.601 4:4:4 frame no larger than `max_side` on a side: the
 /// same frame format, colour description and scaling rule as `rpv_bridge::decode_picture`.
 pub fn picture(data: &[u8], max_side: u32) -> Result<VideoFrame> {
-    let image = decode(data, &Limits::default())?.fit(max_side);
+    as_frame(decode(data, &Limits::default())?.fit(max_side))
+}
+/// One independently coded Motion JPEG picture, including abbreviated AVI frames.
+pub fn mjpeg(data: &[u8]) -> Result<VideoFrame> {
+    as_frame(jpeg::mjpeg(data)?)
+}
+fn as_frame(image: Image) -> Result<VideoFrame> {
     let (width, height) = (image.width, image.height);
     let color = ColorInfo {
         matrix: 6,
@@ -258,6 +264,21 @@ pub fn picture(data: &[u8], max_side: u32) -> Result<VideoFrame> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn abbreviated_mjpeg_matches_the_complete_pixels() {
+        let original = include_bytes!("../tests/data/baseline-420.jpg");
+        let mut abbreviated = original.to_vec();
+        while let Some(i) = abbreviated.windows(2).position(|m| m == [255, 196]) {
+            let len = u16::from_be_bytes([abbreviated[i + 2], abbreviated[i + 3]]) as usize;
+            abbreviated.drain(i..i + 2 + len);
+        }
+        assert_eq!(original.len() - abbreviated.len(), 432);
+        let expected = picture(original, 16384).unwrap();
+        let actual = mjpeg(&abbreviated).unwrap();
+        for (got, want) in actual.planes.iter().zip(expected.planes) {
+            assert_eq!(got.data, want.data);
+        }
+    }
     #[test]
     fn primaries_convert_to_the_bridge_quadrant_values() {
         assert_eq!(rgb_to_ycbcr(255, 0, 0), [76, 85, 255]);

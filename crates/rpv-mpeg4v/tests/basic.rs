@@ -132,3 +132,40 @@ fn avi_pictures_without_pts_take_the_dts_like_ffmpeg() {
     let pts: Vec<i64> = frames.iter().map(|f| f.pts).collect();
     assert_eq!(pts, [25, 50, 75, 100, 125]);
 }
+
+#[test]
+fn spark_escape_widths_reconstruct_the_same_picture_after_flush() {
+    // One 16x16 intra macroblock with a single AC coefficient of -12.
+    let mut decoder = rpv_mpeg4v::Decoder::spark();
+    let mut reference = None;
+    for (version, escape) in [
+        (0, "1000000 11110100"),
+        (1, "0 1000000 1110100"),
+        (1, "1 1000000 11111110100"),
+    ] {
+        let bits = format!(
+            "00000000000000001 {version:05b} 00000000 000 00010000 00010000 00 0 00101 0 \
+             1 00010 01111111 0000011 {escape} 01111111 01111111 01111111 11111111 11111111"
+        );
+        let mut data = vec![];
+        for (i, b) in bits.bytes().filter(|&b| b != b' ').enumerate() {
+            if i % 8 == 0 {
+                data.push(0);
+            }
+            data[i / 8] |= (b - b'0') << (7 - i % 8);
+        }
+        decoder.flush();
+        assert!(
+            decoder
+                .send(&packet(data[..data.len() - 1].to_vec()))
+                .is_err()
+        );
+        decoder.send(&packet(data)).unwrap();
+        decoder.drain().unwrap();
+        let frame = decoder.receive().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (16, 16));
+        let y = &frame.planes[0].data;
+        assert_ne!(y[0], y[7]);
+        assert_eq!(reference.get_or_insert_with(|| y.clone()), y);
+    }
+}

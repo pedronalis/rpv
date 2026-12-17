@@ -249,9 +249,19 @@ fn sidecar_ext_rank(path: &std::path::Path) -> u8 {
 /// Discovers an external subtitle beside `video_path`: exact stem match first, then
 /// `<stem>.<lang>.<ext>` siblings, then matching files under `Subs/` or `Subtitles/`.
 pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
-    let dir = video_path.parent()?;
+    discover_ordered(video_path, &[]).0
+}
+
+pub(crate) fn discover_ordered(
+    video_path: &std::path::Path,
+    languages: &[String],
+) -> (Option<SidecarTrack>, Vec<std::path::PathBuf>) {
+    let Some(dir) = video_path.parent() else {
+        return Default::default();
+    };
     let stem = video_path
-        .file_stem()?
+        .file_stem()
+        .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
     let mut candidates: Vec<(u8, u8, std::path::PathBuf)> = Vec::new();
@@ -321,16 +331,36 @@ pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
             }
         }
     }
-    candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    candidates.sort_by_cached_key(|(group, format, path)| {
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let suffix = name
+            .strip_prefix(&prefix)
+            .unwrap_or(if *group == 3 { &name } else { "" });
+        let rank = languages
+            .iter()
+            .position(|lang| {
+                suffix
+                    .split('.')
+                    .any(|part| crate::tracks::canonical(part) == crate::tracks::canonical(lang))
+            })
+            .unwrap_or(usize::MAX);
+        (*group, rank, *format, path.clone())
+    });
     candidates.dedup_by(|a, b| a.2 == b.2);
-    for (_, _, path) in candidates {
-        match load_sidecar(&path) {
-            Ok(track) if !track.cues.is_empty() => return Some(track),
-            Ok(_) => {}
-            Err(e) => eprintln!("rpv: sidecar subtitle ignored ({}): {e}", path.display()),
+    let mut paths: Vec<_> = candidates.into_iter().map(|(_, _, p)| p).collect();
+    for (index, path) in paths.iter().enumerate() {
+        if let Ok(track) = load_sidecar(path)
+            && !track.cues.is_empty()
+        {
+            paths.drain(..index);
+            return (Some(track), paths);
         }
     }
-    None
+    Default::default()
 }
 
 /// Loads an external subtitle file (`.ass`, `.ssa`, `.srt`, `.vtt`, or `.idx` + sibling `.sub`).

@@ -743,7 +743,8 @@ fn pick_file_windows(title: &str) -> Option<PathBuf> {
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
 
-    let filter: Vec<u16> = "Media\0*.mkv;*.mp4;*.webm;*.avi;*.mov;*.m4v;*.ts;*.m2ts;*.mts;*.flv;*.wmv;*.asf;*.mpg;*.mpeg;*.vob;*.ogv;*.3gp;*.mp3;*.flac;*.opus;*.ogg;*.m4a;*.aac;*.wav;*.wma;*.ac3;*.dts\0All files\0*.*\0\0"
+    let patterns = crate::controls::PLAYABLE.join(";*.");
+    let filter: Vec<u16> = format!("Media\0*.{patterns}\0All files\0*.*\0\0")
         .encode_utf16()
         .collect();
     let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();

@@ -72,13 +72,25 @@ pub fn choose(streams: &[StreamInfo], kind: StreamKind, preferences: &[String]) 
     streams
         .iter()
         .filter(|s| s.kind == kind)
-        .min_by_key(|s| {
-            let rank = track_language(s)
-                .and_then(|lc| preferences.iter().position(|p| canonical(p) == lc))
-                .unwrap_or(usize::MAX);
-            (rank, !s.default, s.index)
-        })
+        .min_by_key(|s| preference_key(s, preferences))
         .map(|s| s.index)
+}
+
+/// Includes incompatible candidates so callers can distinguish codec refusal from corruption.
+pub fn ordered_audio<'a>(streams: &'a [StreamInfo], preferences: &[String]) -> Vec<&'a StreamInfo> {
+    let mut candidates: Vec<_> = streams
+        .iter()
+        .filter(|s| s.kind == StreamKind::Audio)
+        .collect();
+    candidates.sort_unstable_by_key(|s| preference_key(s, preferences));
+    candidates
+}
+
+fn preference_key(s: &StreamInfo, preferences: &[String]) -> (usize, bool, u32) {
+    let rank = track_language(s)
+        .and_then(|lc| preferences.iter().position(|p| canonical(p) == lc))
+        .unwrap_or(usize::MAX);
+    (rank, !s.default, s.index)
 }
 
 /// Picks the best subtitle stream, preferring `forced` over full dialogue ONLY when the active
