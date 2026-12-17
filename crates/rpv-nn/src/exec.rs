@@ -1421,8 +1421,7 @@ impl Plan {
                 } else if coop_conv[i] > 0 {
                     let key = forms.key(model, i);
                     if key.stride == 1 {
-                        let [gx, gy, gz] =
-                            coop_spv::dispatch_groups(key, coop_conv[i], ow, oh, 3);
+                        let [gx, gy, gz] = coop_spv::dispatch_groups(key, coop_conv[i], ow, oh, 3);
                         if (!ow.is_multiple_of(32) && ow.is_multiple_of(16) && gz <= 2)
                             || u64::from(gx) * u64::from(gy) * u64::from(gz) < 320
                         {

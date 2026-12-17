@@ -1580,10 +1580,17 @@ pub fn emit_conv(
                 for m in 0..m_tiles as usize {
                     tile_seq += 1;
                     let mat = b.fn_inst(OP_LOAD, t_mat_c, &[acc_vars[ry as usize][m][n]]);
-                    let p_c_store = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, sg_c_base_v4]);
+                    let p_c_store =
+                        b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, sg_c_base_v4]);
                     b.fn_void(
                         OP_COOP_MATRIX_STORE_KHR,
-                        &[p_c_store, mat, c_u0, c_u5_stride_c, MEM_ACCESS_NON_PRIVATE_POINTER],
+                        &[
+                            p_c_store,
+                            mat,
+                            c_u0,
+                            c_u5_stride_c,
+                            MEM_ACCESS_NON_PRIVATE_POINTER,
+                        ],
                     );
                     b.fn_void(OP_CONTROL_BARRIER, &[c_u3, c_u2, c_u_sem]);
 
@@ -1621,7 +1628,9 @@ pub fn emit_conv(
                     ];
 
                     for (half, &(sub, (ms, bs, b1s), c1w)) in
-                        [(sub_lo, sub0, c1w0), (sub_hi, sub1, c1w1)].iter().enumerate()
+                        [(sub_lo, sub0, c1w0), (sub_hi, sub1, c1w1)]
+                            .iter()
+                            .enumerate()
                     {
                         let mut res = [0u32; 3];
                         for c in 0..3u32 {
@@ -1779,7 +1788,13 @@ pub fn emit_conv(
                 let p_c_store = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, sg_c_base_v4]);
                 b.fn_void(
                     OP_COOP_MATRIX_STORE_KHR,
-                    &[p_c_store, mat, c_u0, c_u5_stride_c, MEM_ACCESS_NON_PRIVATE_POINTER],
+                    &[
+                        p_c_store,
+                        mat,
+                        c_u0,
+                        c_u5_stride_c,
+                        MEM_ACCESS_NON_PRIVATE_POINTER,
+                    ],
                 );
                 b.fn_void(OP_CONTROL_BARRIER, &[c_u3, c_u2, c_u_sem]);
 
@@ -1806,8 +1821,7 @@ pub fn emit_conv(
                     let rc_v4 = b.fn_inst(OP_IADD, t_u32, &[row5, q_loc]);
                     let c_tile_v4 = b.fn_inst(OP_IADD, t_u32, &[sg_c_base_v4, rc_v4]);
                     let pc = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, c_tile_v4]);
-                    let acc_vu =
-                        b.fn_inst(OP_LOAD, t_v4u32, &[pc, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                    let acc_vu = b.fn_inst(OP_LOAD, t_v4u32, &[pc, MEM_ACCESS_NON_PRIVATE_POINTER]);
                     let acc_vi = b.fn_inst(OP_BITCAST, t_v4i32, &[acc_vu]);
                     let acc_vf = b.fn_inst(OP_CONVERT_S_TO_F, t_v4f32, &[acc_vi]);
 
@@ -1947,11 +1961,8 @@ pub fn emit_conv(
                         };
                         for (lane_i, c_off) in [(1u32, c_u8), (2u32, c_u16), (3u32, c_u24)] {
                             let e = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[q_u, lane_i]);
-                            packed = b.fn_inst(
-                                OP_BIT_FIELD_INSERT,
-                                t_u32,
-                                &[packed, e, c_off, c_u8],
-                            );
+                            packed =
+                                b.fn_inst(OP_BIT_FIELD_INSERT, t_u32, &[packed, e, c_off, c_u8]);
                         }
                         let pd_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_sb_u32, &[pdst_v, c_u0, o_idx]);
                         b.fn_void(OP_STORE, &[pd_ptr, packed, MEM_ACCESS_NON_PRIVATE_POINTER]);
@@ -3243,8 +3254,31 @@ mod tests {
         assert_eq!(tile_shape(k, 32, 1), (16, 4, 16));
         assert_eq!(tile_shape(Key { cout: 96, ..k }, 32, 0), (32, 4, 32));
         assert_eq!(tile_shape(Key { cout: 48, ..k }, 32, 3), (16, 8, 48));
-        assert_eq!(tile_shape(Key { cin: 64, cout: 208, k: 2, ..k }, 32, 3), (32, 4, 48));
-        assert_eq!(tile_shape(Key { cin: 64, cout: 64, ..k }, 32, 4), (16, 8, 64));
+        assert_eq!(
+            tile_shape(
+                Key {
+                    cin: 64,
+                    cout: 208,
+                    k: 2,
+                    ..k
+                },
+                32,
+                3
+            ),
+            (32, 4, 48)
+        );
+        assert_eq!(
+            tile_shape(
+                Key {
+                    cin: 64,
+                    cout: 64,
+                    ..k
+                },
+                32,
+                4
+            ),
+            (16, 8, 64)
+        );
 
         k.cin = 32;
         k.cout = 12;

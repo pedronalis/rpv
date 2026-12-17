@@ -423,7 +423,9 @@ fn main(
  var a2 = vec4<f32>(0.0);
  var a3 = vec4<f32>(0.0);
 ",
-        header_with_extra(", cx: u32, cy: u32, scale: f32, unit: f32, w_off: u32, b_off: u32, out_scale: f32, slope: u32"),
+        header_with_extra(
+            ", cx: u32, cy: u32, scale: f32, unit: f32, w_off: u32, b_off: u32, out_scale: f32, slope: u32"
+        ),
         ycc_to_rgb_expr()
     );
     for (ci, lane) in ["x", "y", "z"].iter().enumerate() {
@@ -601,16 +603,32 @@ flow = flow + {wt} * (fl{n} / {s}.0);
     let quads = kinds.len().div_ceil(4);
     if i == 0 {
         let words: Vec<String> = (0..4)
-            .map(|q| format!("pk(vec4<f32>({}), {q}u)", values[4 * q..4 * q + 4].join(", ")))
+            .map(|q| {
+                format!(
+                    "pk(vec4<f32>({}), {q}u)",
+                    values[4 * q..4 * q + 4].join(", ")
+                )
+            })
             .collect();
         out += &format!("dst[id.y * gw + id.x] = vec4<u32>({});\n", words.join(", "));
     } else if pad32 {
         out += "let o = (id.y * gw + id.x) * 2u;\n";
         let words: Vec<String> = (0..quads)
-            .map(|q| format!("pk(vec4<f32>({}), {q}u)", values[4 * q..4 * q + 4].join(", ")))
+            .map(|q| {
+                format!(
+                    "pk(vec4<f32>({}), {q}u)",
+                    values[4 * q..4 * q + 4].join(", ")
+                )
+            })
             .collect();
-        out += &format!("dst[o] = vec4<u32>({}, {}, {}, {});\n", words[0], words[1], words[2], words[3]);
-        out += &format!("dst[o + 1u] = vec4<u32>({}, {}, {}, 0u);\n", words[4], words[5], words[6]);
+        out += &format!(
+            "dst[o] = vec4<u32>({}, {}, {}, {});\n",
+            words[0], words[1], words[2], words[3]
+        );
+        out += &format!(
+            "dst[o + 1u] = vec4<u32>({}, {}, {}, 0u);\n",
+            words[4], words[5], words[6]
+        );
     } else {
         out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
         for q in 0..quads {

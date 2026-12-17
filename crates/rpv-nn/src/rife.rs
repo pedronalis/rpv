@@ -713,7 +713,8 @@ impl Rife {
             let input_cin = if prep.pad_input_32 { 32 } else { cin };
             if !prep.input_packed
                 || prep.input_shape != [cin, gh, gw]
-                || prep.layout.buffer_bytes[prep.layout.packed_of[0]] != u64::from(gw * gh * input_cin)
+                || prep.layout.buffer_bytes[prep.layout.packed_of[0]]
+                    != u64::from(gw * gh * input_cin)
                 || prep.output_size != [expected_cout, gh / 4 + 1, gw / 4 + 1]
             {
                 return Err(inv(format!(
@@ -887,8 +888,8 @@ impl Rife {
             }
         }
 
-        let unfused_head = std::env::var_os("RPV_RIFE_UNFUSED_HEAD").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
+        let unfused_head =
+            std::env::var_os("RPV_RIFE_UNFUSED_HEAD").as_deref() == Some(std::ffi::OsStr::new("1"));
         let head_has_scratch = |idx: usize| head_scratch.iter().any(|&(s_idx, _)| s_idx == idx);
         let can_fuse_head0 = options.fused_frame_in
             && !unfused_head
@@ -911,11 +912,11 @@ impl Rife {
             )
             && head_prep.step_count() >= 3
             && head_prep.step_src_buf(1).is_none()
-            && head_prep
-                .step_pdst_and_conv_push(0)
-                .is_some_and(|(dst_idx, [w_off, b_off, _, _])| {
+            && head_prep.step_pdst_and_conv_push(0).is_some_and(
+                |(dst_idx, [w_off, b_off, _, _])| {
                     head_has_scratch(dst_idx) && w_off.is_multiple_of(4) && b_off.is_multiple_of(4)
-                });
+                },
+            );
         let head_start = usize::from(can_fuse_head0);
 
         let scratch = Arc::new(scratch);
@@ -1291,11 +1292,13 @@ impl Rife {
                     });
                     for s in slot_sets.iter_mut() {
                         *s = it.next().unwrap();
-                        let mut w = vec![vk::WriteDescriptorSet::default()
-                            .dst_set(*s)
-                            .dst_binding(10)
-                            .descriptor_type(storage)
-                            .buffer_info(&info_rgb)];
+                        let mut w = vec![
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(*s)
+                                .dst_binding(10)
+                                .descriptor_type(storage)
+                                .buffer_info(&info_rgb),
+                        ];
                         if let Some(ref info_h0) = info_head0 {
                             w.push(
                                 vk::WriteDescriptorSet::default()
@@ -1460,12 +1463,8 @@ impl Rife {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let (steps, push_steps) = step_list_from(
-            self.head_start,
-            self.head.steps(),
-            block_steps,
-            self.hold(),
-        );
+        let (steps, push_steps) =
+            step_list_from(self.head_start, self.head.steps(), block_steps, self.hold());
         self.steps = steps;
         self.push_steps = push_steps;
         Ok(())
