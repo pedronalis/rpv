@@ -2424,29 +2424,30 @@ fn motion_preloads_cover_bilinear_neighbors_at_both_edges() {
     use super::{camflow_wgsl, rife_wgsl};
     // Evaluate the emitted bounds as WGSL constants on a 64x64 canvas. Even a
     // zero-weight neighbor is fetched by mix4 and must have been initialized.
-    for (pass, src, step) in [
-        ("input4", rife_wgsl::input_wgsl(4), 1),
-        ("fit", rife_wgsl::fit_wgsl(), 1),
-        ("final", rife_wgsl::final_wgsl(), 1),
-        ("final_420", rife_wgsl::final_420_wgsl(), 1),
-        ("camflow", camflow_wgsl::input_wgsl(3, false, false), 2),
+    for (pass, src, wg_w, wg_h) in [
+        ("input4", rife_wgsl::input_wgsl(4), 8u32, 8u32),
+        ("fit", rife_wgsl::fit_wgsl(), 8, 8),
+        ("final", rife_wgsl::final_wgsl(), 8, 8),
+        ("final_420", rife_wgsl::final_420_wgsl(), 16, 8),
+        ("camflow", camflow_wgsl::input_wgsl(3, false, false), 16, 16),
     ] {
         let boxes: Vec<_> = src.split("let lx = ").skip(1).collect();
-        assert_eq!(boxes.len(), if step == 1 { 4 } else { 3 });
+        assert_eq!(boxes.len(), if pass == "camflow" { 3 } else { 4 });
         for (bounds, scale) in boxes.iter().zip(rife_wgsl::SCALES) {
             let (expr, _) = bounds.split_once("let ew = ").unwrap();
             let grid = 64 / scale;
-            let last = 8 / step - 1;
-            for (x, y) in [(0, 0), (last, 0), (0, last), (last, last), (1, 1)] {
-                let neighbors = |g| {
-                    let start = g * 8 * step;
+            let last_x = 64 / wg_w - 1;
+            let last_y = 64 / wg_h - 1;
+            for (x, y) in [(0, 0), (last_x, 0), (0, last_y), (last_x, last_y), (1, 1)] {
+                let neighbors = |g, span| {
+                    let start = g * span;
                     let index = |px: u32| (px + scale / 2) / scale;
                     (
                         index(start).saturating_sub(1),
-                        index(start + 8 * step - 1).clamp(1, grid - 1),
+                        index(start + span - 1).clamp(1, grid - 1),
                     )
                 };
-                let ((lx, hx), (ly, hy)) = (neighbors(x), neighbors(y));
+                let ((lx, hx), (ly, hy)) = (neighbors(x, wg_w), neighbors(y, wg_h));
                 let check = format!(
                     "const wg_id = vec2<u32>({x}u, {y}u);
                      const lx = {expr}
