@@ -1019,7 +1019,11 @@ impl Rife {
             groups: std::iter::once(g(pw, ph))
                 .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
                 .chain([
-                    g(w, h),
+                    if fused_frame_out {
+                        [w.div_ceil(16), h.div_ceil(8), 1]
+                    } else {
+                        g(w, h)
+                    },
                     [pw / 8, ph / 8, 1],
                     g(pw / 32, ph / 32),
                     g(pw / 32, ph / 32),
