@@ -54,12 +54,12 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
 
 ### Onda 4 — Legendas, UI/Texto, Áudio e Capas (`rpv-still`)
 
-- [ ] 4.0 **Capturar linha de base de Legendas, UI/Texto, Áudio e Capas sobre o Marco 3.**
+- [x] 4.0 **Capturar linha de base de Legendas, UI/Texto, Áudio e Capas sobre o Marco 3.**
   - **Escopo:** Medir via `cpu-proof-guard.py --heavy` os tempos de `bokurano_opening_libass_and_exact_pixels`, `RPV_RASTER_QUICK=1 raster_libass`, benchmarks `performance` de `rpv-resample`, `rpv-aac`, `rpv-vorbis`, `rpv-opus`, `rpv-ac3`, `rpv-flac`, mais medições release de `rpv-dsp`, `rpv-dts`, `rpv-mp3`, `rpv-still` e `Font::layout`/ponte estática.
-  - **Prova:** Logs gravados em `~/.cache/espreme/rpv/20261217/onda4/base/`.
+  - **Prova:** Logs gravados em `~/.cache/espreme/rpv/20261217/onda4/base/` (`bokurano` `1.90s` `253/253`, `full_real_episodes_match_libass` `0.232 ms` vs `libass 0.107 ms`, `resample` `225.4x`, `aac` Orb `81.5x` — abaixo da meta 200x, `vorbis` `358.1x`, `opus` `180.9x`, `ac3` `833.5x`, `still_real` média `75.5 ms` / pico `129.9 ms`).
   - **Custo estimado:** ~20 min.
 
-- [ ] 4.1 **Ponte de legendas, `rpv-text` (OSD/UI) e parser/layout ASS (`rich_subtitle.rs`, `main.rs`, `sub_style.rs`, `rpv-assrender`, `rpv-text`, `rpv-ass`).**
+- [x] 4.1 **Ponte de legendas, `rpv-text` (OSD/UI) e parser/layout ASS (`rich_subtitle.rs`, `main.rs`, `sub_style.rs`, `rpv-assrender`, `rpv-text`, `rpv-ass`).**
   - **Escopo:** Expor validade estática em `Renderer` para `SubtitleWorker` saltar `cursor = until` sem girar a 166 Hz, pular wakeups cobertos em `main.rs`, remover clone duplo de `Vec<Image>`, usar `has_bitmaps` + busca binária e poupar `Arc` em `lift_above`; eliminar $O(N^2)$–$O(N^3)$ e `parse_script` por pacote na thread de apresentação (`sub_style.rs` via `HashMap` + header cacheado + `Arc<[Cue]>`); indexar `event_cache`/`settled_cache` por `read_order` para `sync_events` não limpar cache ativo, detectar platôs estáticos de `\fad`/`\move`/`\t`, trocar `last_layout` por `bool`, eliminar 4× `String`/char em `build_chars`/`face_for`, trocar 6 `HashMap<usize, _>` por `Vec` e `TimeIndex` na stack; cachear `ShaperData`/`ShaperInstance` em `rpv_text::Font`, reciclar `UnicodeBuffer` (`GlyphBuffer::clear()`), pré-computar métricas em `FaceShaper`, acelerar rasterizador de UI e reusar `Arc<[u8]>` em `catalog.rs`; pré-compilar `Format:` em `rpv-ass`, `args` na stack e dispatch por 1º byte em `TAG_NAMES` + evitar `ass_text()` ocioso.
   - **Prova:** `cargo test -p rpv-ass -p rpv-text -p rpv-assrender -p rpv --lib`, `layout_libass`, `raster_libass` e `bokurano_opening_libass_and_exact_pixels` (253/253 SHA-256 exato).
   - **Custo estimado:** ~30 min.

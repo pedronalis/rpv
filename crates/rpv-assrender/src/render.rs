@@ -244,6 +244,7 @@ pub struct Renderer {
     clip_cache: HashMap<ClipKey, Option<Mask>>,
     previous: Arc<Vec<Image>>,
     external_layout: bool,
+    valid_until: Option<i64>,
 }
 
 impl Renderer {
@@ -258,22 +259,32 @@ impl Renderer {
             clip_cache: HashMap::new(),
             previous: Arc::new(Vec::new()),
             external_layout: false,
+            valid_until: None,
         }
     }
 
     /// Appends one timed dialogue received from the demuxer; duplicate ReadOrder is ignored.
     pub fn push_event(&mut self, event: &rpv_ass::PacketEvent) -> bool {
-        self.engine.push_event(event)
+        let pushed = self.engine.push_event(event);
+        if pushed {
+            self.valid_until = None;
+        }
+        pushed
     }
 
     /// Synchronizes the retained streaming snapshot without rebuilding fonts.
     pub fn sync_events(&mut self, events: &[&rpv_ass::PacketEvent]) -> bool {
-        self.engine.sync_events(events)
+        let changed = self.engine.sync_events(events);
+        if changed {
+            self.valid_until = None;
+        }
+        changed
     }
 
     /// Discards dialogue state after seek while retaining the track's fonts.
     pub fn clear_events(&mut self) {
         self.engine.clear_events();
+        self.valid_until = None;
     }
 
     /// Sets the output bitmap area and the video area used to scale the script.
@@ -285,6 +296,7 @@ impl Renderer {
         self.run_cache.clear();
         self.run_cache_bytes = 0;
         self.clip_cache.clear();
+        self.valid_until = None;
     }
 
     /// Renders every visible event at `time_ms`.
@@ -292,9 +304,16 @@ impl Renderer {
         self.render_frame(time_ms)
     }
 
+    /// Earliest timestamp `> time_ms` at which the last [`Renderer::render`] frame may stop
+    /// being bit-exact identical, or `None` if an animation was active at that instant.
+    pub fn valid_until_ms(&self) -> Option<i64> {
+        self.valid_until
+    }
+
     /// Measures glyph geometry using this track's font catalog and output size.
     pub fn layout(&mut self, time_ms: i64) -> LayoutFrame {
         self.external_layout = true;
+        self.valid_until = None;
         self.engine.layout(time_ms)
     }
 
@@ -302,6 +321,7 @@ impl Renderer {
     /// Coordinates and clips are in output pixels, as in LayoutFrame.
     pub fn render_layout(&mut self, layout: &LayoutFrame) -> Frame {
         self.external_layout = true;
+        self.valid_until = None;
         self.rasterize_layout(layout)
     }
 
@@ -311,7 +331,9 @@ impl Renderer {
     }
 
     fn render_frame(&mut self, time_ms: i64) -> Frame {
-        if !self.external_layout && self.engine.layout_is_unchanged(time_ms) {
+        let (unchanged, valid_until) = self.engine.render_probe(time_ms);
+        self.valid_until = valid_until;
+        if !self.external_layout && unchanged {
             return Frame {
                 images: Arc::clone(&self.previous),
                 changed: false,

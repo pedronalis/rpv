@@ -49,7 +49,7 @@ pub(crate) enum EffectKind {
 #[derive(Clone, Debug)]
 pub(crate) struct StyleData {
     pub name: String,
-    pub font_name: String,
+    pub font_name: Arc<str>,
     pub font_size: f64,
     pub colors: [Color; 4],
     pub bold: i32,
@@ -81,7 +81,7 @@ impl StyleData {
         };
         Self {
             name: style.name.clone(),
-            font_name: style.font_name.clone(),
+            font_name: Arc::from(style.font_name.as_str()),
             font_size: style.font_size,
             colors: [
                 style.primary_color,
@@ -115,7 +115,7 @@ impl StyleData {
 pub(crate) fn default_style() -> StyleData {
     StyleData {
         name: "Default".into(),
-        font_name: "Arial".into(),
+        font_name: Arc::from("Arial"),
         font_size: 18.0,
         colors: [
             Color {
@@ -176,7 +176,7 @@ pub(crate) struct RenderState {
     pub style: Arc<StyleData>,
     pub colors: [Color; 4],
     pub pre_fade: [Color; 4],
-    pub family: String,
+    pub family: Arc<str>,
     pub font_size: f64,
     pub font_size_em: bool,
     pub bold: i32,
@@ -232,7 +232,7 @@ impl RenderState {
             style: style.clone(),
             colors: style.colors,
             pre_fade: style.colors,
-            family: style.font_name.clone(),
+            family: Arc::clone(&style.font_name),
             font_size: style.font_size,
             font_size_em: false,
             bold: style.bold,
@@ -295,7 +295,7 @@ impl RenderState {
             }
         }
         GlyphStyle {
-            family: self.family.clone(),
+            family: Arc::clone(&self.family),
             font_size: self.font_size,
             font_size_em: self.font_size_em,
             bold: self.bold,
@@ -337,7 +337,7 @@ impl RenderState {
         self.style = style.clone();
         self.colors = style.colors;
         self.refresh_pre_fade();
-        self.family = style.font_name.clone();
+        self.family = Arc::clone(&style.font_name);
         self.font_size = style.font_size;
         self.font_size_em = false;
         self.bold = style.bold;
@@ -484,7 +484,10 @@ impl RenderState {
                 set_rotation(self, *axis, value);
             }
             Tag::FontName(name) => {
-                self.family = name.clone().unwrap_or_else(|| self.style.font_name.clone());
+                self.family = match name.as_deref() {
+                    Some(name) => Arc::from(name),
+                    None => Arc::clone(&self.style.font_name),
+                };
             }
             Tag::Alpha { target, alpha } => {
                 if *target == AlphaTarget::All {
@@ -795,7 +798,7 @@ pub(crate) fn mult_alpha(a: u8, b: u8) -> u8 {
 /// like libass's `split_style_runs`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GlyphStyle {
-    pub family: String,
+    pub family: Arc<str>,
     pub font_size: f64,
     pub font_size_em: bool,
     pub bold: i32,
@@ -844,7 +847,7 @@ impl GlyphStyle {
     pub fn starts_new_run(&self, last: &GlyphStyle) -> bool {
         self.effect_timing != 0
             || (self.effect_kind != EffectKind::None && self.effect_kind != last.effect_kind)
-            || self.family != last.family
+            || (!Arc::ptr_eq(&self.family, &last.family) && self.family != last.family)
             || self.font_size != last.font_size
             || self.font_size_em != last.font_size_em
             || self.colors != last.colors

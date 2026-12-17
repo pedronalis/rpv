@@ -4135,8 +4135,8 @@ impl App {
                             }));
                         self.subtitle_revision = Some(revision);
                     }
-                    let ready = self.subtitle_worker.request(
-                        self.subtitle_scene.as_ref().unwrap().clone(),
+                    let ready = self.subtitle_worker.request_ref(
+                        self.subtitle_scene.as_ref().unwrap(),
                         subtitle_ms,
                         (gpu.refresh_period_ns() / 1_000_000).max(1) as i64,
                     );

@@ -128,7 +128,7 @@ impl SubtitleDecoder {
             State::Unsupported => return None,
             State::Text => {
                 if stream.codec == Codec::Ass {
-                    return crate::subtitle::ass_packet(packet, stream.time_base);
+                    return crate::subtitle::ass_packet_rich(packet, stream.time_base);
                 }
                 if !end.is_finite() || end <= start {
                     return None;
@@ -173,8 +173,10 @@ impl SubtitleDecoder {
                             .into_bytes(),
                     };
                     self.order = self.order.wrapping_add(1);
-                    let mut cue =
-                        crate::subtitle::ass_packet(&converted, Rational { num: 1, den: 1000 })?;
+                    let mut cue = crate::subtitle::ass_packet_rich(
+                        &converted,
+                        Rational { num: 1, den: 1000 },
+                    )?;
                     let event = &mut Arc::make_mut(cue.ass.as_mut().unwrap()).event;
                     event.spans = projection.spans;
                     event.margin_l = projection.margins[0];

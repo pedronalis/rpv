@@ -194,6 +194,20 @@ pub struct Cue {
     pub bitmap: Option<Bitmap>,
     pub webvtt: Option<std::sync::Arc<crate::subtitle_vtt::RubyLayout>>,
 }
+
+impl Cue {
+    /// Returns plain text for legacy plain-text rendering, lazily stripping ASS tags only when
+    /// fallback text was omitted on the rich ASS packet path.
+    pub fn plain_text(&self) -> std::borrow::Cow<'_, str> {
+        if !self.text.is_empty() {
+            std::borrow::Cow::Borrowed(&self.text)
+        } else if let Some(ass) = self.ass.as_ref() {
+            std::borrow::Cow::Owned(ass_event_text(&ass.event.text))
+        } else {
+            std::borrow::Cow::Borrowed("")
+        }
+    }
+}
 #[derive(Default)]
 pub struct Parsed {
     pub cues: Vec<Cue>,
@@ -409,7 +423,7 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                     keyframe: true,
                     data: format!("{order},0,Default,,0,0,0,,{}", projection.text).into_bytes(),
                 };
-                let Some(mut cue) = ass_packet(&pkt, rpv_core::Rational { num: 1, den: 1000 })
+                let Some(mut cue) = ass_packet_rich(&pkt, rpv_core::Rational { num: 1, den: 1000 })
                 else {
                     continue;
                 };
@@ -943,7 +957,7 @@ pub fn parse_srt(text: &str) -> Parsed {
 pub fn active(cues: &[Cue], time: f64) -> String {
     cues.iter()
         .filter(|c| c.start <= time && time < c.end)
-        .map(|c| c.text.as_str())
+        .map(|c| c.plain_text())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -985,10 +999,25 @@ fn ass_event_text(text: &str) -> String {
 /// Keeps the complete ASS event alongside the phase-1 plain-text fallback.
 pub fn ass_packet(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> Option<Cue> {
     let event = std::sync::Arc::new(rpv_ass::parse_packet(packet, time_base)?);
+    let text = ass_event_text(&event.event.text);
     Some(Cue {
         start: event.start_ms as f64 / 1000.0,
         end: event.end_ms as f64 / 1000.0,
-        text: ass_text(&String::from_utf8_lossy(&packet.data)),
+        text,
+        styled_text: None,
+        ass: Some(event),
+        webvtt: None,
+        bitmap: None,
+    })
+}
+
+/// Parses an ASS packet for the rich subtitle pipeline without eagerly formatting plain fallback text.
+pub fn ass_packet_rich(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> Option<Cue> {
+    let event = std::sync::Arc::new(rpv_ass::parse_packet(packet, time_base)?);
+    Some(Cue {
+        start: event.start_ms as f64 / 1000.0,
+        end: event.end_ms as f64 / 1000.0,
+        text: String::new(),
         styled_text: None,
         ass: Some(event),
         webvtt: None,
