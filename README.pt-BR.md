@@ -19,7 +19,7 @@
 
 O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem no dobro do tamanho com uma rede que a gente mesmo treinou. O modo Câmera suaviza as panorâmicas, e no anime o desenho continua trocando no tempo dele.
 
-É um instalador de 49,0 MiB para Windows 10/11 ou um AppImage de 41,6 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/).
+É um instalador de 49,4 MiB para Windows 10/11 ou um AppImage de 41,7 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/).
 
 ## Baixar e ver funcionando
 
@@ -93,13 +93,13 @@ O rpv é um player completo, com restauração e movimento embutidos. O Anime4K 
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (49,0 MiB) e abra. Na página da versão também tem um zip portátil de 42,1 MiB.
+**Windows:** baixe o `rpv-setup.exe` (49,4 MiB) e abra. Na página da versão também tem um zip portátil de 42,3 MiB.
 
 Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` (41,6 MiB):
+**Linux:** baixe o `rpv-x86_64.AppImage` (41,7 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
