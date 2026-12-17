@@ -48,18 +48,27 @@ Today's rule puts the one invented picture in the last half of the last repeated
   outline, by up to a quarter of the step; the network at its own t does not). Longest still P/4
   (31 ms on threes, 21 ms on twos), jump 13/4 px on the Orb walk; 7 advances (t = k/8) only if the
   3.25 px jump shows. Split in three, each committed with its proof:
-  - [ ] 3a. `rpv-nn`: the block input passes read `t` from the push constants (`P.t: f32`, byte 40,
+  - [x] 3a. `rpv-nn`: the block input passes read `t` from the push constants (`P.t: f32`, byte 40,
     `PUSH_BYTES` 44) instead of the literal `"0.5"`; `Rife::set_timestep(t)` takes `k/8`, `k` 1..=7
     (exact int8 codes 16 k), default 1/2; `Rife::replay(generation, cb, steps)` records the pair's
     steps again for another `t` (the cache's replay rule). Proof: offscreen test at t = 1/2
     bit-identical to today's output, t = 1/4 and 3/4 between the two pictures on a moving square
     (centroid at 1/4 and 3/4 of the path, ±1 px). Cost: ~5 min CPU + 2 min GPU.
-  - [ ] 3b. Player: the scheduler looks three frames ahead (`[Option<u64>; 3]`), the pair skips any
+    Done (`3f977e00`): 9 rife lib tests; offscreen `rife_timestep_moves_a_square_through_the_pair`
+    green (centroid x 836.62 at 1/4, 843.54 at 1/2, 850.51 at 3/4, replay identical) and the three
+    parity tests green. The network itself is not bit-stable between runs (≤ 0.0092 on 5298 px
+    between two runs of the old build), so "bit-identical" was checked as within that noise.
+  - [x] 3b. Player: the scheduler looks three frames ahead (`[Option<u64>; 3]`), the pair skips any
     leading repeats (`(last repeat, next drawing)`), a run is `(id, phase)` with phases 2 and 3 as
     replays of the pair's steps plus an output step, `Ready` per phase, one pool frame per phase;
     `want_2x` on a held pose opens at `a + P/4` and names phase `floor(4 (t - a) / P)`; a late phase
     shows the latest ready one (never a later phase early, never the source back). Counted once per
     pair as today. Proof: lib tests (scheduler, pair frames, rule) through the CPU guard.
+    Done: instants 2/4/6 eighths (`HELD_INSTANTS`) for a drawing held 2..=3 frames, counted from
+    its first frame's time; beside a restoration network every pair keeps only the middle one
+    (`Invented::phased`, `Want2x::middle_only`, exactly step 2). Counted once per pair at its first
+    asking refresh, including across a repeat. `cargo test -p rpv --lib` 721 ok, `--bin rpv` 79 ok,
+    clippy `-D warnings` and fmt clean.
   - [ ] 3c. Player run in `hypr-isolado`, Orb 94.3–96.4 s, Completa: invented runs start ~31 ms into
     the pose, three phases in order, longest still ≤ 35 ms, 0 missed presents, 0 late refreshes; pan
     50.5–56 s unchanged. Cost: ~15 min machine, PC free.

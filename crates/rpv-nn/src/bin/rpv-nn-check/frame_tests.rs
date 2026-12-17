@@ -655,7 +655,7 @@ fn rife_timestep_moves_a_square_through_the_pair() {
             .flat_map(|y| {
                 (0..w).map(move |x| {
                     if (x0..x0 + side).contains(&x) && (y0..y0 + side).contains(&y) {
-                        if ((x - x0) / 8 + (y - y0) / 8) % 2 == 0 {
+                        if ((x - x0) / 8 + (y - y0) / 8).is_multiple_of(2) {
                             230
                         } else {
                             170

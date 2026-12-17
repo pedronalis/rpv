@@ -960,16 +960,22 @@ pub struct PairedStep {
     /// The input step comes first: the run's file frame into RIFE's float source.
     pub first: bool,
     /// The output step comes last: RIFE's output into a pool frame the caller leases for this pair
-    /// and nothing rewrites while it is leased.
+    /// and instant, and nothing rewrites while it is leased.
     pub last: bool,
+    /// The RIFE steps run again (`Rife::replay`): the pair's steps for another instant.
+    pub replay: bool,
+    /// The instant between the pair's pictures the RIFE steps invent, in eighths
+    /// (`Rife::set_timestep`).
+    pub eighths: u32,
 }
 
-/// The invented picture of the pair `(before, id)` is complete in the pool frame the slice with
-/// `last` wrote: one per pair, from [`PairedScheduler::completed`].
+/// The invented picture of the pair `(before, id)` at `eighths` / 8 of the way is complete in the
+/// pool frame the slice with `last` wrote: one per instant, from [`PairedScheduler::completed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ready {
     pub before: u64,
     pub id: u64,
+    pub eighths: u32,
 }
 
 /// What the screen shows at this refresh. Both go through the classic picture chain.
@@ -999,14 +1005,25 @@ pub enum PairKind {
     Cut,
 }
 
+/// The instants a pair invents, in eighths of the way: the middle one.
+pub const MIDDLE_INSTANT: &[u32] = &[4];
+/// The instants the pair after a drawing held on twos or threes invents: a quarter, half and three
+/// quarters of the way, in that order (the order the screen wants them).
+pub const HELD_INSTANTS: &[u32] = &[2, 4, 6];
+
 /// A run to start: push file frame `id` into RIFE, with `cut` (no pair) when the run before was not
 /// for the frame right before `id`, or across a scene cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Start {
     pub id: u64,
     pub cut: bool,
-    /// The frame right before `id`: the invented picture of this run goes between it and `id`.
+    /// The frame right before `id`: the invented pictures of this run go between it and `id`.
     pub before: u64,
+    /// The first frame of the drawing `before` holds: the instants count from its time.
+    pub from: u64,
+    /// The instants to invent, in eighths of the way: [`HELD_INSTANTS`] after a drawing held on
+    /// twos or threes, when the pair's steps can be replayed, else [`MIDDLE_INSTANT`].
+    pub instants: &'static [u32],
 }
 
 #[derive(Debug)]
@@ -1014,27 +1031,61 @@ struct PairedRun {
     id: u64,
     before: u64,
     generation: u64,
-    /// The engine's first step of this push.
+    /// The engine's step this instant's first RIFE step is.
     rife_start: usize,
-    /// The input step, the push's RIFE steps, and the output step when the push pairs.
+    /// This instant's steps: the input step (the push's first instant only), its RIFE steps, and
+    /// the output step when the push pairs.
     costs: Vec<f64>,
+    /// `costs` starts with the input step.
+    input: bool,
     pair: bool,
     next: usize,
     flying: bool,
+    /// The instant being invented, in eighths, and those left after it.
+    eighths: u32,
+    later: &'static [u32],
+    /// A later instant's steps: the pair's RIFE steps from `replay_start`, and the output step.
+    replay: Vec<f64>,
+    replay_start: usize,
 }
 
-/// Keeps the newest four.
+/// Keeps the newest eight: a frame on screen, three ahead and the instants of their pairs.
 fn remember<T>(list: &mut std::collections::VecDeque<T>, id: T) {
     list.push_back(id);
-    if list.len() > 4 {
+    if list.len() > 8 {
         list.pop_front();
     }
 }
 
-/// One RIFE run at a time, for the nearest frame at most two ahead of the one on screen that has
+/// The pair whose invented pictures go beside the frame `on_screen`: the next drawing ahead, past
+/// the repeats of the one on screen (`ahead_kind` `Duplicate`), and the frame right before it.
+pub fn shown_pair(
+    on_screen: u64,
+    ahead: [Option<u64>; 3],
+    ahead_kind: [Option<PairKind>; 3],
+) -> Option<(u64, u64)> {
+    let mut before = on_screen;
+    for (id, kind) in ahead.into_iter().zip(ahead_kind) {
+        let id = id?;
+        if kind != Some(PairKind::Duplicate) {
+            return Some((before, id));
+        }
+        before = id;
+    }
+    None
+}
+
+/// `N` frames ahead as the scheduler's three, the missing ones `None`.
+fn three<T: Copy, const N: usize>(ahead: [Option<T>; N]) -> [Option<T>; 3] {
+    std::array::from_fn(|i| ahead.get(i).copied().flatten())
+}
+
+/// One RIFE run at a time, for the nearest frame at most three ahead of the one on screen that has
 /// not had one: the invented picture between frames `k` and `k + 1` comes from the run for `k + 1`
 /// and is due half a frame after `k` is shown, so in steady state the run for `k + 2` goes while
-/// `k` is on screen.
+/// `k` is on screen. After a drawing held on twos or threes the run invents three instants of the
+/// pair in turn, the later two replaying the pair's steps, and the run for the next drawing goes
+/// while the held one is first on screen.
 ///
 /// Slices are packed per refresh, greedily and in order, never splitting a step: none on a refresh
 /// whose draw processes a new picture, `after_new_ms` on the refresh right after one, the full
@@ -1052,19 +1103,24 @@ pub struct PairedScheduler {
     after_new_ms: f64,
     /// The previous refresh's draw processed a new picture.
     after_new: bool,
-    /// Pairs `(before, id)` whose invented picture is ready (the newest few).
-    ready: std::collections::VecDeque<(u64, u64)>,
+    /// The pair's RIFE steps, when they may run again for other instants ([`HELD_INSTANTS`]).
+    replays: Option<Range<usize>>,
+    /// Instants `(before, id, eighths)` whose invented picture is ready (the newest few).
+    ready: std::collections::VecDeque<(u64, u64, u32)>,
     /// Frames whose run completed (the newest few).
     ran: std::collections::VecDeque<u64>,
     shown: Option<u64>,
-    ahead: [Option<u64>; 2],
-    ahead_kind: [Option<PairKind>; 2],
+    ahead: [Option<u64>; 3],
+    ahead_kind: [Option<PairKind>; 3],
     /// The frames seen on screen or ahead, in order (the newest few).
     order: std::collections::VecDeque<u64>,
+    /// The known kind of the frames seen ahead (the newest few).
+    kinds: std::collections::VecDeque<(u64, PairKind)>,
     last_begun: Option<u64>,
     late_pairs: u64,
     pairs_shown: u64,
-    /// The frame whose first asking refresh was last counted: once per pair.
+    /// The pair whose first asking refresh was last counted, by its second frame (by the frame on
+    /// screen when it has none): once per pair.
     pair_frame: Option<u64>,
     /// Pairs in a row whose first asking refresh did not have the invented picture.
     missed_pairs: u32,
@@ -1089,18 +1145,26 @@ impl PairedScheduler {
             full_ms,
             after_new_ms: after_new_ms.min(full_ms),
             after_new: false,
+            replays: None,
             ready: Default::default(),
             ran: Default::default(),
             shown: None,
-            ahead: [None; 2],
-            ahead_kind: [None; 2],
+            ahead: [None; 3],
+            ahead_kind: [None; 3],
             order: Default::default(),
+            kinds: Default::default(),
             last_begun: None,
             late_pairs: 0,
             pairs_shown: 0,
             pair_frame: None,
             missed_pairs: 0,
         }
+    }
+    /// The pair's RIFE steps (`Rife::pair_steps`) when the pairs after a drawing held on twos or
+    /// threes invent [`HELD_INSTANTS`] by replaying them, none for [`MIDDLE_INSTANT`] alone. Taken
+    /// by the runs that start after it.
+    pub fn set_replays(&mut self, steps: Option<Range<usize>>) {
+        self.replays = steps;
     }
     /// Updates the slice budgets dynamically when coordinated mode engages, recuts, or disengages.
     pub fn set_budget(&mut self, full_ms: f64, after_new_ms: f64) {
@@ -1131,8 +1195,10 @@ impl PairedScheduler {
     /// release the pool frames of pairs not handed out yet once their slices are complete).
     pub fn reset(&mut self) {
         let keep = (self.after_new, self.late_pairs, self.pairs_shown);
+        let replays = self.replays.take();
         *self = Self::with_budget(self.full_ms, self.after_new_ms);
         (self.after_new, self.late_pairs, self.pairs_shown) = keep;
+        self.replays = replays;
     }
     /// `frame` comes after the one on screen.
     fn ahead_of_screen(&self, frame: u64) -> bool {
@@ -1143,22 +1209,33 @@ impl PairedScheduler {
         }
     }
     /// Call at the start of a refresh and again after its draw, each time once the previous
-    /// slice's command buffer is complete. Hands out the pair whose run's last step has just
-    /// completed.
+    /// slice's command buffer is complete. Hands out the instant whose last step has just
+    /// completed; the run's next instant, if any and its frame is still ahead, starts.
     pub fn completed(&mut self) -> Option<Ready> {
         let run = self.run.as_mut()?;
         if !std::mem::take(&mut run.flying) || run.next < run.costs.len() {
             return None;
         }
-        let run = self.run.take()?;
-        remember(&mut self.ran, run.id);
-        let ready = run.pair.then(|| {
-            remember(&mut self.ready, (run.before, run.id));
-            Ready {
-                before: run.before,
-                id: run.id,
-            }
+        let ready = run.pair.then_some(Ready {
+            before: run.before,
+            id: run.id,
+            eighths: run.eighths,
         });
+        if let Some(r) = ready {
+            remember(&mut self.ready, (r.before, r.id, r.eighths));
+        }
+        let id = run.id;
+        if self.ahead_of_screen(id)
+            && let Some(run) = self.run.as_mut().filter(|r| r.pair)
+            && let Some((&eighths, later)) = run.later.split_first()
+        {
+            (run.eighths, run.later) = (eighths, later);
+            run.costs = run.replay.clone();
+            (run.rife_start, run.input, run.next) = (run.replay_start, false, 0);
+            return ready;
+        }
+        self.run = None;
+        remember(&mut self.ran, id);
         self.skip_duplicates();
         ready
     }
@@ -1187,50 +1264,60 @@ impl PairedScheduler {
             before = id;
         }
     }
-    /// Same as [`Self::frame`], with known pair classifications for `ahead`.
-    pub fn frame_kinds(
+    /// Same as [`Self::frame`], with known pair classifications for `ahead` (up to three).
+    pub fn frame_kinds<const N: usize>(
         &mut self,
         frame: u64,
-        ahead: [Option<u64>; 2],
-        ahead_kind: [Option<PairKind>; 2],
+        ahead: [Option<u64>; N],
+        ahead_kind: [Option<PairKind>; N],
         invented: bool,
         paused: bool,
     ) -> Pick {
-        self.frame_kinds_gated(frame, ahead, ahead_kind, invented, paused, true)
+        let want = invented.then_some(MIDDLE_INSTANT[0]);
+        self.frame_kinds_gated(frame, three(ahead), three(ahead_kind), want, paused, true)
     }
-    /// Same as [`Self::frame_kinds`], requiring `restored_ok` before adopting an invented picture.
+    /// What frame `frame`, being drawn now, adopts. `ahead`: the decoded frames after it, in
+    /// order, up to three, with their pair classifications; `want`: the instant of the pair beside
+    /// `frame` ([`shown_pair`]) the picture rule wants at this refresh, in eighths (never for a
+    /// cut, a duplicate or a held frame). The latest ready instant of that pair up to `want` is
+    /// adopted, never a later one, and only with `restored_ok`. A paused refresh is never counted.
     pub fn frame_kinds_gated(
         &mut self,
         frame: u64,
-        ahead: [Option<u64>; 2],
-        ahead_kind: [Option<PairKind>; 2],
-        invented: bool,
+        ahead: [Option<u64>; 3],
+        ahead_kind: [Option<PairKind>; 3],
+        want: Option<u32>,
         paused: bool,
         restored_ok: bool,
     ) -> Pick {
         self.ahead_kind = ahead_kind;
-        let pick = self.frame_inner(frame, ahead, invented, paused, restored_ok);
+        for (id, kind) in ahead.into_iter().zip(ahead_kind) {
+            if let (Some(id), Some(kind)) = (id, kind)
+                && !self.kinds.iter().any(|&(k, _)| k == id)
+            {
+                remember(&mut self.kinds, (id, kind));
+            }
+        }
+        let pick = self.frame_inner(frame, ahead, want, paused, restored_ok);
         self.skip_duplicates();
         pick
     }
-    /// What frame `frame`, being drawn now, adopts. `ahead`: the two decoded frames after it, in
-    /// order. `invented`: the picture rule wants the picture between `frame` and the next one at this
-    /// instant (never for a cut, a duplicate or a held frame). A paused refresh is never counted.
-    pub fn frame(
+    /// [`Self::frame_kinds`] with every frame ahead a new drawing.
+    pub fn frame<const N: usize>(
         &mut self,
         frame: u64,
-        ahead: [Option<u64>; 2],
+        ahead: [Option<u64>; N],
         invented: bool,
         paused: bool,
     ) -> Pick {
-        self.ahead_kind = ahead.map(|id| id.map(|_| PairKind::Motion));
-        self.frame_inner(frame, ahead, invented, paused, true)
+        let kinds = ahead.map(|id| id.map(|_| PairKind::Motion));
+        self.frame_kinds(frame, ahead, kinds, invented, paused)
     }
     fn frame_inner(
         &mut self,
         frame: u64,
-        ahead: [Option<u64>; 2],
-        invented: bool,
+        ahead: [Option<u64>; 3],
+        want: Option<u32>,
         paused: bool,
         restored_ok: bool,
     ) -> Pick {
@@ -1246,29 +1333,31 @@ impl PairedScheduler {
         self.ahead = ahead;
         // A run for the frame on screen or behind has no instant left; one whose every step is
         // handed out is left to complete, so that its pool frame comes back with its `Ready`.
+        let stale = (self.run.as_ref())
+            .is_some_and(|r| !self.ahead_of_screen(r.id) && r.next < r.costs.len());
         let mut abandoned = false;
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|r| !self.ahead_of_screen(r.id) && r.next < r.costs.len())
-        {
-            self.run = None;
+        if stale && let Some(r) = self.run.take() {
             abandoned = true;
+            // A later instant: the run's frame is in RIFE already.
+            if !r.input {
+                remember(&mut self.ran, r.id);
+            }
         }
-        // Ready for exactly the pair on screen: a picture made for another next frame (one dropped
-        // or reordered) is not this pair's, and counts as missed. Also gated on `restored_ok`
-        // when running beside a restoration network so an unrestored invented frame never flashes.
-        // A repeat of the drawing on screen ahead: the pair after it, the same motion, shows
-        // early; it is counted once, when its own first frame is on screen.
-        let across = self.ahead_kind[0] == Some(PairKind::Duplicate);
-        let pair = if across {
-            ahead[0].zip(ahead[1])
-        } else {
-            ahead[0].map(|next| (frame, next))
-        };
-        let ready = pair.is_some_and(|p| self.ready.contains(&p)) && restored_ok;
-        if invented && !paused && !across && self.pair_frame != Some(frame) {
-            self.pair_frame = Some(frame);
+        // Ready for exactly the pair beside the frame on screen: a picture made for another next
+        // frame (one dropped or reordered) is not this pair's, and counts as missed. Also gated on
+        // `restored_ok` when running beside a restoration network so an unrestored invented frame
+        // never flashes.
+        let pair = shown_pair(frame, ahead, self.ahead_kind);
+        let ready = match (pair, want) {
+            (Some((b, i)), Some(k)) => self
+                .ready
+                .iter()
+                .any(|&(rb, ri, e)| (rb, ri) == (b, i) && e <= k),
+            _ => false,
+        } && restored_ok;
+        let key = pair.map_or(frame, |(_, id)| id);
+        if want.is_some() && !paused && self.pair_frame != Some(key) {
+            self.pair_frame = Some(key);
             if ready {
                 self.pairs_shown += 1;
                 self.missed_pairs = 0;
@@ -1278,13 +1367,36 @@ impl PairedScheduler {
             }
         }
         Pick {
-            adopt: if invented && ready {
+            adopt: if want.is_some() && ready {
                 Adopt::Invented
             } else {
                 Adopt::Classic
             },
-            late_pair: invented && !ready,
+            late_pair: want.is_some() && !ready,
             abandoned,
+        }
+    }
+    /// The first frame of the drawing that frame `last` holds, and the instants the pair after it
+    /// invents: [`HELD_INSTANTS`] when the drawing is held on twos or threes and the pair's steps
+    /// can be replayed, else [`MIDDLE_INSTANT`] (from `last` itself).
+    fn instants(&self, last: u64) -> (u64, &'static [u32]) {
+        let kind = |id: u64| self.kinds.iter().find(|&&(k, _)| k == id).map(|&(_, k)| k);
+        let (mut from, mut held) = (last, 1);
+        while kind(from) == Some(PairKind::Duplicate) {
+            let Some(i) = self
+                .order
+                .iter()
+                .position(|&o| o == from)
+                .filter(|&i| i > 0)
+            else {
+                break;
+            };
+            (from, held) = (self.order[i - 1], held + 1);
+        }
+        if self.replays.is_some() && (2..=3).contains(&held) {
+            (from, HELD_INSTANTS)
+        } else {
+            (last, MIDDLE_INSTANT)
         }
     }
     /// The run to start, if any: none while a run is in flight or while the next unstarted
@@ -1298,10 +1410,13 @@ impl PairedScheduler {
             let Some(id) = id else { continue };
             if !self.ran.contains(&id) {
                 let kind = kind?;
+                let (from, instants) = self.instants(before);
                 return Some(Start {
                     id,
                     cut: self.last_begun != Some(before) || kind == PairKind::Cut,
                     before,
+                    from,
+                    instants,
                 });
             }
             before = id;
@@ -1309,7 +1424,8 @@ impl PairedScheduler {
         None
     }
     /// Starts the run `start` with the `generation` and the step range `steps` `Rife::push` returned,
-    /// the cost of every RIFE step (`rife`) and whether the push pairs.
+    /// the cost of every RIFE step (`rife`) and whether the push pairs. The instants after the
+    /// first replay the steps of [`Self::set_replays`].
     pub fn begin(
         &mut self,
         start: Start,
@@ -1323,6 +1439,16 @@ impl PairedScheduler {
         if pair {
             costs.push(OUTPUT_STEP_MS);
         }
+        let (eighths, mut later) = start
+            .instants
+            .split_first()
+            .map_or((MIDDLE_INSTANT[0], &[][..]), |(&k, rest)| (k, rest));
+        let replays = self.replays.clone().unwrap_or_default();
+        if replays.is_empty() {
+            later = &[];
+        }
+        let mut replay = rife[replays.clone()].to_vec();
+        replay.push(OUTPUT_STEP_MS);
         self.last_begun = Some(start.id);
         self.run = Some(PairedRun {
             id: start.id,
@@ -1330,9 +1456,14 @@ impl PairedScheduler {
             generation,
             rife_start: steps.start,
             costs,
+            input: true,
             pair,
             next: 0,
             flying: false,
+            eighths,
+            later,
+            replay,
+            replay_start: replays.start,
         });
     }
     /// The slice of this refresh, recorded after its draw. `new_picture`: this refresh's draw
@@ -1354,14 +1485,17 @@ impl PairedScheduler {
             return None;
         }
         (run.next, run.flying) = (end, true);
-        // Run index i (1..=n) is RIFE step i - 1 of the push.
+        // Run index i (from the input step's count to n) is RIFE step i - that count of the instant.
         let n = run.costs.len() - usize::from(run.pair);
-        let at = |i: usize| i.clamp(1, n) - 1 + run.rife_start;
+        let input = usize::from(run.input);
+        let at = |i: usize| i.clamp(input, n) - input + run.rife_start;
         Some(PairedStep {
             generation: run.generation,
             rife: at(start)..at(end),
-            first: start == 0,
+            first: run.input && start == 0,
             last: run.pair && end == run.costs.len(),
+            replay: !run.input,
+            eighths: run.eighths,
         })
     }
 }
@@ -1379,14 +1513,23 @@ fn slice_end(costs: &[f64], start: usize, budget: f64, full_ms: f64) -> usize {
 }
 
 /// The run `start` with the earlier frame's time `before_pts` (none: not among the frames the
-/// player holds) and the run frame's `run_pts`: the invented picture's time, halfway; without the
-/// earlier time the run is a cut (it loads its frame, makes no picture), never a picture at the
-/// run frame's own time.
-pub fn timed_start(start: Start, before_pts: Option<i64>, run_pts: i64) -> (Start, Option<i64>) {
+/// player holds) and the time of the drawing's first frame `from_pts` (`start.from`): the time
+/// the run's instants count from, `from_pts` or else `before_pts`; without the earlier time the run
+/// is a cut (it loads its frame, makes no picture), never a picture at the run frame's own time.
+pub fn timed_start(
+    start: Start,
+    before_pts: Option<i64>,
+    from_pts: Option<i64>,
+) -> (Start, Option<i64>) {
     match before_pts {
-        Some(b) => (start, Some(b + (run_pts - b) / 2)),
+        Some(b) => (start, Some(from_pts.unwrap_or(b))),
         None => (Start { cut: true, ..start }, None),
     }
+}
+/// The time of the invented picture `eighths` / 8 of the way from `from_pts` to the run frame's
+/// `run_pts`.
+pub fn instant_pts(from_pts: i64, run_pts: i64, eighths: u32) -> i64 {
+    from_pts + (run_pts - from_pts) * i64::from(eighths) / 8
 }
 /// Whether a finished paired build is installed: it is for the size the state is decided for and
 /// was not stopped (quit, a size change since, or a refusal while it ran: never installed beside a
@@ -2075,7 +2218,14 @@ mod tests {
             true,
         );
         assert!(s.step(false).is_some());
-        assert_eq!(s.completed(), Some(Ready { before: 1, id: 2 }));
+        assert_eq!(
+            s.completed(),
+            Some(Ready {
+                before: 1,
+                id: 2,
+                eighths: 4
+            })
+        );
         // Frame 2 was dropped: the frame after 1 is now 3, the picture (1, 2) is not this pair's.
         let pick = s.frame(1, [Some(3), Some(4)], true, false);
         assert_eq!(pick.adopt, Adopt::Classic);
@@ -2112,9 +2262,21 @@ mod tests {
             id: 7,
             cut: false,
             before: 6,
+            from: 6,
+            instants: MIDDLE_INSTANT,
         };
-        assert_eq!(timed_start(start, Some(1000), 2000), (start, Some(1500)));
-        let (cut, pts) = timed_start(start, None, 2000);
+        // The instants count from the earlier frame, or from the first frame of its drawing.
+        assert_eq!(timed_start(start, Some(1000), None), (start, Some(1000)));
+        assert_eq!(
+            timed_start(start, Some(1000), Some(500)),
+            (start, Some(500))
+        );
+        assert_eq!(instant_pts(1000, 2000, 4), 1500);
+        assert_eq!(
+            [2, 4, 6].map(|k| instant_pts(500, 2000, k)),
+            [875, 1250, 1625]
+        );
+        let (cut, pts) = timed_start(start, None, Some(500));
         assert!(cut.cut, "a cut: the push pairs nothing");
         assert_eq!((cut.id, cut.before), (7, 6));
         assert_eq!(pts, None, "never the run frame's own time");
@@ -3273,6 +3435,7 @@ mod paired_tests {
             let ready = Ready {
                 before: start.before,
                 id: start.id,
+                eighths: start.instants[0],
             };
             self.run = Some((ready, pair, steps.start, false));
         }
@@ -3589,11 +3752,11 @@ mod paired_tests {
             let ahead = [Some(f + 1), Some(f + 2)];
             s.frame(f, ahead, false, false);
             if matches!(p, P::OnTime) {
-                remember(&mut s.ready, (f, f + 1));
+                remember(&mut s.ready, (f, f + 1, 4));
             }
             s.frame(f, ahead, !matches!(p, P::NoAsk), matches!(p, P::Paused));
             if matches!(p, P::LateThenReady) {
-                remember(&mut s.ready, (f, f + 1));
+                remember(&mut s.ready, (f, f + 1, 4));
                 assert_eq!(s.frame(f, ahead, true, false).adopt, Adopt::Invented);
             }
             f += 1;
@@ -3754,11 +3917,25 @@ mod paired_tests {
             vec![2, 3],
             "the two frames ahead once each, then nothing"
         );
-        assert_eq!(ready, vec![Ready { before: 2, id: 3 }]);
+        assert_eq!(
+            ready,
+            vec![Ready {
+                before: 2,
+                id: 3,
+                eighths: 4
+            }]
+        );
         assert!(adopts.iter().all(|&a| a == Adopt::Classic));
         let (begun, ready, adopts) = refreshes(&mut s, 2, true, true, 30);
         assert_eq!(begun, vec![4]);
-        assert_eq!(ready, vec![Ready { before: 3, id: 4 }]);
+        assert_eq!(
+            ready,
+            vec![Ready {
+                before: 3,
+                id: 4,
+                eighths: 4
+            }]
+        );
         assert!(
             adopts.iter().all(|&a| a == Adopt::Invented),
             "the picture stays"
@@ -4039,7 +4216,9 @@ mod paired_tests {
             Start {
                 id: 11,
                 cut: true,
-                before: 10
+                before: 10,
+                from: 10,
+                instants: MIDDLE_INSTANT,
             }
         );
         s.begin(first, 1, &[1.0], 0..1, false);
@@ -4060,6 +4239,8 @@ mod paired_tests {
                 id: 13,
                 cut: false,
                 before: 12,
+                from: 12,
+                instants: MIDDLE_INSTANT,
             }
         );
     }
@@ -4083,19 +4264,17 @@ mod paired_tests {
         );
         let next = s.wants().unwrap();
         assert_eq!((next.id, next.before), (13, 12));
-        // Asked across the repeat before the picture is ready: the stored one, not counted late.
-        let pick = s.frame_kinds(
-            11,
-            [Some(12), Some(13)],
-            [Some(Duplicate), Some(Motion)],
-            true,
-            false,
-        );
-        assert_eq!(pick.adopt, Adopt::Classic);
-        assert_eq!(s.pair_counts(), (0, 0));
         s.begin(next, 2, &[1.0], 0..1, true);
         s.step(false);
-        assert_eq!(s.completed(), Some(Ready { before: 12, id: 13 }));
+        assert_eq!(
+            s.completed(),
+            Some(Ready {
+                before: 12,
+                id: 13,
+                eighths: 4
+            })
+        );
+        // Asked across the repeat: the next drawing's picture, counted once at the first ask.
         let pick = s.frame_kinds(
             11,
             [Some(12), Some(13)],
@@ -4104,14 +4283,30 @@ mod paired_tests {
             false,
         );
         assert_eq!(pick.adopt, Adopt::Invented);
-        assert_eq!(s.pair_counts(), (0, 0));
-        // The frame before b on screen: counted once, as without the repeat.
+        assert_eq!(s.pair_counts(), (1, 0));
+        // The frame before b on screen: the same pair, not counted again.
         let pick = s.frame_kinds(12, [Some(13), None], [Some(Motion), None], true, false);
         assert_eq!(pick.adopt, Adopt::Invented);
         assert_eq!(s.pair_counts(), (1, 0));
+        // Asked across the repeat before the picture is ready: the stored one, late once.
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        let ask = |s: &mut PairedScheduler, on: u64| {
+            let (ahead, kinds) = if on == 11 {
+                ([Some(12), Some(13)], [Some(Duplicate), Some(Motion)])
+            } else {
+                ([Some(13), None], [Some(Motion), None])
+            };
+            s.frame_kinds(on, ahead, kinds, true, false).adopt
+        };
+        assert_eq!(ask(&mut s, 11), Adopt::Classic);
+        assert_eq!(s.pair_counts(), (0, 1));
+        remember(&mut s.ready, (12, 13, 4));
+        assert_eq!(ask(&mut s, 11), Adopt::Invented);
+        assert_eq!(ask(&mut s, 12), Adopt::Invented);
+        assert_eq!(s.pair_counts(), (0, 1));
         // A motion pair ahead is not a repeat: its picture is never borrowed.
         let mut s = PairedScheduler::with_budget(100.0, 100.0);
-        s.ready.push_back((12, 13));
+        s.ready.push_back((12, 13, 4));
         let pick = s.frame_kinds(
             11,
             [Some(12), Some(13)],
@@ -4143,6 +4338,8 @@ mod paired_tests {
                 id: 12,
                 cut: true,
                 before: 11,
+                from: 11,
+                instants: MIDDLE_INSTANT,
             }
         );
     }
@@ -4169,7 +4366,9 @@ mod paired_tests {
             Start {
                 id: 11,
                 cut: true,
-                before: 10
+                before: 10,
+                from: 10,
+                instants: MIDDLE_INSTANT,
             }
         );
         s.begin(start, 1, &[1.0, 1.0, 1.0], 0..3, true);
@@ -4327,12 +4526,205 @@ mod paired_tests {
         ps.step(false);
         assert!(ps.completed().is_some());
         // Gated out when restoration output for invented frame is not ready yet.
-        let p_wait = ps.frame_kinds_gated(10, [Some(11), Some(12)], [None; 2], true, false, false);
+        let ahead = [Some(11), Some(12), None];
+        let p_wait = ps.frame_kinds_gated(10, ahead, [None; 3], Some(4), false, false);
         assert_eq!(p_wait.adopt, Adopt::Classic);
         assert!(p_wait.late_pair);
         // Once restoration is ready, invented frame adopts cleanly.
-        let p_ok = ps.frame_kinds_gated(10, [Some(11), Some(12)], [None; 2], true, false, true);
+        let p_ok = ps.frame_kinds_gated(10, ahead, [None; 3], Some(4), false, true);
         assert_eq!(p_ok.adopt, Adopt::Invented);
         assert!(!p_ok.late_pair);
+    }
+
+    #[test]
+    fn the_pair_beside_the_screen_skips_the_repeats_of_the_drawing_on_it() {
+        use PairKind::{Cut as C, Duplicate as D, Motion as M};
+        assert_eq!(
+            shown_pair(1, [Some(2), Some(3), None], [Some(M), Some(M), None]),
+            Some((1, 2))
+        );
+        assert_eq!(
+            shown_pair(1, [Some(2), None, None], [Some(C), None, None]),
+            Some((1, 2))
+        );
+        assert_eq!(
+            shown_pair(
+                10,
+                [Some(11), Some(12), Some(13)],
+                [Some(D), Some(D), Some(M)]
+            ),
+            Some((12, 13))
+        );
+        assert_eq!(
+            shown_pair(10, [Some(11), Some(12), None], [Some(D), Some(M), None]),
+            Some((11, 12))
+        );
+        // Every frame ahead a repeat, or the next drawing not decoded yet: no pair.
+        assert_eq!(
+            shown_pair(
+                10,
+                [Some(11), Some(12), Some(13)],
+                [Some(D), Some(D), Some(D)]
+            ),
+            None
+        );
+        assert_eq!(
+            shown_pair(10, [Some(11), None, None], [Some(D), None, None]),
+            None
+        );
+        // A classification not arrived yet is not a repeat.
+        assert_eq!(
+            shown_pair(10, [Some(11), Some(12), None], [None, Some(M), None]),
+            Some((10, 11))
+        );
+    }
+
+    #[test]
+    fn a_drawing_held_on_twos_or_threes_gets_three_instants_from_its_first_frame() {
+        use PairKind::{Duplicate as D, Motion as M};
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.order = [9, 10, 11, 12, 13, 14, 15].into();
+        s.kinds = [(10, M), (11, D), (12, D), (13, M), (14, D), (15, D)].into();
+        // Without replays: only the middle, from the frame right before the pair.
+        assert_eq!(s.instants(12), (12, MIDDLE_INSTANT));
+        s.set_replays(Some(2..4));
+        assert_eq!(s.instants(12), (10, HELD_INSTANTS), "on threes");
+        assert_eq!(s.instants(11), (10, HELD_INSTANTS), "on twos");
+        assert_eq!(s.instants(10), (10, MIDDLE_INSTANT), "not held");
+        // Held on fours: a pause, the middle only.
+        s.kinds.retain(|&(f, _)| f != 13);
+        s.kinds.push_back((13, D));
+        assert_eq!(s.instants(14), (14, MIDDLE_INSTANT));
+        // A seek forgets the frames, not the replays.
+        s.reset();
+        assert_eq!(s.replays, Some(2..4));
+        assert_eq!(s.instants(12), (12, MIDDLE_INSTANT));
+    }
+
+    #[test]
+    fn a_pair_after_a_held_drawing_invents_its_three_instants_in_order_by_replays() {
+        use PairKind::{Duplicate as D, Motion as M};
+        let rife = [1.0; 4];
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.set_replays(Some(2..4));
+        // 10 a, 11 and 12 its repeats, 13 b (on threes); 10 is in RIFE, its repeats skipped.
+        let gated = |s: &mut PairedScheduler, on: u64, want: Option<u32>| {
+            let at = |i: u64| Some(on + i).filter(|&f| f <= 14);
+            let kind = |f: Option<u64>| f.map(|f| if f == 11 || f == 12 { D } else { M });
+            let ahead = [at(1), at(2), at(3)];
+            s.frame_kinds_gated(on, ahead, ahead.map(kind), want, false, true)
+        };
+        gated(&mut s, 9, None);
+        let first = s.wants().unwrap();
+        assert_eq!((first.id, first.instants), (10, MIDDLE_INSTANT));
+        s.begin(first, 1, &rife, 0..2, false);
+        s.step(false);
+        assert_eq!(s.completed(), None);
+        gated(&mut s, 10, None);
+        let start = s.wants().unwrap();
+        assert_eq!(
+            start,
+            Start {
+                id: 13,
+                cut: false,
+                before: 12,
+                from: 10,
+                instants: HELD_INSTANTS,
+            }
+        );
+        s.begin(start, 2, &rife, 0..4, true);
+        let first_step = s.step(false).unwrap();
+        assert_eq!(
+            (first_step.rife, first_step.first, first_step.last),
+            (0..4, true, true)
+        );
+        assert_eq!((first_step.replay, first_step.eighths), (false, 2));
+        // Nothing ready yet: a quarter of the pose in, the stored picture, late once.
+        assert_eq!(gated(&mut s, 10, Some(2)).adopt, Adopt::Classic);
+        assert_eq!(s.pair_counts(), (0, 1));
+        let ready = |eighths| {
+            Some(Ready {
+                before: 12,
+                id: 13,
+                eighths,
+            })
+        };
+        assert_eq!(s.completed(), ready(2));
+        for k in [4, 6] {
+            // The later instants replay the pair's steps, no input, each with its output.
+            let step = s.step(false).unwrap();
+            assert_eq!((step.rife, step.first, step.last), (2..4, false, true));
+            assert_eq!((step.replay, step.eighths, step.generation), (true, k, 2));
+            // Never a later instant early; the latest ready one meanwhile.
+            assert_eq!(gated(&mut s, 10, Some(k)).adopt, Adopt::Invented);
+            assert_eq!(gated(&mut s, 10, Some(1)).adopt, Adopt::Classic);
+            assert_eq!(s.completed(), ready(k));
+        }
+        assert_eq!(gated(&mut s, 11, Some(6)).adopt, Adopt::Invented);
+        assert_eq!(s.pair_counts(), (0, 1), "one pair, counted once");
+        // The run is done; the next drawing's run follows.
+        assert!(s.running_pair().is_none());
+        assert_eq!(s.wants().map(|w| w.id), Some(14));
+    }
+
+    #[test]
+    fn a_held_drawings_pair_stops_its_instants_once_its_frame_is_on_screen() {
+        use PairKind::{Duplicate as D, Motion as M};
+        let rife = [1.0; 4];
+        let start = Start {
+            id: 13,
+            cut: false,
+            before: 12,
+            from: 10,
+            instants: HELD_INSTANTS,
+        };
+        let on_13 = |s: &mut PairedScheduler| {
+            s.frame_kinds_gated(
+                13,
+                [Some(14), None, None],
+                [Some(M), None, None],
+                None,
+                false,
+                true,
+            )
+        };
+        // Its frame on screen as an instant completes: no later instant starts.
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.set_replays(Some(2..4));
+        s.frame_kinds_gated(
+            12,
+            [Some(13), None, None],
+            [Some(M), None, None],
+            None,
+            false,
+            true,
+        );
+        s.begin(start, 2, &rife, 0..4, true);
+        s.step(false);
+        assert!(!on_13(&mut s).abandoned, "a handed-out instant completes");
+        assert_eq!(s.completed().map(|r| r.eighths), Some(2));
+        assert!(s.step(false).is_none());
+        assert_eq!(s.wants().map(|w| w.id), Some(14));
+        // Its frame on screen in the middle of a replay: abandoned, never run again.
+        let mut s = PairedScheduler::with_budget(0.5, 0.5);
+        s.set_replays(Some(2..4));
+        s.frame_kinds_gated(
+            11,
+            [Some(12), Some(13), None],
+            [Some(D), Some(M), None],
+            None,
+            false,
+            true,
+        );
+        s.begin(start, 2, &rife, 0..4, true);
+        while s.completed().is_none() {
+            s.step(false);
+        }
+        let replay = s.step(false).unwrap();
+        assert!(replay.replay && !replay.last);
+        s.completed();
+        assert!(on_13(&mut s).abandoned);
+        assert!(s.running_pair().is_none());
+        assert_eq!(s.wants().map(|w| w.id), Some(14));
     }
 }
