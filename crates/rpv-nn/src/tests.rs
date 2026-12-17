@@ -2385,6 +2385,29 @@ fn camflow_passes_compile_and_validate() {
 }
 
 #[test]
+fn preload_block_clamps_hx_hy_before_plus_one() {
+    let sources = [
+        ("rife input4", super::rife_wgsl::input_wgsl(4)),
+        ("rife fit", super::rife_wgsl::fit_wgsl()),
+        ("rife final", super::rife_wgsl::final_wgsl()),
+        (
+            "camflow input3",
+            super::camflow_wgsl::input_wgsl(3, false, false),
+        ),
+    ];
+    for (name, src) in sources {
+        assert!(
+            src.contains("), 0) + 1,"),
+            "{name} must clamp hx/hy to >= 0 before adding 1"
+        );
+        assert!(
+            !src.contains(")) + 1, 0)"),
+            "{name} still adds 1 before clamping hx/hy to >= 0"
+        );
+    }
+}
+
+#[test]
 #[ignore = "needs the RIFE bundle (lab/nn/rife/rife_export.py) and its vectors"]
 fn rife_bundle_manifest_parses_with_the_vectors_sha() {
     let (b, v) = bundle_dirs();
