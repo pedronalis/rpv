@@ -28,13 +28,13 @@
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
-        "softwareVersion": "0.2.1",
-        "dateModified": "2026-12-15",
-        "fileSize": "49.0 MiB",
+        "softwareVersion": "0.3.0",
+        "dateModified": "2026-12-17",
+        "fileSize": "49.4 MiB",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
         "url": "https://pedronalis.github.io/rpv/",
-        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.2.1",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.3.0",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
         "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
@@ -111,8 +111,8 @@
       <h1>rpv vs SVP: an open-source anime player whose Camera mode smooths only the pans</h1>
       <p class="lead">If you want an SVP alternative for anime files you already have on your PC, rpv is a free player for Windows 10/11 and Linux with its own interpolation built in. Its Camera mode smooths continuous camera pans to your display refresh rate and lets character drawings step at their authored timing. rpv is a player, not a converter: if you need to export smoothed video to a new file, it will not do that.</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (49.0 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (41.6 MiB)</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (49.4 MiB)</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (41.7 MiB)</a>
         <a class="btn" href="../index.html">Interactive 1440p comparison</a>
       </div>
       <figure>
@@ -122,7 +122,7 @@
 
       <section>
         <h2>What changes when you swap SVP for rpv?</h2>
-        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 49.0 MiB Windows installer or a 41.6 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
+        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 49.4 MiB Windows installer or a 41.7 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
         <p>The trade is flexibility. SVP keeps the player you already use (svp-team.com names VLC, IINA, and mpv on macOS, and VLC and mpv on Linux) and adds motion on top of it. rpv replaces that player: it reads MKV, WebM, MP4, AVI, and TS with built-in Rust demuxers, decodes H.264 (including 10-bit Hi10p), HEVC, AV1, and VP9 with built-in software decoders paired with Vulkan Video hardware decoding, and renders ASS/SSA subtitles on the GPU, so nothing else has to be configured.</p>
       </section>
 
@@ -138,7 +138,7 @@
         <p>rpv costs US$0 under GPL-3.0-or-later, with no ads, telemetry, or account. SVP 4.7.2.325 costs US$12.99 for a lifetime license on one Windows or macOS computer, plus US$15 for each extra computer, after a 30-day free trial. SVP runs on Windows 10+, macOS 13+, and Linux; rpv runs on Windows 10/11 and Linux x86_64 with a Vulkan 1.3 GPU.</p>
         <div class="table-wrap" style="overflow-x:auto;max-width:100%"><table>
           <thead>
-            <tr><th>Feature</th><th>rpv v0.2.1</th><th>SVP 4.7.2.325</th></tr>
+            <tr><th>Feature</th><th>rpv v0.3.0</th><th>SVP 4.7.2.325</th></tr>
           </thead>
           <tbody>
             <tr><td>What it is</td><td>Standalone local video player</td><td>Interpolation add-on for an existing player</td></tr>
@@ -152,10 +152,10 @@
             <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB</td><td>Handled by the host player</td></tr>
             <tr><td>HDR, VR, BD3D</td><td>Not documented</td><td>Windows only</td></tr>
             <tr><td>Phones and TV</td><td>Not available</td><td>SVPlayer, sold separately</td></tr>
-            <tr><td>Download size</td><td>49.0 MiB installer, 42.1 MiB zip, 41.6 MiB AppImage</td><td>Not compared here</td></tr>
+            <tr><td>Download size</td><td>49.4 MiB installer, 42.3 MiB zip, 41.7 MiB AppImage</td><td>Not compared here</td></tr>
           </tbody>
         </table></div>
-        <p class="note">SVP prices, version, and platforms were read on <a href="https://www.svp-team.com/get/">svp-team.com/get/</a> on 2026-12-13 and may change. rpv figures come from the v0.2.1 technical specifications on the <a href="../index.html">rpv home page</a>.</p>
+        <p class="note">SVP prices, version, and platforms were read on <a href="https://www.svp-team.com/get/">svp-team.com/get/</a> on 2026-12-13 and may change. rpv figures come from the v0.3.0 technical specifications on the <a href="../index.html">rpv home page</a>.</p>
       </section>
 
       <section>
@@ -173,7 +173,7 @@
 
       <section>
         <h2>How do I install rpv and verify the download?</h2>
-        <p>On Windows, run <code>winget install pedronalis.rpv</code> or download the 49.0 MiB rpv-setup.exe; on Arch Linux, run <code>yay -S rpv-bin</code> or download the 41.6 MiB AppImage. Every release signs SHA256SUMS.txt with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
+        <p>On Windows, run <code>winget install pedronalis.rpv</code> or download the 49.4 MiB rpv-setup.exe; on Arch Linux, run <code>yay -S rpv-bin</code> or download the 41.7 MiB AppImage. Every release signs SHA256SUMS.txt with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
         <p>SmartScreen warns because the installer does not carry a paid Authenticode certificate yet. Check the signature and the hash with:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
