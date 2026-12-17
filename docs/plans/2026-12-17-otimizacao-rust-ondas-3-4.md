@@ -4,7 +4,7 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
 
 ## Contratos
 
-- **Base instalada oficial:** `~/.local/bin/rpv` SHA-256 `be9f3e319bf73b82eb449d4f9f7c78d314b90b0e9e5bc1c860246239ee902919` (`integra/onda2-stroke-still-1612` `ee1032ea` = merge `495cbc0e`, `RPV_VERSION=0.2.1`, contendo Ondas 1–2, créditos sem tremor, 3 instantes por pose e passo `close` no RIFE; base inicial `c70b6610` atualizada durante a Onda 3 e mesclada antes do Marco 3).
+- **Base instalada oficial:** `~/.local/bin/rpv` SHA-256 `0bd86e121cbb4df5573af2173f7a615543738597245973f0907b7f44040a96c1` (`v0.3.0`, tag `v0.3.0` / `main` `57d7efbf`, `RPV_VERSION=0.3.0`, contendo Ondas 1–2, créditos sem tremor, 3 instantes por pose e passo `close` no RIFE; base inicial `c70b6610`, depois `ee1032ea` e `origin/main` `84b2529f` mesclados antes do Marco 3).
 - **Isolamento:** worktree `/home/pedro/dev/worktrees/rpv-ondas-3-4` (ramo `perf/ondas-3-4-1612`) com symlink para `test-data` do checkout principal; diretório `target` exclusivo via `scripts/cpu-proof-guard.py`.
 - **100% próprio e zero perda de qualidade:** apenas Rust, WGSL e SPIR-V próprios; zero dependências externas novas (`miniz_oxide = "0.8"` já existe no workspace); pesos `.rpvnn` e `crates/rpv-nn/models.sha256` (`4/4 SUCESSO`) intocados; saída bit-exata / 0-ULP / dentro do oráculo (`camflow-equal`, `rife_fused...zero_ulp`, `bokurano-opening.pixels.sha256` 253/253, `raster_libass`, `rpv-resample` `quality`/`soxr`, FFmpeg bit-exact e `rpv-still`).
 - **A/B individual na Onda 3:** cada sub-otimização em `coop_spv.rs` ou `rife` entra apenas se vencer em GPU quente + após 2 s ociosa com 0 divergência na saída e 0 achados Vulkan sob `RPV_NN_VALIDATE=1`; empates e regressões são revertidos na hora.
@@ -46,7 +46,7 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
   - **Riscos:** Nunca ativar `p2`/`p4` em formas cujo WGSL ainda não divide por `key.px` (`exec.rs:985`).
 
 - [ ] 3.5 **Fechamento da Onda 3, revisão Vulkan, A/B no `hypr-isolado` e Marco de Instalação 3.**
-  - **Escopo:** Revisão dedicada Vulkan/SPIR-V/concorrência no diff da Onda 3, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte `rpv-nn`/`rpv-image-vk`/`rpv-vkvideo`/`rpv`, build release `RPV_VERSION=0.2.1`), provas GPU cross-crate (`restore`, `motion_gpu`, `rpv-motion-bench --quick`), `models.sha256`, A/B intercalado no `hypr-isolado` contra `/tmp/rpv-ondas-3-4-bench/rpv-base-c70b6610` com conferência visual em `.preview/onda3-marco3/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda3-1612/rpv`), `scripts/warm-shader-cache.sh`, registro no `handoff.md` e cópia congelada `rpv-marco3`.
+  - **Escopo:** Revisão dedicada Vulkan/SPIR-V/concorrência no diff da Onda 3, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte `rpv-nn`/`rpv-image-vk`/`rpv-vkvideo`/`rpv`, build release `RPV_VERSION=0.3.0`), provas GPU cross-crate (`restore`, `motion_gpu`, `rpv-motion-bench --quick`), `models.sha256`, A/B intercalado no `hypr-isolado` contra `/tmp/rpv-ondas-3-4-bench/rpv-base-v0.3.0-57d7efbf` com conferência visual em `.preview/onda3-marco3/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda3-1612/rpv`), `scripts/warm-shader-cache.sh`, registro no `handoff.md` e cópia congelada `rpv-marco3`.
   - **Prova:** Todos os portões acima verdes com `0` Xids e `0` achados Vulkan.
   - **Custo estimado:** ~45 min.
 
@@ -86,7 +86,7 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
   - **Custo estimado:** ~15 min.
 
 - [ ] 4.6 **Fechamento da Onda 4, revisão RT/Vulkan, prova no `hypr-isolado` e Marco de Instalação 4.**
-  - **Escopo:** Revisão dedicada de concorrência/RT/Vulkan no diff da Onda 4, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte completa, `bokurano` 253/253, `RPV_RASTER_QUICK=1 raster_libass`, oráculos de áudio e `rpv-still`, build release `RPV_VERSION=0.2.1`), comparativo final de benchmarks, prova completa no `hypr-isolado` com conferência visual em `.preview/onda4-marco4/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda4-1612/rpv`), `scripts/warm-shader-cache.sh` e atualização final do `handoff.md`.
+  - **Escopo:** Revisão dedicada de concorrência/RT/Vulkan no diff da Onda 4, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte completa, `bokurano` 253/253, `RPV_RASTER_QUICK=1 raster_libass`, oráculos de áudio e `rpv-still`, build release `RPV_VERSION=0.3.0`), comparativo final de benchmarks, prova completa no `hypr-isolado` com conferência visual em `.preview/onda4-marco4/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda4-1612/rpv`), `scripts/warm-shader-cache.sh` e atualização final do `handoff.md`.
   - **Prova:** Todos os portões verdes, `0` Xids e `0` achados Vulkan.
   - **Custo estimado:** ~40 min.
 
