@@ -637,6 +637,130 @@ fn rife_shared_pipeline_bank_and_pipeline_cache_validation() {
 
 #[test]
 #[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
+fn rife_timestep_moves_a_square_through_the_pair() {
+    use rpv_nn::{NN_BUDGET, Rife, RifeOptions, sha256};
+    FINDINGS.store(0, Ordering::Relaxed);
+    let home = std::env::var_os("HOME").expect("HOME");
+    let manifest = std::path::PathBuf::from(home).join(".local/share/rpv/models/rife426.json");
+    let msha = sha256(&std::fs::read(&manifest).expect("installed rife426.json"));
+    let g = open_gpu().unwrap();
+    let owner: std::sync::Arc<dyn DeviceOwner> = g.clone();
+    let (q, f) = (g.queue, g.family);
+    let size = [1920u32, 1080];
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    // A 64 px checkered square on a flat ground, 24 px further right in the second picture.
+    let (y0, side, ground) = (500usize, 64usize, 40u8);
+    let luma = |x0: usize| -> Vec<u8> {
+        (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    if (x0..x0 + side).contains(&x) && (y0..y0 + side).contains(&y) {
+                        if ((x - x0) / 8 + (y - y0) / 8) % 2 == 0 {
+                            230
+                        } else {
+                            170
+                        }
+                    } else {
+                        ground
+                    }
+                })
+            })
+            .collect()
+    };
+    let centroid = |l: &[u8]| -> f64 {
+        let (mut sum, mut wsum) = (0.0, 0.0);
+        for y in y0..y0 + side {
+            for x in 700..1000 {
+                let wt = f64::from(l[y * w + x].saturating_sub(ground + 8));
+                sum += wt * x as f64;
+                wsum += wt;
+            }
+        }
+        sum / wsum
+    };
+    let (l0, l1) = (luma(800), luma(824));
+    let (c0, c1) = (centroid(&l0), centroid(&l1));
+    let chroma = vec![128u8; w * h / 2];
+    let planes: Vec<(Plane, Plane)> = [&l0, &l1]
+        .iter()
+        .map(|l| {
+            (
+                plane(&g, vk::Format::R8_UNORM, size, l),
+                plane(
+                    &g,
+                    vk::Format::R8G8_UNORM,
+                    [size[0] / 2, size[1] / 2],
+                    &chroma,
+                ),
+            )
+        })
+        .collect();
+    let mut r = Rife::new_with_options(
+        owner.clone(),
+        &manifest,
+        &msha,
+        size,
+        None,
+        NN_BUDGET,
+        RifeOptions {
+            hold: true,
+            keep_block4_feat: false,
+            fused_frame_in: true,
+            fused_frame_out: true,
+        },
+    )
+    .unwrap();
+    assert!(r.fused_frame_out());
+    r.set_output_ten(false);
+    let mut generation = 0;
+    for (i, p) in planes.iter().enumerate() {
+        r.set_frame_in(
+            p.0.view,
+            p.1.view,
+            size,
+            vk::ImageLayout::GENERAL,
+            false,
+            [0, 0],
+        )
+        .unwrap();
+        let steps;
+        (generation, steps) = r.push(i == 0);
+        r.run(q, f, generation, steps).unwrap();
+    }
+    let read = |r: &Rife| {
+        let (buf, len) = r.output();
+        download(&*owner, q, f, buf, len).unwrap()
+    };
+    let half = read(&r);
+    assert!(r.set_timestep(0).is_err() && r.set_timestep(8).is_err());
+    for eighths in [2u32, 6, 4] {
+        r.set_timestep(eighths).unwrap();
+        r.run(q, f, generation, r.pair_steps()).unwrap();
+        let out = read(&r);
+        let t = f64::from(eighths) / 8.0;
+        let (got, want) = (centroid(&out[..w * h]), c0 + t * (c1 - c0));
+        eprintln!("t = {t}: centroid {got:.2}, pictures {c0:.2} .. {c1:.2}, expected {want:.2}");
+        assert!(
+            (got - want).abs() <= 1.5,
+            "t = {t}: centroid {got:.2}, expected {want:.2}"
+        );
+        if eighths == 4 {
+            assert!(
+                out == half,
+                "a replay at 1/2 differs from the pair's own run"
+            );
+        }
+    }
+    assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
+    drop(r);
+    for p in planes {
+        drop_plane(&g, p.0);
+        drop_plane(&g, p.1);
+    }
+}
+
+#[test]
+#[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
 fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
     use rpv_nn::{NN_BUDGET, Rife, RifeOptions, sha256};
     FINDINGS.store(0, Ordering::Relaxed);

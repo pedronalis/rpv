@@ -43,13 +43,26 @@ Today's rule puts the one invented picture in the last half of the last repeated
   ~107 ms), longest still ~68 ms (was ~110), 0 missed presents, 0 late refreshes; Completa pan
   50.5–56 s unchanged (913 presents, 0 missed). Misses 35 ms and 3 px by construction (one picture
   per pose): step 3 follows. `/code-review low`: no findings.
-- [ ] 3. Only if step 2 misses 35 ms or 3 px: 3 and 7 advances per pose from the pair's own flow,
-  without running the network per refresh. Found 16/12: RIFE costs 3.36 ms a run at 1080p, and its
-  timestep is the literal `"0.5"` of the generated input pass (`rife_wgsl.rs`; int8 code 64 = 128 t,
-  so t = k/8 is exact): re-running blocks 0-4 at t = 1/4 and 3/4 per pair is affordable. It needs a
-  third frame ahead in the scheduler (on threes the 1/4 picture is due before `b` is two ahead) and
-  one pool frame per phase. Proof: `rife2x_walk_glides_through_the_pose` through
-  `phase7-offscreen-guard.py`, then step 2's run. Cost: ~15 min machine.
+- [ ] 3. Three advances per held pose: RIFE itself at t = 1/4, 1/2, 3/4 of the pair (decided 16/12:
+  scaling the t = 0.5 flow to other instants draws the character's outline ahead of it, a double
+  outline, by up to a quarter of the step; the network at its own t does not). Longest still P/4
+  (31 ms on threes, 21 ms on twos), jump 13/4 px on the Orb walk; 7 advances (t = k/8) only if the
+  3.25 px jump shows. Split in three, each committed with its proof:
+  - [ ] 3a. `rpv-nn`: the block input passes read `t` from the push constants (`P.t: f32`, byte 40,
+    `PUSH_BYTES` 44) instead of the literal `"0.5"`; `Rife::set_timestep(t)` takes `k/8`, `k` 1..=7
+    (exact int8 codes 16 k), default 1/2; `Rife::replay(generation, cb, steps)` records the pair's
+    steps again for another `t` (the cache's replay rule). Proof: offscreen test at t = 1/2
+    bit-identical to today's output, t = 1/4 and 3/4 between the two pictures on a moving square
+    (centroid at 1/4 and 3/4 of the path, ±1 px). Cost: ~5 min CPU + 2 min GPU.
+  - [ ] 3b. Player: the scheduler looks three frames ahead (`[Option<u64>; 3]`), the pair skips any
+    leading repeats (`(last repeat, next drawing)`), a run is `(id, phase)` with phases 2 and 3 as
+    replays of the pair's steps plus an output step, `Ready` per phase, one pool frame per phase;
+    `want_2x` on a held pose opens at `a + P/4` and names phase `floor(4 (t - a) / P)`; a late phase
+    shows the latest ready one (never a later phase early, never the source back). Counted once per
+    pair as today. Proof: lib tests (scheduler, pair frames, rule) through the CPU guard.
+  - [ ] 3c. Player run in `hypr-isolado`, Orb 94.3–96.4 s, Completa: invented runs start ~31 ms into
+    the pose, three phases in order, longest still ≤ 35 ms, 0 missed presents, 0 late refreshes; pan
+    50.5–56 s unchanged. Cost: ~15 min machine, PC free.
 - [ ] 4. Cross-check: another episode with 2s and 3s drawing and a pan under it; no double outline,
   grain kept, still background still. Frame budget 6.06 ms at 165 Hz with restoration on
   (`timing.py`); if it does not fit, fewer interpolation phases, restoration stays.
