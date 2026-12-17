@@ -321,7 +321,6 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
-const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_S: u16 = 110;
@@ -882,7 +881,6 @@ pub fn emit_conv(
     // Function variable pointers
     let p_fn_matc = b.tc(OP_TYPE_POINTER, &[SC_FUNCTION, t_mat_c]);
     let p_fn_u32 = b.tc(OP_TYPE_POINTER, &[SC_FUNCTION, t_u32]);
-    let p_fn_f32 = b.tc(OP_TYPE_POINTER, &[SC_FUNCTION, t_f32]);
 
     let main_id = b.id();
     b.entry_point(EXEC_MODEL_GLCOMPUTE, main_id, "main", &interfaces);
@@ -907,16 +905,6 @@ pub fn emit_conv(
         0
     };
     let v_idx = b.fn_inst(OP_VARIABLE, p_fn_u32, &[SC_FUNCTION]);
-    let (v_ci, v_cacc0, v_cacc1, v_cacc2) = if key.epi == Epi::Shuffle2xAdd {
-        (
-            b.fn_inst(OP_VARIABLE, p_fn_u32, &[SC_FUNCTION]),
-            b.fn_inst(OP_VARIABLE, p_fn_f32, &[SC_FUNCTION]),
-            b.fn_inst(OP_VARIABLE, p_fn_f32, &[SC_FUNCTION]),
-            b.fn_inst(OP_VARIABLE, p_fn_f32, &[SC_FUNCTION]),
-        )
-    } else {
-        (0, 0, 0, 0)
-    };
 
     for ry in acc_vars.iter().take(rows_per_sg as usize) {
         for row in ry.iter().take(m_tiles as usize) {
@@ -1478,6 +1466,37 @@ pub fn emit_conv(
             };
             let sub0 = hoist_sub(&mut b, sub_lo);
             let sub1 = hoist_sub(&mut b, sub_hi);
+            let mut ci_ok_arr = [0u32; 4];
+            for ci in 0..4u32 {
+                let c_ci = c_u(&mut b, ci);
+                ci_ok_arr[ci as usize] = b.fn_inst(OP_ULT, t_bool, &[c_ci, p_c1]);
+            }
+            let hoist_c1_weights = |b: &mut SpvBuilder, sub: u32| -> [[u32; 3]; 4] {
+                let mut w_arr = [[c_f0; 3]; 4];
+                for ci in 0..4u32 {
+                    let ci_ok = ci_ok_arr[ci as usize];
+                    let w1_base0 = if ci == 0 {
+                        p_c0
+                    } else {
+                        let c_ci12 = c_u(b, ci * 12);
+                        b.fn_inst(OP_IADD, t_u32, &[p_c0, c_ci12])
+                    };
+                    let w1_sub = b.fn_inst(OP_IADD, t_u32, &[w1_base0, sub]);
+                    for c in 0..3u32 {
+                        let wi = if c == 0 {
+                            w1_sub
+                        } else {
+                            let c_c4 = c_u(b, c * 4);
+                            b.fn_inst(OP_IADD, t_u32, &[w1_sub, c_c4])
+                        };
+                        let safe_wi = b.fn_inst(OP_SELECT, t_u32, &[ci_ok, wi, c_u0]);
+                        w_arr[ci as usize][c as usize] = wt_scalar_f32(b, safe_wi);
+                    }
+                }
+                w_arr
+            };
+            let c1w0 = hoist_c1_weights(&mut b, sub_lo);
+            let c1w1 = hoist_c1_weights(&mut b, sub_hi);
             let out_w2 = b.fn_inst(OP_IMUL, t_u32, &[p_ow, c_u2]);
 
             for ry in 0..rows_per_sg {
@@ -1529,9 +1548,15 @@ pub fn emit_conv(
                     let ox2 = b.fn_inst(OP_IMUL, t_u32, &[ox, c_u2]);
                     let sx = sub_lo;
                     let out_x = b.fn_inst(OP_IADD, t_u32, &[ox2, sx]);
+                    let ivs = [
+                        b.fn_inst(OP_COMPOSITE_EXTRACT, t_f32, &[in_px, 0]),
+                        b.fn_inst(OP_COMPOSITE_EXTRACT, t_f32, &[in_px, 1]),
+                        b.fn_inst(OP_COMPOSITE_EXTRACT, t_f32, &[in_px, 2]),
+                        b.fn_inst(OP_COMPOSITE_EXTRACT, t_f32, &[in_px, 3]),
+                    ];
 
-                    for (half, &(sub, (ms, bs, b1s))) in
-                        [(sub_lo, sub0), (sub_hi, sub1)].iter().enumerate()
+                    for (half, &(sub, (ms, bs, b1s), c1w)) in
+                        [(sub_lo, sub0, c1w0), (sub_hi, sub1, c1w1)].iter().enumerate()
                     {
                         let mut res = [0u32; 3];
                         for c in 0..3u32 {
@@ -1545,58 +1570,23 @@ pub fn emit_conv(
                             let scaled = b.fn_inst(OP_FMUL, t_f32, &[acc_f, ms[c as usize]]);
                             res[c as usize] = b.fn_inst(OP_FADD, t_f32, &[scaled, bs[c as usize]]);
                         }
-                        // Compute conv1(in_px) in exact shuffle.wgsl order: for ci in 0..p_c1 { fma }
-                        b.fn_void(OP_STORE, &[v_ci, c_u0]);
-                        b.fn_void(OP_STORE, &[v_cacc0, c_f0]);
-                        b.fn_void(OP_STORE, &[v_cacc1, c_f0]);
-                        b.fn_void(OP_STORE, &[v_cacc2, c_f0]);
-                        let c1_hdr = b.id();
-                        let c1_chk = b.id();
-                        let c1_body = b.id();
-                        let c1_cnt = b.id();
-                        let c1_end = b.id();
-                        b.fn_void(OP_BRANCH, &[c1_hdr]);
-
-                        b.label(c1_hdr);
-                        b.fn_void(OP_LOOP_MERGE, &[c1_end, c1_cnt, 0]);
-                        b.fn_void(OP_BRANCH, &[c1_chk]);
-
-                        b.label(c1_chk);
-                        let ci_cur = b.fn_inst(OP_LOAD, t_u32, &[v_ci]);
-                        let ci_cond = b.fn_inst(OP_ULT, t_bool, &[ci_cur, p_c1]);
-                        b.fn_void(OP_BRANCH_CONDITIONAL, &[ci_cond, c1_body, c1_end]);
-
-                        b.label(c1_body);
-                        let iv = b.fn_inst(OP_VECTOR_EXTRACT_DYNAMIC, t_f32, &[in_px, ci_cur]);
-                        let ci_12 = b.fn_inst(OP_IMUL, t_u32, &[ci_cur, c_u12]);
-                        let w1_base0 = b.fn_inst(OP_IADD, t_u32, &[p_c0, ci_12]);
-                        let w1_sub = b.fn_inst(OP_IADD, t_u32, &[w1_base0, sub]);
-                        for (c, &var_acc) in [v_cacc0, v_cacc1, v_cacc2].iter().enumerate() {
-                            let wi = if c == 0 {
-                                w1_sub
-                            } else {
-                                let c_c4 = c_u(&mut b, (c as u32) * 4);
-                                b.fn_inst(OP_IADD, t_u32, &[w1_sub, c_c4])
-                            };
-                            let w_f = wt_scalar_f32(&mut b, wi);
-                            let old_acc = b.fn_inst(OP_LOAD, t_f32, &[var_acc]);
-                            let new_acc =
-                                b.fn_inst(OP_EXT_INST, t_f32, &[glsl, GLSL_FMA, w_f, iv, old_acc]);
-                            b.fn_void(OP_STORE, &[var_acc, new_acc]);
+                        // Compute conv1(in_px) in exact shuffle.wgsl order using hoisted weights
+                        let mut cacc = [c_f0; 3];
+                        for ci in 0..4usize {
+                            let ci_ok = ci_ok_arr[ci];
+                            for c in 0..3usize {
+                                let next = b.fn_inst(
+                                    OP_EXT_INST,
+                                    t_f32,
+                                    &[glsl, GLSL_FMA, c1w[ci][c], ivs[ci], cacc[c]],
+                                );
+                                cacc[c] = b.fn_inst(OP_SELECT, t_f32, &[ci_ok, next, cacc[c]]);
+                            }
                         }
-                        b.fn_void(OP_BRANCH, &[c1_cnt]);
-
-                        b.label(c1_cnt);
-                        let ci_next = b.fn_inst(OP_IADD, t_u32, &[ci_cur, c_u1]);
-                        b.fn_void(OP_STORE, &[v_ci, ci_next]);
-                        b.fn_void(OP_BRANCH, &[c1_hdr]);
-
-                        b.label(c1_end);
                         let mut out_elems = [0u32; 4];
                         out_elems[3] = c_f0;
-                        for (c, &var_acc) in [v_cacc0, v_cacc1, v_cacc2].iter().enumerate() {
-                            let cacc = b.fn_inst(OP_LOAD, t_f32, &[var_acc]);
-                            let cv = b.fn_inst(OP_FADD, t_f32, &[cacc, b1s[c]]);
+                        for c in 0..3usize {
+                            let cv = b.fn_inst(OP_FADD, t_f32, &[cacc[c], b1s[c]]);
                             out_elems[c] = b.fn_inst(OP_FADD, t_f32, &[res[c], cv]);
                         }
                         let out_vec = b.fn_inst(OP_COMPOSITE_CONSTRUCT, t_v4f32, &out_elems);
