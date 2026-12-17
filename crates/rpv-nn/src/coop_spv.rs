@@ -152,8 +152,16 @@ const WG_C_STRIDE: u32 = 20;
 const WG_C_PER_SG: u32 = 16 * WG_C_STRIDE; // 320 i32s (padded +4 words for bank conflict avoidance)
 const WG_C_WORDS: u32 = 4 * WG_C_PER_SG; // 1280 i32s = 5120 bytes
 
+fn a_words_per_col(stride: u32, k_tile: u32) -> u32 {
+    if stride == 1 && k_tile == 32 {
+        12
+    } else {
+        k_tile / 4
+    }
+}
+
 fn fits_smem(tile_w: u32, tile_h: u32, key: Key, k_tile: u32) -> bool {
-    let words_per_col = k_tile / 4;
+    let words_per_col = a_words_per_col(key.stride, k_tile);
     let in_w = (tile_w - 1) * key.stride + key.k;
     let in_h = (tile_h - 1) * key.stride + key.k;
     let wg_a_words = in_w * in_h * words_per_col;
@@ -543,7 +551,7 @@ pub fn emit_conv(
     let m_tiles = tile_w / 16;
     let n_tiles = tile_n / 16;
     let b_wpc = k_tile / 4; // 8 (k_tile=32) or 4 (k_tile=16)
-    let words_per_col = b_wpc;
+    let words_per_col = a_words_per_col(key.stride, k_tile);
     let b_tile_words = 16 * b_wpc; // 128 or 64
     let cq = key.cin.div_ceil(4);
     let src_cq = if pad_src_32 && k_tile == 32 && cq < 8 {
@@ -567,9 +575,9 @@ pub fn emit_conv(
     let wg_smem_v4_len = wg_a_words.max(WG_C_WORDS).div_ceil(4);
 
     // Vectorized source load width (LDG.E.128 when cq % 4 == 0, LDG.E.64 when cq % 2 == 0).
-    let load_vec: u32 = if src_cq.is_multiple_of(4) && words_per_col.is_multiple_of(4) {
+    let load_vec: u32 = if src_cq.is_multiple_of(4) && b_wpc.is_multiple_of(4) {
         4
-    } else if src_cq.is_multiple_of(2) && words_per_col.is_multiple_of(2) {
+    } else if src_cq.is_multiple_of(2) && b_wpc.is_multiple_of(2) {
         2
     } else {
         1
@@ -580,11 +588,11 @@ pub fn emit_conv(
     let vecs_per_pix = if pack2 || whole_24 {
         1
     } else {
-        words_per_col / load_vec
+        b_wpc / load_vec
     };
     let src_vecs_per_pix = src_cq / load_vec;
     let total_load_vecs = in_h * in_w * vecs_per_pix;
-    let needs_q_check = !pack2 && !whole_24 && src_cq < k_chunks * words_per_col;
+    let needs_q_check = !pack2 && !whole_24 && src_cq < k_chunks * b_wpc;
 
     let uses_sa = matches!(key.epi, Epi::Attn | Epi::ResF | Epi::Shuffle2xAdd);
     let uses_sb = key.epi == Epi::Attn;
@@ -1084,14 +1092,15 @@ pub fn emit_conv(
             *value = val_phi;
         }
         let val_phi = source[0];
-        let wg_stride_words = if pack2 || whole_24 {
-            words_per_col
+        let a_wpc_v4 = words_per_col / 4;
+        let pix_v4 = if a_wpc_v4 == 1 {
+            pix
         } else {
-            load_vec
+            let c_av4 = c_u(b, a_wpc_v4);
+            b.fn_inst(OP_IMUL, t_u32, &[pix, c_av4])
         };
         if whole_24 {
-            let c_lv4 = c_u(b, words_per_col / 4);
-            let wg_a_v4 = b.fn_inst(OP_IMUL, t_u32, &[idx_cur, c_lv4]);
+            let wg_a_v4 = pix_v4;
             let s0_0 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[source[0], 0]);
             let s0_1 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[source[0], 1]);
             let s1_0 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[source[1], 0]);
@@ -1106,11 +1115,10 @@ pub fn emit_conv(
             let ptr1 = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, wg_a_v4_1]);
             b.fn_void(OP_STORE, &[ptr1, v1, MEM_ACCESS_NON_PRIVATE_POINTER]);
         } else if load_vec == 4 {
-            let wg_a_v4 = if wg_stride_words == 4 {
-                idx_cur
+            let wg_a_v4 = if vecs_per_pix == 1 {
+                pix_v4
             } else {
-                let c_lv4 = c_u(b, wg_stride_words / 4);
-                b.fn_inst(OP_IMUL, t_u32, &[idx_cur, c_lv4])
+                b.fn_inst(OP_IADD, t_u32, &[pix_v4, v_i])
             };
             let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, wg_a_v4]);
             b.fn_void(
@@ -1124,7 +1132,7 @@ pub fn emit_conv(
                 b.fn_void(OP_SELECTION_MERGE, &[p_merge, 0]);
                 b.fn_void(OP_BRANCH_CONDITIONAL, &[ok_prev, p_then, p_merge]);
                 b.label(p_then);
-                let c_sub_v4 = c_u(b, (words_per_col - 4) / 4);
+                let c_sub_v4 = c_u(b, a_wpc_v4 - 1);
                 let dst_v4 = b.fn_inst(OP_ISUB, t_u32, &[wg_a_v4, c_sub_v4]);
                 let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, dst_v4]);
                 b.fn_void(
@@ -1151,8 +1159,19 @@ pub fn emit_conv(
                 b.label(z_merge);
             }
         } else {
-            let c_lv = c_u(b, wg_stride_words);
-            let wg_a_base = b.fn_inst(OP_IMUL, t_u32, &[idx_cur, c_lv]);
+            let c_aw = c_u(b, words_per_col);
+            let pix_w = b.fn_inst(OP_IMUL, t_u32, &[pix, c_aw]);
+            let wg_a_base = if vecs_per_pix == 1 {
+                pix_w
+            } else {
+                let off_w = if load_vec == 1 {
+                    v_i
+                } else {
+                    let c_lv = c_u(b, load_vec);
+                    b.fn_inst(OP_IMUL, t_u32, &[v_i, c_lv])
+                };
+                b.fn_inst(OP_IADD, t_u32, &[pix_w, off_w])
+            };
             if load_vec == 1 {
                 let v4_i = b.fn_inst(OP_SHR_U, t_u32, &[wg_a_base, c_u2]);
                 let comp_i = b.fn_inst(OP_BIT_AND, t_u32, &[wg_a_base, c_u3]);
