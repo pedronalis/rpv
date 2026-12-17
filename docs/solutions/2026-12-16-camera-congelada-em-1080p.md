@@ -24,3 +24,35 @@ With the letters locked, the scenery around them still dragged pieces of them (w
 - **A density gate does not separate letters from hair.** Requiring 3 locked reads in the window, or 75% of a wider one, brought the pieces back (37 and 52) and made GNOSIA worse: a letter's edge is as sparse in the window as a strand of hair.
 - **The cost.** Against the skipped frame (middle of f0..f2 against f1), GNOSIA 1136 near-lock error 12.5 to 13.5 and whole frame 4.18 to 4.24; Orb 49.9 near-lock 2.3 to 2.7 and whole 1.22 to 1.28, because the scenery right by the letters now moves at video rate, as with the legacy camera; GNOSIA 677 improves, 5.8 to 3.6. GNOSIA 920, Hikaru 1271 and 1010 and Solo Leveling 173 have no CamFlow pan pair.
 - **Limit: a fixed radius.** In pans faster than about 6 px a frame a piece can land past the band; widen it with the camera step if credits flicker on a fast pan. A 10 px band would hold the bars of `camflow_straight_scenery_lines_near_fixed_object`.
+
+## The band held the scenery by the credits at 24 Hz
+
+Holding a over the whole 6 px band stopped the pieces (6928 to 2 on the Orb credits, 19 pairs) but
+froze the scenery right by the letters: 13.99% of the pixels there showed a while the camera moved
+the rest at 165 Hz ("ta tudo tremendo", 16/12). `big_credits_over_a_pan_stay_whole` now also counts
+stuck scenery (within 8 px of a stroke, aligned by the camera, synthesis within 5 levels of a where
+the camera would move it 15 or more) on a slow pan (49.9 s, g about 2.7 px) and a fast one (53.0 s,
+g about 8 px).
+
+- **Stillness per pixel of the sample is not enough.** Yielding a camera sample wherever its own
+  pixel stood still between a and b left the fast pan at 37 pieces and 8.8% stuck: smooth scenery
+  looks still, and a letter's compressed edge shimmers up to ~20 levels.
+- **Yield only where the two samples disagree, and read the 2x2 footprint.** A sample yields to the
+  other side when a at qa and b at qb differ by 16-32 levels (bilinear) and one of its four pixels
+  stands still across a and b: fast pan 9 pieces, 0.29% stuck; slow pan 3 and 0.09%. Where the two
+  agree the other picture is never read (`textureGather`, only when torn), which keeps the cost.
+- **The gate must grow with the camera step, but half is enough.** A fixed 12 px gate missed a
+  credit's tip on the fast pan; 12 px plus the full step cost 0.010 ms on the 1440p canvas (0.402,
+  over the 0.40 ceiling); plus half the step gave the same pieces at 0.394-0.395.
+- **A growing gate needs a separable max.** The per-pair band pass read (2r+1)^2 locks per texel, up
+  to 841 at the 28 px cap; a workgroup tile with a row max then a column max reads a few per texel
+  whatever the step.
+- **The band pass has no stats buffer bound:** it reads the camera step from the push constants;
+  calling `camera_step()` there tripped "Binding 8 never updated" under validation.
+- **In the player (isolated Hyprland, 165 Hz, Orb 50.4-54.7 s, 10 pairs from encoder dumps):** stuck
+  scenery 15.83% to 0.0%, error against frames outside the pair 21.47 to 12.77 (better in 10 of 10),
+  presentation pacing unchanged (913 presents, none over 9 ms). Letter pieces rose from a median of
+  1.5 to 17 px per pair (worst 238 to 215); the ones the camera does not explain, 0 to 7.5. They sit
+  3-8 px from the letters, on the soft rim where the still stroke blends with the moving scenery, so
+  neither side stands still there. Letting a torn sample within 3 px of a lock yield too made the
+  offscreen fast pan worse (worst 9 to 11): a wider rim needs another test than stillness.
