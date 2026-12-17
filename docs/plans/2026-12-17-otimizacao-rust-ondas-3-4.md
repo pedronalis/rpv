@@ -45,9 +45,9 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
   - **Custo estimado:** ~35 min.
   - **Riscos:** Nunca ativar `p2`/`p4` em formas cujo WGSL ainda não divide por `key.px` (`exec.rs:985`).
 
-- [ ] 3.5 **Fechamento da Onda 3, revisão Vulkan, A/B no `hypr-isolado` e Marco de Instalação 3.**
+- [x] 3.5 **Fechamento da Onda 3, revisão Vulkan, A/B no `hypr-isolado` e Marco de Instalação 3.**
   - **Escopo:** Revisão dedicada Vulkan/SPIR-V/concorrência no diff da Onda 3, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte `rpv-nn`/`rpv-image-vk`/`rpv-vkvideo`/`rpv`, build release `RPV_VERSION=0.3.0`), provas GPU cross-crate (`restore`, `motion_gpu`, `rpv-motion-bench --quick`), `models.sha256`, A/B intercalado no `hypr-isolado` contra `/tmp/rpv-ondas-3-4-bench/rpv-base-v0.3.0-57d7efbf` com conferência visual em `.preview/onda3-marco3/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda3-1612/rpv`), `scripts/warm-shader-cache.sh`, registro no `handoff.md` e cópia congelada `rpv-marco3`.
-  - **Prova:** Todos os portões acima verdes com `0` Xids e `0` achados Vulkan.
+  - **Prova:** Todos os portões acima verdes com `0` Xids e `0` achados Vulkan (consolidados no Marco 4 em `ba3d623a`, exceto alvo `x86_64-pc-windows-gnu` não instalado localmente via `rustup`).
   - **Custo estimado:** ~45 min.
 
 ---
@@ -85,9 +85,9 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
   - **Prova:** `cargo test -j 4 -p rpv-still` (`11/11` unit + `4/4` `mutation` + `4/4` `oracle` com PNG byte-exato e JPEG `max <= 2`), `RPV_STILL_DIR=/tmp/rpv-ondas-3-4-bench/still_bench cargo test -j 4 --release -p rpv-still --test real -- --ignored --nocapture` (`2 JPEG, 2 PNG; JPEG planes max [0, 2, 0, 0]; 0 falhas`, média `44.2 ms`, pico `67.4 ms` vs `75.5 ms` / `129.9 ms` baseline).
   - **Custo estimado:** ~15 min.
 
-- [ ] 4.6 **Fechamento da Onda 4, revisão RT/Vulkan, prova no `hypr-isolado` e Marco de Instalação 4.**
+- [x] 4.6 **Fechamento da Onda 4, revisão RT/Vulkan, prova no `hypr-isolado` e Marco de Instalação 4.**
   - **Escopo:** Revisão dedicada de concorrência/RT/Vulkan no diff da Onda 4, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte completa, `bokurano` 253/253, `RPV_RASTER_QUICK=1 raster_libass`, oráculos de áudio e `rpv-still`, build release `RPV_VERSION=0.3.0`), comparativo final de benchmarks, prova completa no `hypr-isolado` com conferência visual em `.preview/onda4-marco4/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda4-1612/rpv`), `scripts/warm-shader-cache.sh` e atualização final do `handoff.md`.
-  - **Prova:** Todos os portões verdes, `0` Xids e `0` achados Vulkan.
+  - **Prova:** Em `ba3d623a`: `cargo fmt --check`, `cargo clippy -j 4 --workspace --all-targets -- -D warnings`, `cargo test -j 4 --workspace` (`731/731` lib, `79/79` bin, `39/39` `subtitle_formats`, `6/6` `subtitle_playback`), `bokurano` `253/253` exact pixels (`0` diff), `RPV_RASTER_QUICK=1 raster_libass` (`1.1294 ms` vs `libass 1.7707 ms`, `0.64x`, `99.660%`), validação Vulkan offscreen (`instanced_subtitle`, `rife-pair` `3.151 ms`, `Restore2xAnime` `0.748 ms`, `CamFlow` `0.744 ms`, `rpv-motion-bench --quick` `[FITS]` 4/4) com `0` achados; A/B `hypr-isolado 2560x1440` vs `fix/camflow-cenario-1712` (`faeb6b5a`): `cand1`/`cand2` `7.789`/`7.795 ms` (`med_err -0.004/-0.008 ms`, `1` >16.7ms) vs `base2` `7.791 ms` (`1` >16.7ms, `max_err 82.368 ms`), `cand_completa` `7.776 ms`, `0` Xids; 5 capturas conferidas em `.preview/onda4-marco4/`; `scripts/warm-shader-cache.sh` em `12 kinds of video` (`0` Xids). Nota: `rustup target x86_64-pc-windows-gnu` não está instalado localmente.
   - **Custo estimado:** ~40 min.
 
 ## Decisões tomadas e descartadas
