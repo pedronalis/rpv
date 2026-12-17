@@ -572,7 +572,15 @@ pub fn emit_conv(
     let in_h = (tile_h - 1) * key.stride + key.k;
     let in_w = (tile_w - 1) * key.stride + key.k;
     let wg_a_words = in_h * in_w * words_per_col;
-    let wg_smem_v4_len = wg_a_words.max(WG_C_WORDS).div_ceil(4);
+    let wg_a_v4_len = wg_a_words.div_ceil(4);
+    let double_buf =
+        key.stride == 1 && k_chunks >= 2 && (2 * wg_a_words).max(WG_C_WORDS) * 4 <= 32768;
+    let total_wg_a_words = if double_buf {
+        2 * wg_a_words
+    } else {
+        wg_a_words
+    };
+    let wg_smem_v4_len = total_wg_a_words.max(WG_C_WORDS).div_ceil(4);
 
     // Vectorized source load width (LDG.E.128 when cq % 4 == 0, LDG.E.64 when cq % 2 == 0).
     let load_vec: u32 = if src_cq.is_multiple_of(4) && b_wpc.is_multiple_of(4) {
@@ -658,6 +666,7 @@ pub fn emit_conv(
     let c_u_wg_c_sg_v4 = c_u(&mut b, WG_C_PER_SG / 4);
     let c_u5_stride_c = c_u(&mut b, WG_C_STRIDE / 4);
     let c_u_smem_v4_len = c_u(&mut b, wg_smem_v4_len);
+    let c_u_wg_a_v4_len = c_u(&mut b, wg_a_v4_len);
     let c_u_load_vecs = c_u(&mut b, total_load_vecs);
     let c_u_vecs_per_pix = c_u(&mut b, vecs_per_pix);
     let c_u_src_vecs = c_u(&mut b, src_vecs_per_pix);
@@ -992,6 +1001,12 @@ pub fn emit_conv(
 
     // Helper emitting one K-chunk iteration: cooperative wg_a + wg_b loads, barrier, and MMA updates.
     let emit_k_chunk = |b: &mut SpvBuilder, kc_cur: u32| {
+        let buf_v4_base = if double_buf {
+            let parity = b.fn_inst(OP_BIT_AND, t_u32, &[kc_cur, c_u1]);
+            b.fn_inst(OP_IMUL, t_u32, &[parity, c_u_wg_a_v4_len])
+        } else {
+            0
+        };
         let q_vec_base = if k_chunks == 1 || vecs_per_pix == 1 {
             kc_cur
         } else {
@@ -1099,6 +1114,11 @@ pub fn emit_conv(
             let c_av4 = c_u(b, a_wpc_v4);
             b.fn_inst(OP_IMUL, t_u32, &[pix, c_av4])
         };
+        let pix_v4 = if double_buf {
+            b.fn_inst(OP_IADD, t_u32, &[pix_v4, buf_v4_base])
+        } else {
+            pix_v4
+        };
         if whole_24 {
             let wg_a_v4 = pix_v4;
             let s0_0 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[source[0], 0]);
@@ -1161,6 +1181,12 @@ pub fn emit_conv(
         } else {
             let c_aw = c_u(b, words_per_col);
             let pix_w = b.fn_inst(OP_IMUL, t_u32, &[pix, c_aw]);
+            let pix_w = if double_buf {
+                let buf_w_base = b.fn_inst(OP_SHL, t_u32, &[buf_v4_base, c_u2]);
+                b.fn_inst(OP_IADD, t_u32, &[pix_w, buf_w_base])
+            } else {
+                pix_w
+            };
             let wg_a_base = if vecs_per_pix == 1 {
                 pix_w
             } else {
@@ -1276,6 +1302,11 @@ pub fn emit_conv(
                             b.fn_inst(OP_IADD, t_u32, &[row_wg_off, c_xl])
                         };
                         let a_v4 = b.fn_inst(OP_IMUL, t_u32, &[a_pix, c_u_wpc_v4]);
+                        let a_v4 = if double_buf {
+                            b.fn_inst(OP_IADD, t_u32, &[a_v4, buf_v4_base])
+                        } else {
+                            a_v4
+                        };
                         let p_a = b.fn_inst(OP_ACCESS_CHAIN, p_wg_v4u32, &[v_wg_smem, a_v4]);
                         let mat_a = b.fn_inst(
                             OP_COOP_MATRIX_LOAD_KHR,
@@ -1322,7 +1353,9 @@ pub fn emit_conv(
 
         b.label(kc_body);
         emit_k_chunk(&mut b, kc_cur);
-        b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        if !double_buf {
+            b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        }
         b.fn_void(OP_BRANCH, &[kc_cnt]);
 
         b.label(kc_cnt);
@@ -1331,6 +1364,9 @@ pub fn emit_conv(
         b.fn_void(OP_BRANCH, &[kc_hdr]);
 
         b.label(kc_end);
+        if double_buf {
+            b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        }
     }
 
     // Epilogue: store each (ry, m, n) tile to wg_c[sg*320..] inside aliased wg_smem, hoisted parameters per n-tile
