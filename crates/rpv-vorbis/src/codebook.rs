@@ -15,6 +15,9 @@ pub enum LookupType {
     Type2,
 }
 
+const FAST_BITS: usize = 9;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+
 #[derive(Clone, Debug)]
 pub struct Codebook {
     dimensions: usize,
@@ -26,6 +29,8 @@ pub struct Codebook {
     /// Binary decoding tree: positive values are child node indices, negative values encode a leaf
     /// symbol as `-symbol - 1`. A missing child is -1_000_000.
     tree: Vec<[i32; 2]>,
+    /// 9-bit LSB-first Huffman LUT: low byte 1..=9 = leaf (len, symbol>>8); 10 = internal node at depth 9; 0 = fallback.
+    fast: Vec<u32>,
 }
 
 impl Codebook {
@@ -161,6 +166,7 @@ impl Codebook {
             lookup,
             vectors,
             tree: vec![[MISSING, MISSING]],
+            fast: vec![0; FAST_SIZE],
         };
         table.build_tree()?;
         Ok(table)
@@ -201,7 +207,32 @@ impl Codebook {
                 }
             }
         }
+        self.build_fast_lut();
         Ok(())
+    }
+
+    fn build_fast_lut(&mut self) {
+        self.fast.fill(0);
+        for (idx, slot) in self.fast.iter_mut().enumerate() {
+            let mut node = 0usize;
+            for step in 0..FAST_BITS {
+                let branch = (idx >> step) & 1;
+                let child = self.tree[node][branch];
+                if child == MISSING {
+                    *slot = 0;
+                    break;
+                }
+                if child < 0 {
+                    let symbol = (-child - 1) as u32;
+                    *slot = (symbol << 8) | (step as u32 + 1);
+                    break;
+                }
+                node = child as usize;
+                if step + 1 == FAST_BITS {
+                    *slot = ((node as u32) << 8) | (FAST_BITS as u32 + 1);
+                }
+            }
+        }
     }
 
     fn insert(&mut self, symbol: usize, code: u32, length: usize) -> Result<()> {
@@ -231,9 +262,25 @@ impl Codebook {
     }
 
     /// Reads one codeword. `bits` must be positioned at a codeword boundary.
+    #[inline]
     pub fn decode(&self, bits: &mut Bits) -> Result<usize> {
-        let mut node = 0usize;
-        for _ in 0..32 {
+        if let Some(peek) = bits.peek_9() {
+            let entry = self.fast[peek];
+            let len = entry & 0xff;
+            if (1..=FAST_BITS as u32).contains(&len) {
+                bits.consume(len as usize);
+                return Ok((entry >> 8) as usize);
+            }
+            if len == FAST_BITS as u32 + 1 {
+                bits.consume(FAST_BITS);
+                return self.decode_from(bits, (entry >> 8) as usize, FAST_BITS);
+            }
+        }
+        self.decode_from(bits, 0, 0)
+    }
+
+    fn decode_from(&self, bits: &mut Bits, mut node: usize, start_depth: usize) -> Result<usize> {
+        for _ in start_depth..32 {
             let branch = usize::from(bits.read_bit()?);
             let child = self.tree[node][branch];
             if child == MISSING {

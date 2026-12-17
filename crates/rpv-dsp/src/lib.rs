@@ -498,8 +498,16 @@ impl HalfImdct {
                 "folded MDCT size must be even and >= 2".into(),
             ));
         }
+        Self::with_scale(n, 1.0 / (n as f64 * 32768.0))
+    }
+
+    pub fn with_scale(n: usize, scale: f64) -> Result<Self> {
+        if n < 2 || !n.is_multiple_of(2) {
+            return Err(Error::Invalid(
+                "folded MDCT size must be even and >= 2".into(),
+            ));
+        }
         let half = n / 2;
-        let scale = 1.0 / (n as f64 * 32768.0);
         let mut pre_rot = Vec::with_capacity(half);
         let mut post_rot = Vec::with_capacity(half);
         for index in 0..half {

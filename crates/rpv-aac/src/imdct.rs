@@ -23,6 +23,12 @@ impl Transform {
         })
     }
 
+    pub fn new_with_scale(m: usize, scale: f64) -> Result<Self> {
+        Ok(Self {
+            inner: HalfImdct::with_scale(m, scale)?,
+        })
+    }
+
     /// Inverse MDCT of `m` coefficients into `m` output samples.
     pub fn imdct(&mut self, input: &[f32], out: &mut [f32]) {
         self.inner.imdct(input, out);

@@ -23,9 +23,9 @@ pub struct Allocation {
     pub coded_bands: usize,
     pub intensity: usize,
     pub dual_stereo: bool,
-    pub pulses: Vec<i32>,
-    pub fine_quant: Vec<i32>,
-    pub fine_priority: Vec<i32>,
+    pub pulses: [i32; NB_EBANDS],
+    pub fine_quant: [i32; NB_EBANDS],
+    pub fine_priority: [i32; NB_EBANDS],
     pub balance: i32,
 }
 
@@ -272,9 +272,9 @@ pub fn compute(
         coded_bands: end,
         intensity: 0,
         dual_stereo: false,
-        pulses: vec![0; NB_EBANDS],
-        fine_quant: vec![0; NB_EBANDS],
-        fine_priority: vec![0; NB_EBANDS],
+        pulses: [0; NB_EBANDS],
+        fine_quant: [0; NB_EBANDS],
+        fine_priority: [0; NB_EBANDS],
         balance: 0,
     };
     let total = total.max(0);
@@ -340,8 +340,8 @@ pub fn compute(
     }
     let high = low;
     let low = low - 1;
-    let mut bits1 = vec![0; NB_EBANDS];
-    let mut bits2 = vec![0; NB_EBANDS];
+    let mut bits1 = [0i32; NB_EBANDS];
+    let mut bits2 = [0i32; NB_EBANDS];
     for band in start..end {
         let width = EBANDS[band + 1] - EBANDS[band];
         let mut first =
