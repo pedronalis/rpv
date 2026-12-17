@@ -30,7 +30,7 @@ O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes,
 
 <p align="center"><img alt="Comparação antes e depois da restauração de anime 480p e 720p na placa de vídeo" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/">Comparador interativo antes e depois em 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/pt-BR/">Comparador interativo antes e depois em 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 

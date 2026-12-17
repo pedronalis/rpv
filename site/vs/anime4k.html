@@ -83,8 +83,8 @@
     p a { color: var(--accent); }
     .note { font-size: 13px; margin-top: 12px; }
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin-top: 12px; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: anywhere; vertical-align: top; }
+    table { width: 100%; min-width: 580px; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: break-word; vertical-align: top; }
     th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
     td { color: var(--text); }
     td:first-child { color: var(--muted); font-weight: 600; min-width: 150px; overflow-wrap: normal; }
@@ -123,7 +123,7 @@
       <section>
         <h2>What changes when you use rpv instead of mpv + Anime4K?</h2>
         <p>Anime4K is a collection of MIT-licensed GLSL upscaling and denoising shaders that you download and wire into an existing player such as mpv, Plex, or IINA through config files and keybindings. rpv ships everything inside one 49.4 MiB Windows installer or 41.7 MiB Linux AppImage: native Rust demuxers and decoders (no FFmpeg), Vulkan Video hardware decoding, 2x neural restoration, motion interpolation, and ASS/SSA subtitle rendering.</p>
-        <p>Because there is no FFmpeg, VapourSynth, or libplacebo shader chain to configure, restoration is active on first launch. You still keep four explicit image presets in settings (Original, Basic, Deband, Restored, and Redrawn) if you want to compare or step down on a lighter GPU.</p>
+        <p>Because there is no FFmpeg, VapourSynth, or libplacebo shader chain to configure, restoration is active on first launch. You still keep five explicit image presets in settings (Original, Basic, Debanded, Restored, and Redrawn) if you want to compare or step down on a lighter GPU.</p>
       </section>
 
       <section>

@@ -28,7 +28,7 @@ Windows 10/11 向けは 49.4 MiB のインストーラー 1 つ（42.3 MiB の�
 
 <p align="center"><img alt="480p・720p アニメの GPU 修復ビフォー・アフター比較" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/">1440p インタラクティブ比較スライダー</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/ja/">1440p インタラクティブ比較スライダー</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -89,7 +89,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 - **純 Rust 製デマルチプレクサー＆ソフトウェアデコーダー：** MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg、H.264（10bit Hi10p 含む）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora、AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA などを自前で処理。
 - **Vulkan Video ハードウェアデコード：** H.264、HEVC、AV1、VP9 は Vulkan Video（`ash`）でデコードし、非対応の映像は自動的に Rust ソフトウェアデコーダーへフォールバック。
-- **自社開発 WGSL/SPIR-V ニューラルパイプライン：** `Restore1xAnime`、`Restore2xAnime`、カメラワーク用ネットワーク CamFlow が Vulkan リニア `rgba16f` パイプライン上で動作（対応 GPU では INT8 協調行列演算を使用）し、フレーム補間と GPU 予算を統合管理。
+- **独自開発 WGSL/SPIR-V ニューラルパイプライン：** `Restore1xAnime`、`Restore2xAnime`、カメラワーク用ネットワーク CamFlow が Vulkan リニア `rgba16f` パイプライン上で動作（対応 GPU では INT8 協調行列演算を使用）し、フレーム補間と GPU 予算を統合管理。
 - **独自字幕＆UI レンダラー：** ASS/SSA、SRT、WebVTT、PGS、VobSub、DVB を GPU オーバーレイへ直接描画。
 
 ## 動作環境

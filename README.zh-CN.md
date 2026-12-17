@@ -28,7 +28,7 @@ Windows 10/11 只需一个 49.4 MiB 的安装程序（另提供 42.3 MiB 便携�
 
 <p align="center"><img alt="480p 与 720p 动画显卡画质修复前后对比" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/">1440p 交互式前后对比滑块</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/zh-CN/">1440p 交互式前后对比滑块</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
