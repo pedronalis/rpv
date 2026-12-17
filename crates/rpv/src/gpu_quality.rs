@@ -2697,34 +2697,34 @@ impl Gpu {
                     format_args!("ready {} {} {}/8 {when}", r.before, r.id, r.eighths),
                 );
             }
-            // The dump keeps the middle instant, the picture the reference makes.
-            let middle = neural_slices::MIDDLE_INSTANT[0];
-            let pair = ready.filter(|r| r.eighths == middle).and_then(|r| {
+            let pair = ready.and_then(|r| {
                 let writing = p.frames.writing.as_ref()?;
                 let run = p.run.as_ref().filter(|run| run.0.identity() == r.id)?;
                 let before_pts = run.3?;
                 ((writing.0, writing.1, writing.2) == (r.before, r.id, r.eighths))
-                    .then(|| (r.before, run.0.clone(), before_pts))
+                    .then(|| (r.before, run.0.clone(), before_pts, r.eighths))
             });
             if pair.is_some() && p.dump.as_mut().is_some_and(|d| d.pair()) {
                 dump = pair;
             }
             p.frames.completed(ready);
         }
-        if let Some((before, run, before_pts)) = dump
-            && let Err(e) = unsafe { self.paired_dump(before, &run, before_pts) }
+        if let Some((before, run, before_pts, eighths)) = dump
+            && let Err(e) = unsafe { self.paired_dump(before, &run, before_pts, eighths) }
         {
             eprintln!("rpv: rife2x dump failed: {e}");
         }
     }
     /// `RPV_RIFE2X_DUMP`: the invented picture of the pair (`before`, `run`), as `FrameOut` wrote it,
-    /// to `<dir>/<pts a>-<pts b>.yuv`, and its line in `<dir>/index.tsv`. Copied to the host in its
+    /// to `<dir>/<pts a>-<pts b>.yuv` (the middle instant, the picture the reference makes) or
+    /// `<pts a>-<pts b>-<eighths>.yuv`, and its line in `<dir>/index.tsv`. Copied to the host in its
     /// own command after the slice fence, waited for (a dump may cost a late pair).
     unsafe fn paired_dump(
         &mut self,
         before: u64,
         run: &rpv_vkvideo::GpuFrame,
         before_pts: i64,
+        eighths: u32,
     ) -> Res<()> {
         let Some(ctx) = self.decode_context.clone() else {
             return Ok(());
@@ -2776,7 +2776,12 @@ impl Gpu {
         let bytes = read?;
         let bits = if ten { 10 } else { 8 };
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(format!("{before_pts}-{}.yuv", run.pts)), &bytes)?;
+        let middle = eighths == neural_slices::MIDDLE_INSTANT[0];
+        let name = match middle {
+            true => format!("{before_pts}-{}.yuv", run.pts),
+            false => format!("{before_pts}-{}-{eighths}.yuv", run.pts),
+        };
+        std::fs::write(dir.join(name), &bytes)?;
         use std::io::Write;
         let mut index = std::fs::OpenOptions::new()
             .create(true)
@@ -2784,12 +2789,15 @@ impl Gpu {
             .open(dir.join("index.tsv"))?;
         writeln!(
             index,
-            "{before_pts}\t{}\t{before}\t{}\t{}\t{}\t{bits}\t{uv_offset}\t{total}",
+            "{before_pts}\t{}\t{before}\t{}\t{}\t{}\t{bits}\t{uv_offset}\t{total}\t{eighths}",
             run.pts,
             run.identity(),
             run.width,
             run.height,
         )?;
+        if !middle {
+            return Ok(());
+        }
         // The two inputs of the pair as the runner received them: float quads, width x height.
         let inputs = self
             .quality_neural
