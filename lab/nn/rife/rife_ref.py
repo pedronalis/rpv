@@ -274,6 +274,22 @@ def hold(fm, H, W):
     return acc[:2] / acc[2].clamp(min=1)
 
 
+CLOSE_R = 4
+
+
+def close(hm, H, W, r=CLOSE_R):
+    """Close pass: each channel of the hold texels closed over the picture's texels (ceil(W / 32) x ceil(H / 32)),
+    the largest over the (2r+1)^2 around each (outside texels 0), then the smallest of those around it (outside 1).
+    The padded texels are left as they are (the spline never reads them)."""
+    th, tw = -(-H // 32), -(-W // 32)
+    v = hm[None, :, :th, :tw]
+    d = F.max_pool2d(F.pad(v, (r, r, r, r), value=0.0), 2 * r + 1, 1)
+    e = -F.max_pool2d(F.pad(-d, (r, r, r, r), value=-1.0), 2 * r + 1, 1)
+    out = hm.clone()
+    out[:, :th, :tw] = e[0]
+    return out
+
+
 def spline(T, cell, H, W):
     """Quadratic B-spline of T (C, h, w), one value per `cell` pixels, at the W x H pixels; rows first; the last
     cells that overlap the picture are repeated (padded cells are not read)."""
@@ -329,7 +345,7 @@ def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None, hold_on=False):
         out = out * (1 - fr) + 0.5 * (a + b) * fr
         # Picture k as it is where the two warps do not fit each other.
         if hold_on:
-            hs = spline(maps[1] if maps else hold(fm, H, W), 32, H, W)
+            hs = spline(close(maps[1] if maps else hold(fm, H, W), H, W), 32, H, W)
             h = torch.maximum(((hs[0] - 0.34) * 10).clamp(0, 1), ((hs[1] - 0.32) * 8).clamp(0, 1))
             out = out * (1 - h) + a * h
     return out

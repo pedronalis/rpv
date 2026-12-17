@@ -744,6 +744,94 @@ dst[id.y * hw + id.x] = vec4<f32>(f.x, f.y, 0.0, 0.0);
 "
 }
 
+/// Radius, in hold texels, of [`close_wgsl`]: a held region's holes up to twice this wide fill in.
+pub const CLOSE_R: u32 = 4;
+
+/// Close pass (FORMAT, "Close pass"): the hold texels' `(Fa, Fr)` (binding 10, `.xy`) closed per channel, the
+/// largest over the (2R+1)^2 texels around each then the smallest of those around it, over the picture's texels only
+/// (`ceil(W / 32)` by `ceil(H / 32)`; outside ones are 0 to the first, 1 to the second), into `.zw`. A face whose
+/// two warps fit each other inside a held body would otherwise show both pictures through the hole. Each 8x8
+/// texels share the 24x24 around them; the reads (`.x`, `.y`) and writes (`.z`, `.w`) touch separate words.
+/// shortcut: R is in texels, so a 4K source closes holes up to 128 px of a 1080p picture's 256: scale R with the
+/// source height if 4K faces show the same doubling.
+pub fn close_wgsl() -> String {
+    let r = CLOSE_R;
+    let t = 8 + 4 * r;
+    let d = 8 + 2 * r;
+    let k = 2 * r + 1;
+    String::from(HEADER)
+        + &format!(
+            "@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+var<workgroup> raw: array<vec2<f32>, {raw}>;
+var<workgroup> row_max: array<vec2<f32>, {row_max}>;
+var<workgroup> dil: array<vec2<f32>, {dil}>;
+var<workgroup> row_min: array<vec2<f32>, {row_min}>;
+@compute @workgroup_size(8, 8, 1)
+fn main(
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32
+) {{
+let hw = p.pw / 32u;
+let tw = i32((p.w + 31u) / 32u);
+let th = i32((p.h + 31u) / 32u);
+let ox = i32(wg_id.x * 8u) - {r2};
+let oy = i32(wg_id.y * 8u) - {r2};
+for (var i = li; i < {raw}u; i += 64u) {{
+ let x = ox + i32(i % {t}u);
+ let y = oy + i32(i / {t}u);
+ var v = vec2<f32>(0.0);
+ if (x >= 0 && y >= 0 && x < tw && y < th) {{
+  let at = u32(y) * hw + u32(x);
+  v = vec2<f32>(dst[at].x, dst[at].y);
+ }}
+ raw[i] = v;
+}}
+workgroupBarrier();
+for (var i = li; i < {row_max}u; i += 64u) {{
+ let base = (i / {d}u) * {t}u + i % {d}u;
+ var m = raw[base];
+ for (var j = 1u; j < {k}u; j++) {{ m = max(m, raw[base + j]); }}
+ row_max[i] = m;
+}}
+workgroupBarrier();
+for (var i = li; i < {dil}u; i += 64u) {{
+ let c = i % {d}u;
+ let rr = i / {d}u;
+ var m = row_max[i];
+ for (var j = 1u; j < {k}u; j++) {{ m = max(m, row_max[i + j * {d}u]); }}
+ let x = ox + {r} + i32(c);
+ let y = oy + {r} + i32(rr);
+ if (x < 0 || y < 0 || x >= tw || y >= th) {{ m = vec2<f32>(1.0); }}
+ dil[i] = m;
+}}
+workgroupBarrier();
+for (var i = li; i < {row_min}u; i += 64u) {{
+ let base = (i / 8u) * {d}u + i % 8u;
+ var m = dil[base];
+ for (var j = 1u; j < {k}u; j++) {{ m = min(m, dil[base + j]); }}
+ row_min[i] = m;
+}}
+workgroupBarrier();
+var m = row_min[l.y * 8u + l.x];
+for (var j = 1u; j < {k}u; j++) {{ m = min(m, row_min[(l.y + j) * 8u + l.x]); }}
+let x = i32(wg_id.x * 8u + l.x);
+let y = i32(wg_id.y * 8u + l.y);
+if (x < tw && y < th) {{
+ let at = u32(y) * hw + u32(x);
+ dst[at].z = m.x;
+ dst[at].w = m.y;
+}}
+}}
+",
+            raw = t * t,
+            row_max = t * d,
+            dil = d * d,
+            row_min = d * 8,
+            r2 = 2 * r,
+        )
+}
+
 /// `fn name(px, py) -> vec2<f32>`: the quadratic B-spline of the plane read by `fetch(x, y)` (signed cell
 /// coordinates, clamped by it), one value per `cell` pixels, rows first. The weights are multiples of
 /// `2^-13` at most, exact in float32.
@@ -934,7 +1022,7 @@ if (li == 0u) { sm_held_box = vec3<i32>(h_lo.x, h_lo.y, hw_b); }
 if (li < cnt) {
  let hx = h_lo.x + i32(li) % hw_b;
  let hy = h_lo.y + i32(li) / hw_b;
- sm_held[li] = hold[u32(hy * i32(p.pw / 32u) + hx)].xy;
+ sm_held[li] = hold[u32(hy * i32(p.pw / 32u) + hx)].zw;
 }
 }
 workgroupBarrier();
@@ -1032,13 +1120,14 @@ pub fn final_420_wgsl() -> String {
     final_impl(true)
 }
 
-/// The eleven passes: colour, input 0..=4, final, fit, hold, colour_yuv, final_420.
-pub fn passes() -> [(String, String); 11] {
+/// The twelve passes: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420.
+pub fn passes() -> [(String, String); 12] {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl(i))));
     v.push(("final".into(), final_wgsl()));
     v.push(("fit".into(), fit_wgsl()));
     v.push(("hold".into(), hold_wgsl()));
+    v.push(("close".into(), close_wgsl()));
     v.push(("colour_yuv".into(), colour_yuv_wgsl()));
     v.push(("final_420".into(), final_420_wgsl()));
     v.try_into().unwrap()
