@@ -16,9 +16,12 @@ Objetivo: Acelerar os 8 demuxers de contêiner, I/O comum e todos os decodificad
 
 ### Onda 5 — Demuxers, I/O Comum e Decodificadores de Vídeo por CPU
 
-- [ ] 5.0 **Congelar worktree e capturar linha de base completa (CPU, demuxers e secundários).**
+- [x] 5.0 **Congelar worktree e capturar linha de base completa (CPU, demuxers e secundários).**
   - **Escopo:** Criar `/home/pedro/dev/worktrees/rpv-ondas-5-6` (`perf/ondas-5-6-1712` sobre `b1e58f3e`) com symlink `test-data`, salvar plano e medir linha de base em `/tmp/rpv-ondas-5-6-bench/baseline/` via `cpu-proof-guard.py --heavy`: throughput e busca vs FFmpeg nos 4 codecs principais (`rpv-hevcsw`, `rpv-av1sw`, `rpv-vp9sw`, `rpv-h264sw` em 1 e 4 threads), abertura/busca/RSS de pico nos demuxers (`mkv-open` com fontes embutidas, lookback reverso TS, Ogg contínuo/encadeado, MP4, FLV) e `framemd5` + tempo de referência dos 7 decodificadores secundários.
-  - **Prova:** Linha de base reproduzível gravada em disco com `0` falhas nos testes de referência.
+  - **Prova:** Linha de base reproduzível gravada em `/tmp/rpv-ondas-5-6-bench/baseline/` com `0` falhas:
+    - `rpv` vs FFmpeg (5 s, `native` / `ffmpeg` fps): HEVC 1080p `24,61` / `165,93` · AV1 1080p `39,76` / `274,96` · VP9 1080p `25,12` / `335,86` · H.264 8b 1080p `101,50` / `326,45` · H.264 Hi10p 1080p `127,07` / `238,29` · ProRes `44,77` / `191,06` · DNxHD `64,14` / `309,27` · VP8 `19,58` / `502,13` · MPEG-2 `56,30` / `533,22` · MPEG-4 `85,16` / `713,55` · Theora 720p `339,04` / `1455,57` · VC-1 CIF `958,05` / `9361,09`.
+    - MT por crate (1T / 4T): HEVC `16,2` / `15,0 fps` · AV1 `13,36` / `46,58 fps` · VP9 full BBB `22,09` / `23,97 fps` · H.264 Hi10p `36,44` / `111,85 fps`.
+    - Demuxers: TS `8,03 ms` open / `563,16 ms` (5 buscas) · Ogg `14,36 ms` open / `11,46 ms` (5 buscas) · MP4 10k `0,33 ms` open · FLV `0,05 ms` open / `1,97 ms` (5 buscas) · MKV Bokurano (`52` anexos, `8,17 MB`): `9,56 ms` open (`5,1 ms` em `mkv-open`, `0,40 s` `--all`, RSS pico `13.224 KB`).
   - **Custo estimado:** ~20 min.
   - **Riscos:** Amostras grandes ausentes em `test-data` resolvidas com clipes determinísticos do FFmpeg em `/tmp/rpv-ondas-5-6-bench/`.
 
