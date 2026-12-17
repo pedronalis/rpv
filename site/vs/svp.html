@@ -173,7 +173,7 @@
 
       <section>
         <h2>How do I install rpv and verify the download?</h2>
-        <p>On Windows, run <code>winget install pedronalis.rpv</code> or download the 49.4 MiB rpv-setup.exe; on Arch Linux, run <code>yay -S rpv-bin</code> or download the 41.7 MiB AppImage. Every release signs SHA256SUMS.txt with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
+        <p>On Windows, download the 49.4 MiB installer (<code>rpv-setup.exe</code>) or 42.3 MiB portable zip from the <a href="https://github.com/pedronalis/rpv/releases/latest">latest GitHub release</a>; on Linux, download the 41.7 MiB <code>rpv-x86_64.AppImage</code> (with <code>.zsync</code> delta updates). Every release signs <code>SHA256SUMS.txt</code> with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
         <p>SmartScreen warns because the installer does not carry a paid Authenticode certificate yet. Check the signature and the hash with:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
