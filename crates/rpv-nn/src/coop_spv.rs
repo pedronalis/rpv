@@ -348,6 +348,7 @@ const OP_SHR_S: u16 = 195;
 const OP_SHL: u16 = 196;
 const OP_BIT_OR: u16 = 197;
 const OP_BIT_AND: u16 = 199;
+const OP_BIT_FIELD_INSERT: u16 = 201;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
@@ -1850,22 +1851,17 @@ pub fn emit_conv(
                         );
                         let q_i = b.fn_inst(OP_CONVERT_F_TO_S, t_v4i32, &[q_clmp]);
                         let q_u = b.fn_inst(OP_BITCAST, t_v4u32, &[q_i]);
-                        let mut packed = 0u32;
-                        for lane_i in 0..4u32 {
+                        let mut packed = {
+                            let e0 = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[q_u, 0]);
+                            b.fn_inst(OP_BIT_AND, t_u32, &[e0, c_u255])
+                        };
+                        for (lane_i, c_off) in [(1u32, c_u8), (2u32, c_u16), (3u32, c_u24)] {
                             let e = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[q_u, lane_i]);
-                            let masked = b.fn_inst(OP_BIT_AND, t_u32, &[e, c_u255]);
-                            let shifted = match lane_i {
-                                0 => masked,
-                                1 => b.fn_inst(OP_SHL, t_u32, &[masked, c_u8]),
-                                2 => b.fn_inst(OP_SHL, t_u32, &[masked, c_u16]),
-                                3 => b.fn_inst(OP_SHL, t_u32, &[masked, c_u24]),
-                                _ => unreachable!(),
-                            };
-                            packed = if lane_i == 0 {
-                                shifted
-                            } else {
-                                b.fn_inst(OP_BIT_OR, t_u32, &[packed, shifted])
-                            };
+                            packed = b.fn_inst(
+                                OP_BIT_FIELD_INSERT,
+                                t_u32,
+                                &[packed, e, c_off, c_u8],
+                            );
                         }
                         let pd_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_sb_u32, &[pdst_v, c_u0, o_idx]);
                         b.fn_void(OP_STORE, &[pd_ptr, packed, MEM_ACCESS_NON_PRIVATE_POINTER]);
