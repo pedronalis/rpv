@@ -191,6 +191,18 @@ pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
                 if fits_smem(16, 8, key, k_tile) {
                     return (16, 8, tn);
                 }
+            } else if key.cout == 48 {
+                if fits_smem(16, 8, key, k_tile) {
+                    return (16, 8, 48);
+                }
+            } else if key.cout >= 64 && !key.cout.is_multiple_of(32) && key.cout.is_multiple_of(16)
+            {
+                if fits_smem(32, 4, key, k_tile) {
+                    return (32, 4, 48);
+                }
+                if fits_smem(16, 4, key, k_tile) {
+                    return (16, 4, 48);
+                }
             } else if key.cout >= 64 && !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32)
             {
                 if fits_smem(32, 8, key, k_tile) {
@@ -209,22 +221,30 @@ pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
     }
     let candidates: &[(u32, u32, u32)] = if key.stride == 1 {
         if key.cout >= 64 {
-            if !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32) {
+            if !key.cout.is_multiple_of(32) && key.cout.is_multiple_of(16) {
+                &[(32, 4, 48), (16, 4, 48)]
+            } else if !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32) {
                 &[(32, 4, 32), (16, 4, 32)]
             } else {
                 &[(32, 4, 64), (16, 4, 64), (32, 4, 32), (16, 4, 32)]
             }
+        } else if key.cout == 48 {
+            &[(32, 4, 48), (16, 4, 48)]
         } else if key.cout > 16 {
             &[(32, 4, 32), (16, 4, 32)]
         } else {
             &[(32, 4, 16), (16, 4, 16)]
         }
     } else if key.cout >= 64 {
-        if !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32) {
+        if !key.cout.is_multiple_of(32) && key.cout.is_multiple_of(16) {
+            &[(16, 4, 48)]
+        } else if !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32) {
             &[(16, 4, 32)]
         } else {
             &[(16, 4, 64), (16, 4, 32)]
         }
+    } else if key.cout == 48 {
+        &[(16, 4, 48)]
     } else if key.cout > 16 {
         &[(16, 4, 32)]
     } else {
@@ -3167,6 +3187,8 @@ mod tests {
         assert_eq!(dispatch_groups(k, 32, 1920, 1080, 0), [60, 270, 1]);
         assert_eq!(tile_shape(k, 32, 1), (16, 4, 16));
         assert_eq!(tile_shape(Key { cout: 96, ..k }, 32, 0), (32, 4, 32));
+        assert_eq!(tile_shape(Key { cout: 48, ..k }, 32, 3), (16, 8, 48));
+        assert_eq!(tile_shape(Key { cin: 64, cout: 208, k: 2, ..k }, 32, 3), (32, 4, 48));
 
         k.cin = 32;
         k.cout = 12;
