@@ -117,6 +117,21 @@ return feat{k}s[(((y >> 1u) + (y & 1u)) * (p.pw / 2u + 1u) + (x >> 1u) + (x & 1u
             );
         }
     }
+    if features {
+        s += "struct Pf { pic: vec4<f32>, feat: vec4<f32> }\n";
+        for k in 0..2 {
+            s += &format!(
+                "fn bil_pf{k}(px: f32, py: f32) -> Pf {{
+{}return Pf(
+  mix4(mix4(pic{k}(x0, y0), pic{k}(x1, y0), tx), mix4(pic{k}(x0, y1), pic{k}(x1, y1), tx), ty),
+  mix4(mix4(feat{k}(x0, y0), feat{k}(x1, y0), tx), mix4(feat{k}(x0, y1), feat{k}(x1, y1), tx), ty)
+);
+}}
+",
+                corners("px", "py", "p.pw", "p.ph")
+            );
+        }
+    }
     s
 }
 
@@ -191,12 +206,19 @@ return M{j}(sm_m{j}[k], sm_fa{j}[k], sm_fb{j}[k]);
             out += &format!("fn mf{j}(x: u32, y: u32) -> M{j} {{ return gmf{j}(x, y); }}\n");
         }
         out += &format!(
-            "fn upm{j}(px: f32, py: f32) -> M{j} {{
-{}let v00 = mf{j}(x0, y0);
+            "struct FlowM{j} {{ flow: vec4<f32>, m: f32, fa: vec4<f32>, fb: vec4<f32> }}
+fn upflow_m{j}(px: f32, py: f32) -> FlowM{j} {{
+{}let f00 = flow{j}(x0, y0);
+let f01 = flow{j}(x1, y0);
+let f10 = flow{j}(x0, y1);
+let f11 = flow{j}(x1, y1);
+let v00 = mf{j}(x0, y0);
 let v01 = mf{j}(x1, y0);
 let v10 = mf{j}(x0, y1);
 let v11 = mf{j}(x1, y1);
-return M{j}(mix1(mix1(v00.m, v01.m, tx), mix1(v10.m, v11.m, tx), ty),
+return FlowM{j}(
+  mix4(mix4(f00, f01, tx), mix4(f10, f11, tx), ty),
+  mix1(mix1(v00.m, v01.m, tx), mix1(v10.m, v11.m, tx), ty),
   mix4(mix4(v00.fa, v01.fa, tx), mix4(v10.fa, v11.fa, tx), ty),
   mix4(mix4(v00.fb, v01.fb, tx), mix4(v10.fb, v11.fb, tx), ty));
 }}
@@ -345,11 +367,19 @@ dst[id.y * p.pw + id.x] = o;
 
 /// Block `i`'s input pass: per block-grid pixel the average of its full-size points (one at s = 1), the
 /// channels in the order of `kinds(i)`, as int8 codes `clamp(roundeven(x gain / s_quad), -127, 127)`, packed four
-/// per word (the first channel in the lowest byte), `ceil(cin / 4)` words per pixel.
-#[allow(clippy::needless_range_loop)]
+/// per word (the first channel in the lowest byte), `ceil(cin / 4)` words per pixel (or `2 vec4<u32>` when
+/// `pad32` is true on blocks `1..=4`, and `1 vec4<u32>` on `i == 0` for `STG.E.128`).
 pub fn input_wgsl(i: usize) -> String {
+    input_wgsl_mode(i, false)
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn input_wgsl_mode(i: usize, pad32: bool) -> String {
+    assert!(!(i == 0 && pad32));
     let s = SCALES[i];
-    let mut out = header_with_extra(", ten: u32, uv: u32, t: f32") + &bindings(i, "u32");
+    let use_v4 = i == 0 || pad32;
+    let dst_ty = if use_v4 { "vec4<u32>" } else { "u32" };
+    let mut out = header_with_extra(", ten: u32, uv: u32, t: f32") + &bindings(i, dst_ty);
     out += "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> feat0s: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> feat1s: array<vec4<f32>>;
@@ -427,28 +457,32 @@ wf1 = wf1 + {wt} * feat1(x{n}, y{n});
         out += &format!(
             "let px{n} = f32(x{n});\nlet py{n} = f32(y{n});\nvar fl{n} = vec4<f32>(0.0);\n"
         );
-        for j in 0..i {
+        for j in 0..i - 1 {
             out += &format!(
                 "fl{n} = fl{n} + upflow{j}(px{n}, py{n}) * {}.0;\n",
                 SCALES[j]
             );
         }
         out += &format!(
-            "let m{n} = upm{}(px{n}, py{n});
+            "let fm{n} = upflow_m{}(px{n}, py{n});
+fl{n} = fl{n} + fm{n}.flow * {}.0;
 let ax{n} = px{n} + fl{n}.x;
 let ay{n} = py{n} + fl{n}.y;
 let bx{n} = px{n} + fl{n}.z;
 let by{n} = py{n} + fl{n}.w;
-img0 = img0 + {wt} * bil_pic0(ax{n}, ay{n});
-img1 = img1 + {wt} * bil_pic1(bx{n}, by{n});
-wf0 = wf0 + {wt} * bil_feat0(ax{n}, ay{n});
-wf1 = wf1 + {wt} * bil_feat1(bx{n}, by{n});
-mask = mask + {wt} * m{n}.m;
-fa = fa + {wt} * m{n}.fa;
-fb = fb + {wt} * m{n}.fb;
+let pf0_{n} = bil_pf0(ax{n}, ay{n});
+let pf1_{n} = bil_pf1(bx{n}, by{n});
+img0 = img0 + {wt} * pf0_{n}.pic;
+img1 = img1 + {wt} * pf1_{n}.pic;
+wf0 = wf0 + {wt} * pf0_{n}.feat;
+wf1 = wf1 + {wt} * pf1_{n}.feat;
+mask = mask + {wt} * fm{n}.m;
+fa = fa + {wt} * fm{n}.fa;
+fb = fb + {wt} * fm{n}.fb;
 flow = flow + {wt} * (fl{n} / {s}.0);
 ",
-            i - 1
+            i - 1,
+            SCALES[i - 1]
         );
     }
     // The channels by kind, the j-th channel of a kind taking that kind's j-th value.
@@ -473,12 +507,26 @@ flow = flow + {wt} * (fl{n} / {s}.0);
         })
         .collect();
     let quads = kinds.len().div_ceil(4);
-    out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
-    for q in 0..quads {
-        out += &format!(
-            "dst[o + {q}u] = pk(vec4<f32>({}), {q}u);\n",
-            values[4 * q..4 * q + 4].join(", ")
-        );
+    if i == 0 {
+        let words: Vec<String> = (0..4)
+            .map(|q| format!("pk(vec4<f32>({}), {q}u)", values[4 * q..4 * q + 4].join(", ")))
+            .collect();
+        out += &format!("dst[id.y * gw + id.x] = vec4<u32>({});\n", words.join(", "));
+    } else if pad32 {
+        out += "let o = (id.y * gw + id.x) * 2u;\n";
+        let words: Vec<String> = (0..quads)
+            .map(|q| format!("pk(vec4<f32>({}), {q}u)", values[4 * q..4 * q + 4].join(", ")))
+            .collect();
+        out += &format!("dst[o] = vec4<u32>({}, {}, {}, {});\n", words[0], words[1], words[2], words[3]);
+        out += &format!("dst[o + 1u] = vec4<u32>({}, {}, {}, 0u);\n", words[4], words[5], words[6]);
+    } else {
+        out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
+        for q in 0..quads {
+            out += &format!(
+                "dst[o + {q}u] = pk(vec4<f32>({}), {q}u);\n",
+                values[4 * q..4 * q + 4].join(", ")
+            );
+        }
     }
     out + "}\n"
 }
@@ -1032,14 +1080,15 @@ pub fn final_420_wgsl() -> String {
     final_impl(true)
 }
 
-/// The eleven passes: colour, input 0..=4, final, fit, hold, colour_yuv, final_420.
-pub fn passes() -> [(String, String); 11] {
+/// The fifteen passes: colour, input 0..=4, final, fit, hold, colour_yuv, final_420, input 1..=4 padded to 32 B.
+pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
-    v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl(i))));
+    v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
     v.push(("final".into(), final_wgsl()));
     v.push(("fit".into(), fit_wgsl()));
     v.push(("hold".into(), hold_wgsl()));
     v.push(("colour_yuv".into(), colour_yuv_wgsl()));
     v.push(("final_420".into(), final_420_wgsl()));
-    v.try_into().unwrap()
+    v.extend((1..5).map(|i| (format!("input{i}_p32"), input_wgsl_mode(i, true))));
+    v
 }

@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::{ops::Range, path::Path, sync::Arc};
 
 /// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, colour_yuv, final_420 (`rife_wgsl::passes`).
-static PASSES: [&[u8]; 11] = [
+static PASSES: [&[u8]; 15] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -33,6 +33,10 @@ static PASSES: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-hold.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_420.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4_p32.spv.z")),
 ];
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, `ten` and `uv` for
@@ -674,6 +678,7 @@ impl Rife {
         }
 
         let mut block_preps = Vec::with_capacity(5);
+        let mut block_pad32 = [false; 5];
         for (i, &s) in SCALES.iter().enumerate() {
             let (gw, gh) = (pw / s, ph / s);
             let mut model = load(&parts[1 + i])?;
@@ -683,17 +688,20 @@ impl Rife {
             } else {
                 208
             };
-            let prep = Plan::prepare(&*owner, &model, [gw, gh], Precision::Int8, budget, false)?;
+            let prep =
+                Plan::prepare_pad32(&*owner, &model, [gw, gh], Precision::Int8, budget, false)?;
             let cin = rife_wgsl::kinds(i).len() as u32;
+            let input_cin = if prep.pad_input_32 { 32 } else { cin };
             if !prep.input_packed
                 || prep.input_shape != [cin, gh, gw]
-                || prep.layout.buffer_bytes[prep.layout.packed_of[0]] != u64::from(gw * gh * cin)
+                || prep.layout.buffer_bytes[prep.layout.packed_of[0]] != u64::from(gw * gh * input_cin)
                 || prep.output_size != [expected_cout, gh / 4 + 1, gw / 4 + 1]
             {
                 return Err(inv(format!(
                     "block {i}: plan shapes differ from the passes"
                 )));
             }
+            block_pad32[i] = prep.pad_input_32;
             block_preps.push(prep);
         }
 
@@ -985,6 +993,7 @@ impl Rife {
             for (pass, &code) in PASSES.iter().enumerate().take(9usize) {
                 let selected = match pass {
                     0 if options.fused_frame_in => None,
+                    p @ 2..=5 if block_pad32[p - 1] => Some(PASSES[9 + p]),
                     6 if fused_frame_out => Some(PASSES[10]),
                     8 if !options.hold => None,
                     _ => Some(code),

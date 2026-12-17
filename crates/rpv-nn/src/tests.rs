@@ -2270,13 +2270,23 @@ fn rife_passes_compile_and_validate() {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        if (1..6).contains(&i) {
-            // One packed word per quad of the block's input.
-            assert_eq!(
-                source.matches("dst[o + ").count(),
-                kinds(i - 1).len() / 4,
-                "{name}"
-            );
+        if let Some(rest) = name.strip_prefix("input") {
+            let p32 = rest.ends_with("_p32");
+            let idx: usize = rest
+                .trim_end_matches("_p32")
+                .parse()
+                .unwrap_or_else(|_| panic!("bad input pass {name}"));
+            if idx == 0 {
+                assert_eq!(source.matches("dst[").count(), 1, "{name}");
+            } else if p32 {
+                assert_eq!(source.matches("dst[o").count(), 2, "{name}");
+            } else {
+                assert_eq!(
+                    source.matches("dst[o + ").count(),
+                    kinds(idx).len() / 4,
+                    "{name}"
+                );
+            }
         }
         // No builtin that may fuse or reorder what FORMAT spells out.
         assert!(
