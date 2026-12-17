@@ -222,7 +222,7 @@ pub(super) struct Paired {
     /// Restoration IDs ready (`[held, ready]`) polled before picking an invented frame.
     restore_ready: Option<[Option<u64>; 2]>,
     /// The run started last: its file frame (a processor one as its device copy), the frame before
-    /// it, the invented picture's timestamp and the frame before's (none: the run does not pair).
+    /// it, the time its instants count from and the frame before's (none: the run does not pair).
     run: Option<(rpv_vkvideo::GpuFrame, u64, Option<i64>, Option<i64>)>,
     /// `RPV_RIFE2X_DUMP`, read when the plan is built.
     dump: Option<neural_slices::DumpCadence>,
@@ -349,11 +349,12 @@ struct PairedJob {
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: std::thread::JoinHandle<()>,
 }
-/// The frames "rife2x" leases: the pool frame being written for a pair `(before, id)`, the pairs
-/// ready, and the file frame the last input pass read (held until its slice completes).
+/// The frames "rife2x" leases: the pool frame being written for an instant `(before, id,
+/// eighths)` of a pair, the instants ready, and the file frame the last input pass read (held until
+/// its slice completes).
 struct PairFrames<T> {
-    writing: Option<(u64, u64, T)>,
-    ready: std::collections::VecDeque<(u64, u64, T)>,
+    writing: Option<(u64, u64, u32, T)>,
+    ready: std::collections::VecDeque<(u64, u64, u32, T)>,
     input: Option<T>,
 }
 impl<T> Default for PairFrames<T> {
@@ -372,48 +373,52 @@ impl<T: Clone> PairFrames<T> {
         let Some(r) = ready else {
             return;
         };
-        if let Some((b, i, f)) = self.writing.take()
-            && (b, i) == (r.before, r.id)
+        if let Some((b, i, e, f)) = self.writing.take()
+            && (b, i, e) == (r.before, r.id, r.eighths)
         {
-            self.ready.push_back((b, i, f));
-            // The scheduler remembers four ready pairs.
-            while self.ready.len() > 4 {
+            self.ready.push_back((b, i, e, f));
+            // The scheduler remembers eight ready instants.
+            while self.ready.len() > 8 {
                 self.ready.pop_front();
             }
         }
     }
-    /// Releases the ready pairs whose first frame is neither on screen nor ahead, and returns the
-    /// frame of the pair (`on_screen`, the next frame), or of the pair after the next frame when
-    /// that one repeats the drawing on screen.
+    /// Releases the ready instants whose pair's first frame is neither on screen nor ahead, and
+    /// returns the frame of the latest instant up to `want` of the pair beside `on_screen`
+    /// ([`neural_slices::shown_pair`]).
     fn shown(
         &mut self,
         on_screen: u64,
-        ahead: [Option<u64>; 2],
-        ahead_kind: [Option<neural_slices::PairKind>; 2],
+        ahead: [Option<u64>; 3],
+        ahead_kind: [Option<neural_slices::PairKind>; 3],
+        want: Option<u32>,
     ) -> Option<T> {
         self.ready
-            .retain(|(b, _, _)| *b == on_screen || ahead.contains(&Some(*b)));
-        let pair = if ahead_kind[0] == Some(neural_slices::PairKind::Duplicate) {
-            ahead[0].zip(ahead[1])?
-        } else {
-            (on_screen, ahead[0]?)
-        };
+            .retain(|(b, ..)| *b == on_screen || ahead.contains(&Some(*b)));
+        let pair = neural_slices::shown_pair(on_screen, ahead, ahead_kind)?;
+        let want = want?;
         self.ready
             .iter()
-            .find(|(b, i, _)| (*b, *i) == pair)
-            .map(|(_, _, f)| f.clone())
+            .filter(|&&(b, i, e, _)| (b, i) == pair && e <= want)
+            .max_by_key(|&&(_, _, e, _)| e)
+            .map(|(.., f)| f.clone())
     }
 }
 impl rpv::interp::Invented for Paired {
+    /// Beside a restoration network every pair gets only its middle instant: the invented picture
+    /// ahead is restored as one frame.
+    fn phased(&self) -> bool {
+        self.restore_ready.is_none()
+    }
     fn pick(
         &mut self,
         on_screen: u64,
-        ahead: [Option<u64>; 2],
-        ahead_kind: [Option<neural_slices::PairKind>; 2],
-        invented: bool,
+        ahead: [Option<u64>; 3],
+        ahead_kind: [Option<neural_slices::PairKind>; 3],
+        want: Option<u32>,
         paused: bool,
     ) -> Option<rpv_vkvideo::GpuFrame> {
-        let frame = self.frames.shown(on_screen, ahead, ahead_kind);
+        let frame = self.frames.shown(on_screen, ahead, ahead_kind, want);
         let restored_ok = match (self.restore_ready, &frame) {
             (Some(ids), Some(f)) => ids.contains(&Some(f.identity())),
             (Some(_), None) => false,
@@ -423,7 +428,7 @@ impl rpv::interp::Invented for Paired {
             on_screen,
             ahead,
             ahead_kind,
-            invented,
+            want,
             paused,
             restored_ok,
         );
@@ -2660,8 +2665,8 @@ impl Gpu {
         p.frames
             .ready
             .iter()
-            .find(|(b, i, _)| (*b, *i) == (on_screen, next))
-            .map(|(_, _, f)| f.clone())
+            .find(|(b, i, ..)| (*b, *i) == (on_screen, next))
+            .map(|(.., f)| f.clone())
     }
     /// Pair currently executing in RIFE `(before, id)`, if any.
     pub fn paired_running_pair(&self) -> Option<(u64, u64)> {
@@ -2701,6 +2706,9 @@ impl Gpu {
             .map(neural_slices::Scheduler::finished_ids);
         let p = self.quality_neural.paired.as_mut()?;
         p.restore_ready = restore_ready;
+        // Alone, the pairs after a drawing held on twos or threes invent three instants.
+        let replays = restore_ready.is_none().then(|| p.rife.pair_steps());
+        p.scheduler.set_replays(replays);
         Some(p as &mut dyn rpv::interp::Invented)
     }
     /// After the refresh's draw, before its slice: the slice of the refresh before has had the
@@ -2733,13 +2741,18 @@ impl Gpu {
         if let Some(p) = self.quality_neural.paired.as_mut() {
             let ready = p.scheduler.completed();
             if let Some(r) = &ready {
-                trace_at(seq, format_args!("ready {} {} {when}", r.before, r.id));
+                trace_at(
+                    seq,
+                    format_args!("ready {} {} {}/8 {when}", r.before, r.id, r.eighths),
+                );
             }
-            let pair = ready.as_ref().and_then(|r| {
+            // The dump keeps the middle instant, the picture the reference makes.
+            let middle = neural_slices::MIDDLE_INSTANT[0];
+            let pair = ready.filter(|r| r.eighths == middle).and_then(|r| {
                 let writing = p.frames.writing.as_ref()?;
                 let run = p.run.as_ref().filter(|run| run.0.identity() == r.id)?;
                 let before_pts = run.3?;
-                ((writing.0, writing.1) == (r.before, r.id))
+                ((writing.0, writing.1, writing.2) == (r.before, r.id, r.eighths))
                     .then(|| (r.before, run.0.clone(), before_pts))
             });
             if pair.is_some() && p.dump.as_mut().is_some_and(|d| d.pair()) {
@@ -2949,8 +2962,10 @@ impl Gpu {
         let Some(start) = p.scheduler.wants() else {
             return;
         };
-        let (run, before_pts) =
-            find_paired_frames(frames, start.id, start.before, |f| (f.identity(), f.pts()));
+        let (run, before_pts, from_pts) =
+            find_paired_frames(frames, [start.id, start.before, start.from], |f| {
+                (f.identity(), f.pts())
+            });
         let Some(run) = run.and_then(&mut device) else {
             trace(seq, format_args!("nostart {} device", start.id));
             return;
@@ -2968,7 +2983,7 @@ impl Gpu {
         }
         // Without the earlier frame's time there is no instant for the pair: the run only loads
         // its frame (a cut), never a picture stamped with the run frame's own time.
-        let (start, pts) = neural_slices::timed_start(start, before_pts, run.pts);
+        let (start, pts) = neural_slices::timed_start(start, before_pts, from_pts);
         let depth = if run.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
             8
         } else {
@@ -2989,8 +3004,8 @@ impl Gpu {
         trace(
             seq,
             format_args!(
-                "begin {} before {} cut {} steps {:?} pair {pair}",
-                start.id, start.before, start.cut, steps
+                "begin {} before {} from {} instants {:?} cut {} steps {:?} pair {pair}",
+                start.id, start.before, start.from, start.instants, start.cut, steps
             ),
         );
         p.scheduler.begin(start, generation, &p.costs, steps, pair);
@@ -3103,7 +3118,7 @@ impl Gpu {
         step: PairedStep,
         motion: Option<&mut rpv_vkvideo::Motion>,
     ) -> Res<()> {
-        let Some((run, before, pts, _)) = self
+        let Some((run, before, from_pts, _)) = self
             .quality_neural
             .paired
             .as_ref()
@@ -3146,8 +3161,13 @@ impl Gpu {
             if step.last && p.frame_out.is_none() {
                 p.rife.set_output_ten(ten);
             }
-            p.rife
-                .record(step.generation, cb, step.rife.clone(), None)?;
+            p.rife.set_timestep(step.eighths)?;
+            if step.replay {
+                p.rife.replay(step.generation, cb, step.rife.clone())?;
+            } else {
+                p.rife
+                    .record(step.generation, cb, step.rife.clone(), None)?;
+            }
             if step.last {
                 let out_buf = if let Some(frame_out) = p.frame_out.as_mut() {
                     frame_out.record(cb, ten)?;
@@ -3156,9 +3176,11 @@ impl Gpu {
                     p.rife.output().0
                 };
                 let motion = motion.ok_or("no motion engine for the invented frame")?;
-                let pts = pts.ok_or("an invented picture without the earlier frame's time")?;
+                let from =
+                    from_pts.ok_or("an invented picture without the earlier frame's time")?;
+                let pts = neural_slices::instant_pts(from, run.pts, step.eighths);
                 let made = motion.frame_from_buffer(cb, out_buf, &run, pts)?;
-                p.frames.writing = Some((before, run.identity(), made));
+                p.frames.writing = Some((before, run.identity(), step.eighths, made));
             }
         }
         let generation = step.generation;
@@ -3168,7 +3190,7 @@ impl Gpu {
         if let Some(p) = self.quality_neural.paired.as_mut() {
             p.rife.confirm(generation);
             if step.last
-                && let Some((_, _, made)) = &p.frames.writing
+                && let Some((.., made)) = &p.frames.writing
             {
                 rpv_vkvideo::Motion::buffer_frame_submitted(made);
             }
@@ -5874,13 +5896,14 @@ fn peek_active_net(
     Some(net)
 }
 
+/// Among `frames`, the run's frame `id` and the times of the frames `before` and `from`
+/// (`[id, before, from]`).
 fn find_paired_frames<'a, T>(
     frames: impl Iterator<Item = &'a T>,
-    id: u64,
-    before: u64,
+    [id, before, from]: [u64; 3],
     info: impl Fn(&'a T) -> (u64, i64),
-) -> (Option<&'a T>, Option<i64>) {
-    let (mut run, mut before_pts) = (None, None);
+) -> (Option<&'a T>, Option<i64>, Option<i64>) {
+    let (mut run, mut before_pts, mut from_pts) = (None, None, None);
     for f in frames {
         let (fid, pts) = info(f);
         if fid == id {
@@ -5889,11 +5912,14 @@ fn find_paired_frames<'a, T>(
         if fid == before {
             before_pts = Some(pts);
         }
-        if run.is_some() && before_pts.is_some() {
+        if fid == from {
+            from_pts = Some(pts);
+        }
+        if run.is_some() && before_pts.is_some() && from_pts.is_some() {
             break;
         }
     }
-    (run, before_pts)
+    (run, before_pts, from_pts)
 }
 
 fn build_settled<T, E>(
@@ -6339,33 +6365,98 @@ mod tests {
         let frame = Rc::new(());
         let mut f = PairFrames {
             input: Some(frame.clone()),
-            writing: Some((1, 2, frame.clone())),
+            writing: Some((1, 2, 4, frame.clone())),
             ..Default::default()
+        };
+        let ready = |before, id, eighths| {
+            Some(Ready {
+                before,
+                id,
+                eighths,
+            })
         };
         // The slice is complete and its pair not yet: the input goes back, the pair stays leased.
         f.completed(None);
         assert!(f.input.is_none() && f.writing.is_some());
-        f.completed(Some(Ready { before: 1, id: 2 }));
+        f.completed(ready(1, 2, 4));
         let (dup, motion) = (
             Some(neural_slices::PairKind::Duplicate),
             Some(neural_slices::PairKind::Motion),
         );
-        assert!(f.shown(1, [Some(2), Some(3)], [motion, motion]).is_some());
-        assert!(f.shown(1, [Some(3), None], [motion, None]).is_none());
-        // A repeat of the drawing on screen comes before the pair: its picture shows already.
-        assert!(f.shown(0, [Some(1), Some(2)], [dup, motion]).is_some());
-        assert!(f.shown(0, [Some(1), Some(2)], [motion, motion]).is_none());
+        let m3 = [motion, motion, motion];
+        let want = Some(4);
+        assert!(f.shown(1, [Some(2), Some(3), None], m3, want).is_some());
+        assert!(f.shown(1, [Some(2), Some(3), None], m3, None).is_none());
+        assert!(f.shown(1, [Some(3), None, None], m3, want).is_none());
+        // Repeats of the drawing on screen come before the pair: its picture shows already.
+        assert!(
+            f.shown(0, [Some(1), Some(2), None], [dup, motion, None], want)
+                .is_some()
+        );
+        assert!(
+            f.shown(9, [Some(0), Some(1), Some(2)], [dup, dup, motion], want)
+                .is_some()
+        );
+        assert!(f.shown(0, [Some(1), Some(2), None], m3, want).is_none());
         // Frame 1 is behind the screen: its pair goes back.
-        assert!(f.shown(2, [Some(3), None], [motion, None]).is_none());
+        assert!(f.shown(2, [Some(3), None, None], m3, want).is_none());
         assert_eq!(Rc::strong_count(&frame), 1);
         // A pair whose Ready never comes goes back on reset; one named otherwise, at once.
-        f.writing = Some((3, 4, frame.clone()));
+        f.writing = Some((3, 4, 4, frame.clone()));
         f.input = Some(frame.clone());
         f = PairFrames::default();
         assert_eq!(Rc::strong_count(&frame), 1);
-        f.writing = Some((3, 4, frame.clone()));
-        f.completed(Some(Ready { before: 5, id: 6 }));
+        f.writing = Some((3, 4, 4, frame.clone()));
+        f.completed(ready(5, 6, 4));
         assert_eq!(Rc::strong_count(&frame), 1);
+        // Another instant of the same pair is not the one written.
+        f.writing = Some((3, 4, 2, frame.clone()));
+        f.completed(ready(3, 4, 4));
+        assert_eq!(Rc::strong_count(&frame), 1);
+    }
+
+    #[test]
+    fn rife2x_frames_show_the_latest_instant_up_to_the_wanted_one() {
+        use neural_slices::{PairKind::Duplicate as D, PairKind::Motion as M, Ready};
+        let mut f = PairFrames::default();
+        // Pair (11, 12) after a drawing held on threes (10, 11 repeating it), its instants in order.
+        for e in [2, 4, 6] {
+            f.writing = Some((11, 12, e, e));
+            f.completed(Some(Ready {
+                before: 11,
+                id: 12,
+                eighths: e,
+            }));
+        }
+        let (ahead, kinds) = ([Some(11), Some(12), Some(13)], [Some(D), Some(M), Some(M)]);
+        let at = |f: &mut PairFrames<u32>, on, want| {
+            let (ahead, kinds) = if on == 10 {
+                (ahead, kinds)
+            } else {
+                ([Some(12), Some(13), None], [Some(M), Some(M), None])
+            };
+            f.shown(on, ahead, kinds, want)
+        };
+        assert_eq!(at(&mut f, 10, Some(2)), Some(2));
+        assert_eq!(at(&mut f, 10, Some(4)), Some(4));
+        assert_eq!(at(&mut f, 10, Some(6)), Some(6));
+        assert_eq!(at(&mut f, 11, Some(6)), Some(6));
+        // Never a later instant early.
+        assert_eq!(at(&mut f, 10, Some(1)), None);
+        // Only 2 ready: wanted 6 shows 2, the latest ready.
+        let mut late = PairFrames {
+            writing: Some((11, 12, 2, 2)),
+            ..Default::default()
+        };
+        late.completed(Some(Ready {
+            before: 11,
+            id: 12,
+            eighths: 2,
+        }));
+        assert_eq!(at(&mut late, 10, Some(6)), Some(2));
+        // The drawing after them on screen: the three go back.
+        f.shown(12, [Some(13), None, None], [Some(M), None, None], None);
+        assert!(f.ready.is_empty());
     }
 
     #[test]
@@ -6548,9 +6639,14 @@ mod tests {
     #[test]
     fn etapa32_find_paired_frames_scans_beyond_first_three() {
         let queue = [(10u64, 100i64), (11, 200), (12, 300), (13, 400), (14, 500)];
-        let (run, before_pts) = find_paired_frames(queue.iter(), 14, 13, |&(id, pts)| (id, pts));
+        let (run, before_pts, from_pts) =
+            find_paired_frames(queue.iter(), [14, 13, 11], |&(id, pts)| (id, pts));
         assert_eq!(run, Some(&(14, 500)));
-        assert_eq!(before_pts, Some(400));
+        assert_eq!((before_pts, from_pts), (Some(400), Some(200)));
+        // The held drawing's first frame already behind the queue: no time for it.
+        let (_, _, from_pts) =
+            find_paired_frames(queue.iter(), [14, 13, 9], |&(id, pts)| (id, pts));
+        assert_eq!(from_pts, None);
     }
 
     #[test]

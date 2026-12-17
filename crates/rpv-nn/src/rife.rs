@@ -35,8 +35,9 @@ static PASSES: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_420.spv.z")),
 ];
 const BINDINGS: u32 = 12;
-/// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, plus optional `ten` and `uv` for `final_420`.
-const PUSH_BYTES: usize = 40;
+/// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, `ten` and `uv` for
+/// `final_420`, then the blocks' timestep `t` (f32).
+const PUSH_BYTES: usize = 44;
 /// `colour_yuv` push constants: 8 shared `HEADER` words + `cx`, `cy`, `scale`, `unit`.
 const PUSH_BYTES_YUV: usize = 48;
 
@@ -905,9 +906,22 @@ impl Rife {
 
         let hold_flags = u32::from(options.hold) | (u32::from(!options.keep_block4_feat) << 1);
         let (uv_init, _) = crate::FrameOut::layout(size, false);
-        let mut words = [w, h, pw, ph, 0, hold_flags, 0, 0, 0, (uv_init / 4) as u32]
-            .into_iter()
-            .flat_map(|x| x.to_le_bytes());
+        let half = 0.5f32.to_bits();
+        let mut words = [
+            w,
+            h,
+            pw,
+            ph,
+            0,
+            hold_flags,
+            0,
+            0,
+            0,
+            (uv_init / 4) as u32,
+            half,
+        ]
+        .into_iter()
+        .flat_map(|x| x.to_le_bytes());
         let push_init: [u8; PUSH_BYTES] = std::array::from_fn(|_| words.next().unwrap());
 
         let (head_steps, block_steps) = (
@@ -1187,6 +1201,45 @@ impl Rife {
         let (uv, _) = crate::FrameOut::layout(self.size, ten);
         self.push[32..36].copy_from_slice(&u32::from(ten).to_le_bytes());
         self.push[36..40].copy_from_slice(&((uv / 4) as u32).to_le_bytes());
+    }
+
+    /// Sets the instant between the pair's pictures that the blocks' steps recorded after it invent: `eighths`
+    /// / 8, `eighths` 1..=7 (the manifest's int8 timestep code is 128 t, exact at every eighth). Starts at 4.
+    pub fn set_timestep(&mut self, eighths: u32) -> Result<()> {
+        if !(1..=7).contains(&eighths) {
+            return Err(inv(format!(
+                "timestep {eighths}/8 is not strictly between 0 and 1"
+            )));
+        }
+        let t = eighths as f32 / 8.0;
+        self.push[40..44].copy_from_slice(&t.to_bits().to_le_bytes());
+        Ok(())
+    }
+
+    /// The pair's steps (past a push's own colour and head steps): what [`Rife::replay`] records again.
+    pub fn pair_steps(&self) -> Range<usize> {
+        self.push_steps..self.steps.len()
+    }
+
+    /// Records `steps` of push `generation` again, on what its earlier ranges left (they must end at or before
+    /// where the push has reached): the pair's steps run again after [`Rife::set_timestep`] invent another
+    /// instant of the same pair. The cache's place is unchanged.
+    ///
+    /// # Safety
+    /// As [`Rife::record`].
+    pub unsafe fn replay(
+        &mut self,
+        generation: u64,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+    ) -> Result<()> {
+        let (len, push) = (self.steps.len(), self.push_steps);
+        self.cache.admit(generation, &steps, len, push, true)?;
+        let result = unsafe { self.record_steps(cb, steps, None) };
+        if result.is_err() {
+            self.cache.abandon();
+        }
+        result
     }
 
     pub fn fused_frame_in(&self) -> bool {

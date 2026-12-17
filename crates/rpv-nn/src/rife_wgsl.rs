@@ -349,7 +349,7 @@ dst[id.y * p.pw + id.x] = o;
 #[allow(clippy::needless_range_loop)]
 pub fn input_wgsl(i: usize) -> String {
     let s = SCALES[i];
-    let mut out = String::from(HEADER) + &bindings(i, "u32");
+    let mut out = header_with_extra(", ten: u32, uv: u32, t: f32") + &bindings(i, "u32");
     out += "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> feat0s: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> feat1s: array<vec4<f32>>;
@@ -466,7 +466,7 @@ flow = flow + {wt} * (fl{n} / {s}.0);
                 "mask" => "mask".into(),
                 "feat" if j < 4 => format!("fa.{}", c[j]),
                 "feat" => format!("fb.{}", c[j - 4]),
-                "timestep" => "0.5".into(),
+                "timestep" => "p.t".into(),
                 "zero" => "0.0".into(),
                 _ => unreachable!("unknown kind {k}"),
             }
@@ -776,13 +776,14 @@ return (nc2(r[0] * wy.x) + nc2(r[1] * wy.y)) + nc2(r[2] * wy.z);
 /// guard on the colour-pass pictures (3x3 maximum clipped at the picture edge) released where the flow moves
 /// (weight times `1 - s(m)`, `m` the longer of the two flow vectors at the pixel in pixels, `s` the 1..3 cubic
 /// step), then the structure lock from the fit pass's cells (binding 2; FORMAT, "Final pass"), off where the
-/// flow is still: the plain blend on static strokes and the 7x7 around them; then
+/// flow is still: the plain blend on static strokes and the 7x7 around them (the static guard's and the lock's
+/// blend cross-fades the two pictures at the pair's instant `t`); then
 /// picture k as it is through the bad-fit hold from the hold pass (binding 3); and the conversion back
 /// to Y'CbCr coded / 255 (unclamped), one quad per pixel (`w` lane 0).
 ///
 /// The workgroup shares the 10x10 tile of level differences its 3x3 maxima read.
 fn final_impl(fused_420: bool) -> String {
-    let extra = if fused_420 { ", ten: u32, uv: u32" } else { "" };
+    let extra = ", ten: u32, uv: u32, t: f32";
     let dst_ty = if fused_420 { "u32" } else { "vec4<f32>" };
     let smem_420 = if fused_420 {
         "var<workgroup> out_y: array<f32, 64>;
@@ -957,7 +958,7 @@ let a = pic0(id.x, id.y);
 var o = rife;
 if (wg > 0.0) {
 let b = pic1(id.x, id.y);
-o = nc4(rife * (1.0 - wg)) + nc4((0.5 * (a + b)) * wg);
+o = nc4(rife * (1.0 - wg)) + nc4(mix4(a, b, p.t) * wg);
 }
 let eq = cells(px, py);
 var hs = vec2<f32>(0.0);
@@ -984,7 +985,7 @@ n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
 }
 }
 let fr = nc(clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock);
-if (fr > 0.0) { o = nc4(o * (1.0 - fr)) + nc4((0.5 * (a + pic1(id.x, id.y))) * fr); }
+if (fr > 0.0) { o = nc4(o * (1.0 - fr)) + nc4(mix4(a, pic1(id.x, id.y), p.t) * fr); }
 }
 let h = max(clamp(nc((hs.x - 0.34) * 10.0), 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
 if (h > 0.0) { o = nc4(o * (1.0 - h)) + nc4(a * h); }
