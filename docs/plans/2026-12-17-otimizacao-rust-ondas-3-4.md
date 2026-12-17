@@ -1,0 +1,98 @@
+# Otimização Geral em Rust Puro Sem Perda de Qualidade — Ondas 3 e 4
+
+Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback universal sem Tensor Cores) na Onda 3 e otimizar legendas, UI/texto, áudio (DSP, resampler, decodificadores e callback RT) e capas (`rpv-still`) na Onda 4, em Rust, WGSL e SPIR-V próprios com perda zero de qualidade visual ou sonora.
+
+## Contratos
+
+- **Base instalada oficial:** `~/.local/bin/rpv` SHA-256 `3915f7406148bcc5aa8b929c8f95499228cf375b20d3afef351a4f6361d3ae3c` (`integra/onda2-stroke-still-1612` `c70b6610`, `RPV_VERSION=0.2.1`, contendo Ondas 1–2, créditos sem tremor no CamFlow e 3 instantes por pose na Completa).
+- **Isolamento:** worktree `/home/pedro/dev/worktrees/rpv-ondas-3-4` (ramo `perf/ondas-3-4-1612`) com symlink para `test-data` do checkout principal; diretório `target` exclusivo via `scripts/cpu-proof-guard.py`.
+- **100% próprio e zero perda de qualidade:** apenas Rust, WGSL e SPIR-V próprios; zero dependências externas novas (`miniz_oxide = "0.8"` já existe no workspace); pesos `.rpvnn` e `crates/rpv-nn/models.sha256` (`4/4 SUCESSO`) intocados; saída bit-exata / 0-ULP / dentro do oráculo (`camflow-equal`, `rife_fused...zero_ulp`, `bokurano-opening.pixels.sha256` 253/253, `raster_libass`, `rpv-resample` `quality`/`soxr`, FFmpeg bit-exact e `rpv-still`).
+- **A/B individual na Onda 3:** cada sub-otimização em `coop_spv.rs` ou `rife` entra apenas se vencer em GPU quente + após 2 s ociosa com 0 divergência na saída e 0 achados Vulkan sob `RPV_NN_VALIDATE=1`; empates e regressões são revertidos na hora.
+- **Guardas obrigatórios:** CPU via `python3 scripts/cpu-proof-guard.py --heavy -- <cmd>` (no worktree); GPU offscreen via `python3 scripts/phase7-offscreen-guard.py -- <cmd>` (nunca aninhado dentro do guarda CPU); player completo no `hypr-isolado` via `/home/pedro/dev/active/rpv/scripts/phase3-screen-guard.py <cmd>` usando cópia em bytes fora de `~/.local/bin/rpv`. Parar em qualquer `Xid`; saída 75 = aguardar e repetir. Sem `push` nem PR até `"publica agora"`.
+- **Marcos de instalação:** Marco 3 ao fechar a Onda 3 (`target/installed-before-onda3-1612/rpv`) e Marco 4 ao fechar a Onda 4 (`target/installed-before-onda4-1612/rpv`), sempre com cópia atômica, `scripts/warm-shader-cache.sh` e registro no `handoff.md`.
+
+## Etapas
+
+### Onda 3 — Motores Neurais (`rpv-nn` + `motion.rs`)
+
+- [ ] 3.0 **Criar worktree isolada, registrar base e capturar linha de base neural.**
+  - **Escopo:** Confirmar `sha256sum ~/.local/bin/rpv`, criar `/home/pedro/dev/worktrees/rpv-ondas-3-4` (`perf/ondas-3-4-1612` sobre `c70b6610`), congelar `/tmp/rpv-ondas-3-4-bench/rpv-base-c70b6610`, compilar `rpv-nn-check` e `rpv-motion-bench` e capturar tempos quentes e após 2 s ociosa (`restore1x`, `restore2x`, `camflow-time` 1080p/4K e `rife-pair` 1080p) em COOP e `RPV_NN_NO_COOP=1`, mais `camflow-equal` e testes RIFE 0-ULP.
+  - **Prova:** `phase7-offscreen-guard.py` com `RPV_NN_VALIDATE=1` (`0` achados), `models.sha256` `4/4 SUCESSO`.
+  - **Custo estimado:** ~20 min.
+  - **Riscos:** Worktree sem symlink `test-data` ou GPU ocupada (`< 25%` exigido).
+
+- [ ] 3.1 **Tensor Cores: aliasing de SMEM, `vec4`, bancos exatos, double-buffering `stride==1` e micro-ajustes (`coop_spv.rs`).**
+  - **Escopo:** Unificar `wg_c`/`wg_a` em 1 `OpVariable Workgroup` `array<vec4<u32>>` (inserindo barreira `Workgroup` antes do epílogo quando `k_chunks == 1`), vetorizar `wg_a` (`STS.128`), `wg_c` (`LDS.128`) e `v_wts` (`vec4`), aplicar padding exato de bancos (`wpc = 10` em `stride == 2`, `wpc = 12` em `stride == 1` ajustando `uses_pack2`), ativar `wg_a[2]` somente em `stride == 1 && k_chunks >= 2`, fazer hoist/unroll de `nearest74` em `Shuffle2xAdd`, usar `OpBitFieldInsert` no pack INT8 e ler `h` via `wg_a` em `Epi::ResL` (`k_chunks == 1`), preservando `OP_FDIV` IEEE-754 intacto.
+  - **Prova:** A/B individual quente + `--idle`, `spirv-val --target-env vulkan1.3`, `camflow-equal` (`3/3`), dumps `restore1x`/`restore2x` `max_abs == 0.0`, `RPV_NN_VALIDATE=1`.
+  - **Custo estimado:** ~35 min.
+  - **Riscos:** Falha de `spirv-val` no aliasing de ponteiro `i32`/`u32` (fallback: `array<vec4<i32>>` + `OP_BITCAST`); nunca usar `wpc = 12` nem `wg_a[2]` em `stride == 2`.
+
+- [ ] 3.2 **Tensor Cores: epílogo `STG.E.128` coalescido, `tile_n` exato e fim de ociosidade de ondas (`coop_spv.rs`, `exec.rs`, `motion.rs`).**
+  - **Escopo:** Inverter o fluxo de saída mantendo `n` externo, estagiar words empacotados na `wg_a` morta e descarregar `STG.E.128` contíguo (e 3× `u32` coalescidos em `cout = 24`), corrigir `tile_n` múltiplo de 16 para `cout ∈ {48, 80, 208}`, ativar `tile_w = 16` em `stride == 1` quando `ow % 32 != 0 && ow % 16 == 0` ou `wgs < 320` (incl. `(16, 8, 64)` no RIFE `b3.res`), e remover barreira redundante em `motion.rs:3487`.
+  - **Prova:** A/B individual em `restore1x`, `restore2x`, `camflow-time` e `rife-pair` (quente + ociosa), bit-exato, `motion_gpu` e `RPV_NN_VALIDATE=1` (`0` achados de sync).
+  - **Custo estimado:** ~30 min.
+  - **Riscos:** Pressão de registradores no epílogo se `n` deixar de ser o laço externo; nunca ativar `(16, 8, 64)` em `stride == 2`.
+
+- [ ] 3.3 **RIFE completo 0-ULP sobre `c70b6610` (`rife.rs`, `rife_wgsl.rs`, `build.rs`, `tests.rs`).**
+  - **Escopo:** Ativar `prepare_pad32` + `STG.E.128` em `input0..4` + `corners` compartilhado em `input1..4`; fundir `colour_yuv + head.0` em SMEM `33×17` no caminho `fused_frame_in` mantendo escrita `RGB[k]` com `nc()` e alinhando `push_steps`/`pair_steps()` aos 3 instantes de `Rife::replay`; adotar `pack4xI8` + SPIR-V `1.6` condicional em `build.rs`; manter `(p0_self, p1_self)` em registradores em `final`/`final_420` (zerando releituras de `pic0`/`pic1`, testando WG `16×8` vs `32×4` em 8-bit) e compactar `fit` (`li < 16u` + redução paralela `li < 8u`).
+  - **Prova:** `cargo test -p rpv-nn --lib` (`spirv-val`), `RPV_NN_VALIDATE=1 cargo test -p rpv-nn --bin rpv-nn-check -- --ignored --test-threads=1` (`0` bytes de diff vs unfused), `rife-pair` A/B 1080p quente + `--idle`.
+  - **Custo estimado:** ~30 min.
+  - **Riscos:** Manter intactos `PUSH_BYTES = 44`, `mix4(a, b, p.t)` e caminho não fundido; isentar `colour_yuv_head0` da asserção `!source.contains("fma")` em `tests.rs`.
+
+- [ ] 3.4 **Bordas na RTX 3080 Ti e fallback universal `NO_COOP` (`variants.txt`, `variant.rs`, `exec.rs`, `tests.rs`).**
+  - **Escopo:** Adicionar `p2` em `3 32 3 f prelu` (`restore2x conv1`), relaxar `pixel_load` em `wgsl_px` para `tile && k == 3 && matches!(cin, 16 | 24 | 32)` (cobrindo `restore1x tail57` e `NO_COOP` `ResL`/`Lrelu`) e vetorizar `wts`; implementar tiling SMEM `cq_tile` (`SMEM <= 32 KiB`), `px = 2/4` e cargas `vec4<u32>` em `variant.rs`/`variants.txt` para `split > 0`, `stride == 2`, `k == 2` e `Shuffle2xAdd` (`32/64→12`), atualizando os 3 testes acoplados ao texto WGSL. Manter `RPV_NN_FUSE2` desligado e não mover `AddY` para TC.
+  - **Prova:** `cargo test -p rpv-nn --lib`, `listed_network_files_run_every_convolution_in_a_variant`, paridade + tempos em COOP e `RPV_NN_NO_COOP=1`, `RPV_TEST_NO_INT8=1`, sob `RPV_NN_VALIDATE=1`.
+  - **Custo estimado:** ~35 min.
+  - **Riscos:** Nunca ativar `p2`/`p4` em formas cujo WGSL ainda não divide por `key.px` (`exec.rs:985`).
+
+- [ ] 3.5 **Fechamento da Onda 3, revisão Vulkan, A/B no `hypr-isolado` e Marco de Instalação 3.**
+  - **Escopo:** Revisão dedicada Vulkan/SPIR-V/concorrência no diff da Onda 3, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte `rpv-nn`/`rpv-image-vk`/`rpv-vkvideo`/`rpv`, build release `RPV_VERSION=0.2.1`), provas GPU cross-crate (`restore`, `motion_gpu`, `rpv-motion-bench --quick`), `models.sha256`, A/B intercalado no `hypr-isolado` contra `/tmp/rpv-ondas-3-4-bench/rpv-base-c70b6610` com conferência visual em `.preview/onda3-marco3/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda3-1612/rpv`), `scripts/warm-shader-cache.sh`, registro no `handoff.md` e cópia congelada `rpv-marco3`.
+  - **Prova:** Todos os portões acima verdes com `0` Xids e `0` achados Vulkan.
+  - **Custo estimado:** ~45 min.
+
+---
+
+### Onda 4 — Legendas, UI/Texto, Áudio e Capas (`rpv-still`)
+
+- [ ] 4.0 **Capturar linha de base de Legendas, UI/Texto, Áudio e Capas sobre o Marco 3.**
+  - **Escopo:** Medir via `cpu-proof-guard.py --heavy` os tempos de `bokurano_opening_libass_and_exact_pixels`, `RPV_RASTER_QUICK=1 raster_libass`, benchmarks `performance` de `rpv-resample`, `rpv-aac`, `rpv-vorbis`, `rpv-opus`, `rpv-ac3`, `rpv-flac`, mais medições release de `rpv-dsp`, `rpv-dts`, `rpv-mp3`, `rpv-still` e `Font::layout`/ponte estática.
+  - **Prova:** Logs gravados em `~/.cache/espreme/rpv/20261217/onda4/base/`.
+  - **Custo estimado:** ~20 min.
+
+- [ ] 4.1 **Ponte de legendas, `rpv-text` (OSD/UI) e parser/layout ASS (`rich_subtitle.rs`, `main.rs`, `sub_style.rs`, `rpv-assrender`, `rpv-text`, `rpv-ass`).**
+  - **Escopo:** Expor validade estática em `Renderer` para `SubtitleWorker` saltar `cursor = until` sem girar a 166 Hz, pular wakeups cobertos em `main.rs`, remover clone duplo de `Vec<Image>`, usar `has_bitmaps` + busca binária e poupar `Arc` em `lift_above`; eliminar $O(N^2)$–$O(N^3)$ e `parse_script` por pacote na thread de apresentação (`sub_style.rs` via `HashMap` + header cacheado + `Arc<[Cue]>`); indexar `event_cache`/`settled_cache` por `read_order` para `sync_events` não limpar cache ativo, detectar platôs estáticos de `\fad`/`\move`/`\t`, trocar `last_layout` por `bool`, eliminar 4× `String`/char em `build_chars`/`face_for`, trocar 6 `HashMap<usize, _>` por `Vec` e `TimeIndex` na stack; cachear `ShaperData`/`ShaperInstance` em `rpv_text::Font`, reciclar `UnicodeBuffer` (`GlyphBuffer::clear()`), pré-computar métricas em `FaceShaper`, acelerar rasterizador de UI e reusar `Arc<[u8]>` em `catalog.rs`; pré-compilar `Format:` em `rpv-ass`, `args` na stack e dispatch por 1º byte em `TAG_NAMES` + evitar `ass_text()` ocioso.
+  - **Prova:** `cargo test -p rpv-ass -p rpv-text -p rpv-assrender -p rpv --lib`, `layout_libass`, `raster_libass` e `bokurano_opening_libass_and_exact_pixels` (253/253 SHA-256 exato).
+  - **Custo estimado:** ~30 min.
+
+- [ ] 4.2 **`Mask::crop`, fim de cópias duplas, blur 100% bit-exact, caches LRU, bitmap subs e desenho GPU instanciado.**
+  - **Escopo:** Fast-path de identidade em `Mask::crop`; migrar armazenamento de bitmaps para `Arc<Vec<u8>>` com mutação in-place (`Arc::get_mut`) e cópia em bloco quando `stride == row`; criar pool dedicado de blur separado do `ThreadPool` principal (zero deadlock / sobre-subscrição) com strip-tiling em registradores na ordem exata `0..2r+1` sem FMA nem dobramento simétrico em `convolve_axis`, ring buffer de 3 linhas em `be_blur` e laços constantes sem `weights` `Vec` em `expand_axis`/`shrink_axis`; chunking em `parallel_run` preservando `catch_unwind`; LRU + teto em bytes em todos os caches (incl. `clip_cache`); otimizar stroker/rasterizador (`atan2` condicional + `sin_cos()`, `offset` in-place, `transform_and_flatten`, cache `matrix`, scratch `thread_local!`, `sqrt`, `first == last`) validando 253/253 em `bokurano`; cache RLE em fades PGS + PGS/VobSub/DVBSub sem clones extras; trocar `wait_idle` por `wait_all_fences` e `draw_subtitles` em `gpu_subtitle.rs`/`subtitle.wgsl` por 1 `cmd_draw` instanciado com SSBO `FRAMES_IN_FLIGHT`.
+  - **Prova:** suítes de legendas + `gpu_subtitle`, `bokurano` 253/253 SHA-256 exato, `RPV_RASTER_QUICK=1 raster_libass`, oráculos PGS/VobSub/DVBSub, teste de estresse paralelo sem deadlock e `RPV_NN_VALIDATE=1` (`0` achados).
+  - **Custo estimado:** ~30 min.
+  - **Riscos:** Qualquer mudança numérica que quebre 1 LSB do SHA-256 de `bokurano` é revertida na hora.
+
+- [ ] 4.3 **Áudio DSP (`rpv-dsp`) e transformadas rápidas em `rpv-dts` e `rpv-mp3` (100% Rust safe).**
+  - **Escopo:** `rpv-dsp`: `Fft` iterativo mixed-radix 2/3/4/5 no lugar de `fft_rec`, `HalfImdct` via 1× `Fft(n/2)` (modelo `rpv-ac3`) preservando escala `1/(n*32768)`, e `Imdct` via `Fft(block/4)` com fallback `block % 4 != 0`; `rpv-dts`: trocar `Imdct32`/`Imdct64` $O(N^2)$ do core float por FFT 16/32 pts (mantendo `fixed.rs` intocado), hoist dos 28 planos e `xll` + `Cow` em `normalize()`; `rpv-mp3`: IMDCT 36/12 fatorado (Lee) + DCT-II 32 pts em borboleta + eliminar clones de `Granule` e alocações de `buffer`/`pcm`.
+  - **Prova:** `cargo test -p rpv-dsp -p rpv-aac -p rpv-vorbis -p rpv-opus -p rpv-wma -p rpv-dts -p rpv-mp3`, oráculos FFmpeg (incl. DTS XLL bit-exact) e benchmarks contra 4.0.
+  - **Custo estimado:** ~25 min.
+
+- [ ] 4.4 **Áudio Runtime RT-safe (`audio.rs`), `rpv-resample` e demais decodificadores.**
+  - **Escopo:** `rpv-resample`: tabela polifásica exata no regime nominal `scale == 1.0` (`L <= 512`), tabela 2048-phase sob demanda com pré-interpolação única por quadro (`>= 2` canais) e teste click-free `< -110 dB`, cache global `Arc<Kernel>` e fast-paths em `remix.rs`; `audio.rs` + `playback_audio.rs`: pré-alocar `s.samples` e scratch de `tail` (zero alloc sob `Mutex`), cópia em bloco `as_slices()` + fast-path `gain == 1.0` em `fill()`, passthrough 1-lock zero-cópia extra e coalescência de blocos contíguos em `push()` (TrueHD); corte de alocações e gargalos quentes em `rpv-opus`, `rpv-aac`, `rpv-vorbis` (incl. LUT Huffman 8–9 bits), `rpv-flac` (leitor `u64` + LUT CRC-16 + scratch), `rpv-ac3` e `rpv-truehd`.
+  - **Prova:** `rpv-resample` (`quality`, `soxr`), `rpv --lib audio`, oráculos bit-exact (`rpv-truehd`, `rpv-flac`, `rpv-dts` XLL) e FFmpeg (`opus`, `aac`, `vorbis`, `ac3`) + benchmarks vs 4.0.
+  - **Custo estimado:** ~30 min.
+
+- [ ] 4.5 **Capas na Home (`crates/rpv-still`).**
+  - **Escopo:** `shrink` row-major fundido; JPEG IDCT inteiro rápido (Loeffler/AAN) + `>> 4` em 4:2:0 + eliminação de clones em `decode_raw`/`upsample`; PNG com `miniz_oxide::inflate::core::decompress` (`TINFL_FLAG_IGNORE_ADLER32`, já no workspace, preservando `damaged_at` em truncados e `pub mod inflate`), filtros sem branches internos, `split_at_mut` sem `previous.copy_from_slice` e fast-paths por linha `RGBA8`/`RGB8`.
+  - **Prova:** `cargo test -p rpv-still` (PNGs byte-exatos, JPEGs `max <= 2/3` e `PSNR >= 45 dB`, `mutation`) + `playback_still_tests` + microbench vs 4.0.
+  - **Custo estimado:** ~15 min.
+
+- [ ] 4.6 **Fechamento da Onda 4, revisão RT/Vulkan, prova no `hypr-isolado` e Marco de Instalação 4.**
+  - **Escopo:** Revisão dedicada de concorrência/RT/Vulkan no diff da Onda 4, CI CPU completo (`fmt`, `clippy -D warnings`, check Windows, suíte completa, `bokurano` 253/253, `RPV_RASTER_QUICK=1 raster_libass`, oráculos de áudio e `rpv-still`, build release `RPV_VERSION=0.2.1`), comparativo final de benchmarks, prova completa no `hypr-isolado` com conferência visual em `.preview/onda4-marco4/`, instalação atômica em `~/.local/bin/rpv` (volta em `target/installed-before-onda4-1612/rpv`), `scripts/warm-shader-cache.sh` e atualização final do `handoff.md`.
+  - **Prova:** Todos os portões verdes, `0` Xids e `0` achados Vulkan.
+  - **Custo estimado:** ~40 min.
+
+## Decisões tomadas e descartadas
+
+- **Descartado na Onda 3 (`RPV_NN_FUSE2` e `AddY` em TC):** `RPV_NN_FUSE2` piora o roofline de `restore2x` na RTX 3080 Ti (+33,3% MMAs no tile `30×8` sobre passa de banda não-fundida + spill/ocupância); portar `24→3 AddY` para Tensor Cores desperdiçaria 93,75% da matriz 16×16.
+- **Descartado na Onda 3 (`wpc = 12` e `wg_a[2]`/`(16,8,64)` em `stride == 2`):** derrubam ocupância na Ampere e mantêm conflito de banco 2-way; substituídos por `wpc = 10` em `stride == 2` e restrição a `stride == 1`.
+- **Descartado na Onda 4 (dobramento simétrico `(-k, +k)` e FMA em `convolve_axis`):** mudam arredondamento `f32` em bordas `127.5` e quebram `bokurano-opening.pixels.sha256`; substituídos por strip-tiling em registradores na ordem exata `0..2r+1` sem FMA.
+- **Adotado na Onda 4 (`map_rows_parallel` em pool próprio):** evita deadlock e sobre-subscrição quando chamado de dentro dos workers de `ThreadPool`.
