@@ -279,9 +279,16 @@ impl QuadVlc {
 }
 
 pub(crate) struct Dsp {
-    imdct36: [[f32; 18]; 36],
-    imdct12: [[f32; 6]; 12],
-    matrix: [[f32; 32]; 32],
+    rot9_cos: [f32; 9],
+    rot9_sin: [f32; 9],
+    tw9_re: [f32; 9],
+    tw9_im: [f32; 9],
+    rot3_cos: [f32; 3],
+    rot3_sin: [f32; 3],
+    dct_inv2cos32: [f32; 16],
+    dct_inv2cos16: [f32; 8],
+    dct_inv2cos8: [f32; 4],
+    dct_inv2cos4: [f32; 2],
     window: [f32; 512],
     expval: [[f32; 16]; 512],
     exp_table: [f32; 512],
@@ -302,23 +309,43 @@ pub fn dsp() -> &'static Dsp {
 }
 
 fn build_dsp() -> Dsp {
-    let mut imdct36 = [[0.0f32; 18]; 36];
-    for (i, row) in imdct36.iter_mut().enumerate() {
-        for (k, value) in row.iter_mut().enumerate() {
-            *value = (PI / 72.0 * (2.0 * i as f64 + 19.0) * (2.0 * k as f64 + 1.0)).cos() as f32;
-        }
+    let mut rot9_cos = [0.0f32; 9];
+    let mut rot9_sin = [0.0f32; 9];
+    let mut tw9_re = [0.0f32; 9];
+    let mut tw9_im = [0.0f32; 9];
+    for idx in 0..9 {
+        let angle = -PI * (idx as f64 + 0.125) / 18.0;
+        let (s, c) = angle.sin_cos();
+        rot9_cos[idx] = c as f32;
+        rot9_sin[idx] = s as f32;
+        let tw_angle = -2.0 * PI * idx as f64 / 9.0;
+        let (ts, tc) = tw_angle.sin_cos();
+        tw9_re[idx] = tc as f32;
+        tw9_im[idx] = ts as f32;
     }
-    let mut imdct12 = [[0.0f32; 6]; 12];
-    for (i, row) in imdct12.iter_mut().enumerate() {
-        for (k, value) in row.iter_mut().enumerate() {
-            *value = (PI / 24.0 * (2.0 * i as f64 + 7.0) * (2.0 * k as f64 + 1.0)).cos() as f32;
-        }
+    let mut rot3_cos = [0.0f32; 3];
+    let mut rot3_sin = [0.0f32; 3];
+    for idx in 0..3 {
+        let angle = -PI * (idx as f64 + 0.125) / 6.0;
+        let (s, c) = angle.sin_cos();
+        rot3_cos[idx] = c as f32;
+        rot3_sin[idx] = s as f32;
     }
-    let mut matrix = [[0.0f32; 32]; 32];
-    for (i, row) in matrix.iter_mut().enumerate() {
-        for (k, value) in row.iter_mut().enumerate() {
-            *value = (i as f64 * (2.0 * k as f64 + 1.0) * PI / 64.0).cos() as f32;
-        }
+    let mut dct_inv2cos32 = [0.0f32; 16];
+    for (k, slot) in dct_inv2cos32.iter_mut().enumerate() {
+        *slot = (0.5 / ((2.0 * k as f64 + 1.0) * PI / 64.0).cos()) as f32;
+    }
+    let mut dct_inv2cos16 = [0.0f32; 8];
+    for (k, slot) in dct_inv2cos16.iter_mut().enumerate() {
+        *slot = (0.5 / ((2.0 * k as f64 + 1.0) * PI / 32.0).cos()) as f32;
+    }
+    let mut dct_inv2cos8 = [0.0f32; 4];
+    for (k, slot) in dct_inv2cos8.iter_mut().enumerate() {
+        *slot = (0.5 / ((2.0 * k as f64 + 1.0) * PI / 16.0).cos()) as f32;
+    }
+    let mut dct_inv2cos4 = [0.0f32; 2];
+    for (k, slot) in dct_inv2cos4.iter_mut().enumerate() {
+        *slot = (0.5 / ((2.0 * k as f64 + 1.0) * PI / 8.0).cos()) as f32;
     }
     // Requantization tables, generated exactly like the reference floating point decoder:
     // value^(4/3) * 2^(exponent/4) / IMDCT_SCALAR.
@@ -451,9 +478,16 @@ fn build_dsp() -> Dsp {
     }
 
     Dsp {
-        imdct36,
-        imdct12,
-        matrix,
+        rot9_cos,
+        rot9_sin,
+        tw9_re,
+        tw9_im,
+        rot3_cos,
+        rot3_sin,
+        dct_inv2cos32,
+        dct_inv2cos16,
+        dct_inv2cos8,
+        dct_inv2cos4,
         window,
         expval,
         exp_table,
@@ -762,6 +796,150 @@ impl Dsp {
     }
 
     /// IMDCT and overlap-add for one granule, writing 18 blocks of 32 subband samples.
+    #[inline]
+    fn imdct36_fast(&self, input: &[f32], out: &mut [f32; 36]) {
+        const SIN60: f32 = 0.866_025_4;
+        let mut re = [0.0f32; 9];
+        let mut im = [0.0f32; 9];
+        for idx in 0..9 {
+            let a = -input[17 - 2 * idx];
+            let b = input[2 * idx];
+            let c = self.rot9_cos[idx];
+            let s = self.rot9_sin[idx];
+            re[idx] = a * c - b * s;
+            im[idx] = a * s + b * c;
+        }
+        // 3x3 digit-reversal transpose.
+        for (a, b) in [(1, 3), (2, 6), (5, 7)] {
+            re.swap(a, b);
+            im.swap(a, b);
+        }
+        // Stage 1: radix-3 (len = 3), twiddle-free.
+        for start in [0usize, 3, 6] {
+            let (x0r, x0i) = (re[start], im[start]);
+            let (x1r, x1i) = (re[start + 1], im[start + 1]);
+            let (x2r, x2i) = (re[start + 2], im[start + 2]);
+            let sr = x1r + x2r;
+            let si = x1i + x2i;
+            let dr = x1r - x2r;
+            let di = x1i - x2i;
+            let mr = x0r - 0.5 * sr;
+            let mi = x0i - 0.5 * si;
+            re[start] = x0r + sr;
+            im[start] = x0i + si;
+            re[start + 1] = mr + SIN60 * di;
+            im[start + 1] = mi - SIN60 * dr;
+            re[start + 2] = mr - SIN60 * di;
+            im[start + 2] = mi + SIN60 * dr;
+        }
+        // Stage 2: radix-3 (len = 9, step = 1).
+        for offset in 0..3 {
+            let (w1r, w1i) = (self.tw9_re[offset], self.tw9_im[offset]);
+            let (w2r, w2i) = (self.tw9_re[2 * offset], self.tw9_im[2 * offset]);
+            let (x0r, x0i) = (re[offset], im[offset]);
+            let (a1r, a1i) = (re[offset + 3], im[offset + 3]);
+            let (a2r, a2i) = (re[offset + 6], im[offset + 6]);
+            let x1r = a1r * w1r - a1i * w1i;
+            let x1i = a1r * w1i + a1i * w1r;
+            let x2r = a2r * w2r - a2i * w2i;
+            let x2i = a2r * w2i + a2i * w2r;
+            let sr = x1r + x2r;
+            let si = x1i + x2i;
+            let dr = x1r - x2r;
+            let di = x1i - x2i;
+            let mr = x0r - 0.5 * sr;
+            let mi = x0i - 0.5 * si;
+            re[offset] = x0r + sr;
+            im[offset] = x0i + si;
+            re[offset + 3] = mr + SIN60 * di;
+            im[offset + 3] = mi - SIN60 * dr;
+            re[offset + 6] = mr - SIN60 * di;
+            im[offset + 6] = mi + SIN60 * dr;
+        }
+        for k in 0..9 {
+            let a = re[k];
+            let b = im[k];
+            let c = self.rot9_cos[k];
+            let s = self.rot9_sin[k];
+            let h_even = a * c - b * s;
+            let h_odd = a * s + b * c;
+            let idx_even = 2 * k;
+            if idx_even < 9 {
+                out[8 - idx_even] = h_even;
+                out[9 + idx_even] = -h_even;
+            } else {
+                let u = idx_even - 9;
+                out[18 + u] = -h_even;
+                out[35 - u] = -h_even;
+            }
+            let idx_odd = 17 - 2 * k;
+            if idx_odd < 9 {
+                out[8 - idx_odd] = h_odd;
+                out[9 + idx_odd] = -h_odd;
+            } else {
+                let u = idx_odd - 9;
+                out[18 + u] = -h_odd;
+                out[35 - u] = -h_odd;
+            }
+        }
+    }
+
+    #[inline]
+    fn imdct12_fast(&self, input: &[f32], window_offset: usize, out: &mut [f32; 12]) {
+        const SIN60: f32 = 0.866_025_4;
+        let mut re = [0.0f32; 3];
+        let mut im = [0.0f32; 3];
+        for idx in 0..3 {
+            let a = -input[3 * (5 - 2 * idx) + window_offset];
+            let b = input[3 * (2 * idx) + window_offset];
+            let c = self.rot3_cos[idx];
+            let s = self.rot3_sin[idx];
+            re[idx] = a * c - b * s;
+            im[idx] = a * s + b * c;
+        }
+        let (x0r, x0i) = (re[0], im[0]);
+        let (x1r, x1i) = (re[1], im[1]);
+        let (x2r, x2i) = (re[2], im[2]);
+        let sr = x1r + x2r;
+        let si = x1i + x2i;
+        let dr = x1r - x2r;
+        let di = x1i - x2i;
+        let mr = x0r - 0.5 * sr;
+        let mi = x0i - 0.5 * si;
+        re[0] = x0r + sr;
+        im[0] = x0i + si;
+        re[1] = mr + SIN60 * di;
+        im[1] = mi - SIN60 * dr;
+        re[2] = mr - SIN60 * di;
+        im[2] = mi + SIN60 * dr;
+        for k in 0..3 {
+            let a = re[k];
+            let b = im[k];
+            let c = self.rot3_cos[k];
+            let s = self.rot3_sin[k];
+            let h_even = a * c - b * s;
+            let h_odd = a * s + b * c;
+            let idx_even = 2 * k;
+            if idx_even < 3 {
+                out[2 - idx_even] = h_even;
+                out[3 + idx_even] = -h_even;
+            } else {
+                let u = idx_even - 3;
+                out[6 + u] = -h_even;
+                out[11 - u] = -h_even;
+            }
+            let idx_odd = 5 - 2 * k;
+            if idx_odd < 3 {
+                out[2 - idx_odd] = h_odd;
+                out[3 + idx_odd] = -h_odd;
+            } else {
+                let u = idx_odd - 3;
+                out[6 + u] = -h_odd;
+                out[11 - u] = -h_odd;
+            }
+        }
+    }
+
     pub fn imdct(&self, g: &Granule, overlap: &mut [[f32; 18]; 32], out: &mut [[f32; 32]; 18]) {
         let long_end = if g.block_type == 2 {
             if g.switch_point { 2 } else { 0 }
@@ -780,13 +958,11 @@ impl Dsp {
                 } else {
                     &self.window_long[g.block_type as usize & 3]
                 };
+                let mut raw = [0.0f32; 36];
+                self.imdct36_fast(input, &mut raw);
                 let mut windowed = [0.0f32; 36];
                 for i in 0..36 {
-                    let mut sum = 0.0f32;
-                    for (k, &coefficient) in input.iter().enumerate() {
-                        sum += coefficient * self.imdct36[i][k];
-                    }
-                    let mut value = sum * window[i];
+                    let mut value = raw[i] * window[i];
                     if parity && (i & 1) == 1 {
                         value = -value;
                     }
@@ -802,13 +978,11 @@ impl Dsp {
                     result[i] = buffer[i];
                 }
                 for window in 0..3 {
+                    let mut raw = [0.0f32; 12];
+                    self.imdct12_fast(input, window, &mut raw);
                     let mut transformed = [0.0f32; 12];
                     for i in 0..12 {
-                        let mut sum = 0.0f32;
-                        for k in 0..6 {
-                            sum += input[3 * k + window] * self.imdct12[i][k];
-                        }
-                        let mut value = sum * self.window_short[i];
+                        let mut value = raw[i] * self.window_short[i];
                         if parity && (i & 1) == 1 {
                             value = -value;
                         }
@@ -860,6 +1034,80 @@ impl Dsp {
         self.synthesize_gain(state, offset, dither, subband, out, OUTPUT_GAIN);
     }
 
+    #[inline]
+    fn dct4(&self, x: &[f32; 4]) -> [f32; 4] {
+        const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let e0 = x[0] + x[3];
+        let e1 = x[1] + x[2];
+        let o0 = (x[0] - x[3]) * self.dct_inv2cos4[0];
+        let o1 = (x[1] - x[2]) * self.dct_inv2cos4[1];
+        let y0 = e0 + e1;
+        let y2 = (e0 - e1) * INV_SQRT2;
+        let z0 = o0 + o1;
+        let z1 = (o0 - o1) * INV_SQRT2;
+        [y0, z0 + z1, y2, z1]
+    }
+
+    #[inline]
+    fn dct8(&self, x: &[f32; 8]) -> [f32; 8] {
+        let mut e = [0.0f32; 4];
+        let mut o = [0.0f32; 4];
+        for k in 0..4 {
+            e[k] = x[k] + x[7 - k];
+            o[k] = (x[k] - x[7 - k]) * self.dct_inv2cos8[k];
+        }
+        let even = self.dct4(&e);
+        let odd = self.dct4(&o);
+        [
+            even[0],
+            odd[0] + odd[1],
+            even[1],
+            odd[1] + odd[2],
+            even[2],
+            odd[2] + odd[3],
+            even[3],
+            odd[3],
+        ]
+    }
+
+    #[inline]
+    fn dct16(&self, x: &[f32; 16]) -> [f32; 16] {
+        let mut e = [0.0f32; 8];
+        let mut o = [0.0f32; 8];
+        for k in 0..8 {
+            e[k] = x[k] + x[15 - k];
+            o[k] = (x[k] - x[15 - k]) * self.dct_inv2cos16[k];
+        }
+        let even = self.dct8(&e);
+        let odd = self.dct8(&o);
+        let mut out = [0.0f32; 16];
+        for r in 0..8 {
+            out[2 * r] = even[r];
+            out[2 * r + 1] = if r < 7 { odd[r] + odd[r + 1] } else { odd[r] };
+        }
+        out
+    }
+
+    #[inline]
+    fn dct32(&self, subband: &[f32]) -> [f32; 32] {
+        let mut e = [0.0f32; 16];
+        let mut o = [0.0f32; 16];
+        for k in 0..16 {
+            let a = subband[k];
+            let b = subband[31 - k];
+            e[k] = a + b;
+            o[k] = (a - b) * self.dct_inv2cos32[k];
+        }
+        let even = self.dct16(&e);
+        let odd = self.dct16(&o);
+        let mut out = [0.0f32; 32];
+        for r in 0..16 {
+            out[2 * r] = even[r];
+            out[2 * r + 1] = if r < 15 { odd[r] + odd[r + 1] } else { odd[r] };
+        }
+        out
+    }
+
     /// Same filter bank with an explicit output gain. Layer I/II feed subband samples already
     /// in the reference 23-bit fixed-point scale, so they use a different gain from Layer III.
     #[allow(clippy::too_many_arguments)]
@@ -872,14 +1120,7 @@ impl Dsp {
         out: &mut [f32; 32],
         gain: f32,
     ) {
-        let mut transformed = [0.0f32; 32];
-        for (i, value) in transformed.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for (k, &sample) in subband.iter().enumerate().take(32) {
-                sum += sample * self.matrix[i][k];
-            }
-            *value = sum;
-        }
+        let transformed = self.dct32(&subband[..32]);
         state[*offset..*offset + 32].copy_from_slice(&transformed);
         for i in 0..32 {
             state[*offset + 512 + i] = state[*offset + i];
@@ -1225,18 +1466,63 @@ mod tests {
             dsp.imdct(&g, &mut overlap, &mut out);
 
             for i in 0..18 {
-                let expected = dsp.imdct36[18 + i][0] * dsp.window_long[0][18 + i];
+                let cos_coeff =
+                    (PI / 72.0 * (2.0 * (18 + i) as f64 + 19.0)).cos() as f32;
+                let expected = cos_coeff * dsp.window_long[0][18 + i];
                 assert!(
                     (overlap[0][i] - expected).abs() < 1e-6,
                     "block type {block_type}: band 0 must use the normal window"
                 );
-                let expected =
-                    dsp.imdct36[18 + i][0] * dsp.window_long[block_type as usize][18 + i];
+                let expected = cos_coeff * dsp.window_long[block_type as usize][18 + i];
                 assert!(
                     (overlap[2][i] - expected).abs() < 1e-6,
                     "block type {block_type}: band 2 must use the block-type window"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fast_imdct_and_dct32_match_direct_formulas() {
+        let d = dsp();
+        let in18: [f32; 18] = std::array::from_fn(|k| ((k as f32 + 1.0) * 0.31).sin() * 2.5);
+        let mut out36 = [0.0f32; 36];
+        d.imdct36_fast(&in18, &mut out36);
+        for (i, &got) in out36.iter().enumerate() {
+            let mut expected = 0.0f64;
+            for (k, &x) in in18.iter().enumerate() {
+                expected +=
+                    f64::from(x) * (PI / 72.0 * (2.0 * i as f64 + 19.0) * (2.0 * k as f64 + 1.0)).cos();
+            }
+            let diff = (got - expected as f32).abs();
+            assert!(diff < 1e-4, "imdct36 i={i}: got={got}, exp={expected}, diff={diff}");
+        }
+
+        let in12: [f32; 18] = std::array::from_fn(|k| ((k as f32 + 1.0) * 0.43).cos() * 2.5);
+        for w in 0..3 {
+            let mut out12 = [0.0f32; 12];
+            d.imdct12_fast(&in12, w, &mut out12);
+            for (i, &got) in out12.iter().enumerate() {
+                let mut expected = 0.0f64;
+                for k in 0..6 {
+                    expected += f64::from(in12[3 * k + w])
+                        * (PI / 24.0 * (2.0 * i as f64 + 7.0) * (2.0 * k as f64 + 1.0)).cos();
+                }
+                let diff = (got - expected as f32).abs();
+                assert!(diff < 1e-4, "imdct12 w={w} i={i}: got={got}, exp={expected}, diff={diff}");
+            }
+        }
+
+        let in32: [f32; 32] = std::array::from_fn(|k| ((k as f32 + 1.0) * 0.19).sin() * 3.0);
+        let out32 = d.dct32(&in32);
+        for (i, &got) in out32.iter().enumerate() {
+            let mut expected = 0.0f64;
+            for (k, &x) in in32.iter().enumerate() {
+                expected +=
+                    f64::from(x) * (i as f64 * (2.0 * k as f64 + 1.0) * PI / 64.0).cos();
+            }
+            let diff = (got - expected as f32).abs();
+            assert!(diff < 1e-4, "dct32 i={i}: got={got}, exp={expected}, diff={diff}");
         }
     }
 

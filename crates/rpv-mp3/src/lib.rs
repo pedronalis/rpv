@@ -239,6 +239,7 @@ pub struct Decoder {
     time_base: Rational,
     next_pts: Option<i64>,
     reservoir: Vec<u8>,
+    main_buffer: Vec<u8>,
     main_data_begin: usize,
     granules: [[Granule; 2]; 2],
     overlap: [[[f32; 18]; 32]; 2],
@@ -268,6 +269,7 @@ impl Decoder {
             time_base: stream.time_base,
             next_pts: None,
             reservoir: Vec::new(),
+            main_buffer: Vec::new(),
             main_data_begin: 0,
             granules: [
                 [Granule::default(), Granule::default()],
@@ -481,6 +483,7 @@ impl Decoder {
     /// stream never reaches this path.
     fn reset_layer_state(&mut self) {
         self.reservoir.clear();
+        self.main_buffer.clear();
         self.main_data_begin = 0;
         self.granules = [
             [Granule::default(), Granule::default()],
@@ -518,7 +521,9 @@ impl Decoder {
         // missing bytes are zeros instead of older stream data.
         let main_data_begin = self.main_data_begin;
         let old_len = self.reservoir.len();
-        let mut buffer = Vec::with_capacity(old_len + main_len + main_data_begin);
+        let mut buffer = std::mem::take(&mut self.main_buffer);
+        buffer.clear();
+        buffer.reserve(old_len + main_len + main_data_begin);
         let start_byte = if main_data_begin > old_len {
             buffer.resize(main_data_begin - old_len, 0);
             0
@@ -550,17 +555,15 @@ impl Decoder {
                     } else {
                         [0u8; 40]
                     };
-                    let mut granule = self.granules[ch][gr].clone();
                     dsp.decode_granule(
                         &mut bits,
-                        &mut granule,
+                        &mut self.granules[ch][gr],
                         &previous,
                         lsf,
                         sample_rate_index,
                         intensity,
                         start,
                     );
-                    self.granules[ch][gr] = granule;
                 }
                 decoded_any = true;
             }
@@ -569,7 +572,7 @@ impl Decoder {
 
         // Keep the whole concatenated main data so a `main_data_begin` inside the previous
         // frames finds the bytes the encoder wrote there.
-        self.reservoir = buffer;
+        self.main_buffer = std::mem::replace(&mut self.reservoir, buffer);
         if self.reservoir.len() > 4096 {
             let drain = self.reservoir.len() - 4096;
             self.reservoir.drain(..drain);
@@ -599,14 +602,14 @@ impl Decoder {
                 self.granules[1][gr].sb_hybrid = b;
             }
 
-            let mut pcm: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+            let mut pcm = [[0.0f32; 576]; 2];
             for ch in 0..channels {
-                let mut granule = self.granules[ch][gr].clone();
+                let granule = &mut self.granules[ch][gr];
                 let mut blocks = [[0.0f32; 32]; 18];
                 if decoded_any {
-                    dsp.reorder(&mut granule, sample_rate_index);
-                    dsp.antialias(&mut granule);
-                    dsp.imdct(&granule, &mut self.overlap[ch], &mut blocks);
+                    dsp.reorder(granule, sample_rate_index);
+                    dsp.antialias(granule);
+                    dsp.imdct(granule, &mut self.overlap[ch], &mut blocks);
                 } else {
                     for band in 0..32 {
                         for i in 0..18 {
@@ -615,18 +618,17 @@ impl Decoder {
                         }
                     }
                 }
-                self.granules[ch][gr] = granule;
-                pcm[ch].reserve(576);
-                for block in &blocks {
-                    let mut out = [0.0f32; 32];
+                for (step, block) in blocks.iter().enumerate() {
+                    let out: &mut [f32; 32] = (&mut pcm[ch][step * 32..step * 32 + 32])
+                        .try_into()
+                        .unwrap();
                     dsp.synthesize(
                         &mut self.synth[ch],
                         &mut self.synth_offset[ch],
                         &mut self.dither[ch],
                         block,
-                        &mut out,
+                        out,
                     );
-                    pcm[ch].extend_from_slice(&out);
                 }
             }
             if channels == 1 {

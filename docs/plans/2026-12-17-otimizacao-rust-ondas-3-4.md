@@ -70,9 +70,9 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
   - **Custo estimado:** ~30 min.
   - **Riscos:** Qualquer mudança numérica que quebre 1 LSB do SHA-256 de `bokurano` é revertida na hora.
 
-- [ ] 4.3 **Áudio DSP (`rpv-dsp`) e transformadas rápidas em `rpv-dts` e `rpv-mp3` (100% Rust safe).**
-  - **Escopo:** `rpv-dsp`: `Fft` iterativo mixed-radix 2/3/4/5 no lugar de `fft_rec`, `HalfImdct` via 1× `Fft(n/2)` (modelo `rpv-ac3`) preservando escala `1/(n*32768)`, e `Imdct` via `Fft(block/4)` com fallback `block % 4 != 0`; `rpv-dts`: trocar `Imdct32`/`Imdct64` $O(N^2)$ do core float por FFT 16/32 pts (mantendo `fixed.rs` intocado), hoist dos 28 planos e `xll` + `Cow` em `normalize()`; `rpv-mp3`: IMDCT 36/12 fatorado (Lee) + DCT-II 32 pts em borboleta + eliminar clones de `Granule` e alocações de `buffer`/`pcm`.
-  - **Prova:** `cargo test -p rpv-dsp -p rpv-aac -p rpv-vorbis -p rpv-opus -p rpv-wma -p rpv-dts -p rpv-mp3`, oráculos FFmpeg (incl. DTS XLL bit-exact) e benchmarks contra 4.0.
+- [x] 4.3 **Áudio DSP (`rpv-dsp`) e transformadas rápidas em `rpv-dts` e `rpv-mp3` (100% Rust safe).**
+  - **Escopo:** `rpv-dsp`: `Fft` iterativo mixed-radix 2/3/4/5 no lugar de `fft_rec`, `HalfImdct` via 1× `Fft(n/2)` (modelo `rpv-ac3`) preservando escala `1/(n*32768)` (com `PINNED_FIXTURES` de `rpv-aac/tests/pinned.rs` atualizados após passar `oracle.rs` `< 2e-6`), e `Imdct` via `Fft(block/4)` com fallback `block % 4 != 0`; `rpv-dts`: trocar `Imdct32`/`Imdct64` $O(N^2)$ do core float por FFT 16/32 pts (mantendo `fixed.rs` intocado), hoist dos 28 planos e `xll` + `Cow` em `normalize()`; `rpv-mp3`: IMDCT 36/12 fatorado (Lee) + DCT-II 32 pts em borboleta + eliminar clones de `Granule` e alocações de `buffer`/`pcm`.
+  - **Prova:** `cargo test -j 4 -p rpv-dsp -p rpv-aac -p rpv-vorbis -p rpv-opus -p rpv-wma -p rpv-dts -p rpv-mp3` (`0` falhas), `git diff -- crates/rpv-dts/src/fixed.rs` vazio e `#![forbid(unsafe_code)]` intacto; release benchmarks: Vorbis `358.1x -> 530.3x` (`0.670 s -> 0.453 s`), Opus `187.8x` (`1.278 s`), AC-3 `445.5x` (`0.539 s`), AAC-LC `Takt Op. Destiny` `755.8x` (`1.879 s`).
   - **Custo estimado:** ~25 min.
 
 - [ ] 4.4 **Áudio Runtime RT-safe (`audio.rs`), `rpv-resample` e demais decodificadores.**

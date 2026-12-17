@@ -264,6 +264,11 @@ pub struct XllDecoder {
     /// First lossless frame after a stream change: the reference decoder
     /// forces lossy core output for this frame when a hierarchy is present.
     recovery_pending: bool,
+    chsets: [ChSet; CHSETS_MAX],
+    navi: Vec<usize>,
+    assemble_a: Vec<i32>,
+    assemble_b: Vec<i32>,
+    assembled: [[Vec<i32>; CHANNELS_MAX]; CHSETS_MAX],
 }
 
 impl Default for XllDecoder {
@@ -271,6 +276,11 @@ impl Default for XllDecoder {
         Self {
             hd_stream_id: None,
             recovery_pending: true,
+            chsets: std::array::from_fn(|_| ChSet::new()),
+            navi: Vec::new(),
+            assemble_a: Vec::new(),
+            assemble_b: Vec::new(),
+            assembled: std::array::from_fn(|_| std::array::from_fn(|_| Vec::new())),
         }
     }
 }
@@ -320,7 +330,7 @@ impl XllDecoder {
 
     /// First frequency band sample rate of a frame, used to decide whether the
     /// core needs the 96 kHz synthesis bank before reconstruction.
-    pub fn probe_frequency(&self, data: &[u8], asset: &Asset) -> Result<u32> {
+    pub fn probe_frequency(&mut self, data: &[u8], asset: &Asset) -> Result<u32> {
         let mut data = data;
         if (data.len() < 4 || u32::from_be_bytes([data[0], data[1], data[2], data[3]]) != XLL_SYNC)
             && asset.xll_sync_present
@@ -333,9 +343,8 @@ impl XllDecoder {
         }
         let mut bits = Bits::new(data);
         let mut config = Self::parse_common_header(&mut bits)?;
-        let mut chsets: [ChSet; CHSETS_MAX] = std::array::from_fn(|_| ChSet::new());
-        Self::parse_sub_headers(&mut bits, &mut config, &mut chsets, asset)?;
-        Ok(chsets[0].freq)
+        Self::parse_sub_headers(&mut bits, &mut config, &mut self.chsets, asset)?;
+        Ok(self.chsets[0].freq)
     }
 
     /// Decode one XLL frame from `data`, which starts at the XLL component.
@@ -361,15 +370,22 @@ impl XllDecoder {
         }
         let mut bits = Bits::new(data);
         let mut config = Self::parse_common_header(&mut bits)?;
-        let mut chsets: [ChSet; CHSETS_MAX] = std::array::from_fn(|_| ChSet::new());
-        Self::parse_sub_headers(&mut bits, &mut config, &mut chsets, asset)?;
-        Self::parse_band_data(&mut bits, &config, &mut chsets)?;
+        Self::parse_sub_headers(&mut bits, &mut config, &mut self.chsets, asset)?;
+        Self::parse_band_data(&mut bits, &config, &mut self.chsets, &mut self.navi)?;
         if config.frame_size > data.len() {
             return Err(invalid("frame exceeds component"));
         }
         let recovery = self.recovery_pending && config.nreschsets > 0 && config.nchsets > 1;
         self.recovery_pending = false;
-        Self::reconstruct(&config, &mut chsets, core, recovery)
+        Self::reconstruct(
+            &config,
+            &mut self.chsets,
+            core,
+            recovery,
+            &mut self.assemble_a,
+            &mut self.assemble_b,
+            &mut self.assembled,
+        )
     }
 
     fn parse_common_header(bits: &mut Bits) -> Result<Config> {
@@ -553,6 +569,14 @@ impl XllDecoder {
         let mut c = ChSet {
             nchannels,
             hier_ofs: chsets[index].hier_ofs,
+            bands: std::array::from_fn(|band| {
+                let mut b = Band::new();
+                for ch in 0..CHANNELS_MAX {
+                    b.msb[ch] = std::mem::take(&mut chsets[index].bands[band].msb[ch]);
+                    b.lsb[ch] = std::mem::take(&mut chsets[index].bands[band].lsb[ch]);
+                }
+                b
+            }),
             ..ChSet::new()
         };
         c.residual_encode = bits.read(nchannels as u32)?;
@@ -748,12 +772,14 @@ impl XllDecoder {
         bits: &mut Bits,
         config: &Config,
         chsets: &mut [ChSet; CHSETS_MAX],
+        navi: &mut Vec<usize>,
     ) -> Result<()> {
         let count = config.nfreqbands * config.nframesegs * config.nchsets;
         if count > 4096 {
             return Err(invalid("NAVI entries"));
         }
-        let mut navi = vec![0usize; count];
+        navi.resize(count, 0);
+        navi.fill(0);
         let mut slot = 0;
         for band in 0..config.nfreqbands {
             for _ in 0..config.nframesegs {
@@ -777,9 +803,11 @@ impl XllDecoder {
             for band in 0..chset.nfreqbands {
                 let b = &mut chset.bands[band];
                 for ch in 0..chset.nchannels {
-                    b.msb[ch] = vec![0i32; config.nframesamples];
+                    b.msb[ch].resize(config.nframesamples, 0);
+                    b.msb[ch].fill(0);
                     if b.lsb_section_size != 0 {
-                        b.lsb[ch] = vec![0i32; config.nframesamples];
+                        b.lsb[ch].resize(config.nframesamples, 0);
+                        b.lsb[ch].fill(0);
                     }
                 }
             }
@@ -954,6 +982,9 @@ impl XllDecoder {
         chsets: &mut [ChSet; CHSETS_MAX],
         core: Option<&CoreOutput>,
         recovery: bool,
+        assemble_a: &mut Vec<i32>,
+        assemble_b: &mut Vec<i32>,
+        assembled: &mut [[Vec<i32>; CHANNELS_MAX]; CHSETS_MAX],
     ) -> Result<DecodedFrame> {
         let nchsets = config.nchsets;
         let nactive = config.nactivechsets;
@@ -978,10 +1009,13 @@ impl XllDecoder {
         for i in 0..nactive {
             filter_band_data(&mut chsets[i], 0, config);
             if chsets[i].residual_encode != (1 << chsets[i].nchannels) - 1 {
-                let next = (i + 1..nchsets)
-                    .find(|&j| chsets[j].is_hier_dmix())
-                    .map(|j| chsets[j].clone());
-                combine_residual(&mut chsets[i], core, config, next.as_ref())?;
+                let next_idx = (i + 1..nchsets).find(|&j| chsets[j].is_hier_dmix());
+                if let Some(j) = next_idx {
+                    let (lo, hi) = chsets.split_at_mut(j);
+                    combine_residual(&mut lo[i], core, config, Some(&hi[0].dmix_scale_inv))?;
+                } else {
+                    combine_residual(&mut chsets[i], core, config, None)?;
+                }
             }
             if config.scalable_lsbs {
                 assemble_msbs_lsbs(&mut chsets[i], 0, config);
@@ -1012,29 +1046,33 @@ impl XllDecoder {
             }
         }
 
-        let mut assembled: [Option<[Vec<i32>; CHANNELS_MAX]>; CHSETS_MAX] =
-            std::array::from_fn(|_| None);
         if nfreqbands > 1 {
             for i in 0..nactive {
-                assembled[i] = Some(assemble_freq_bands(&chsets[i], config));
+                assemble_freq_bands(
+                    &chsets[i],
+                    config,
+                    &mut assembled[i],
+                    assemble_a,
+                    assemble_b,
+                );
             }
         }
 
         let out_len = nsamples * (1 << (nfreqbands - 1));
-        let mut speakers: [Option<Vec<i32>>; 28] = std::array::from_fn(|_| None);
+        let mut speakers: [Option<(usize, usize)>; 28] = [None; 28];
         for i in 0..nactive {
             let c = &chsets[i];
             for ch in 0..c.nchannels {
                 let spkr = c.ch_remap[ch];
-                let data = if let Some(planes) = &assembled[i] {
-                    planes[ch].clone()
+                let data_len = if nfreqbands > 1 {
+                    assembled[i][ch].len()
                 } else {
-                    c.bands[0].msb[ch].clone()
+                    c.bands[0].msb[ch].len()
                 };
-                if data.len() < out_len {
+                if data_len < out_len {
                     return Err(invalid("short channel buffer"));
                 }
-                speakers[spkr] = Some(data[..out_len].to_vec());
+                speakers[spkr] = Some((i, ch));
             }
         }
 
@@ -1053,14 +1091,18 @@ impl XllDecoder {
         let mut samples = Vec::with_capacity(out_len * channels);
         for n in 0..out_len {
             for &spkr in &order {
-                let plane = speakers[spkr]
-                    .as_ref()
+                let (cs_idx, ch) = speakers[spkr]
                     .ok_or_else(|| invalid("missing speaker samples"))?;
+                let sample = if nfreqbands > 1 {
+                    assembled[cs_idx][ch][n]
+                } else {
+                    chsets[cs_idx].bands[0].msb[ch][n]
+                };
                 if storage == 16 {
-                    let scaled = plane[n].wrapping_mul(1 << shift);
+                    let scaled = sample.wrapping_mul(1 << shift);
                     samples.push(scaled.clamp(-32768, 32767));
                 } else {
-                    samples.push(clip23(plane[n].wrapping_mul(1 << shift)).wrapping_mul(256));
+                    samples.push(clip23(sample.wrapping_mul(1 << shift)).wrapping_mul(256));
                 }
             }
         }
@@ -1181,7 +1223,7 @@ fn combine_residual(
     c: &mut ChSet,
     core: Option<&CoreOutput>,
     config: &Config,
-    next: Option<&ChSet>,
+    next_scale_inv: Option<&[i32; DMIX_SCALES_MAX]>,
 ) -> Result<()> {
     let core = core.ok_or_else(|| invalid("residual channels without core"))?;
     if c.freq != core.sample_rate {
@@ -1207,7 +1249,7 @@ fn combine_residual(
             return Err(invalid("core shift"));
         }
         let round = if shift > 0 { 1i32 << (shift - 1) } else { 0 };
-        let scale_inv = next.map(|o| o.dmix_scale_inv[c.hier_ofs + ch]);
+        let scale_inv = next_scale_inv.map(|s| s[c.hier_ofs + ch]);
         let dst = &mut c.bands[0].msb[ch];
         if let Some(scale_inv) = scale_inv {
             for n in 0..nsamples {
@@ -1321,33 +1363,38 @@ fn scale_down_mix(
     }
 }
 
-fn assemble_freq_bands(c: &ChSet, config: &Config) -> [Vec<i32>; CHANNELS_MAX] {
+fn assemble_freq_bands(
+    c: &ChSet,
+    config: &Config,
+    planes: &mut [Vec<i32>; CHANNELS_MAX],
+    a: &mut Vec<i32>,
+    b: &mut Vec<i32>,
+) {
     let len = config.nframesamples;
-    let mut planes: [Vec<i32>; CHANNELS_MAX] = std::array::from_fn(|_| Vec::new());
+    let coeff = &t::XLL_BAND_COEFF;
     for ch in 0..c.nchannels {
-        let mut a = vec![0i32; len + DECI_HISTORY];
+        a.resize(len + DECI_HISTORY, 0);
         a[..DECI_HISTORY].copy_from_slice(&c.deci_history[ch]);
         a[DECI_HISTORY..].copy_from_slice(&c.bands[0].msb[ch]);
-        let mut b = c.bands[1].msb[ch].clone();
-        let coeff = &t::XLL_BAND_COEFF;
-        filter0_at(&mut a[DECI_HISTORY..], &b, coeff[0], len);
-        filter0_at(&mut b, &a[DECI_HISTORY..], coeff[1], len);
-        filter0_at(&mut a[DECI_HISTORY..], &b, coeff[2], len);
-        filter0_at(&mut b, &a[DECI_HISTORY..], coeff[3], len);
+        b.resize(len, 0);
+        b.copy_from_slice(&c.bands[1].msb[ch][..len]);
+        filter0_at(&mut a[DECI_HISTORY..], b, coeff[0], len);
+        filter0_at(b, &a[DECI_HISTORY..], coeff[1], len);
+        filter0_at(&mut a[DECI_HISTORY..], b, coeff[2], len);
+        filter0_at(b, &a[DECI_HISTORY..], coeff[3], len);
         for i in 0..8 {
             let start = DECI_HISTORY - i;
-            filter1_at(&mut a[start..start + len], &b, coeff[i + 4], len);
-            filter1_at(&mut b, &a[start..start + len], coeff[i + 12], len);
-            filter1_at(&mut a[start..start + len], &b, coeff[i + 4], len);
+            filter1_at(&mut a[start..start + len], b, coeff[i + 4], len);
+            filter1_at(b, &a[start..start + len], coeff[i + 12], len);
+            filter1_at(&mut a[start..start + len], b, coeff[i + 4], len);
         }
-        let mut merged = vec![0i32; len * 2];
+        planes[ch].resize(len * 2, 0);
+        let merged = &mut planes[ch];
         for i in 0..len {
             merged[2 * i] = b[i];
             merged[2 * i + 1] = a[i + 1];
         }
-        planes[ch] = merged;
     }
-    planes
 }
 
 fn filter0_at(dst: &mut [i32], src: &[i32], coeff: i32, len: usize) {
