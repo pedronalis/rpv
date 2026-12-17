@@ -242,7 +242,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
     for (name, source) in rife_wgsl::passes() {
         let label = format!("nn-rife-{name}.spv.z");
-        let (spv, hash) = compile(&source, &label, (1, 0));
+        let spv_ver = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+            (1, 6)
+        } else {
+            (1, 0)
+        };
+        let (spv, hash) = compile(&source, &label, spv_ver);
         push_hash(&mut rife_acc, &label, &hash);
         std::fs::write(out.join(&label), spv).unwrap();
     }
