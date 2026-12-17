@@ -77,7 +77,7 @@ Today's rule puts the one invented picture in the last half of the last repeated
     longest same picture 36.1 ms, p95 36.1, median 30.1 (was 66.4/60.5/42.3). 36.4 ms is the floor
     for three instants at 165 Hz: a 20.65-refresh pose cannot split into four stretches of 5.
     349 presents, 0 missed, 0 over 9 ms, 0 late. Pan 913 presents, 0 missed, max 6.09 ms.
-- [ ] 4. Cross-check: another episode with 2s and 3s drawing and a pan under it; no double outline,
+- [x] 4. Cross-check: another episode with 2s and 3s drawing and a pan under it; no double outline,
   grain kept, still background still. Frame budget 6.06 ms at 165 Hz with restoration on
   (`timing.py`); if it does not fit, fewer interpolation phases, restoration stays.
   Cost: ~15 min machine. 🔍 `/code-review low` (engine timing).
@@ -92,11 +92,26 @@ Today's rule puts the one invented picture in the last half of the last repeated
   timestep and hold-bounds tests green; `/code-review low` over `cfaf3f10..65c573e0`: no findings.
   Armed: the player rerun with the fix (`$S/q/mid.sh`: g3, g2, gmix timing + d3, dmix dumps), which
   waits for the displays to wake (the screen guard yields while they sleep).
+  The rerun with `65c573e0` showed a second fault: on a fast zoom (673.5 s, 673.2 s) the middle's
+  hold map has a hole over the face, so all three instants showed two faces. Fixed in `495cbc0e`:
+  a close pass (dilate then erode, 4 texels) fills holes in the middle's hold before the final
+  pass; nothing held is released. Reference: face hold 0.387 -> 0.438 and 0.228 -> 0.253, the slow
+  walk (672.7 s) unchanged. Offscreen: the close pass equals the CPU close (2792 filled texel
+  channels, 0 wrong, padding untouched), timestep and hold-bounds tests green; `cargo test -p rpv
+  --lib` 730 ok, `-p rpv-nn --lib` 57 ok, clippy and fmt clean. Player (`hypr-isolado`
+  2560x1440@165, build `ee1032ea`): engine dump vs the closed reference p99 2-11 on the zoom pairs
+  (the previous build 15-77), one face at 2/8, 4/8 and 6/8 (`$S/sheets/engclose.png`); threes p95
+  36.1 ms, max 42.2 (the first instant after the start); mixed p95 30.1, 0 missed, frame max
+  6.13 ms; 0 Xids. Grain and still backgrounds: the close pass only widens where picture a is held,
+  so it cannot drop grain or move a still background. Done 17/12.
 - [x] 5. Install over the installed base (copy-then-rename, rollback in
   `target/installed-before-pose-time/`, `warm-shader-cache.sh`, `handoff.md`).
   Done 17/12 ~00:50 BRT: `integra/onda2-stroke-still-1612` `c70b6610` (= merge of `65c573e0`),
   SHA-256 `3915f740…d3ae3c`, rollback `target/installed-before-three-instants/rpv` (`034a8187…`,
   step 2); warm-shader-cache exit 0 (12 kinds of video).
+  Reinstalled 17/12 ~11:28 BRT with the close pass: `ee1032ea` (= merge of `495cbc0e`), SHA-256
+  `be9f3e31…ee902919`, rollback `target/installed-before-hold-close/rpv` (`3915f740…`);
+  warm-shader-cache exit 0 (12 kinds of video).
 
 ## Risks
 
