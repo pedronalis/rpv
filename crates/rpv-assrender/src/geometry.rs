@@ -166,6 +166,12 @@ fn stroke_contours(
     const JOIN_TOLERANCE: f64 = 1.0 / 64.0;
     let radius = border_x.max(border_y).max(JOIN_TOLERANCE);
     let join_step = 2.0 * (1.0 - JOIN_TOLERANCE / radius).clamp(-1.0, 1.0).acos();
+    let step_angle = join_step.max(0.02);
+    let cos_thresh = step_angle.cos() + 1e-12;
+    let inv_x = 1.0 / x_scale;
+    let inv_y = 1.0 / y_scale;
+    let mut normalized = Vec::new();
+    let mut normals = Vec::new();
     let mut result = Vec::with_capacity(polylines.len());
     for points in polylines {
         if points.len() < 3 {
@@ -173,19 +179,21 @@ fn stroke_contours(
         }
         let area = orientation.unwrap_or_else(|| signed_area(points));
         let direction = if area < 0.0 { -sign } else { sign };
-        let normalized: Vec<Point> = points
-            .iter()
-            .map(|p| Point::new(p.x / x_scale, p.y / y_scale))
-            .collect();
-        let offset = offset_closed(&normalized, direction, join_step.max(0.02));
+        normalized.clear();
+        normalized.extend(
+            points
+                .iter()
+                .map(|p| Point::new(p.x * inv_x, p.y * inv_y)),
+        );
+        let mut offset = offset_closed(&normalized, &mut normals, direction, step_angle, cos_thresh);
         if offset.len() < 3 {
             continue;
         }
-        let denormalized: Vec<Point> = offset
-            .into_iter()
-            .map(|p| Point::new(p.x * x_scale, p.y * y_scale))
-            .collect();
-        result.push(denormalized);
+        for p in &mut offset {
+            p.x *= x_scale;
+            p.y *= y_scale;
+        }
+        result.push(offset);
     }
     result
 }
@@ -193,35 +201,49 @@ fn stroke_contours(
 fn right_normal(a: Point, b: Point) -> Point {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
-    let len = dx.hypot(dy);
+    let len = (dx * dx + dy * dy).sqrt();
     if len < 1e-12 {
         Point::new(0.0, 0.0)
     } else {
-        Point::new(dy / len, -dx / len)
+        let inv = 1.0 / len;
+        Point::new(dy * inv, -dx * inv)
     }
 }
 
 fn signed_area(points: &[Point]) -> f64 {
+    let n = points.len();
+    if n == 0 {
+        return 0.0;
+    }
     let mut area = 0.0;
-    for i in 0..points.len() {
+    for i in 0..n {
         let a = points[i];
-        let b = points[(i + 1) % points.len()];
+        let b = if i + 1 < n { points[i + 1] } else { points[0] };
         area += a.x * b.y - b.x * a.y;
     }
     area
 }
 
-fn offset_closed(points: &[Point], direction: f64, join_step: f64) -> Vec<Point> {
+fn offset_closed(
+    points: &[Point],
+    normals: &mut Vec<Point>,
+    direction: f64,
+    join_step: f64,
+    cos_thresh: f64,
+) -> Vec<Point> {
     let n = points.len();
-    let mut normals = Vec::with_capacity(n);
+    normals.clear();
+    normals.reserve(n);
     for i in 0..n {
-        let normal = right_normal(points[i], points[(i + 1) % n]);
+        let b = if i + 1 < n { points[i + 1] } else { points[0] };
+        let normal = right_normal(points[i], b);
         normals.push(Point::new(normal.x * direction, normal.y * direction));
     }
     let mut result = Vec::with_capacity(n * 4);
     for i in 0..n {
+        let next_idx = if i + 1 < n { i + 1 } else { 0 };
         let a = points[i];
-        let b = points[(i + 1) % n];
+        let b = points[next_idx];
         let normal = normals[i];
         if normal.x == 0.0 && normal.y == 0.0 {
             continue;
@@ -229,8 +251,12 @@ fn offset_closed(points: &[Point], direction: f64, join_step: f64) -> Vec<Point>
         result.push(Point::new(a.x + normal.x, a.y + normal.y));
         result.push(Point::new(b.x + normal.x, b.y + normal.y));
         // Round join from this edge's normal to the next one.
-        let next = normals[(i + 1) % n];
+        let next = normals[next_idx];
         if next.x != 0.0 || next.y != 0.0 {
+            let dot = normal.x * next.x + normal.y * next.y;
+            if dot >= cos_thresh {
+                continue;
+            }
             let start = normal.y.atan2(normal.x);
             let end = next.y.atan2(next.x);
             let mut delta = end - start;
@@ -243,8 +269,8 @@ fn offset_closed(points: &[Point], direction: f64, join_step: f64) -> Vec<Point>
             let steps = ((delta.abs() / join_step).ceil() as usize).clamp(1, 128);
             for step in 1..steps {
                 let angle = start + delta * (step as f64 / steps as f64);
-                let vertex = points[(i + 1) % n];
-                result.push(Point::new(vertex.x + angle.cos(), vertex.y + angle.sin()));
+                let (sin_a, cos_a) = angle.sin_cos();
+                result.push(Point::new(b.x + cos_a, b.y + sin_a));
             }
         }
     }

@@ -7,7 +7,11 @@
 //! `be` times (with libass's pre/post scaling when it runs more than once).
 
 use rpv_text::outline::Point;
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, OnceLock},
+};
 
 thread_local! {
     /// Worker threads of the run-level pool lower the blur's own row-pool size so the two
@@ -33,7 +37,7 @@ pub struct Mask {
     pub w: u32,
     pub h: u32,
     pub stride: u32,
-    pub data: Arc<[u8]>,
+    pub data: Arc<Vec<u8>>,
 }
 
 impl Mask {
@@ -44,7 +48,7 @@ impl Mask {
             w: 0,
             h: 0,
             stride: 0,
-            data: Arc::from(Vec::new()),
+            data: Arc::new(Vec::new()),
         }
     }
 
@@ -68,7 +72,7 @@ impl Mask {
             w,
             h,
             stride: w,
-            data: Arc::from(data),
+            data: Arc::new(data),
         }
     }
 
@@ -91,8 +95,22 @@ impl Mask {
         if cx1 <= cx0 || cy1 <= cy0 {
             return None;
         }
+        if cx0 == self.x && cy0 == self.y && cx1 == self.right() && cy1 == self.bottom() {
+            return Some(self.clone());
+        }
         let w = (cx1 - cx0) as u32;
         let h = (cy1 - cy0) as u32;
+        if cx0 == self.x && w == self.stride {
+            let from = (cy0 - self.y) as usize * self.stride as usize;
+            let len = w as usize * h as usize;
+            return Some(Mask::from_vec(
+                cx0,
+                cy0,
+                w,
+                h,
+                self.data[from..from + len].to_vec(),
+            ));
+        }
         let mut data = vec![0u8; w as usize * h as usize];
         for row in 0..h as usize {
             let src = (cy0 - self.y) as usize + row;
@@ -128,33 +146,37 @@ impl Mask {
         if self.is_empty() {
             return;
         }
-        let mut data = self.data.to_vec();
         let stride = self.stride as usize;
         let w = self.w as i32;
-        let x0 = self.x.max(clip.x);
-        let y0 = self.y.max(clip.y);
+        let self_w = self.w as usize;
+        let self_x = self.x;
+        let self_y = self.y;
+        let self_bottom = self.bottom();
+        let x0 = self_x.max(clip.x);
+        let y0 = self_y.max(clip.y);
         let x1 = self.right().min(clip.right());
-        let y1 = self.bottom().min(clip.bottom());
+        let y1 = self_bottom.min(clip.bottom());
+        let data = Arc::make_mut(&mut self.data);
         // Everything outside the clip's bounding box is outside the clip itself, so clear the
         // full rows above and below and the leftover columns on both sides of the intersection.
         let clip_stride = clip.stride as usize;
-        for y in self.y..self.bottom() {
-            let row = (y - self.y) as usize * stride;
+        for y in self_y..self_bottom {
+            let row = (y - self_y) as usize * stride;
             if y < y0 || y >= y1 {
-                data[row..row + self.w as usize].fill(0);
+                data[row..row + self_w].fill(0);
                 continue;
             }
-            let left = (x0 - self.x).clamp(0, w) as usize;
-            let right = (x1 - self.x).clamp(0, w) as usize;
+            let left = (x0 - self_x).clamp(0, w) as usize;
+            let right = (x1 - self_x).clamp(0, w) as usize;
             data[row..row + left].fill(0);
-            data[row + right..row + self.w as usize].fill(0);
+            data[row + right..row + self_w].fill(0);
             if right <= left {
                 continue;
             }
             let clip_row = (y - clip.y) as usize * clip_stride;
             for x in x0..x1 {
                 let coverage = u32::from(clip.data[clip_row + (x - clip.x) as usize]);
-                let index = row + (x - self.x) as usize;
+                let index = row + (x - self_x) as usize;
                 if coverage == 0 {
                     data[index] = 0;
                 } else if coverage != 255 {
@@ -162,7 +184,6 @@ impl Mask {
                 }
             }
         }
-        self.data = Arc::from(data);
     }
 
     /// Multiplies by the inverse of a clip: pixels inside the clip are cleared.
@@ -170,22 +191,24 @@ impl Mask {
         if self.is_empty() || clip.is_empty() {
             return;
         }
-        let x0 = self.x.max(clip.x);
-        let y0 = self.y.max(clip.y);
+        let self_x = self.x;
+        let self_y = self.y;
+        let x0 = self_x.max(clip.x);
+        let y0 = self_y.max(clip.y);
         let x1 = self.right().min(clip.right());
         let y1 = self.bottom().min(clip.bottom());
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let mut data = self.data.to_vec();
         let stride = self.stride as usize;
         let clip_stride = clip.stride as usize;
+        let data = Arc::make_mut(&mut self.data);
         for y in y0..y1 {
-            let row = (y - self.y) as usize * stride;
+            let row = (y - self_y) as usize * stride;
             let clip_row = (y - clip.y) as usize * clip_stride;
             for x in x0..x1 {
                 let coverage = u32::from(clip.data[clip_row + (x - clip.x) as usize]);
-                let index = row + (x - self.x) as usize;
+                let index = row + (x - self_x) as usize;
                 if coverage == 255 {
                     data[index] = 0;
                 } else if coverage != 0 {
@@ -193,7 +216,6 @@ impl Mask {
                 }
             }
         }
-        self.data = Arc::from(data);
     }
 
     /// Keeps `self - other/2`, libass's `ass_fix_outline`.
@@ -201,25 +223,26 @@ impl Mask {
         if self.is_empty() || other.is_empty() {
             return;
         }
-        let x0 = self.x.max(other.x);
-        let y0 = self.y.max(other.y);
+        let self_x = self.x;
+        let self_y = self.y;
+        let x0 = self_x.max(other.x);
+        let y0 = self_y.max(other.y);
         let x1 = self.right().min(other.right());
         let y1 = self.bottom().min(other.bottom());
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let mut data = self.data.to_vec();
         let stride = self.stride as usize;
         let other_stride = other.stride as usize;
+        let data = Arc::make_mut(&mut self.data);
         for y in y0..y1 {
-            let row = (y - self.y) as usize * stride + (x0 - self.x) as usize;
+            let row = (y - self_y) as usize * stride + (x0 - self_x) as usize;
             let other_row = (y - other.y) as usize * other_stride + (x0 - other.x) as usize;
             let source = &other.data[other_row..other_row + (x1 - x0) as usize];
             for (value, &fill) in data[row..row + (x1 - x0) as usize].iter_mut().zip(source) {
                 *value = if *value > fill { *value - fill / 2 } else { 0 };
             }
         }
-        self.data = Arc::from(data);
     }
 }
 
@@ -283,92 +306,107 @@ pub fn rasterize_within(
     // span sweep, the cost is proportional to the number of cells the outline actually crosses,
     // so glyphs made of thousands of short flattened segments stay linear.
     let stride = w + 1;
-    let mut area = vec![0.0f32; w * h];
-    let mut cover = vec![0.0f32; stride * h];
-    for points in polylines {
-        let count = points.len();
-        if count < 3 {
-            continue;
+    RASTER_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (area, cover) = &mut *scratch;
+        area.clear();
+        area.resize(w * h, 0.0);
+        cover.clear();
+        cover.resize(stride * h, 0.0);
+        for points in polylines {
+            let count = points.len();
+            if count < 3 {
+                continue;
+            }
+            for index in 0..count {
+                let a = points[index];
+                let b = if index + 1 < count {
+                    points[index + 1]
+                } else {
+                    points[0]
+                };
+                if !a.x.is_finite()
+                    || !a.y.is_finite()
+                    || !b.x.is_finite()
+                    || !b.y.is_finite()
+                    || a.y == b.y
+                {
+                    continue;
+                }
+                // libass stores outline points in 1/64 px fixed point before rasterizing.
+                let ax = ((a.x * 64.0).round() / 64.0) - f64::from(x0);
+                let ay = ((a.y * 64.0).round() / 64.0) - f64::from(y0);
+                let bx = ((b.x * 64.0).round() / 64.0) - f64::from(x0);
+                let by = ((b.y * 64.0).round() / 64.0) - f64::from(y0);
+                if ay == by {
+                    continue;
+                }
+                // Upward edges carry +1 so a clockwise contour integrates to positive coverage.
+                let direction = if ay > by { 1.0f32 } else { -1.0f32 };
+                let (mut top_x, mut top_y, mut bottom_x, mut bottom_y) = if ay < by {
+                    (ax, ay, bx, by)
+                } else {
+                    (bx, by, ax, ay)
+                };
+                // Clip in y to the bitmap and split into rows.
+                if top_y >= h as f64 || bottom_y <= 0.0 {
+                    continue;
+                }
+                if top_y < 0.0 {
+                    let t = (0.0 - top_y) / (bottom_y - top_y);
+                    top_x += t * (bottom_x - top_x);
+                    top_y = 0.0;
+                }
+                if bottom_y > h as f64 {
+                    let t = (h as f64 - top_y) / (bottom_y - top_y);
+                    bottom_x = top_x + t * (bottom_x - top_x);
+                    bottom_y = h as f64;
+                }
+                if top_y >= bottom_y {
+                    continue;
+                }
+                let slope = (bottom_x - top_x) / (bottom_y - top_y);
+                let mut y = top_y;
+                while y < bottom_y {
+                    let row = (y.floor() as usize).min(h - 1);
+                    let row_top = row as f64;
+                    let next_y = (row_top + 1.0).min(bottom_y);
+                    let ya = y - row_top;
+                    let yb = next_y - row_top;
+                    add_edge_segment(
+                        area,
+                        cover,
+                        w,
+                        row,
+                        top_x + (y - top_y) * slope,
+                        ya,
+                        top_x + (next_y - top_y) * slope,
+                        yb,
+                        direction,
+                    );
+                    y = next_y;
+                }
+            }
         }
-        for index in 0..count {
-            let a = points[index];
-            let b = points[(index + 1) % count];
-            if !a.x.is_finite()
-                || !a.y.is_finite()
-                || !b.x.is_finite()
-                || !b.y.is_finite()
-                || a.y == b.y
-            {
-                continue;
-            }
-            // libass stores outline points in 1/64 px fixed point before rasterizing.
-            let ax = ((a.x * 64.0).round() / 64.0) - f64::from(x0);
-            let ay = ((a.y * 64.0).round() / 64.0) - f64::from(y0);
-            let bx = ((b.x * 64.0).round() / 64.0) - f64::from(x0);
-            let by = ((b.y * 64.0).round() / 64.0) - f64::from(y0);
-            if ay == by {
-                continue;
-            }
-            // Upward edges carry +1 so a clockwise contour integrates to positive coverage.
-            let direction = if ay > by { 1.0f32 } else { -1.0f32 };
-            let (mut top_x, mut top_y, mut bottom_x, mut bottom_y) = if ay < by {
-                (ax, ay, bx, by)
-            } else {
-                (bx, by, ax, ay)
-            };
-            // Clip in y to the bitmap and split into rows.
-            if top_y >= h as f64 || bottom_y <= 0.0 {
-                continue;
-            }
-            if top_y < 0.0 {
-                let t = (0.0 - top_y) / (bottom_y - top_y);
-                top_x += t * (bottom_x - top_x);
-                top_y = 0.0;
-            }
-            if bottom_y > h as f64 {
-                let t = (h as f64 - top_y) / (bottom_y - top_y);
-                bottom_x = top_x + t * (bottom_x - top_x);
-                bottom_y = h as f64;
-            }
-            if top_y >= bottom_y {
-                continue;
-            }
-            let slope = (bottom_x - top_x) / (bottom_y - top_y);
-            let mut y = top_y;
-            while y < bottom_y {
-                let row = (y.floor() as usize).min(h - 1);
-                let row_top = row as f64;
-                let next_y = (row_top + 1.0).min(bottom_y);
-                let ya = y - row_top;
-                let yb = next_y - row_top;
-                add_edge_segment(
-                    &mut area,
-                    &mut cover,
-                    w,
-                    row,
-                    top_x + (y - top_y) * slope,
-                    ya,
-                    top_x + (next_y - top_y) * slope,
-                    yb,
-                    direction,
-                );
-                y = next_y;
-            }
-        }
-    }
 
-    let mut data = vec![0u8; w * h];
-    for row in 0..h {
-        let cover_row = &cover[row * stride..row * stride + w];
-        let area_row = &area[row * w..row * w + w];
-        let data_row = &mut data[row * w..row * w + w];
-        let mut acc = 0.0f32;
-        for ((&value, &delta), out) in area_row.iter().zip(cover_row).zip(data_row) {
-            acc += delta;
-            *out = (((value + acc).abs().min(1.0)) * 255.0 + 0.5) as u8;
+        let mut data = vec![0u8; w * h];
+        for row in 0..h {
+            let cover_row = &cover[row * stride..row * stride + w];
+            let area_row = &area[row * w..row * w + w];
+            let data_row = &mut data[row * w..row * w + w];
+            let mut acc = 0.0f32;
+            for ((&value, &delta), out) in area_row.iter().zip(cover_row).zip(data_row) {
+                acc += delta;
+                *out = (((value + acc).abs().min(1.0)) * 255.0 + 0.5) as u8;
+            }
         }
-    }
-    Mask::from_vec(x0, y0, w as u32, h as u32, data)
+        Mask::from_vec(x0, y0, w as u32, h as u32, data)
+    })
+}
+
+thread_local! {
+    static RASTER_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static BOX_BLUR_RING: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Accumulates one edge segment, already clipped to a single pixel row.
@@ -518,7 +556,7 @@ pub fn gaussian_blur(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
     }
     let w = padded.w as usize;
     let h = padded.h as usize;
-    let mut buf: Vec<f32> = padded.data.iter().map(|&value| f32::from(value)).collect();
+    let mut buf = Arc::new(padded.data.iter().map(|&value| f32::from(value)).collect());
     if sigma_x > 0.05 {
         buf = blur_axis(&buf, w, h, sigma_x, true);
     }
@@ -542,18 +580,25 @@ const CASCADE_VARIANCE: f64 = 1.5;
 /// low-passes before the exact Gaussian on the smaller grid, and after expansion the result is
 /// within a small fraction of 1/255 of the exact convolution on the same data. Both kernels have
 /// a known variance, which is what keeps the total sigma exact across levels.
-fn blur_axis(src: &[f32], w: usize, h: usize, sigma: f64, horizontal: bool) -> Vec<f32> {
+fn blur_axis(
+    src: &Arc<Vec<f32>>,
+    w: usize,
+    h: usize,
+    sigma: f64,
+    horizontal: bool,
+) -> Arc<Vec<f32>> {
     if sigma <= DIRECT_SIGMA {
-        return convolve_axis(src, w, h, sigma, horizontal);
+        return Arc::new(convolve_axis(src, w, h, sigma, horizontal));
     }
     let (low_w, low_h, low) = shrink_axis(src, w, h, horizontal);
+    let low = Arc::new(low);
     let low_sigma = ((sigma * sigma - CASCADE_VARIANCE) / 4.0).max(0.0).sqrt();
     let blurred = if low_sigma > 0.0 {
         blur_axis(&low, low_w, low_h, low_sigma, horizontal)
     } else {
         low
     };
-    expand_axis(&blurred, low_w, low_h, w, h, horizontal)
+    Arc::new(expand_axis(&blurred, low_w, low_h, w, h, horizontal))
 }
 
 /// A normalized Gaussian kernel with radius `ceil(3 sigma)`.
@@ -573,113 +618,249 @@ fn gaussian_kernel(sigma: f64) -> Vec<f64> {
     full
 }
 
-/// Runs `f(row, destination_row)` over every output row, splitting large bitmaps across up to
-/// four scoped threads. Every pass of the cascade only writes its own row, so this is safe
-/// without any shared mutable state.
-fn map_rows_parallel<F>(out: &mut [f32], w: usize, h: usize, f: F)
+type BlurTask = Box<dyn FnOnce() + Send>;
+
+/// Dedicated blur row worker pool, kept strictly separate from `render.rs`'s run-level pool so
+/// concurrent line/run tasks and row blurs can never wait on each other.
+struct BlurPool {
+    queue: Arc<(Mutex<VecDeque<BlurTask>>, Condvar)>,
+    workers: usize,
+}
+
+fn blur_pool() -> &'static BlurPool {
+    static POOL: OnceLock<BlurPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let queue = Arc::new((Mutex::new(VecDeque::<BlurTask>::new()), Condvar::new()));
+        let mut workers = 0;
+        for index in 0..3 {
+            let shared = Arc::clone(&queue);
+            if std::thread::Builder::new()
+                .name(format!("rpv-blur-{index}"))
+                .spawn(move || loop {
+                    let task = {
+                        let (lock, ready) = &*shared;
+                        let mut pending = lock.lock().unwrap();
+                        while pending.is_empty() {
+                            pending = ready.wait(pending).unwrap();
+                        }
+                        pending.pop_front()
+                    };
+                    if let Some(run) = task {
+                        run();
+                    }
+                })
+                .is_ok()
+            {
+                workers += 1;
+            }
+        }
+        BlurPool { queue, workers }
+    })
+}
+
+/// Runs `f(row, destination_row)` over every output row, reusing a persistent worker pool for
+/// large bitmaps without recursive pool calls.
+fn run_rows_parallel<F>(w: usize, h: usize, f: F) -> Vec<f32>
 where
-    F: Fn(usize, &mut [f32]) + Sync,
+    F: Fn(usize, &mut [f32]) + Send + Sync + 'static,
 {
     let budget = BLUR_THREADS.with(Cell::get);
-    let threads = if budget > 1 && w * h >= 50_000 {
+    let pool = blur_pool();
+    let threads = if budget > 1 && pool.workers > 0 && w * h >= 50_000 {
         std::thread::available_parallelism()
             .map(|value| value.get())
             .unwrap_or(1)
             .min(budget)
+            .min(pool.workers + 1)
             .min(h)
     } else {
         1
     };
     if threads <= 1 {
+        let mut out = vec![0.0f32; w * h];
         for (row, dst) in out.chunks_mut(w).enumerate() {
             f(row, dst);
         }
-        return;
+        return out;
     }
+
     let chunk_rows = h.div_ceil(threads);
-    let f = &f;
-    std::thread::scope(|scope| {
-        for (chunk, part) in out.chunks_mut(chunk_rows * w).enumerate() {
-            let start = chunk * chunk_rows;
-            scope.spawn(move || {
-                for (offset, dst) in part.chunks_mut(w).enumerate() {
-                    f(start + offset, dst);
-                }
-            });
+    let chunk_count = h.div_ceil(chunk_rows);
+    if chunk_count <= 1 {
+        let mut out = vec![0.0f32; w * h];
+        for (row, dst) in out.chunks_mut(w).enumerate() {
+            f(row, dst);
         }
-    });
+        return out;
+    }
+
+    let func = Arc::new(f);
+    let state = Arc::new((
+        Mutex::new((vec![None; chunk_count], chunk_count - 1)),
+        Condvar::new(),
+    ));
+    {
+        let (lock, ready) = &*pool.queue;
+        let mut pending = lock.lock().unwrap();
+        for chunk in 1..chunk_count {
+            let start = chunk * chunk_rows;
+            let rows = (h - start).min(chunk_rows);
+            let func = Arc::clone(&func);
+            let state = Arc::clone(&state);
+            pending.push_back(Box::new(move || {
+                let mut part = vec![0.0f32; rows * w];
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for (offset, dst) in part.chunks_mut(w).enumerate() {
+                        func(start + offset, dst);
+                    }
+                }));
+                let (lock, done) = &*state;
+                let mut guard = lock.lock().unwrap();
+                if res.is_ok() {
+                    guard.0[chunk] = Some(part);
+                }
+                guard.1 -= 1;
+                if guard.1 == 0 {
+                    done.notify_one();
+                }
+            }));
+        }
+        ready.notify_all();
+    }
+
+    let rows0 = chunk_rows.min(h);
+    let mut out = vec![0.0f32; rows0 * w];
+    for (row, dst) in out.chunks_mut(w).enumerate() {
+        func(row, dst);
+    }
+
+    let mut parts = {
+        let (lock, done) = &*state;
+        let mut guard = lock.lock().unwrap();
+        while guard.1 > 0 {
+            guard = done.wait(guard).unwrap();
+        }
+        std::mem::take(&mut guard.0)
+    };
+    out.reserve(w * h - out.len());
+    for slot in parts.iter_mut().skip(1) {
+        let part = slot.take().expect("blur worker panicked");
+        out.extend_from_slice(&part);
+    }
+    out
 }
 
 /// Exact separable convolution along one axis, with zero extension outside the bitmap.
 ///
-/// The kernel is applied tap by tap over whole rows (or columns) so the inner loop is a
-/// contiguous `f32` multiply-add with no per-sample bounds check. The naive per-output-pixel
-/// form could not vectorize and dominated animated `\blur` frames.
-fn convolve_axis(src: &[f32], w: usize, h: usize, sigma: f64, horizontal: bool) -> Vec<f32> {
-    let kernel: Vec<f32> = gaussian_kernel(sigma)
-        .into_iter()
-        .map(|weight| weight as f32)
-        .collect();
+/// Uses a register/L1-hot 64-sample accumulator strip while preserving strict ascending tap order
+/// so floating-point sums match the reference pass bit-for-bit.
+fn convolve_axis(
+    src: &Arc<Vec<f32>>,
+    w: usize,
+    h: usize,
+    sigma: f64,
+    horizontal: bool,
+) -> Vec<f32> {
+    let kernel: Arc<Vec<f32>> = Arc::new(
+        gaussian_kernel(sigma)
+            .into_iter()
+            .map(|weight| weight as f32)
+            .collect(),
+    );
     let radius = (kernel.len() / 2) as isize;
-    let mut out = vec![0.0f32; w * h];
-    map_rows_parallel(&mut out, w, h, |row, dst| {
-        dst.fill(0.0);
-        for (tap, &weight) in kernel.iter().enumerate() {
-            let offset = tap as isize - radius;
-            if horizontal {
-                let start = ((-offset).max(0) as usize).min(w);
-                let end = ((w as isize - offset.max(0)).max(0) as usize)
-                    .min(w)
-                    .max(start);
-                let line = &src[row * w..(row + 1) * w];
-                let shifted = (offset + start as isize).max(0) as usize;
-                let samples = &line[shifted..shifted + (end - start)];
-                for (value, sample) in dst[start..end].iter_mut().zip(samples) {
-                    *value += sample * weight;
-                }
-            } else {
-                let source = row as isize + offset;
-                if source >= 0 && source < h as isize {
-                    let line = &src[source as usize * w..(source as usize + 1) * w];
-                    for (value, &sample) in dst.iter_mut().zip(line) {
-                        *value += sample * weight;
+    let radius_u = radius as usize;
+    let src = Arc::clone(src);
+    const STRIP: usize = 64;
+    run_rows_parallel(w, h, move |row, dst| {
+        if horizontal {
+            let line = &src[row * w..(row + 1) * w];
+            for strip_start in (0..w).step_by(STRIP) {
+                let strip_end = (strip_start + STRIP).min(w);
+                let len = strip_end - strip_start;
+                let mut acc = [0.0f32; STRIP];
+                if strip_start >= radius_u && strip_end + radius_u <= w {
+                    for (tap, &weight) in kernel.iter().enumerate() {
+                        let shifted = (strip_start as isize + (tap as isize - radius)) as usize;
+                        let samples = &line[shifted..shifted + len];
+                        for (a, &s) in acc[..len].iter_mut().zip(samples) {
+                            *a += s * weight;
+                        }
+                    }
+                } else {
+                    for (tap, &weight) in kernel.iter().enumerate() {
+                        let offset = tap as isize - radius;
+                        let start = ((-offset).max(0) as usize).min(w);
+                        let end = ((w as isize - offset.max(0)).max(0) as usize)
+                            .min(w)
+                            .max(start);
+                        let s0 = strip_start.max(start);
+                        let s1 = strip_end.min(end);
+                        if s0 < s1 {
+                            let k0 = s0 - strip_start;
+                            let count = s1 - s0;
+                            let shifted = (s0 as isize + offset) as usize;
+                            let samples = &line[shifted..shifted + count];
+                            for (a, &s) in acc[k0..k0 + count].iter_mut().zip(samples) {
+                                *a += s * weight;
+                            }
+                        }
                     }
                 }
+                dst[strip_start..strip_end].copy_from_slice(&acc[..len]);
+            }
+        } else {
+            for strip_start in (0..w).step_by(STRIP) {
+                let strip_end = (strip_start + STRIP).min(w);
+                let len = strip_end - strip_start;
+                let mut acc = [0.0f32; STRIP];
+                for (tap, &weight) in kernel.iter().enumerate() {
+                    let source = row as isize + (tap as isize - radius);
+                    if source >= 0 && source < h as isize {
+                        let row_base = source as usize * w;
+                        let line = &src[row_base + strip_start..row_base + strip_end];
+                        for (a, &s) in acc[..len].iter_mut().zip(line) {
+                            *a += s * weight;
+                        }
+                    }
+                }
+                dst[strip_start..strip_end].copy_from_slice(&acc[..len]);
             }
         }
-    });
-    out
+    })
 }
 
 /// Shrinks one axis by two with a two-tap box, returning the new dimensions.
-fn shrink_axis(src: &[f32], w: usize, h: usize, horizontal: bool) -> (usize, usize, Vec<f32>) {
+fn shrink_axis(
+    src: &Arc<Vec<f32>>,
+    w: usize,
+    h: usize,
+    horizontal: bool,
+) -> (usize, usize, Vec<f32>) {
+    let src = Arc::clone(src);
     if horizontal {
         let low_w = w.div_ceil(2).max(1);
-        let mut out = vec![0.0f32; low_w * h];
-        map_rows_parallel(&mut out, low_w, h, |row, dst| {
+        let out = run_rows_parallel(low_w, h, move |row, dst| {
             let line = &src[row * w..(row + 1) * w];
-            for (col, value) in dst.iter_mut().enumerate() {
+            let pairs = (w / 2).min(low_w);
+            for col in 0..pairs {
                 let a = 2 * col;
-                let b = a + 1;
-                *value = if b < w {
-                    0.5 * (line[a] + line[b])
-                } else {
-                    line[a]
-                };
+                dst[col] = 0.5 * (line[a] + line[a + 1]);
+            }
+            if pairs < low_w {
+                dst[pairs] = line[2 * pairs];
             }
         });
         (low_w, h, out)
     } else {
         let low_h = h.div_ceil(2).max(1);
-        let mut out = vec![0.0f32; w * low_h];
-        map_rows_parallel(&mut out, w, low_h, |row, dst| {
+        let out = run_rows_parallel(w, low_h, move |row, dst| {
             let a = 2 * row;
             let b = a + 1;
             let first = &src[a * w..(a + 1) * w];
             if b < h {
                 let second = &src[b * w..(b + 1) * w];
-                for (col, value) in dst.iter_mut().enumerate() {
-                    *value = 0.5 * (first[col] + second[col]);
+                for (value, (&x, &y)) in dst.iter_mut().zip(first.iter().zip(second)) {
+                    *value = 0.5 * (x + y);
                 }
             } else {
                 dst.copy_from_slice(first);
@@ -691,54 +872,63 @@ fn shrink_axis(src: &[f32], w: usize, h: usize, horizontal: bool) -> (usize, usi
 
 /// Expands one axis back to the target size with linear interpolation between low samples.
 ///
-/// The low grid is centred half a pixel after the coarse sample, which is the phase that makes
-/// the shrink and expand pair symmetric around the original pixels.
+/// The low grid is centred half a pixel after the coarse sample, which yields exact 0.25/0.75
+/// weights without per-column coordinate or table allocation.
 fn expand_axis(
-    src: &[f32],
+    src: &Arc<Vec<f32>>,
     low_w: usize,
     low_h: usize,
     target_w: usize,
     target_h: usize,
     horizontal: bool,
 ) -> Vec<f32> {
+    let src = Arc::clone(src);
     if horizontal {
-        // The interpolation weights are identical for every row, so compute them once and keep
-        // the inner loop to one multiply-add per output pixel.
-        let weights: Vec<(usize, usize, f32)> = (0..target_w)
-            .map(|col| {
+        run_rows_parallel(target_w, low_h, move |row, dst| {
+            let line = &src[row * low_w..(row + 1) * low_w];
+            if target_w == 0 || low_w == 0 {
+                dst.fill(0.0);
+                return;
+            }
+            dst[0] = line[0] * 0.75;
+            if 1 < target_w {
+                let second = if 1 < low_w { line[1] } else { 0.0 };
+                dst[1] = line[0] * 0.75 + second * 0.25;
+            }
+            let pairs = (target_w / 2).min(low_w);
+            for k in 1..pairs {
+                let even = 2 * k;
+                dst[even] = line[k - 1] * 0.25 + line[k] * 0.75;
+                let odd = even + 1;
+                if odd < target_w {
+                    let next = if k + 1 < low_w { line[k + 1] } else { 0.0 };
+                    dst[odd] = line[k] * 0.75 + next * 0.25;
+                }
+            }
+            for col in (2 * pairs).max(2)..target_w {
                 let x = (col as f64 - 0.5) * 0.5;
                 let base = x.floor() as isize;
                 let fraction = (x - base as f64) as f32;
-                let a = if base >= 0 && (base as usize) < low_w {
-                    base as usize
+                let first = if base >= 0 && (base as usize) < low_w {
+                    line[base as usize]
                 } else {
-                    low_w
+                    0.0
                 };
                 let next = base + 1;
-                let b = if next >= 0 && (next as usize) < low_w {
-                    next as usize
+                let second = if next >= 0 && (next as usize) < low_w {
+                    line[next as usize]
                 } else {
-                    low_w
+                    0.0
                 };
-                (a, b, fraction)
-            })
-            .collect();
-        let mut out = vec![0.0f32; target_w * low_h];
-        map_rows_parallel(&mut out, target_w, low_h, |row, dst| {
-            let line = &src[row * low_w..(row + 1) * low_w];
-            for (value, &(a, b, fraction)) in dst.iter_mut().zip(&weights) {
-                let first = if a < low_w { line[a] } else { 0.0 };
-                let second = if b < low_w { line[b] } else { 0.0 };
-                *value = first * (1.0 - fraction) + second * fraction;
+                dst[col] = first * (1.0 - fraction) + second * fraction;
             }
-        });
-        out
+        })
     } else {
-        let mut out = vec![0.0f32; low_w * target_h];
-        map_rows_parallel(&mut out, low_w, target_h, |row, dst| {
+        run_rows_parallel(low_w, target_h, move |row, dst| {
             let y = (row as f64 - 0.5) * 0.5;
             let base = y.floor() as isize;
             let fraction = (y - base as f64) as f32;
+            let one_minus = 1.0 - fraction;
             let first = if base >= 0 && (base as usize) < low_h {
                 Some(&src[base as usize * low_w..(base as usize + 1) * low_w])
             } else {
@@ -750,13 +940,25 @@ fn expand_axis(
             } else {
                 None
             };
-            for (col, value) in dst.iter_mut().enumerate() {
-                let a = first.map_or(0.0, |line| line[col]);
-                let b = second.map_or(0.0, |line| line[col]);
-                *value = a * (1.0 - fraction) + b * fraction;
+            match (first, second) {
+                (Some(a), Some(b)) => {
+                    for (value, (&va, &vb)) in dst.iter_mut().zip(a.iter().zip(b)) {
+                        *value = va * one_minus + vb * fraction;
+                    }
+                }
+                (Some(a), None) => {
+                    for (value, &va) in dst.iter_mut().zip(a) {
+                        *value = va * one_minus;
+                    }
+                }
+                (None, Some(b)) => {
+                    for (value, &vb) in dst.iter_mut().zip(b) {
+                        *value = vb * fraction;
+                    }
+                }
+                (None, None) => dst.fill(0.0),
             }
-        });
-        out
+        })
     }
 }
 
@@ -783,9 +985,9 @@ pub fn be_blur(mask: &Mask, be: u8) -> Mask {
         return gaussian_blur(mask, sigma, sigma);
     }
     let padded = mask.padded(be_padding(be));
-    let mut buf = padded.data.to_vec();
     let w = padded.w as usize;
     let h = padded.h as usize;
+    let mut buf = Arc::try_unwrap(padded.data).unwrap_or_else(|arc| (*arc).clone());
     if be > 1 {
         for value in &mut buf {
             *value = ((*value >> 1) + 1) >> 1;
@@ -802,45 +1004,98 @@ pub fn be_blur(mask: &Mask, be: u8) -> Mask {
     Mask::from_vec(padded.x, padded.y, padded.w, padded.h, buf)
 }
 
-/// The 3x3 `[[1,2,1],[2,4,2],[1,2,1]]/16` kernel with edge clamping.
+fn fill_horizontal_box_row(src: &[u8], dst: &mut [u16]) {
+    let w = src.len();
+    dst[0] = 2 * u16::from(src[0]) + u16::from(src[1]);
+    for col in 1..w - 1 {
+        dst[col] = u16::from(src[col - 1]) + 2 * u16::from(src[col]) + u16::from(src[col + 1]);
+    }
+    dst[w - 1] = u16::from(src[w - 2]) + 2 * u16::from(src[w - 1]);
+}
+
+/// The 3x3 `[[1,2,1],[2,4,2],[1,2,1]]/16` kernel with zero-extended edges, computed via a 3-row
+/// L1-hot ring buffer with zero full-frame temporary allocation.
 fn box_blur_once(buf: &mut [u8], w: usize, h: usize) {
     if w < 2 || h < 2 {
         return;
     }
-    let mut tmp = vec![0u16; w * h];
-    for row in 0..h {
-        for col in 0..w {
-            // libass extends the bitmap with zeros, not with the edge pixel: the border pixel
-            // gets 2a+b and is later divided by 16, exactly like the C sliding sum.
-            let left = if col > 0 {
-                u16::from(buf[row * w + col - 1])
-            } else {
-                0
-            };
-            let right = if col + 1 < w {
-                u16::from(buf[row * w + col + 1])
-            } else {
-                0
-            };
-            tmp[row * w + col] = left + 2 * u16::from(buf[row * w + col]) + right;
+    BOX_BLUR_RING.with(|cell| {
+        let mut ring = cell.borrow_mut();
+        let needed = 3 * w;
+        if ring.len() < needed {
+            ring.resize(needed, 0);
         }
-    }
-    for row in 0..h {
-        for col in 0..w {
-            let up = if row > 0 {
-                u32::from(tmp[(row - 1) * w + col])
-            } else {
-                0
+        let ring = &mut ring[..needed];
+        let (r0, rest) = ring.split_at_mut(w);
+        let (r1, r2) = rest.split_at_mut(w);
+        fill_horizontal_box_row(&buf[..w], r0);
+        fill_horizontal_box_row(&buf[w..2 * w], r1);
+        let mut prev_slot = 0usize;
+        let mut curr_slot = 0usize;
+        let mut next_slot = 1usize;
+        for row in 0..h {
+            if row + 1 < h && row > 0 {
+                let target = next_slot;
+                let dst = match target {
+                    0 => &mut *r0,
+                    1 => &mut *r1,
+                    _ => &mut *r2,
+                };
+                fill_horizontal_box_row(&buf[(row + 1) * w..(row + 2) * w], dst);
+            }
+            let curr = match curr_slot {
+                0 => &*r0,
+                1 => &*r1,
+                _ => &*r2,
             };
-            let down = if row + 1 < h {
-                u32::from(tmp[(row + 1) * w + col])
+            let out = &mut buf[row * w..(row + 1) * w];
+            if row == 0 {
+                let down = match next_slot {
+                    0 => &*r0,
+                    1 => &*r1,
+                    _ => &*r2,
+                };
+                for (dst, (&mid, &d)) in out.iter_mut().zip(curr.iter().zip(down)) {
+                    *dst = ((2 * u32::from(mid) + u32::from(d)) >> 4) as u8;
+                }
+            } else if row + 1 == h {
+                let up = match prev_slot {
+                    0 => &*r0,
+                    1 => &*r1,
+                    _ => &*r2,
+                };
+                for (dst, (&u, &mid)) in out.iter_mut().zip(up.iter().zip(curr)) {
+                    *dst = ((u32::from(u) + 2 * u32::from(mid)) >> 4) as u8;
+                }
             } else {
-                0
-            };
-            let sum = up + 2 * u32::from(tmp[row * w + col]) + down;
-            buf[row * w + col] = (sum >> 4) as u8;
+                let up = match prev_slot {
+                    0 => &*r0,
+                    1 => &*r1,
+                    _ => &*r2,
+                };
+                let down = match next_slot {
+                    0 => &*r0,
+                    1 => &*r1,
+                    _ => &*r2,
+                };
+                for (dst, ((&u, &mid), &d)) in
+                    out.iter_mut().zip(up.iter().zip(curr).zip(down))
+                {
+                    *dst = ((u32::from(u) + 2 * u32::from(mid) + u32::from(d)) >> 4) as u8;
+                }
+            }
+            if row == 0 {
+                prev_slot = 0;
+                curr_slot = 1;
+                next_slot = 2;
+            } else {
+                let free = prev_slot;
+                prev_slot = curr_slot;
+                curr_slot = next_slot;
+                next_slot = free;
+            }
         }
-    }
+    });
 }
 
 /// Shifts a mask by a quantized pixel offset (1/64 units), like `ass_shift_bitmap`.
@@ -1059,19 +1314,21 @@ mod tests {
     fn cascade_blur_stays_within_one_level_of_the_exact_gaussian() {
         // A 96x61 ramp with a step exercises the cascade's low-pass and its zero borders.
         let (w, h) = (96usize, 61usize);
-        let exact_input: Vec<f32> = (0..w * h)
-            .map(|i| {
-                let x = (i % w) as f32;
-                let y = (i / w) as f32;
-                if x > 30.0 && x < 80.0 && y > 12.0 && y < 50.0 {
-                    220.0
-                } else {
-                    17.0
-                }
-            })
-            .collect();
+        let exact_input: Arc<Vec<f32>> = Arc::new(
+            (0..w * h)
+                .map(|i| {
+                    let x = (i % w) as f32;
+                    let y = (i / w) as f32;
+                    if x > 30.0 && x < 80.0 && y > 12.0 && y < 50.0 {
+                        220.0
+                    } else {
+                        17.0
+                    }
+                })
+                .collect(),
+        );
         let exact = {
-            let once = convolve_axis(&exact_input, w, h, 16.0, true);
+            let once = Arc::new(convolve_axis(&exact_input, w, h, 16.0, true));
             convolve_axis(&once, w, h, 16.0, false)
         };
         let cascade = {

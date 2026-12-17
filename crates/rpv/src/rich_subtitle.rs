@@ -32,14 +32,14 @@ pub struct Image {
     pub height: u32,
     pub stride: u32,
     pub display: [u32; 2],
-    pub bytes: Arc<[u8]>,
+    pub bytes: Arc<Vec<u8>>,
     /// ASS colour, 0xRRGGBBAA; AA is transparency. Ignored for RGBA.
     pub color: u32,
     pub format: Format,
 }
 #[derive(Debug)]
 pub struct PackedMasks {
-    pub bytes: Arc<[u8]>,
+    pub bytes: Arc<Vec<u8>>,
     pub offsets: Vec<u32>,
     pub dropped: u64,
 }
@@ -85,9 +85,13 @@ impl Frame {
             }
             bytes.resize(start, 0);
             let row = size / image.height as usize;
-            for y in 0..image.height as usize {
-                let at = y * image.stride as usize;
-                bytes.extend_from_slice(&image.bytes[at..at + row]);
+            if image.stride as usize == row {
+                bytes.extend_from_slice(&image.bytes[..size]);
+            } else {
+                for y in 0..image.height as usize {
+                    let at = y * image.stride as usize;
+                    bytes.extend_from_slice(&image.bytes[at..at + row]);
+                }
             }
             offsets.push(start as u32);
             accepted.push(image.clone());
@@ -95,7 +99,7 @@ impl Frame {
         bytes.resize(bytes.len().next_multiple_of(4), 0);
         self.images = Arc::new(accepted);
         self.packed = Some(Arc::new(PackedMasks {
-            bytes: bytes.into(),
+            bytes: Arc::new(bytes),
             offsets,
             dropped,
         }));
@@ -608,6 +612,9 @@ impl Image {
     pub fn pixels(&self) -> Result<Vec<u8>, String> {
         let size = self.packed_len()?;
         let row = size / self.height as usize;
+        if self.stride as usize == row {
+            return Ok(self.bytes[..size].to_vec());
+        }
         let mut out = Vec::with_capacity(size);
         for y in 0..self.height as usize {
             let at = y * self.stride as usize;
@@ -721,7 +728,7 @@ mod boundary_tests {
             video: [384, 288],
             shape: None,
         });
-        let mask: Arc<[u8]> = Arc::from(vec![255; 180 * 120]);
+        let mask: Arc<Vec<u8>> = Arc::new(vec![255; 180 * 120]);
         let (jobs, _blocked_input) = mpsc::sync_channel(1);
         let (_output, ready) = mpsc::sync_channel(1);
         let mut worker = SubtitleWorker {
@@ -806,7 +813,7 @@ mod boundary_tests {
             height: 1,
             stride: 4,
             display: [1, 1],
-            bytes: Arc::from([255; 4]),
+            bytes: Arc::new(vec![255; 4]),
             color: 0,
             format: Format::Rgba,
         };
@@ -1166,7 +1173,7 @@ mod packing_tests {
             height: 2,
             stride,
             display: [4, 8],
-            bytes: Arc::from(bytes),
+            bytes: Arc::new(bytes.to_vec()),
             color: 0x10203040,
             format,
         }
@@ -1199,7 +1206,7 @@ mod packing_tests {
             "color/position copied pixels again"
         );
         let images = Arc::make_mut(&mut moved.images);
-        images[0].bytes = Arc::from([0, 0, 0, 0, 0]);
+        images[0].bytes = Arc::new(vec![0, 0, 0, 0, 0]);
         moved.prepare(&frame);
         assert!(!Arc::ptr_eq(moved.packed.as_ref().unwrap(), p));
         assert_eq!(moved.packed.as_ref().unwrap().bytes[0], 0);
@@ -1211,7 +1218,7 @@ mod packing_tests {
             height: 8191,
             stride: 8191,
             display: [8191, 8191],
-            bytes: Arc::from(vec![17; 8191 * 8191]),
+            bytes: Arc::new(vec![17; 8191 * 8191]),
             ..image(&[255, 255], 1, Format::R8)
         };
         let tail = Image {
@@ -1219,7 +1226,7 @@ mod packing_tests {
             height: 4,
             stride: 8190,
             display: [8190, 4],
-            bytes: Arc::from(vec![33; 8190 * 4]),
+            bytes: Arc::new(vec![33; 8190 * 4]),
             ..large.clone()
         };
         let extra = Image {
@@ -1227,7 +1234,7 @@ mod packing_tests {
             height: 1,
             stride: 1,
             display: [1, 1],
-            bytes: Arc::from([44]),
+            bytes: Arc::new(vec![44]),
             ..large.clone()
         };
         let mut frame = Frame {

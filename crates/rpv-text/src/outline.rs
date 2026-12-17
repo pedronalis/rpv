@@ -246,6 +246,64 @@ impl Outline {
         }
         result
     }
+
+    /// Applies `matrix` (with perspective divide) and flattens curves into closed polylines
+    /// in a single pass without building an intermediate `Outline`.
+    pub fn transform_and_flatten(&self, matrix: &[[f64; 3]; 3], tolerance: f64) -> Vec<Vec<Point>> {
+        let map = |p: Point| {
+            let v = [
+                matrix[0][0] * p.x + matrix[0][1] * p.y + matrix[0][2],
+                matrix[1][0] * p.x + matrix[1][1] * p.y + matrix[1][2],
+                matrix[2][0] * p.x + matrix[2][1] * p.y + matrix[2][2],
+            ];
+            let w = 1.0 / v[2].max(0.1);
+            Point::new(v[0] * w, v[1] * w)
+        };
+        let tolerance = tolerance.max(0.01);
+        let mut result = Vec::with_capacity(self.contours.len());
+        for contour in &self.contours {
+            let mut points = Vec::with_capacity(contour.segments.len() + 4);
+            let mut current = map(contour.start);
+            points.push(current);
+            for segment in &contour.segments {
+                match *segment {
+                    Segment::Line { to } => {
+                        let to = map(to);
+                        points.push(to);
+                        current = to;
+                    }
+                    Segment::Quad { control, to } => {
+                        let control = map(control);
+                        let to = map(to);
+                        flatten_quad(current, control, to, tolerance, 0, &mut points);
+                        current = to;
+                    }
+                    Segment::Cubic {
+                        control1,
+                        control2,
+                        to,
+                    } => {
+                        let control1 = map(control1);
+                        let control2 = map(control2);
+                        let to = map(to);
+                        flatten_cubic(current, control1, control2, to, tolerance, 0, &mut points);
+                        current = to;
+                    }
+                }
+            }
+            // Drop an explicit closing duplicate and degenerate contours.
+            while points.len() > 1
+                && (points[points.len() - 1].x - points[0].x).abs() < 1e-9
+                && (points[points.len() - 1].y - points[0].y).abs() < 1e-9
+            {
+                points.pop();
+            }
+            if points.len() >= 3 {
+                result.push(points);
+            }
+        }
+        result
+    }
 }
 
 fn distance_to_line(p: Point, a: Point, b: Point) -> f64 {

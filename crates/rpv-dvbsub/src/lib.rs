@@ -603,8 +603,8 @@ impl Decoder {
             // FFmpeg decodes the top field a second time, one line lower.
             top_data
         };
-        let handles = self.objects[object_index].display_list.clone();
-        for handle in handles {
+        for d_idx in 0..self.objects[object_index].display_list.len() {
+            let handle = self.objects[object_index].display_list[d_idx];
             let Some(display) = self.displays.get(handle).and_then(|display| *display) else {
                 continue;
             };
@@ -804,14 +804,14 @@ impl Decoder {
     }
 
     fn save(&mut self, pts: i64) -> DisplaySet {
-        let page = self.page.clone();
         let (offset_x, offset_y) = self
             .definition
             .as_ref()
             .map_or((0, 0), |definition| (definition.x, definition.y));
         let mut rects = Vec::new();
         let mut total = 0usize;
-        for entry in page {
+        for page_idx in 0..self.page.len() {
+            let entry = self.page[page_idx];
             let Some(index) = self
                 .regions
                 .iter()
@@ -854,19 +854,29 @@ impl Decoder {
                 }
                 palette.copy_from_slice(&region.computed_clut);
             }
-            let region = &self.regions[index];
-            let mut rgba = Vec::with_capacity(pixels * 4);
-            for index in 0..pixels {
-                // A region whose size was rejected keeps its old buffer but
-                // reports zero dimensions; FFmpeg then emits no pixels.
-                let color_index = region.pbuf.get(index).copied().unwrap_or(0);
-                let color = palette[usize::from(color_index)];
-                rgba.extend_from_slice(&[
+            let mut clut_rgba = [[0u8; 4]; 256];
+            for (slot, &color) in clut_rgba.iter_mut().zip(&palette) {
+                *slot = [
                     (color >> 16) as u8,
                     (color >> 8) as u8,
                     color as u8,
                     (color >> 24) as u8,
-                ]);
+                ];
+            }
+            let region = &self.regions[index];
+            let mut rgba = vec![0u8; pixels * 4];
+            let valid = pixels.min(region.pbuf.len());
+            for (&color_index, pixel) in region.pbuf[..valid]
+                .iter()
+                .zip(rgba[..valid * 4].chunks_exact_mut(4))
+            {
+                pixel.copy_from_slice(&clut_rgba[usize::from(color_index)]);
+            }
+            if valid < pixels {
+                let fallback = clut_rgba[0];
+                for pixel in rgba[valid * 4..].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&fallback);
+                }
             }
             total += pixels * 4;
             rects.push(Rect {

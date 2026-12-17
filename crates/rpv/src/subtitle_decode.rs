@@ -26,7 +26,7 @@ fn image(x: u32, y: u32, width: u32, height: u32, rgba: Vec<u8>) -> Image {
         height,
         stride: width.saturating_mul(4),
         display: [width, height],
-        bytes: rgba.into(),
+        bytes: Arc::new(rgba),
         color: 0,
         format: Format::Rgba,
     }

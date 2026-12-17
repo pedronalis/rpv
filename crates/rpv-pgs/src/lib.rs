@@ -89,6 +89,8 @@ struct Object {
     height: u32,
     /// `None` until the first fragment of the object arrives.
     rle: Option<Vec<u8>>,
+    /// Cached row-major palette indices for `rle` across palette-only fade DisplaySets.
+    decoded_indices: Option<Vec<u8>>,
     /// Bytes of RLE data expected but not received yet.
     remaining: usize,
 }
@@ -212,6 +214,7 @@ impl Decoder {
                     width: 0,
                     height: 0,
                     rle: None,
+                    decoded_indices: None,
                     remaining: 0,
                 });
                 self.objects.len() - 1
@@ -228,6 +231,7 @@ impl Decoder {
             if let Some(rle) = &mut object.rle {
                 rle.extend_from_slice(payload);
             }
+            object.decoded_indices = None;
             object.remaining -= payload.len();
             return;
         }
@@ -260,6 +264,7 @@ impl Decoder {
         object.width = width;
         object.height = height;
         object.rle = Some(bitmap.to_vec());
+        object.decoded_indices = None;
         object.remaining = rle_length - bitmap.len();
     }
 
@@ -324,7 +329,7 @@ impl Decoder {
         }
     }
 
-    fn display(&self, pts: i64) -> Option<DisplaySet> {
+    fn display(&mut self, pts: i64) -> Option<DisplaySet> {
         if self.presentation.objects.is_empty() {
             return Some(DisplaySet {
                 pts,
@@ -332,13 +337,30 @@ impl Decoder {
             });
         }
         // FFmpeg drops the display set when its palette is missing.
-        let palette = self
+        let palette_idx = self
             .palettes
             .iter()
-            .find(|palette| palette.id == self.presentation.palette_id)?;
+            .position(|palette| palette.id == self.presentation.palette_id)?;
+        let mut clut_rgba = [[0u8; 4]; 256];
+        for (slot, &color) in clut_rgba
+            .iter_mut()
+            .zip(&self.palettes[palette_idx].clut)
+        {
+            *slot = [
+                (color >> 16) as u8,
+                (color >> 8) as u8,
+                color as u8,
+                (color >> 24) as u8,
+            ];
+        }
         let mut rects = Vec::with_capacity(self.presentation.objects.len());
-        for reference in &self.presentation.objects {
-            let Some(object) = self.objects.iter().find(|object| object.id == reference.id) else {
+        for ref_idx in 0..self.presentation.objects.len() {
+            let reference = self.presentation.objects[ref_idx];
+            let Some(obj_idx) = self
+                .objects
+                .iter()
+                .position(|object| object.id == reference.id)
+            else {
                 // FFmpeg emits a fully zeroed rect for a missing object,
                 // without the composition position.
                 rects.push(Rect {
@@ -352,7 +374,9 @@ impl Decoder {
                 continue;
             };
             let forced = reference.flag & 0x40 != 0;
-            let Some(rle) = &object.rle else {
+            let obj_w = self.objects[obj_idx].width;
+            let obj_h = self.objects[obj_idx].height;
+            if self.objects[obj_idx].rle.is_none() {
                 rects.push(Rect {
                     x: reference.x,
                     y: reference.y,
@@ -362,53 +386,56 @@ impl Decoder {
                     forced,
                 });
                 continue;
-            };
-            let Some(indices) = decode_rle(rle, object.width, object.height) else {
-                rects.push(Rect {
-                    x: reference.x,
-                    y: reference.y,
-                    width: 0,
-                    height: 0,
-                    rgba: Vec::new(),
-                    forced,
-                });
-                continue;
-            };
-            let (x, y, width, height, indices) = match reference.crop {
+            }
+            if self.objects[obj_idx].decoded_indices.is_none() {
+                let rle = self.objects[obj_idx].rle.as_deref().unwrap();
+                let Some(decoded) = decode_rle(rle, obj_w, obj_h) else {
+                    rects.push(Rect {
+                        x: reference.x,
+                        y: reference.y,
+                        width: 0,
+                        height: 0,
+                        rgba: Vec::new(),
+                        forced,
+                    });
+                    continue;
+                };
+                self.objects[obj_idx].decoded_indices = Some(decoded);
+            }
+            let indices = self.objects[obj_idx].decoded_indices.as_deref().unwrap();
+            let (x, y, width, height, rgba) = match reference.crop {
                 Some(crop)
                     if crop.width > 0
                         && crop.height > 0
-                        && crop.x.saturating_add(crop.width) <= object.width
-                        && crop.y.saturating_add(crop.height) <= object.height =>
+                        && crop.x.saturating_add(crop.width) <= obj_w
+                        && crop.y.saturating_add(crop.height) <= obj_h =>
                 {
-                    let mut cropped =
-                        Vec::with_capacity(crop.width as usize * crop.height as usize);
-                    for row in crop.y..crop.y + crop.height {
-                        let start = (row * object.width + crop.x) as usize;
-                        cropped.extend_from_slice(&indices[start..start + crop.width as usize]);
+                    let cw = crop.width as usize;
+                    let ch = crop.height as usize;
+                    let stride = obj_w as usize;
+                    let mut rgba = vec![0u8; cw * ch * 4];
+                    for row in 0..ch {
+                        let start = (crop.y as usize + row) * stride + crop.x as usize;
+                        let dst = &mut rgba[row * cw * 4..(row + 1) * cw * 4];
+                        for (&index, pixel) in indices[start..start + cw]
+                            .iter()
+                            .zip(dst.chunks_exact_mut(4))
+                        {
+                            pixel.copy_from_slice(&clut_rgba[usize::from(index)]);
+                        }
                     }
                     // `crop.x`/`crop.y` select the sub-rectangle inside the object bitmap;
                     // `reference.x`/`reference.y` is already the screen destination.
-                    (reference.x, reference.y, crop.width, crop.height, cropped)
+                    (reference.x, reference.y, crop.width, crop.height, rgba)
                 }
-                _ => (
-                    reference.x,
-                    reference.y,
-                    object.width,
-                    object.height,
-                    indices,
-                ),
+                _ => {
+                    let mut rgba = vec![0u8; obj_w as usize * obj_h as usize * 4];
+                    for (&index, pixel) in indices.iter().zip(rgba.chunks_exact_mut(4)) {
+                        pixel.copy_from_slice(&clut_rgba[usize::from(index)]);
+                    }
+                    (reference.x, reference.y, obj_w, obj_h, rgba)
+                }
             };
-            let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            for index in indices {
-                let color = palette.clut[usize::from(index)];
-                rgba.extend_from_slice(&[
-                    (color >> 16) as u8,
-                    (color >> 8) as u8,
-                    color as u8,
-                    (color >> 24) as u8,
-                ]);
-            }
             rects.push(Rect {
                 x,
                 y,

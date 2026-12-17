@@ -225,12 +225,12 @@ fn padded_masks_pack_only_visible_pixels_and_reject_short_input() {
         height: 2,
         stride: 4,
         display: [2, 2],
-        bytes: Arc::from([1, 2, 99, 99, 3, 4]),
+        bytes: Arc::new(vec![1, 2, 99, 99, 3, 4]),
         color: 0xff000080,
         format: Format::R8,
     };
     assert_eq!(image.pixels().unwrap(), vec![1, 2, 3, 4]);
-    image.bytes = Arc::from([1, 2, 99, 99, 3]);
+    image.bytes = Arc::new(vec![1, 2, 99, 99, 3]);
     assert!(image.pixels().is_err());
     image.width = u32::MAX;
     assert!(image.pixels().is_err());
@@ -283,7 +283,7 @@ fn a_future_bitmap_may_close_the_current_interval_without_erasing_its_image() {
         height: 1,
         stride: 4,
         display: [1, 1],
-        bytes: Arc::from([255; 4]),
+        bytes: Arc::new(vec![255; 4]),
         color: 0,
         format: Format::Rgba,
     };

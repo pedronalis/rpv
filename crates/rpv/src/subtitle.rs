@@ -472,22 +472,21 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                 .default_stream()
                 .or_else(|| idx.streams.first())
                 .map_or(0, |s| s.index);
-            let sets = rpv_vobsub::decode_idx_sub(&idx, &sub_bytes, stream_id);
+            let mut sets = rpv_vobsub::decode_idx_sub(&idx, &sub_bytes, stream_id);
             let (w, h) = idx.size.unwrap_or((720, 480));
             let canvas = if w > 0 && h > 0 { [w, h] } else { [720, 480] };
             let mut cues = Vec::new();
-            for (i, set) in sets.iter().enumerate() {
-                let origin = set.pts as f64 / 1000.0;
-                let start = origin + f64::from(set.start_display_time) / 1000.0;
-                let end = if set.end_display_time > set.start_display_time {
-                    origin + f64::from(set.end_display_time) / 1000.0
+            for i in 0..sets.len() {
+                let origin = sets[i].pts as f64 / 1000.0;
+                let start = origin + f64::from(sets[i].start_display_time) / 1000.0;
+                let end = if sets[i].end_display_time > sets[i].start_display_time {
+                    origin + f64::from(sets[i].end_display_time) / 1000.0
                 } else {
                     sets.get(i + 1)
                         .map_or(start + 5.0, |next| next.pts as f64 / 1000.0)
                 };
-                let images: Vec<crate::rich_subtitle::Image> = set
-                    .rects
-                    .iter()
+                let images: Vec<crate::rich_subtitle::Image> = std::mem::take(&mut sets[i].rects)
+                    .into_iter()
                     .filter(|r| r.width > 0 && r.height > 0)
                     .map(|r| crate::rich_subtitle::Image {
                         x: r.x as i32,
@@ -496,7 +495,7 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                         height: r.height,
                         stride: r.width.saturating_mul(4),
                         display: [r.width, r.height],
-                        bytes: r.rgba.clone().into(),
+                        bytes: std::sync::Arc::new(r.rgba),
                         color: 0,
                         format: crate::rich_subtitle::Format::Rgba,
                     })
@@ -1088,7 +1087,7 @@ mod bitmap_budget_tests {
     use std::sync::Arc;
     #[test]
     fn expired_bitmaps_do_not_accumulate_for_two_minutes() {
-        let bytes: Arc<[u8]> = vec![255; 4 * 1024 * 1024].into();
+        let bytes: Arc<Vec<u8>> = Arc::new(vec![255; 4 * 1024 * 1024]);
         let image = Image {
             x: 0,
             y: 0,
@@ -1135,7 +1134,7 @@ mod bitmap_budget_tests {
             height: 1024,
             stride: 4096,
             display: [1024, 1024],
-            bytes: vec![255; 4 * 1024 * 1024].into(),
+            bytes: Arc::new(vec![255; 4 * 1024 * 1024]),
             color: 0,
             format: Format::Rgba,
         };

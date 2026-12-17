@@ -19,6 +19,183 @@ use std::{
     sync::Arc,
 };
 
+struct LruSlot<K, V> {
+    entry: Option<(K, V)>,
+    bytes: usize,
+    prev: usize,
+    next: usize,
+}
+
+/// Fixed-head O(1) LRU map tracking both entry count and retained bitmap bytes.
+struct LruMap<K, V> {
+    map: HashMap<K, usize>,
+    slots: Vec<LruSlot<K, V>>,
+    free: Vec<usize>,
+    head: usize,
+    tail: usize,
+    len: usize,
+    bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: usize::MAX,
+            tail: usize::MAX,
+            len: 0,
+            bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.map
+            .get(key)
+            .and_then(|&idx| self.slots[idx].entry.as_ref().map(|(_, v)| v))
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let &idx = self.map.get(key)?;
+        self.move_to_front(idx);
+        self.slots[idx].entry.as_ref().map(|(_, v)| v)
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.head = usize::MAX;
+        self.tail = usize::MAX;
+        self.len = 0;
+        self.bytes = 0;
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        if prev != usize::MAX {
+            self.slots[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != usize::MAX {
+            self.slots[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx].prev = usize::MAX;
+        self.slots[idx].next = usize::MAX;
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        self.slots[idx].prev = usize::MAX;
+        self.slots[idx].next = self.head;
+        if self.head != usize::MAX {
+            self.slots[self.head].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    fn pop_lru(&mut self) -> bool {
+        let idx = self.tail;
+        if idx == usize::MAX {
+            return false;
+        }
+        self.unlink(idx);
+        let removed_bytes = self.slots[idx].bytes;
+        if let Some((key, _)) = self.slots[idx].entry.take() {
+            self.map.remove(&key);
+        }
+        self.slots[idx].bytes = 0;
+        self.free.push(idx);
+        self.len -= 1;
+        self.bytes = if self.len == 0 {
+            0
+        } else {
+            self.bytes.saturating_sub(removed_bytes)
+        };
+        true
+    }
+
+    fn insert(
+        &mut self,
+        key: K,
+        value: V,
+        bytes: usize,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        if max_entries == 0 || bytes > max_bytes {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            let old_bytes = self.slots[idx].bytes;
+            self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(bytes);
+            self.slots[idx].entry = Some((key, value));
+            self.slots[idx].bytes = bytes;
+            self.move_to_front(idx);
+            while self.len > max_entries || (self.bytes > max_bytes && self.len > 1) {
+                self.pop_lru();
+            }
+            return;
+        }
+        while (self.len >= max_entries || self.bytes.saturating_add(bytes) > max_bytes)
+            && self.pop_lru()
+        {}
+        if self.len == 0 {
+            self.bytes = 0;
+        }
+        let idx = if let Some(idx) = self.free.pop() {
+            self.slots[idx] = LruSlot {
+                entry: Some((key.clone(), value)),
+                bytes,
+                prev: usize::MAX,
+                next: usize::MAX,
+            };
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(LruSlot {
+                entry: Some((key.clone(), value)),
+                bytes,
+                prev: usize::MAX,
+                next: usize::MAX,
+            });
+            idx
+        };
+        self.map.insert(key, idx);
+        self.push_front(idx);
+        self.len += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
 /// libass turns `\blur` into a Gaussian radius with this factor (`2 / sqrt(log(256))`).
 const BLUR_RADIUS_SCALE: f64 = 0.849_321_462_650_157;
 
@@ -33,7 +210,7 @@ pub struct Image {
     pub w: u32,
     pub h: u32,
     pub stride: u32,
-    pub mask: Arc<[u8]>,
+    pub mask: Arc<Vec<u8>>,
     pub color: u32,
 }
 
@@ -196,8 +373,9 @@ mod pool_tests {
     }
 }
 
-/// Applies `f` to every item on the shared pool, preserving index order in the result.
-fn parallel_run<T, R>(items: Vec<T>, f: impl Fn(T) -> R + Send + Sync + 'static) -> Vec<R>
+/// Applies `f` to every item in worker-sized chunks on the shared pool, running chunk 0
+/// inline on the caller thread and preserving input index order in the result.
+fn parallel_run<T, R>(mut items: Vec<T>, f: impl Fn(T) -> R + Send + Sync + 'static) -> Vec<R>
 where
     T: Send + 'static,
     R: Send + 'static,
@@ -206,28 +384,49 @@ where
     if count == 0 {
         return Vec::new();
     }
-    if count == 1 {
+    let pool = pool();
+    let chunks = count.min(pool.workers.max(1));
+    if chunks <= 1 || pool.workers == 0 {
         return items.into_iter().map(f).collect();
     }
-    let f = std::sync::Arc::new(f);
+    let chunk_size = count.div_ceil(chunks);
+    let actual_chunks = count.div_ceil(chunk_size);
+    if actual_chunks <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let f = Arc::new(f);
     let (sender, receiver) = std::sync::mpsc::channel();
-    for (index, item) in items.into_iter().enumerate() {
+    let mut batched = Vec::with_capacity(actual_chunks);
+    while !items.is_empty() {
+        let take = items.len().min(chunk_size);
+        let tail = items.split_off(items.len() - take);
+        batched.push(tail);
+    }
+    batched.reverse();
+    let mut iter = batched.into_iter();
+    let first_chunk = iter.next().unwrap_or_default();
+    for (chunk_idx, chunk) in iter.enumerate() {
         let sender = sender.clone();
-        let f = std::sync::Arc::clone(&f);
-        pool().submit(Box::new(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)));
-            let _ = sender.send((index, result));
+        let f = Arc::clone(&f);
+        pool.submit(Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                chunk.into_iter().map(|item| f(item)).collect::<Vec<R>>()
+            }));
+            let _ = sender.send((chunk_idx + 1, result));
         }));
     }
     drop(sender);
-    let mut slots: Vec<Option<std::thread::Result<R>>> = (0..count).map(|_| None).collect();
-    for (index, result) in receiver {
-        slots[index] = Some(result);
+    let first_results: Vec<R> = first_chunk.into_iter().map(|item| f(item)).collect();
+    let mut slots: Vec<Option<std::thread::Result<Vec<R>>>> =
+        (0..actual_chunks).map(|_| None).collect();
+    slots[0] = Some(Ok(first_results));
+    for (chunk_idx, result) in receiver {
+        slots[chunk_idx] = Some(result);
     }
     let mut out = Vec::with_capacity(count);
     for slot in slots {
-        match slot.expect("raster worker result") {
-            Ok(value) => out.push(value),
+        match slot.expect("raster worker chunk") {
+            Ok(chunk_res) => out.extend(chunk_res),
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
@@ -237,11 +436,9 @@ where
 /// CPU subtitle renderer: layout plus rasterization.
 pub struct Renderer {
     engine: LayoutEngine,
-    cache: HashMap<GlyphKey, RawMasks>,
-    cache_bytes: usize,
-    run_cache: HashMap<RunKey, CachedRun>,
-    run_cache_bytes: usize,
-    clip_cache: HashMap<ClipKey, Option<Mask>>,
+    cache: LruMap<GlyphKey, RawMasks>,
+    run_cache: LruMap<RunKey, CachedRun>,
+    clip_cache: LruMap<ClipKey, Option<Mask>>,
     previous: Arc<Vec<Image>>,
     external_layout: bool,
     valid_until: Option<i64>,
@@ -252,11 +449,9 @@ impl Renderer {
     pub fn new(script: &Script, fonts: FontSelector) -> Self {
         Renderer {
             engine: LayoutEngine::new(script, fonts),
-            cache: HashMap::new(),
-            cache_bytes: 0,
-            run_cache: HashMap::new(),
-            run_cache_bytes: 0,
-            clip_cache: HashMap::new(),
+            cache: LruMap::new(),
+            run_cache: LruMap::new(),
+            clip_cache: LruMap::new(),
             previous: Arc::new(Vec::new()),
             external_layout: false,
             valid_until: None,
@@ -292,9 +487,7 @@ impl Renderer {
         self.engine
             .set_frame_size(frame_w, frame_h, video_w, video_h);
         self.cache.clear();
-        self.cache_bytes = 0;
         self.run_cache.clear();
-        self.run_cache_bytes = 0;
         self.clip_cache.clear();
         self.valid_until = None;
     }
@@ -444,38 +637,24 @@ impl Renderer {
             let rasterized = parallel_run(jobs, move |(key, glyph, prepared)| {
                 (key, rasterize_glyph(&glyph, scales, &prepared))
             });
-            // Keep the new pieces locally as well: a cache flush in the insertion loop below
+            // Keep the new pieces locally as well: an LRU eviction during insertion below
             // must not make the runs we are about to compose lose their glyph bitmaps.
             let mut pieces: HashMap<GlyphKey, RawMasks> = HashMap::new();
-
-            let new_bytes: usize = rasterized
-                .iter()
-                .map(|(_, piece)| piece.fill.data.len() + piece.outline.data.len())
-                .sum();
-            if self.cache.len() + rasterized.len() + failed.len() > CACHE_LIMIT
-                || self.cache_bytes.saturating_add(new_bytes) > CACHE_BYTES
-            {
-                // Hits were omitted from rasterized; retain those needed by this frame too.
-                for &run_index in &misses {
-                    let run = &runs[run_index];
-                    for glyph in &events[run.event].glyphs[run.start..run.end] {
-                        let key = GlyphKey::new(glyph);
-                        if let Some(piece) = self.cache.get(&key) {
-                            pieces.insert(key, piece.clone());
-                        }
+            for &run_index in &misses {
+                let run = &runs[run_index];
+                for glyph in &events[run.event].glyphs[run.start..run.end] {
+                    let key = GlyphKey::new(glyph);
+                    if !pieces.contains_key(&key)
+                        && let Some(piece) = self.cache.get(&key)
+                    {
+                        pieces.insert(key, piece.clone());
                     }
                 }
-                self.cache.clear();
-                self.cache_bytes = 0;
             }
             for (key, piece) in rasterized {
                 let bytes = piece.fill.data.len() + piece.outline.data.len();
-                if self.cache.len() < CACHE_LIMIT
-                    && bytes <= CACHE_BYTES.saturating_sub(self.cache_bytes)
-                {
-                    self.cache_bytes += bytes;
-                    self.cache.insert(key.clone(), piece.clone());
-                }
+                self.cache
+                    .insert(key.clone(), piece.clone(), bytes, CACHE_LIMIT, CACHE_BYTES);
                 pieces.insert(key, piece);
             }
             for key in failed {
@@ -483,9 +662,8 @@ impl Renderer {
                     fill: Mask::empty(),
                     outline: Mask::empty(),
                 };
-                if self.cache.len() < CACHE_LIMIT {
-                    self.cache.insert(key.clone(), empty.clone());
-                }
+                self.cache
+                    .insert(key.clone(), empty.clone(), 0, CACHE_LIMIT, CACHE_BYTES);
                 pieces.insert(key, empty);
             }
 
@@ -500,7 +678,7 @@ impl Renderer {
                             let key = GlyphKey::new(glyph);
                             pieces
                                 .get(&key)
-                                .or_else(|| self.cache.get(&key))
+                                .or_else(|| self.cache.peek(&key))
                                 .cloned()
                                 .unwrap_or_else(|| RawMasks {
                                     fill: Mask::empty(),
@@ -512,33 +690,27 @@ impl Renderer {
                 })
                 .collect();
             let built = parallel_run(builds, move |(run_index, first, raw, flags)| {
-                // The run pool uses two workers, so each blur may use two more threads.
+                // The run pool uses worker chunks, so each blur uses at most three threads.
                 crate::raster::set_blur_threads(3);
                 (run_index, build_run_masks(&first, &raw, scales, flags))
             });
             for (run_index, masks) in built {
                 let bytes =
                     masks.fill.data.len() + masks.outline.data.len() + masks.shadow.data.len();
-                if self.run_cache.len() >= CACHE_LIMIT
-                    || self.run_cache_bytes.saturating_add(bytes) > CACHE_BYTES
-                {
-                    self.run_cache.clear();
-                    self.run_cache_bytes = 0;
-                }
                 let run = &mut runs[run_index];
                 let key = run.key.clone();
                 let first = &events[run.event].glyphs[run.start];
-                if bytes <= CACHE_BYTES {
-                    self.run_cache.insert(
-                        key,
-                        CachedRun {
-                            masks: masks.clone(),
-                            origin_x: first.x,
-                            origin_y: first.y,
-                        },
-                    );
-                    self.run_cache_bytes += bytes;
-                }
+                self.run_cache.insert(
+                    key,
+                    CachedRun {
+                        masks: masks.clone(),
+                        origin_x: first.x,
+                        origin_y: first.y,
+                    },
+                    bytes,
+                    CACHE_LIMIT,
+                    CACHE_BYTES,
+                );
                 run.masks = Some(masks);
             }
         }
@@ -598,10 +770,9 @@ impl Renderer {
                 mask.clone()
             } else {
                 let mask = rasterize_clip(drawing, scales, frame_w, frame_h);
-                if self.clip_cache.len() >= CACHE_LIMIT {
-                    self.clip_cache.clear();
-                }
-                self.clip_cache.insert(key, mask.clone());
+                let bytes = mask.as_ref().map_or(0, |m| m.data.len());
+                self.clip_cache
+                    .insert(key, mask.clone(), bytes, CACHE_LIMIT, CACHE_BYTES);
                 mask
             };
             return match mask {
@@ -988,7 +1159,7 @@ fn shear_outline(outline: &mut Outline, slant: f64) {
 /// outline cache. The rasterization below is independent and can run on worker threads.
 struct PreparedGlyph {
     outline: Outline,
-    transform: Transform,
+    matrix: [[f64; 3]; 3],
 }
 
 fn prepare_glyph(
@@ -1046,15 +1217,11 @@ fn prepare_glyph(
             }
         }
     }
-    if transform
-        .matrix()
-        .iter()
-        .flatten()
-        .any(|value| !value.is_finite())
-    {
+    let matrix = transform.matrix();
+    if matrix.iter().flatten().any(|value| !value.is_finite()) {
         return None;
     }
-    Some(PreparedGlyph { outline, transform })
+    Some(PreparedGlyph { outline, matrix })
 }
 
 fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph) -> RawMasks {
@@ -1062,10 +1229,9 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
         fill: Mask::empty(),
         outline: Mask::empty(),
     };
-    let transformed = prepared.outline.transform(&prepared.transform.matrix());
     // libass's `RASTERIZER_PRECISION` is 16/64 px, so a spline error of 0.25 is the reference
     // tessellation. Finer points only added edges and made the exact area pass slower.
-    let polylines = transformed.flatten(0.25);
+    let polylines = prepared.outline.transform_and_flatten(&prepared.matrix, 0.25);
     // A space has no ink but still carries its part of the opaque box.
     if polylines.is_empty() && glyph.border_style != 3 {
         return empty;
@@ -1115,9 +1281,7 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
                     adv_local + bx_local,
                     desc_local + by_local,
                 );
-                let box_poly = box_outline
-                    .transform(&prepared.transform.matrix())
-                    .flatten(0.25);
+                let box_poly = box_outline.transform_and_flatten(&prepared.matrix, 0.25);
                 rasterize(&box_poly, 0)
             } else {
                 let x0 = glyph.x;
@@ -1508,13 +1672,14 @@ fn zero_rect(mask: &mut Mask, rect: Rect) {
     if x1 <= x0 || y1 <= y0 {
         return;
     }
+    let mask_x = mask.x;
+    let mask_y = mask.y;
     let stride = mask.stride as usize;
-    let mut data = mask.data.to_vec();
+    let data = Arc::make_mut(&mut mask.data);
     for y in y0..y1 {
-        let row = (y - mask.y) as usize * stride + (x0 - mask.x) as usize;
+        let row = (y - mask_y) as usize * stride + (x0 - mask_x) as usize;
         data[row..row + (x1 - x0) as usize].fill(0);
     }
-    mask.data = Arc::from(data);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1729,7 +1894,7 @@ mod tests {
         assert!(!warm.render(100).images.is_empty());
         if byte_limit {
             // Model other cached glyphs filling the budget without allocating 256 MiB in a test.
-            warm.cache_bytes = CACHE_BYTES;
+            warm.cache.bytes = CACHE_BYTES;
         } else {
             let mut key = warm.cache.keys().next().unwrap().clone();
             for glyph in 10000..10000 + CACHE_LIMIT as u32 {
@@ -1743,6 +1908,9 @@ mod tests {
                         fill: Mask::empty(),
                         outline: Mask::empty(),
                     },
+                    0,
+                    CACHE_LIMIT,
+                    CACHE_BYTES,
                 );
             }
         }
@@ -1758,7 +1926,7 @@ mod tests {
             "a resident glyph disappeared when the cache was flushed"
         );
         assert!(warm.cache.len() <= CACHE_LIMIT);
-        assert!(warm.cache_bytes <= CACHE_BYTES);
+        assert!(warm.cache.bytes <= CACHE_BYTES);
     }
     #[test]
     fn cache_byte_eviction_preserves_glyphs_needed_by_the_current_run() {
@@ -1782,7 +1950,50 @@ mod tests {
             "{} cached glyphs",
             r.cache.len()
         );
-        assert!(r.cache_bytes <= CACHE_BYTES);
+        assert!(r.cache.bytes <= CACHE_BYTES);
+    }
+
+    #[test]
+    fn clip_cache_bounds_entries_and_bytes_with_lru_eviction() {
+        let mut clips = LruMap::new();
+        for idx in 0..=CACHE_LIMIT {
+            clips.insert(idx, Some(idx), 1024, CACHE_LIMIT, CACHE_BYTES);
+        }
+        assert_eq!(clips.len(), CACHE_LIMIT);
+        assert!(!clips.contains_key(&0));
+        assert!(clips.get(&1).is_some());
+        clips.insert(CACHE_LIMIT + 1, Some(0), 1024, CACHE_LIMIT, CACHE_BYTES);
+        assert!(clips.contains_key(&1));
+        assert!(!clips.contains_key(&2));
+        assert!(clips.bytes <= CACHE_BYTES);
+    }
+
+    #[test]
+    fn parallel_run_with_nested_gaussian_blur_does_not_deadlock() {
+        let src = Arc::new(
+            (0..600 * 200)
+                .map(|i| if (i % 600) > 50 && (i % 600) < 550 { 200u8 } else { 0u8 })
+                .collect::<Vec<_>>(),
+        );
+        let mask = Mask {
+            x: 0,
+            y: 0,
+            w: 600,
+            h: 200,
+            stride: 600,
+            data: src,
+        };
+        let items: Vec<_> = (0..12).map(|i| (i, mask.clone())).collect();
+        let results = parallel_run(items, |(i, m)| {
+            crate::raster::set_blur_threads(3);
+            let blurred = gaussian_blur(&m, 6.0, 6.0);
+            (i, blurred.w, blurred.h)
+        });
+        assert_eq!(results.len(), 12);
+        for (idx, (got_idx, w, h)) in results.into_iter().enumerate() {
+            assert_eq!(idx, got_idx);
+            assert!(w > 600 && h > 200);
+        }
     }
 
     #[test]
