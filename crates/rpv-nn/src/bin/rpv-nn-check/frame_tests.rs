@@ -574,6 +574,132 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
     assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
 }
 
+/// The close pass (FORMAT, "Close pass", R = 4) against a plain CPU closing, on a hold map uploaded between the
+/// hold pass and it: sparse specks, bands with holes, the picture's edges, and padded texels at 1 that must not be
+/// read nor written.
+#[test]
+#[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
+fn rife_close_pass_fills_holes_like_the_cpu() {
+    use rpv_nn::{NN_BUDGET, Rife, sha256, upload};
+    const R: isize = 4;
+    FINDINGS.store(0, Ordering::Relaxed);
+    let home = std::env::var_os("HOME").expect("HOME");
+    let manifest = std::path::PathBuf::from(home).join(".local/share/rpv/models/rife426.json");
+    let msha = sha256(&std::fs::read(&manifest).expect("installed rife426.json"));
+    let g = open_gpu().unwrap();
+    for size in [[1930u32, 1090], [8, 8]] {
+        let [w, h] = size;
+        let bytes = u64::from(w * h) * 16;
+        let src = super::source_buffer(&g, bytes).unwrap();
+        let mut r = Rife::new_with_hold(
+            g.clone(),
+            &manifest,
+            &msha,
+            size,
+            (src.1, bytes),
+            NN_BUDGET,
+            true,
+        )
+        .unwrap();
+        let close = r.step_names().iter().position(|n| n == "close").unwrap();
+        let (g0, s0) = r.push(true);
+        r.run(g.queue, g.family, g0, s0).unwrap();
+        r.confirm(g0);
+        let (g1, s1) = r.push(false);
+        r.run(g.queue, g.family, g1, s1.start..close).unwrap();
+        let hw = (w.div_ceil(64) * 2) as usize;
+        let hh = (h.div_ceil(64) * 2) as usize;
+        let (tw, th) = (w.div_ceil(32) as isize, h.div_ceil(32) as isize);
+        let inside = |x: isize, y: isize| x >= 0 && y >= 0 && x < tw && y < th;
+        let raw = |x: isize, y: isize, c: usize| -> f32 {
+            if !inside(x, y) {
+                return 1.0;
+            }
+            let k = (x * 7 + y * 13 + c as isize * 5) as usize;
+            if (x / 10 + y / 7) % 3 == 0
+                && !(x % 10 >= 3 && x % 10 < 6 + 2 * c as isize && y % 7 == 3)
+            {
+                1.0
+            } else if k.wrapping_mul(2_654_435_761) % 100 < 6 {
+                (k % 9) as f32 / 8.0
+            } else {
+                0.0
+            }
+        };
+        let mut texels = Vec::with_capacity(hw * hh * 16);
+        for y in 0..hh as isize {
+            for x in 0..hw as isize {
+                for v in [raw(x, y, 0), raw(x, y, 1), -7.0, -7.0] {
+                    texels.extend_from_slice(&f32::to_le_bytes(v));
+                }
+            }
+        }
+        let (hold, len) = r.buffer("hold").unwrap();
+        assert_eq!(len as usize, texels.len());
+        upload(&*g, g.queue, g.family, hold, &texels).unwrap();
+        r.run(g.queue, g.family, g1, close..s1.end).unwrap();
+        r.confirm(g1);
+        let got: Vec<f32> = download(&*g, g.queue, g.family, hold, len)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let dil = |x: isize, y: isize, c: usize| -> f32 {
+            if !inside(x, y) {
+                return 1.0;
+            }
+            let mut m = 0f32;
+            for dy in -R..=R {
+                for dx in -R..=R {
+                    if inside(x + dx, y + dy) {
+                        m = m.max(raw(x + dx, y + dy, c));
+                    }
+                }
+            }
+            m
+        };
+        let (mut filled, mut wrong) = (0, 0);
+        for y in 0..hh as isize {
+            for x in 0..hw as isize {
+                let at = (y as usize * hw + x as usize) * 4;
+                for c in 0..2 {
+                    let want = if inside(x, y) {
+                        let mut m = 1f32;
+                        for dy in -R..=R {
+                            for dx in -R..=R {
+                                m = m.min(dil(x + dx, y + dy, c));
+                            }
+                        }
+                        filled += usize::from(m > raw(x, y, c));
+                        m
+                    } else {
+                        -7.0
+                    };
+                    let v = got[at + 2 + c];
+                    if v != want {
+                        wrong += 1;
+                        if wrong <= 5 {
+                            eprintln!(
+                                "{size:?} texel ({x}, {y}) channel {c}: got {v}, want {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("close {size:?}: {filled} texel channels filled, {wrong} wrong");
+        assert_eq!(wrong, 0, "{size:?}");
+        if w > 64 {
+            assert!(filled > 50, "{size:?}: the map exercises the fill");
+        }
+        drop(r);
+        drop(src);
+    }
+    assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
+}
+
 #[test]
 #[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
 fn rife_shared_pipeline_bank_and_pipeline_cache_validation() {
