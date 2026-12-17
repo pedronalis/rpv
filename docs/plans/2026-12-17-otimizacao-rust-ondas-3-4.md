@@ -4,7 +4,7 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
 
 ## Contratos
 
-- **Base instalada oficial:** `~/.local/bin/rpv` SHA-256 `3915f7406148bcc5aa8b929c8f95499228cf375b20d3afef351a4f6361d3ae3c` (`integra/onda2-stroke-still-1612` `c70b6610`, `RPV_VERSION=0.2.1`, contendo Ondas 1–2, créditos sem tremor no CamFlow e 3 instantes por pose na Completa).
+- **Base instalada oficial:** `~/.local/bin/rpv` SHA-256 `be9f3e319bf73b82eb449d4f9f7c78d314b90b0e9e5bc1c860246239ee902919` (`integra/onda2-stroke-still-1612` `ee1032ea` = merge `495cbc0e`, `RPV_VERSION=0.2.1`, contendo Ondas 1–2, créditos sem tremor, 3 instantes por pose e passo `close` no RIFE; base inicial `c70b6610` atualizada durante a Onda 3 e mesclada antes do Marco 3).
 - **Isolamento:** worktree `/home/pedro/dev/worktrees/rpv-ondas-3-4` (ramo `perf/ondas-3-4-1612`) com symlink para `test-data` do checkout principal; diretório `target` exclusivo via `scripts/cpu-proof-guard.py`.
 - **100% próprio e zero perda de qualidade:** apenas Rust, WGSL e SPIR-V próprios; zero dependências externas novas (`miniz_oxide = "0.8"` já existe no workspace); pesos `.rpvnn` e `crates/rpv-nn/models.sha256` (`4/4 SUCESSO`) intocados; saída bit-exata / 0-ULP / dentro do oráculo (`camflow-equal`, `rife_fused...zero_ulp`, `bokurano-opening.pixels.sha256` 253/253, `raster_libass`, `rpv-resample` `quality`/`soxr`, FFmpeg bit-exact e `rpv-still`).
 - **A/B individual na Onda 3:** cada sub-otimização em `coop_spv.rs` ou `rife` entra apenas se vencer em GPU quente + após 2 s ociosa com 0 divergência na saída e 0 achados Vulkan sob `RPV_NN_VALIDATE=1`; empates e regressões são revertidos na hora.

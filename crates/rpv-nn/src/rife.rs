@@ -20,8 +20,9 @@ use rpv_image_vk::production::DeviceOwner;
 use serde_json::Value;
 use std::{ops::Range, path::Path, sync::Arc};
 
-/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, colour_yuv, final_420 (`rife_wgsl::passes`).
-static PASSES: [&[u8]; 16] = [
+/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420,
+/// input 1..=4 padded to 32 B, colour_yuv_head0 (`rife_wgsl::passes`).
+static PASSES: [&[u8]; 17] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -31,6 +32,7 @@ static PASSES: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-fit.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-hold.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_420.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1_p32.spv.z")),
@@ -412,7 +414,7 @@ impl Cache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A pass: 0 colour / colour_yuv, 1 + i block i's input, 6 final / final_420, 7 fit, 8 hold.
+    /// A pass: 0 colour / colour_yuv, 1 + i block i's input, 6 final / final_420, 7 fit, 8 hold, 9 close.
     Pass(usize),
     Head(usize),
     Block(usize, usize),
@@ -441,6 +443,7 @@ pub(crate) fn step_list_from(
     v.push(Step::Pass(7));
     if hold {
         v.push(Step::Pass(8));
+        v.push(Step::Pass(9));
     }
     v.push(Step::Pass(6));
     (v, push)
@@ -1004,18 +1007,23 @@ impl Rife {
             head,
             blocks,
             buffers: std::mem::take(&mut rife_bufs.bufs),
-            pipelines: Vec::with_capacity(9),
+            pipelines: Vec::with_capacity(10),
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pool: vk::DescriptorPool::null(),
-            sets: Vec::with_capacity(9),
+            sets: Vec::with_capacity(10),
             yuv_in: None,
             head_start,
             fused_frame_out,
             ten: false,
             groups: std::iter::once(g(pw, ph))
                 .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
-                .chain([g(w, h), [pw / 8, ph / 8, 1], g(pw / 32, ph / 32)])
+                .chain([
+                    g(w, h),
+                    [pw / 8, ph / 8, 1],
+                    g(pw / 32, ph / 32),
+                    g(pw / 32, ph / 32),
+                ])
                 .collect(),
             steps,
             push_steps,
@@ -1048,14 +1056,14 @@ impl Rife {
                         .size(PUSH_BYTES as u32)]),
                 None,
             )?;
-            let mut batch_passes = Vec::with_capacity(9);
-            let mut batch_words = Vec::with_capacity(9);
-            for (pass, &code) in PASSES.iter().enumerate().take(9usize) {
+            let mut batch_passes = Vec::with_capacity(10);
+            let mut batch_words = Vec::with_capacity(10);
+            for (pass, &code) in PASSES.iter().enumerate().take(10usize) {
                 let selected = match pass {
                     0 if options.fused_frame_in => None,
-                    p @ 2..=5 if block_pad32[p - 1] => Some(PASSES[9 + p]),
-                    6 if fused_frame_out => Some(PASSES[10]),
-                    8 if !options.hold => None,
+                    p @ 2..=5 if block_pad32[p - 1] => Some(PASSES[10 + p]),
+                    6 if fused_frame_out => Some(PASSES[11]),
+                    8 | 9 if !options.hold => None,
                     _ => Some(code),
                 };
                 if let Some(spv) = selected {
@@ -1076,12 +1084,12 @@ impl Rife {
             let compiled = rpv_image_vk::production::compile_compute_pipelines_cached(
                 &*r.owner, &specs, false,
             )?;
-            r.pipelines.resize(9, vk::Pipeline::null());
+            r.pipelines.resize(10, vk::Pipeline::null());
             for (pass, pipe) in batch_passes.into_iter().zip(compiled) {
                 r.pipelines[pass] = pipe;
             }
 
-            let active_std_passes = (0..9usize)
+            let active_std_passes = (0..10usize)
                 .filter(|&p| r.pipelines[p] != vk::Pipeline::null())
                 .count() as u32;
             let sets_count = 2 * active_std_passes;
@@ -1094,7 +1102,7 @@ impl Rife {
                 None,
             )?;
 
-            for pass in 0..9usize {
+            for pass in 0..10usize {
                 if r.pipelines[pass] == vk::Pipeline::null() {
                     r.sets.push([vk::DescriptorSet::null(); 2]);
                     continue;
@@ -1115,6 +1123,7 @@ impl Rife {
                         6 => of.extend(outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))])),
                         7 => of.extend(outputs(5).chain([(10, b(FIT))])),
                         8 => of = vec![(2, b(FIT)), (10, b(HOLD))],
+                        9 => of = vec![(10, b(HOLD))],
                         _ => {
                             let i = pass - 1;
                             of.extend([(2, b(FEAT + 1 - k)), (3, b(FEAT + k))]);
@@ -1226,7 +1235,11 @@ impl Rife {
                             .size(push_len as u32)]),
                     None,
                 )?;
-                let pass_spv = if head0_meta.is_some() { PASSES[15] } else { PASSES[9] };
+                let pass_spv = if head0_meta.is_some() {
+                    PASSES[16]
+                } else {
+                    PASSES[10]
+                };
                 let yuv_words = crate::decode_spv(pass_spv)?;
                 yuv.pipeline = rpv_image_vk::production::compile_compute_pipelines_cached(
                     &*r.owner,
@@ -1352,8 +1365,8 @@ impl Rife {
 
     /// Records `steps` of push `generation` again, on what its earlier ranges left (they must end at or before
     /// where the push has reached): the pair's steps run again after [`Rife::set_timestep`] invent another
-    /// instant of the same pair. The cache's place is unchanged. The fit and hold passes do not run again: the
-    /// bad-fit hold measured at the instant first recorded holds for every instant of the pair (measured off
+    /// instant of the same pair. The cache's place is unchanged. The fit, hold and close passes do not run again:
+    /// the bad-fit hold measured at the instant first recorded holds for every instant of the pair (measured off
     /// the middle, the far warp's own misfit pasted picture k over a face the network had right).
     ///
     /// # Safety
@@ -1530,7 +1543,7 @@ impl Rife {
         self.steps.contains(&Step::Pass(8))
     }
 
-    /// A name per step: colour, head.N, inputI, blockI.N, fit, hold, final.
+    /// A name per step: colour, head.N, inputI, blockI.N, fit, hold, close, final.
     pub fn step_names(&self) -> Vec<String> {
         self.steps
             .iter()
@@ -1539,6 +1552,7 @@ impl Rife {
                 Step::Pass(6) => "final".into(),
                 Step::Pass(7) => "fit".into(),
                 Step::Pass(8) => "hold".into(),
+                Step::Pass(9) => "close".into(),
                 Step::Pass(p) => format!("input{}", p - 1),
                 Step::Head(k) => format!("head.{k}"),
                 Step::Block(i, k) => format!("block{i}.{k}"),
@@ -1631,7 +1645,8 @@ impl Rife {
         }
     }
 
-    /// [`Rife::record`]'s commands, for a range already admitted; a `replay` leaves out the fit and hold passes.
+    /// [`Rife::record`]'s commands, for a range already admitted; a `replay` leaves out the fit, hold and close
+    /// passes.
     unsafe fn record_steps(
         &mut self,
         cb: vk::CommandBuffer,
@@ -1657,7 +1672,7 @@ impl Rife {
                 }
                 let mut end = at + 1;
                 match self.steps[at] {
-                    Step::Pass(7 | 8) if replay => {}
+                    Step::Pass(7..=9) if replay => {}
                     Step::Pass(0) if self.yuv_in.is_some() => {
                         let yuv = self.yuv_in.as_mut().unwrap();
                         let [luma, chroma] = yuv.pending_views.ok_or_else(|| {

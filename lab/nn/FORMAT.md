@@ -178,7 +178,7 @@ convolution's activation scale `s_a`, not the float `h`. In order: `y = float32(
 activation sits before the pack and after the skip add. The engine's fused tail has only ReLU, PReLU and attention
 epilogues: leaky ReLU is engine work, and so is the int8 skip in the generic path.
 
-Final pass, after the fit and the hold pass, at full-size pixel (x, y): `F = sum over the five blocks, increasing, of s_j up_j(flow)`, mask
+Final pass, after the fit, hold and close passes, at full-size pixel (x, y): `F = sum over the five blocks, increasing, of s_j up_j(flow)`, mask
 `up_4(mask)`; `w0 = bil(picture k, (x, y) + F[0:2])`, `w1 = bil(picture k + 1, (x, y) + F[2:4])` on the padded
 colour-pass pictures (a warp that leaves the picture at the bottom or the right reads the repeated edge rows
 and columns, clamped at ph - 1 / pw - 1); `m = 1 / (1 + exp(-mask))`, `rife = w0 m + w1 (1 - m)`. Guard: `d` is the largest of the three
@@ -189,13 +189,13 @@ pixel: `v = sqrt(max(F[0]^2 + F[1]^2, F[2]^2 + F[3]^2))`, the longer of the two 
 `u = clamp((v - 1) / 2, 0, 1)`; `wg = (1 - t t (3 - 2 t)) (1 - u u (3 - 2 u))` (= `(1 - smoothstep(1, 3, d))
 (1 - smoothstep(1, 3, v))`); `out = rife (1 - wg) + 0.5 (rgb_k + rgb_{k+1}) wg`. Then picture k as it is, through
 two smooth weights from the fit and hold passes: `(E, Q)` = the quadratic B-spline of the fit cells' two sums and
-`(Fa, Fr)` = the one of the hold texels, at the pixel; `lock = clamp((E - 1) / 2, 0, 1) clamp(Q / 4, 0, 1) clamp(8 v - 0.5, 0, 1)` (off where the flow is still: the
+`(Fa, Fr)` = the one of the closed hold texels (close pass), at the pixel; `lock = clamp((E - 1) / 2, 0, 1) clamp(Q / 4, 0, 1) clamp(8 v - 0.5, 0, 1)` (off where the flow is still: the
 blend is right there, also through a fade); `p` = the pixel's stroke weight from its fit cell, `n` = the 7x7 sum of
 `p` (0 outside the picture); `fr = clamp((n - 6) / 12, 0, 1) lock`, `out = out (1 - fr) + 0.5 (rgb_k + rgb_{k+1}) fr` (the blend, not picture k:
 the background between the strokes has light that may move, and picture k there is a halo around every letter);
 `h = max(clamp(10 (Fa - 0.34), 0, 1), clamp(8 (Fr - 0.32), 0, 1))`;
 `out = out (1 - h) + rgb_k h` (with the hold switched off, `RPV_RIFE_HOLD=0`, the hold pass does not run and `h = 0`). Another instant of the
-same pair (the engine's replay) runs neither the fit nor the hold pass again: the hold measured at the middle holds.
+same pair (the engine's replay) runs none of the fit, hold and close passes again: the hold measured at the middle holds.
 The spline of a plane with one value per `c` pixels: `u = (x + 0.5) / c - 0.5`,
 `i = floor(u + 0.5)`, `t = u - i`, weights `(0.5 - t)^2 / 2, 0.75 - t^2, (0.5 + t)^2 / 2` on cells `i - 1, i,
 i + 1` (the last cells that overlap the W x H picture repeated; cells wholly in the padding are never read),
@@ -227,6 +227,12 @@ every pan). Neither reads the size of the motion. Known limits, measured on real
 light over part of a textured frame reads as `sa` (leaving it out releases the glow of scene 5), and grain that
 shares nothing between the two pictures reads as `sr` from about 1.5 levels per pixel (the grainiest source measured
 sits near 0.5).
+
+Close pass, on the hold texels inside the picture, `ceil(W / 32)` by `ceil(H / 32)`, each of `Fa` and `Fr` on its
+own, `R = 4`: `D` = the largest texel within `R` texels in x and in y (a (2R+1)^2 square; outside texels count 0),
+then the texel = the smallest `D` within `R` texels (outside ones count 1). A hole up to `2 R` texels wide inside a
+held region fills (a face that fits inside a body that does not would show both pictures); nothing held is
+released. Exact (largest and smallest only). The padded texels are not read.
 
 Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
