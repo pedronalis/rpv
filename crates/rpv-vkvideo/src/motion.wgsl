@@ -4498,17 +4498,19 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
 }
 const EST_STILL_GAIN: f32 = 0.9;
 // After the camera search: 64 parallel workgroups vote on standing still vs camera-moved.
-var<workgroup> settle_votes: array<atomic<u32>, 2>;
+var<workgroup> settle_votes: array<atomic<u32>, 4>;
 @compute @workgroup_size(256)
 fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  let at = u32(pc.nb[1].y);
  let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
  if (all(camera == vec2<i32>(0))) { return; }
- if (li < 2u) { atomicStore(&settle_votes[li], 0u); }
+ if (li < 4u) { atomicStore(&settle_votes[li], 0u); }
  workgroupBarrier();
  let grid = vec2<u32>(u32(pc.nb[2].x) + 2u, u32(pc.nb[2].y) + 2u) / 3u;
  var follow = 0u;
  var still = 0u;
+ var dim_follow = 0u;
+ var dim_still = 0u;
  let total = grid.x * grid.y;
  for (var i = wg.x * 256u + li; i < total; i += 64u * 256u) {
   let origin = vec2<i32>(vec2<u32>(i % grid.x, i / grid.x) * 12u);
@@ -4520,16 +4522,23 @@ fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let counts = max(moved, stays) < 1e8;
   follow += select(0u, 1u, counts && stays > 1.5 * clear && moved < stays);
   still += select(0u, 1u, counts && moved > 1.5 * clear && stays < moved);
+  // CamFlow: a bright moving subject can outvote a dim wall. Count the
+  // same matches down to half a luma level as a separate coverage check.
+  if (pc.nb[2].z > 0.5 && counts) {
+   let dim = 1.5 * max(min(moved, stays), EST_FLAT * 0.25);
+   dim_follow += select(0u, 1u, stays > dim && moved < stays);
+   dim_still += select(0u, 1u, moved > dim && stays < moved);
+  }
  }
  atomicAdd(&settle_votes[0], follow);
  atomicAdd(&settle_votes[1], still);
+ if (dim_follow > 0u) { atomicAdd(&settle_votes[2], dim_follow); }
+ if (dim_still > 0u) { atomicAdd(&settle_votes[3], dim_still); }
  workgroupBarrier();
- if (li == 0u) {
+ if (li < 4u) {
   let sums = u32(pc.nb[1].z);
-  let f_wg = atomicLoad(&settle_votes[0]);
-  let s_wg = atomicLoad(&settle_votes[1]);
-  if (f_wg > 0u) { atomicAdd(&out[sums], f_wg); }
-  if (s_wg > 0u) { atomicAdd(&out[sums + 1u], s_wg); }
+  let votes = atomicLoad(&settle_votes[li]);
+  if (votes > 0u) { atomicAdd(&out[sums + li], votes); }
  }
 }
 @compute @workgroup_size(1)
@@ -4540,13 +4549,21 @@ fn est_settle_finish() {
  if (any(camera != vec2<i32>(0))) {
   let follow = atomicLoad(&out[sums]);
   let still = atomicLoad(&out[sums + 1u]);
-  if (still > 2u * follow) {
+  let dim_follow = atomicLoad(&out[sums + 2u]);
+  let dim_still = atomicLoad(&out[sums + 3u]);
+  let grid = (vec2<u32>(pc.nb[2].xy) + 2u) / 3u;
+  // A fixed caption alone cannot veto a pan. Both votes must favor stillness
+  // and the lower-contrast matches must cover at least a fifth of the frame.
+  let fixed_scenery = still > follow && dim_still > dim_follow && dim_still * 5u >= grid.x * grid.y;
+  if (still > 2u * follow || fixed_scenery) {
    atomicStore(&out[at], 0u);
    atomicStore(&out[at + 1u], 0u);
   }
  }
  atomicStore(&out[sums], 0u);
  atomicStore(&out[sums + 1u], 0u);
+ atomicStore(&out[sums + 2u], 0u);
+ atomicStore(&out[sums + 3u], 0u);
 }
 fn est_mean(sums: u32, side: i32, q: vec2<i32>, n: f32) -> f32 {
  return f32(atomicLoad(&out[sums + u32(q.y * side + q.x)])) / (4096.0 * n);

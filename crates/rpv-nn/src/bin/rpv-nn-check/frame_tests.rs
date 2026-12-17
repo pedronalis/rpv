@@ -931,6 +931,7 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
     for (size, coded, crop, ten, expect_fused_out) in [
         ([1920, 1080], [1920, 1080], [0, 0], false, true),
         ([1920, 1080], [1920, 1088], [0, 8], true, true),
+        ([1918, 1080], [1920, 1088], [2, 8], true, false),
         ([854, 480], [854, 480], [0, 0], false, false),
     ] {
         let p0 = make_planes(coded, ten, false);

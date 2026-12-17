@@ -2420,6 +2420,53 @@ fn preload_block_clamps_hx_hy_before_plus_one() {
 }
 
 #[test]
+fn motion_preloads_cover_bilinear_neighbors_at_both_edges() {
+    use super::{camflow_wgsl, rife_wgsl};
+    // Evaluate the emitted bounds as WGSL constants on a 64x64 canvas. Even a
+    // zero-weight neighbor is fetched by mix4 and must have been initialized.
+    for (pass, src, step) in [
+        ("input4", rife_wgsl::input_wgsl(4), 1),
+        ("fit", rife_wgsl::fit_wgsl(), 1),
+        ("final", rife_wgsl::final_wgsl(), 1),
+        ("final_420", rife_wgsl::final_420_wgsl(), 1),
+        ("camflow", camflow_wgsl::input_wgsl(3, false, false), 2),
+    ] {
+        let boxes: Vec<_> = src.split("let lx = ").skip(1).collect();
+        assert_eq!(boxes.len(), if step == 1 { 4 } else { 3 });
+        for (bounds, scale) in boxes.iter().zip(rife_wgsl::SCALES) {
+            let (expr, _) = bounds.split_once("let ew = ").unwrap();
+            let grid = 64 / scale;
+            let last = 8 / step - 1;
+            for (x, y) in [(0, 0), (last, 0), (0, last), (last, last), (1, 1)] {
+                let neighbors = |g| {
+                    let start = g * 8 * step;
+                    let index = |px: u32| (px + scale / 2) / scale;
+                    (
+                        index(start).saturating_sub(1),
+                        index(start + 8 * step - 1).clamp(1, grid - 1),
+                    )
+                };
+                let ((lx, hx), (ly, hy)) = (neighbors(x), neighbors(y));
+                let check = format!(
+                    "const wg_id = vec2<u32>({x}u, {y}u);
+                     const lx = {expr}
+                     const_assert lx == {lx}u && hx == {hx}u && ly == {ly}u && hy == {hy}u;"
+                )
+                .replace("let ", "const ")
+                .replace("p.pw", "64u")
+                .replace("p.ph", "64u");
+                naga::front::wgsl::parse_str(&check).unwrap_or_else(|e| {
+                    panic!(
+                        "{pass} scale {scale} group ({x},{y}): {}",
+                        e.emit_to_string(&check)
+                    )
+                });
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "needs the RIFE bundle (lab/nn/rife/rife_export.py) and its vectors"]
 fn rife_bundle_manifest_parses_with_the_vectors_sha() {
     let (b, v) = bundle_dirs();
