@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rpv vs mpv + Anime4K: 480p and 720p Anime Restoration Keeping Grain</title>
-  <meta name="description" content="Compare rpv (GPL-3.0-or-later Rust and Vulkan 1.3 anime player) with mpv + Anime4K GLSL shaders for 480p/720p compression cleanup, grain preservation, setup, and platforms.">
+  <title>rpv vs mpv + Anime4K: 480p and 720p Anime Upscaler Keeping Grain</title>
+  <meta name="description" content="Side-by-side 1440p comparison of rpv v0.3.0 (GPL-3.0-or-later Rust and Vulkan 1.3 video player and anime upscaler) vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p sources.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/vs/anime4k.html">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
-  <meta property="og:title" content="rpv vs mpv + Anime4K: 480p and 720p Anime Restoration Keeping Grain">
-  <meta property="og:description" content="Compare rpv (GPL-3.0-or-later Rust and Vulkan 1.3 anime player) with mpv + Anime4K GLSL shaders for 480p/720p compression cleanup, grain preservation, setup, and platforms.">
+  <meta property="og:title" content="rpv vs mpv + Anime4K: 480p and 720p Anime Upscaler Keeping Grain">
+  <meta property="og:description" content="Side-by-side 1440p comparison of rpv v0.3.0 vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p anime: compression cleanup without scrubbing film grain.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/vs/anime4k.html">
-  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png">
-  <meta property="og:image:width" content="1000">
-  <meta property="og:image:height" content="420">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/vs-anime4k-1440p.png">
+  <meta property="og:image:width" content="1920">
+  <meta property="og:image:height" content="1180">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="rpv vs mpv + Anime4K: 480p and 720p Anime Restoration Keeping Grain">
-  <meta name="twitter:description" content="Compare rpv (GPL-3.0-or-later Rust and Vulkan 1.3 anime player) with mpv + Anime4K GLSL shaders for 480p/720p compression cleanup, grain preservation, setup, and platforms.">
-  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png">
+  <meta name="twitter:title" content="rpv vs mpv + Anime4K: 480p and 720p Anime Upscaler Keeping Grain">
+  <meta name="twitter:description" content="Side-by-side 1440p comparison of rpv v0.3.0 vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p anime: compression cleanup without scrubbing film grain.">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/vs-anime4k-1440p.png">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -37,7 +37,7 @@
         "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.3.0",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
-        "screenshot": "https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png",
+        "screenshot": "https://pedronalis.github.io/rpv/assets/vs-anime4k-1440p.png",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -83,11 +83,11 @@
     p a { color: var(--accent); }
     .note { font-size: 13px; margin-top: 12px; }
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin-top: 12px; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: anywhere; vertical-align: top; }
+    table { width: 100%; min-width: 580px; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: break-word; vertical-align: top; }
     th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
     td { color: var(--text); }
-    td:first-child { color: var(--muted); font-weight: 600; }
+    td:first-child { color: var(--muted); font-weight: 600; min-width: 150px; overflow-wrap: normal; }
     figure { margin: 0 0 6px; max-width: 100%; }
     figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
     figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; overflow-wrap: anywhere; }
@@ -113,24 +113,24 @@
       <div class="cta-row">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (49.4 MiB)</a>
         <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (41.7 MiB)</a>
-        <a class="btn" href="../index.html">Interactive 1440p comparison</a>
+        <a class="btn" href="../index.html#compare">Interactive Anime4K vs rpv slider</a>
       </div>
       <figure>
-        <img src="../assets/devto-cover-1000x420.png" alt="Side-by-side 480p original anime frame versus rpv 2x GPU restoration keeping film grain" width="1000" height="420">
-        <figcaption>Crop from a 480p anime source rendered to 1440p: original compressed blocks on the left, rpv 2x restoration with grain preservation on the right.</figcaption>
+        <img src="../assets/vs-anime4k-1440p.png" alt="1440p pixel-exact comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" width="1920" height="1180">
+        <figcaption>Aligned 1440p captures from 720p (3x crop) and 480p (3.5x crop) compressed anime. Middle column: mpv 0.41 with official Anime4K v4 Mode A (HQ) shaders, which smooths skin and wall grain flat. Right column: rpv v0.3.0 Redrawn (2x), cleaning compression blocks while keeping native grain.</figcaption>
       </figure>
 
       <section>
         <h2>What changes when you use rpv instead of mpv + Anime4K?</h2>
         <p>Anime4K is a collection of MIT-licensed GLSL upscaling and denoising shaders that you download and wire into an existing player such as mpv, Plex, or IINA through config files and keybindings. rpv ships everything inside one 49.4 MiB Windows installer or 41.7 MiB Linux AppImage: native Rust demuxers and decoders (no FFmpeg), Vulkan Video hardware decoding, 2x neural restoration, motion interpolation, and ASS/SSA subtitle rendering.</p>
-        <p>Because there is no FFmpeg, VapourSynth, or libplacebo shader chain to configure, restoration is active on first launch. You still keep four explicit image presets in settings (Original, Basic, Deband, Restored, and Redrawn) if you want to compare or step down on a lighter GPU.</p>
+        <p>Because there is no FFmpeg, VapourSynth, or libplacebo shader chain to configure, restoration is active on first launch. You still keep five explicit image presets in settings (Original, Basic, Debanded, Restored, and Redrawn) if you want to compare or step down on a lighter GPU.</p>
       </section>
 
       <section>
         <h2>Why do 480p and 720p sources behave differently?</h2>
         <p>Anime4K's own repository documentation notes that its shaders are tuned primarily for native 1080p anime and are not optimized for 720p, 480p, or DVD transfers. On older compressed episodes, aggressive real-time denoising often strips native film grain together with compression blocks, turning painted backgrounds into smooth plastic surfaces.</p>
         <p>rpv targets compressed 480p and 720p sources directly in a linear <code>rgba16f</code> Vulkan 1.3 compute pipeline. Its Restored and Redrawn paths keep <code>image-denoise</code> off by default and apply a per-tile grain guard alongside luma-guided chroma deband, removing MPEG macroblocks and banding while preserving grain (measured across 12 grainy test scenes with grain ratios between 0.985 and 1.033). One 2x pass takes 4.3 ms on an RTX 3080 Ti on Linux Wayland.</p>
-        <p>Note that no formal side-by-side visual vote comparing rpv and Anime4K under identical conditions has been published yet. The table below compares documented specifications as of 2026-12-14.</p>
+        <p>The comparison image above was captured at 2560x1440 on 2026-12-17 at identical timestamps on both players: <code>mpv 0.41</code> (<code>--vo=gpu-next --gpu-api=vulkan</code>) running the official Anime4K v4 Mode A (HQ) GLSL chain (<code>Clamp_Highlights</code>, <code>Restore_CNN_VL</code>, <code>Upscale_CNN_x2_VL</code>, <code>AutoDownscalePre_x2</code>, <code>AutoDownscalePre_x4</code>, <code>Upscale_CNN_x2_M</code>) versus <code>rpv v0.3.0</code> on its default <code>Redrawn</code> (2x) preset. You can also drag across full 1440p frames on the <a href="../index.html#compare">interactive Anime4K vs rpv slider</a>, or compare both players directly on your own episodes.</p>
       </section>
 
       <section>
@@ -144,13 +144,13 @@
             <tr><td>Setup</td><td>One installer or AppImage; restoration enabled out of the box</td><td>Install mpv, download Anime4K GLSL files, edit <code>mpv.conf</code> and <code>input.conf</code></td></tr>
             <tr><td>Target anime resolution</td><td>Compressed 480p and 720p anime on 1440p/4K displays</td><td>Native 1080p anime (Anime4K README notes it is not optimized for 720p, 480p, or DVD)</td></tr>
             <tr><td>Film grain handling</td><td>Per-tile grain guard; <code>image-denoise</code> disabled by default</td><td>Shader-dependent; restore presets can smooth fine grain if paired with denoise</td></tr>
-            <tr><td>Motion interpolation</td><td>Built-in Camera mode (<code>CamFlow v1</code>, pans only) and Full mode (RIFE 4.26)</td><td>Built-in mpv <code>interpolation</code> (tscale) or external VapourSynth/SVP</td></tr>
+            <tr><td>Motion interpolation</td><td>Built-in Camera mode (<code>CamFlow v1</code>, 0.77 ms warm / 98 MiB VRAM, pans only) and Full mode (RIFE 4.26)</td><td>Built-in mpv <code>interpolation</code> (tscale) or external VapourSynth/SVP</td></tr>
             <tr><td>Platforms</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+, Vulkan 1.3 GPU)</td><td>Linux, Windows 10 1607+, macOS 10.15+, Android, BSDs</td></tr>
             <tr><td>License</td><td>GPL-3.0-or-later (player, WGSL shaders, and weights)</td><td>mpv GPLv2+ (some components LGPL); Anime4K MIT</td></tr>
             <tr><td>Engine</td><td>Pure-Rust demuxers/decoders + Vulkan Video (no FFmpeg)</td><td>FFmpeg + libplacebo + libass</td></tr>
           </tbody>
         </table></div>
-        <p class="note">mpv and Anime4K facts verified from their official repositories on 2026-12-14. rpv measurements from <a href="../index.html#specs-heading">v0.3.0 specifications</a>.</p>
+        <p class="note">mpv and Anime4K facts verified from their official repositories on 2026-12-14; 1440p side-by-side captures run on 2026-12-17 using mpv 0.41 + Anime4K v4 Mode A (HQ) and rpv v0.3.0. rpv timings from <a href="../index.html#specs-heading">v0.3.0 specifications</a>.</p>
       </section>
 
       <section>

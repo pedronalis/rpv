@@ -15,9 +15,9 @@
   <a href="https://ko-fi.com/pedronalis"><img alt="Support rpv on Ko-fi" src="https://img.shields.io/badge/Ko--fi-Support%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
-# rpv: video player for movies, series and anime that cleans compression damage on the GPU
+# rpv: video player for movies, series and anime with GPU upscaler and frame interpolation
 
-rpv plays the videos already on your computer (movies, series, anime, old DVD rips) and uses the graphics card to clean up compression damage. Blocks, banding and ringing go away, and the grain stays. On anime it goes further and can redraw the picture at twice the size with a network we trained ourselves. Camera mode smooths pans, and on anime the drawings keep their own timing.
+rpv plays the videos already on your computer (movies, series, anime, old DVD rips) and uses the graphics card to clean up compression damage. Blocks, banding and ringing go away, and the grain stays. On anime it goes further as a real-time 2x GPU upscaler that redraws compressed 480p and 720p frames with a network we trained ourselves. Camera mode handles frame interpolation on continuous pans (`CamFlow v1`, 0.77 ms warm at 1080p) while anime drawings keep their own timing.
 
 It's one 49.4 MiB installer for Windows 10/11 or a 41.7 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [latest release](https://github.com/pedronalis/rpv/releases/latest), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
 
@@ -50,7 +50,15 @@ rpv plays any video on your computer and checks on its own whether a file is ani
 
 ## rpv vs mpv + Anime4K, SVP and madVR
 
-rpv is a complete player with restoration and motion built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. We found no published benchmark comparing all four tools under the same conditions, so the table sticks to what each project documents. Facts about the other tools come from their official pages and release files, read on 2026-12-14.
+rpv is a complete player with 2x restoration and frame interpolation built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. Below are aligned 1440p captures from 2026-12-17 comparing Original, `mpv 0.41` + official Anime4K v4 Mode A (HQ), and `rpv v0.3.0`, plus 60 fps midpoint dumps comparing Original 24 fps, Full interpolation (RIFE 4.26), and rpv Camera mode (`CamFlow v1`). For SVP and madVR we did not run comparative captures, so those columns stick to their official documentation (read on 2026-12-14).
+
+<p align="center"><img alt="1440p comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
+
+<p align="center"><sub>Aligned 1440p captures on compressed 720p (3x crop) and 480p (3.5x crop) anime: Anime4K Mode A (HQ) smooths out native skin and wall grain, while rpv v0.3.0 removes blocks and keeps grain intact. <a href="https://pedronalis.github.io/rpv/">Drag the full 1440p Anime4K vs rpv slider</a> or read the <a href="https://pedronalis.github.io/rpv/vs/anime4k.html">full Anime4K comparison</a>.</sub></p>
+
+<p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>Engine midpoint dumps (t = 0.5) from rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode (CamFlow v1, 0.77 ms warm / 98 MiB VRAM) keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. See <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>.</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -66,7 +74,7 @@ rpv is a complete player with restoration and motion built in. Anime4K is a set 
 - **mpv** runs on macOS, Android and BSDs, where rpv has no build. If most of your files are native 1080p, the source Anime4K is built for, mpv with Anime4K where supported is the closer fit, and mpv lets you load your own GLSL shaders with `--glsl-shaders`.
 - **SVP** fits if you want RIFE interpolation on movies and live action, where rpv's Full mode doesn't run yet, if you watch on macOS, or if you want motion smoothing on a phone or TV through its separately sold apps. It also offers NVIDIA Optical Flow and HDR support.
 - **madVR** fits if you already run MPC-HC on Windows and rely on its HDR tone mapping and display calibration settings.
-- **rpv's own limits:** it needs a Vulkan 1.3 graphics card, there is no macOS build, and the Windows installer is not Authenticode-signed yet, so SmartScreen warns on first launch. We measured 4.3 ms per 2x restoration pass on an RTX 3080 Ti under Linux Wayland; we found no comparative test against the tools above.
+- **rpv's own limits:** it needs a Vulkan 1.3 graphics card, there is no macOS build, and the Windows installer is not Authenticode-signed yet, so SmartScreen warns on first launch. On an RTX 3080 Ti under Linux Wayland we measured 4.3 ms per 2x restoration pass at 1080p (1.26 ms at 720p, 0.63 ms at 480p) and 0.77 ms warm / 98 MiB VRAM for Camera mode (`CamFlow v1`). Above we captured aligned 1440p frames against `mpv + Anime4K Mode A (HQ)`; SVP and madVR remain documented-spec comparisons only.
 
 ## What it does
 

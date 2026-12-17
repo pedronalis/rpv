@@ -19,7 +19,7 @@
 
 rpv 播放你电脑里已有的视频（电影、剧集、动画、老 DVD 压制版），并用显卡清除压缩造成的损伤。色块、色带和振铃会被去掉，颗粒会保留下来。在动画上它还能更进一步，用我们自己训练的网络把画面重绘到两倍尺寸。运镜模式让平移镜头更流畅，而在动画上，作画依然按原来的节拍变化。
 
-Windows 10/11 只需一个 49.4 MiB 的安装程序，Linux 是一个 41.7 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[最新版本](https://github.com/pedronalis/rpv/releases/latest)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/)。
+Windows 10/11 只需一个 49.4 MiB 的安装程序（另提供 42.3 MiB 便携版 zip），Linux 是一个 41.7 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[最新版本](https://github.com/pedronalis/rpv/releases/latest)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -28,7 +28,7 @@ Windows 10/11 只需一个 49.4 MiB 的安装程序，Linux 是一个 41.7 MiB �
 
 <p align="center"><img alt="480p 与 720p 动画显卡画质修复前后对比" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/">1440p 交互式前后对比滑块</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/zh-CN/">1440p 交互式前后对比滑块</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -48,7 +48,15 @@ rpv 能播放电脑里的任何视频，并会自动判断文件是不是动画�
 
 ## rpv 与 mpv + Anime4K、SVP、madVR 对比
 
-rpv 是一个完整的播放器，画质修复和插帧都内置其中。Anime4K 是一组加载进 mpv 的 GLSL 着色器。SVP 为你已有的播放器加上插帧，madVR 则是一个 DirectShow 渲染器，运行在 MPC-HC 或其他支持它的播放器里。我们没有找到在相同条件下对比这四款工具的公开测试，所以表格只列出各项目自己文档里写明的内容。其他工具的信息来自它们的官方页面和发布文件，查阅于 2026-12-14。
+rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。Anime4K 是一组加载进 mpv 的 GLSL 着色器。SVP 为你已有的播放器加上插帧，madVR 则是一个 DirectShow 渲染器，运行在 MPC-HC 或其他支持它的播放器里。下方是 2026-12-17 在 1440p 下同时间戳截取的实拍对比：原片、`mpv 0.41` + 官方 Anime4K v4 Mode A (HQ) 与 `rpv v0.3.0`，以及 60 fps 中间帧对比：原片 24 fps、完整插帧（RIFE 4.26）与 rpv 运镜模式（`CamFlow v1`）。SVP 与 madVR 未运行实机画面对比，表格中沿用其官方页面文档（查阅于 2026-12-14）。
+
+<p align="center"><img alt="1440p 实拍对比：原片 vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 2 倍重绘" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
+
+<p align="center"><sub>压缩 720p（3 倍裁切）与 480p（3.5 倍裁切）动画的 1440p 同帧对比：Anime4K Mode A (HQ) 会抹平皮肤与背景原有的颗粒感，而 rpv v0.3.0 在去色块的同时保留颗粒。<a href="https://pedronalis.github.io/rpv/zh-CN/">体验 1440p Anime4K vs rpv 交互滑块</a>。</sub></p>
+
+<p align="center"><img alt="60 fps 运动对比：原片 24 fps vs RIFE 4.26 手部重影 vs rpv 运镜模式 CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>rpv v0.3.0 引擎中间帧（t = 0.5）：完整 RIFE 4.26 会在 12 fps 角色换帧时把手指拉成重影，而运镜模式（CamFlow v1，1080p 热态 0.77 ms / 98 MiB 显存）保持作画清晰，同时让 7.1 px/帧的斜向平移平滑推进。</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -64,7 +72,7 @@ rpv 是一个完整的播放器，画质修复和插帧都内置其中。Anime4K
 - **mpv** 能在 macOS、Android 和 BSD 上运行，rpv 在这些系统上没有版本。如果你的文件大多是原生 1080p，也就是 Anime4K 针对的片源，那么在支持的平台上用 mpv 加 Anime4K 更合适，而且 mpv 可以用 `--glsl-shaders` 加载你自己的 GLSL 着色器。
 - **SVP** 适合想在电影和实拍内容上用 RIFE 插帧的人（rpv 的完整模式目前还不支持这类内容），也适合在 macOS 上看片，或想通过另售的应用在手机、电视上获得流畅画面的人。它还支持 NVIDIA Optical Flow 和 HDR。
 - **madVR** 适合已经在 Windows 上使用 MPC-HC、并依赖它的 HDR 色调映射和显示器校准设置的人。
-- **rpv 自身的限制：** 需要支持 Vulkan 1.3 的显卡，没有 macOS 版，Windows 安装程序也还没有 Authenticode 签名，所以首次运行时 SmartScreen 会弹出警告。我们在 Linux Wayland 下的 RTX 3080 Ti 上测得每次 2 倍修复耗时 4.3 ms，但没有找到与上述工具的对比测试。
+- **rpv 自身的限制：** 需要支持 Vulkan 1.3 的显卡，没有 macOS 版，Windows 安装程序也还没有 Authenticode 签名，所以首次运行时 SmartScreen 会弹出警告。在 Linux Wayland 下的 RTX 3080 Ti 上，1080p 单次 2 倍修复耗时 4.3 ms（720p 为 1.26 ms，480p 为 0.63 ms），运镜模式（`CamFlow v1`）热态耗时 0.77 ms / 98 MiB 显存。上方展示了与 `mpv + Anime4K Mode A (HQ)` 的同帧 1440p 对比，SVP 与 madVR 仅列官方规格。
 
 ## 功能
 
@@ -91,13 +99,13 @@ rpv 是一个完整的播放器，画质修复和插帧都内置其中。Anime4K
 
 ## 安装
 
-**Windows：** 下载 `rpv-setup.exe` 并打开。
+**Windows：** 下载 `rpv-setup.exe`（49.4 MiB）并打开，发布页也提供 42.3 MiB 便携版 zip。
 
 安装程序尚未购买 Authenticode 代码签名，因此首次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。
 
 <p align="center"><img alt="rpv 安装程序" src="docs/readme/setup-zh.png" width="560"></p>
 
-**Linux：** 下载 `rpv-x86_64.AppImage` 后运行：
+**Linux：** 下载 `rpv-x86_64.AppImage`（41.7 MiB）后运行：
 
 ```sh
 chmod +x rpv-x86_64.AppImage
