@@ -9,7 +9,7 @@
 24 24 3 prelu p2 l
 16 3 3
 24 3 3 add addy p2 l
-32 12 3 shuffle2xadd
+32 12 3 shuffle2xadd p2 l
 40 40 3
 40 40 1 attn
 160 40 1
@@ -53,4 +53,4 @@
 32 96 2 x4
 3 64 3 f prelu p2 n
 64 64 3 prelu x4 n
-64 12 3 shuffle2xadd n
+64 12 3 shuffle2xadd p2 l n
