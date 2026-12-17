@@ -314,6 +314,36 @@
       font-size: 13px;
       color: var(--muted);
     }
+    .proof-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr));
+      gap: 14px;
+    }
+    .proof-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .proof-card img {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .proof-card h3 {
+      font-size: 14px;
+      color: var(--accent);
+    }
+    .proof-card p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .proof-card a { color: var(--accent); }
     .panel-section {
       margin-top: 28px;
     }
@@ -457,8 +487,10 @@
     <main>
     <div class="toolbar">
       <div class="seg" role="group" aria-label="Cena da comparação">
-        <button type="button" data-scene="480p" aria-pressed="true">Anime 480p comprimido</button>
-        <button type="button" data-scene="720p" aria-pressed="false">Anime 720p com grão</button>
+        <button type="button" data-scene="480p" aria-pressed="true">480p comprimido</button>
+        <button type="button" data-scene="720p" aria-pressed="false">720p com grão</button>
+        <button type="button" data-scene="a4k-720p" aria-pressed="false">720p: Anime4K vs rpv</button>
+        <button type="button" data-scene="a4k-480p" aria-pressed="false">480p: Anime4K vs rpv</button>
       </div>
       <div class="seg" role="group" aria-label="Zoom">
         <button type="button" data-zoom="fit" aria-pressed="true">Imagem 1440p</button>
@@ -470,8 +502,8 @@
       <div class="layer after"><img id="img-after" src="../assets/480p-rpv.webp" alt="Quadro 1440p redesenhado pelo rpv" width="2560" height="1440" draggable="false"></div>
       <div class="layer before"><img id="img-before" src="../assets/480p-orig.webp" alt="Quadro original com ampliação linear em 1440p" width="2560" height="1440" draggable="false"></div>
       <div class="handle"><div class="knob">&harr;</div></div>
-      <span class="badge left">Original · Linear</span>
-      <span class="badge right">rpv · Redesenhada 2x</span>
+      <span class="badge left" id="badge-left">Original · Linear</span>
+      <span class="badge right" id="badge-right">rpv · Redesenhada 2x</span>
     </div>
 
     <section class="cards">
@@ -488,6 +520,22 @@
         <h2>Movimento que acompanha a câmera</h2>
         <p>Suaviza as panorâmicas sem deformar o desenho dos personagens. Também tem o modo Completa, com RIFE 4.26.</p>
         <p><a href="../vs/svp.html" style="color: var(--accent)">Comparar com o SVP</a></p>
+      </div>
+    </section>
+
+    <section class="panel-section" aria-labelledby="proof-heading">
+      <h2 class="section-title" id="proof-heading">Comparações lado a lado (v0.3.0)</h2>
+      <div class="proof-grid">
+        <article class="proof-card">
+          <h3>Original vs mpv + Anime4K vs rpv (1440p)</h3>
+          <a href="../vs/anime4k.html"><img src="../assets/vs-anime4k-1440p.png" alt="Comparação lado a lado em 1440p de Original, mpv + Anime4K Mode A (HQ) e rpv v0.3.0 Redesenhada 2x em anime 720p com grão e anime 480p comprimido" width="1920" height="1180" loading="lazy"></a>
+          <p>O Anime4K Mode A (HQ) alisa o grão em 720p e 480p até parecer plástico; o rpv limpa a compressão mantendo o grão da animação. <a href="../vs/anime4k.html">Ver comparativo completo</a></p>
+        </article>
+        <article class="proof-card">
+          <h3>24 fps vs Completa (RIFE 4.26) vs modo Câmera do rpv</h3>
+          <a href="../vs/svp.html"><img src="../assets/vs-motion-camera.png" alt="Comparação de movimento entre Original 24 fps, RIFE 4.26 borrando desenho em 12 fps e modo Câmera do rpv mantendo o desenho limpo na panorâmica" width="1920" height="1180" loading="lazy"></a>
+          <p>A interpolação completa borra desenhos a 12 fps em dedos fantasmas; o modo Câmera (CamFlow v1, 0,77 ms a quente) suaviza a panorâmica sem tocar no desenho. <a href="../vs/svp.html">Ver comparativo de movimento</a></p>
+        </article>
       </div>
     </section>
 
@@ -508,7 +556,7 @@
         </div>
         <div class="spec-item">
           <dt>Placa de vídeo e velocidade medida</dt>
-          <dd>Vulkan 1.3 com shaders WGSL/SPIR-V em rgba16f linear (matriz cooperativa INT8 opcional); abertura a quente de 0,6 a 1,0 s e 4,3 ms por passada de restauração 2x, medidos numa RTX 3080 Ti (Linux Wayland).</dd>
+          <dd>Vulkan 1.3 com shaders WGSL/SPIR-V em rgba16f linear (matriz cooperativa INT8 opcional); abertura a quente de 0,6 a 1,0 s, 4,3 ms por passada de restauração 2x e 0,77 ms a quente no modo Câmera CamFlow v1 (1080p, 98 MiB de VRAM), medidos numa RTX 3080 Ti (Linux Wayland).</dd>
         </div>
         <div class="spec-item">
           <dt>Requisitos e idiomas</dt>
@@ -563,17 +611,21 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
   <script>
     const SCENES = {
-      "480p": { before: "../assets/480p-orig.webp", after: "../assets/480p-rpv.webp", origin: "29.8% 37.5%" },
-      "720p": { before: "../assets/720p-orig.webp", after: "../assets/720p-rpv.webp", origin: "52.6% 25.3%" }
+      "480p": { before: "../assets/480p-orig.webp", after: "../assets/480p-rpv.webp", origin: "29.8% 37.5%", left: "Original · Linear", leftShort: "Original" },
+      "720p": { before: "../assets/720p-orig.webp", after: "../assets/720p-rpv.webp", origin: "52.6% 25.3%", left: "Original · Linear", leftShort: "Original" },
+      "a4k-720p": { before: "../assets/a4k-720p-anime4k.webp", after: "../assets/a4k-720p-rpv.webp", origin: "41.0% 43.0%", left: "mpv + Anime4K Mode A", leftShort: "mpv + Anime4K" },
+      "a4k-480p": { before: "../assets/a4k-480p-anime4k.webp", after: "../assets/a4k-480p-rpv.webp", origin: "48.0% 27.5%", left: "mpv + Anime4K Mode A", leftShort: "mpv + Anime4K" }
     };
     const compare = document.getElementById("compare");
     const imgBefore = document.getElementById("img-before");
     const imgAfter = document.getElementById("img-after");
+    const badgeLeft = document.getElementById("badge-left");
+    let currentScene = SCENES["480p"];
     function applyOrigin(origin) {
       imgBefore.style.transformOrigin = origin;
       imgAfter.style.transformOrigin = origin;
     }
-    applyOrigin(SCENES["480p"].origin);
+    applyOrigin(currentScene.origin);
     let pct = 50;
     let dragging = false;
 
@@ -582,7 +634,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
       compare.style.setProperty("--pos", pct + "%");
       const rounded = Math.round(pct);
       compare.setAttribute("aria-valuenow", rounded);
-      compare.setAttribute("aria-valuetext", rounded + "% Original, " + (100 - rounded) + "% rpv");
+      compare.setAttribute("aria-valuetext", rounded + "% " + currentScene.leftShort + ", " + (100 - rounded) + "% rpv");
     }
     function updateFromClientX(clientX) {
       const rect = compare.getBoundingClientRect();
@@ -615,9 +667,12 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
     document.querySelectorAll("button[data-scene]").forEach(btn => {
       btn.addEventListener("click", () => {
         const s = SCENES[btn.dataset.scene];
+        currentScene = s;
         imgBefore.src = s.before;
         imgAfter.src = s.after;
+        badgeLeft.textContent = s.left;
         applyOrigin(s.origin);
+        setPos(pct);
         document.querySelectorAll("button[data-scene]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
       });
     });

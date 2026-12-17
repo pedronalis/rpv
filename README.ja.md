@@ -19,7 +19,7 @@
 
 rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い DVD のリッピング）を再生し、圧縮で傷んだ画質をグラフィックカードできれいにします。ブロックノイズ、バンディング、リンギングを取り除き、グレインは残します。アニメではさらに、私たちが自分で学習させたネットワークで、画面を 2 倍のサイズに再描画できます。カメラワークモードはパンを滑らかにし、アニメでは作画が本来のタイミングのまま動きます。
 
-Windows 10/11 向けは 49.4 MiB のインストーラー 1 つ、Linux 向けは 41.7 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/latest)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/)で確かめてみてください。
+Windows 10/11 向けは 49.4 MiB のインストーラー 1 つ（42.3 MiB のポータブル zip あり）、Linux 向けは 41.7 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/latest)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -48,7 +48,15 @@ rpv はパソコンにあるどんな動画でも再生し、ファイルがア�
 
 ## rpv と mpv + Anime4K、SVP、madVR の比較
 
-rpv は修復と補間を内蔵した、単体で完結するプレーヤーです。Anime4K は mpv に読み込む GLSL シェーダー集です。SVP は手持ちのプレーヤーにフレーム補間を追加するもので、madVR は MPC-HC など対応プレーヤーの中で動く DirectShow レンダラーです。4 つのツールを同じ条件で比べた公開ベンチマークは見つからなかったため、表には各プロジェクトが公式に記載している内容だけを載せています。他のツールの情報は、2026-12-14 に確認した公式ページとリリースファイルによるものです。
+rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結するプレーヤーです。Anime4K は mpv に読み込む GLSL シェーダー集です。SVP は手持ちのプレーヤーにフレーム補間を追加するもので、madVR は MPC-HC など対応プレーヤーの中で動く DirectShow レンダラーです。下に 2026-12-17 に同一タイムスタンプの 1440p 出力で撮影した比較（オリジナル、`mpv 0.41` + 公式 Anime4K v4 Mode A (HQ)、`rpv v0.3.0`）と、60 fps 中間フレーム比較（オリジナル 24 fps、完全補間 RIFE 4.26、rpv カメラワークモード `CamFlow v1`）を掲載します。SVP と madVR は実機比較を行っていないため、公式ページとリリースファイル（2026-12-14 確認）の仕様を記載しています。
+
+<p align="center"><img alt="1440p 比較：オリジナル vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 2 倍再描画" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
+
+<p align="center"><sub>圧縮された 720p（3 倍切り抜き）と 480p（3.5 倍切り抜き）アニメの 1440p 比較：Anime4K Mode A (HQ) は肌や壁の自然なグレインまで平坦化しますが、rpv v0.3.0 はブロックノイズを除きつつグレインを残します。<a href="https://pedronalis.github.io/rpv/ja/">1440p Anime4K vs rpv スライダーを試す</a>。</sub></p>
+
+<p align="center"><img alt="60 fps 動き比較：オリジナル 24 fps vs RIFE 4.26 の手の残像 vs rpv カメラワークモード CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>rpv v0.3.0 エンジンの中間フレーム（t = 0.5）：完全補間 RIFE 4.26 は 12 fps の作画切り替えで指を二重に滲ませますが、カメラワークモード（CamFlow v1、1080p ウォーム時 0.77 ms / VRAM 98 MiB）は作画を鮮明に保ったまま 7.1 px/フレームの斜めパンを滑らかに補間します。</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -64,7 +72,7 @@ rpv は修復と補間を内蔵した、単体で完結するプレーヤーで�
 - **mpv** は macOS、Android、BSD で動きますが、rpv にはそれらの版がありません。手持ちのファイルの多くが、Anime4K の想定するネイティブ 1080p なら、対応環境で mpv と Anime4K を使うほうが合っています。mpv は `--glsl-shaders` で自分の GLSL シェーダーも読み込めます。
 - **SVP** は、rpv の完全モードがまだ動かない映画や実写で RIFE 補間を使いたい場合、macOS で観る場合、別売アプリでスマートフォンやテレビでも動きを滑らかにしたい場合に向いています。NVIDIA Optical Flow と HDR にも対応しています。
 - **madVR** は、Windows ですでに MPC-HC を使っていて、その HDR トーンマッピングやディスプレイのキャリブレーション設定に頼っている場合に向いています。
-- **rpv 自身の制限：** Vulkan 1.3 対応のグラフィックカードが必要で、macOS 版はなく、Windows インストーラーにはまだ Authenticode 署名がないため、初回起動時に SmartScreen の警告が出ます。Linux Wayland 上の RTX 3080 Ti で 2 倍修復 1 回あたり 4.3 ms を計測しましたが、上記ツールとの比較テストは見つかっていません。
+- **rpv 自身の制限：** Vulkan 1.3 対応のグラフィックカードが必要で、macOS 版はなく、Windows インストーラーにはまだ Authenticode 署名がないため、初回起動時に SmartScreen の警告が出ます。Linux Wayland 上の RTX 3080 Ti で 1080p の 2 倍修復は 4.3 ms（720p で 1.26 ms、480p で 0.63 ms）、カメラワークモード（`CamFlow v1`）はウォーム時 0.77 ms / VRAM 98 MiB を計測しました。上に `mpv + Anime4K Mode A (HQ)` との同一フレーム 1440p 比較を掲載しており、SVP と madVR は公式仕様の比較にとどめています。
 
 ## できること
 
@@ -91,13 +99,13 @@ rpv は修復と補間を内蔵した、単体で完結するプレーヤーで�
 
 ## インストール
 
-**Windows：** `rpv-setup.exe` をダウンロードして開きます。
+**Windows：** `rpv-setup.exe`（49.4 MiB）をダウンロードして開きます。リリースページには 42.3 MiB のポータブル zip もあります。
 
 インストーラーに Authenticode コード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
-**Linux：** `rpv-x86_64.AppImage` をダウンロードして実行します。
+**Linux：** `rpv-x86_64.AppImage`（41.7 MiB）をダウンロードして実行します。
 
 ```sh
 chmod +x rpv-x86_64.AppImage

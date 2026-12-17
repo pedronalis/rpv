@@ -25,7 +25,7 @@ Each step builds on the previous one:
 Under **Redrawn**, choose which model family handles neural restoration:
 
 - **Auto:** automatically selects the anime network when appropriate and skips content without detected compression damage.
-- **Anime:** forces the in-house anime restoration models (`rpv-restore1x-anime` at 1080p or `rpv-restore2x-anime` when upscaling lower resolutions like 720p).
+- **Anime:** forces the custom anime restoration models (`rpv-restore1x-anime` at 1080p or `rpv-restore2x-anime` when upscaling lower resolutions like 720p).
 - **Film:** reserved for a dedicated live-action model (`rpv-restore1x-film`). Until that model is shipped, `Film` leaves neural restoration off while keeping shader restoration active.
 
 ## Grain preservation and edge upscaling
