@@ -69,9 +69,14 @@ Today's rule puts the one invented picture in the last half of the last repeated
     (`Invented::phased`, `Want2x::middle_only`, exactly step 2). Counted once per pair at its first
     asking refresh, including across a repeat. `cargo test -p rpv --lib` 721 ok, `--bin rpv` 79 ok,
     clippy `-D warnings` and fmt clean.
-  - [ ] 3c. Player run in `hypr-isolado`, Orb 94.3–96.4 s, Completa: invented runs start ~31 ms into
+  - [x] 3c. Player run in `hypr-isolado`, Orb 94.3–96.4 s, Completa: invented runs start ~31 ms into
     the pose, three phases in order, longest still ≤ 35 ms, 0 missed presents, 0 late refreshes; pan
     50.5–56 s unchanged. Cost: ~15 min machine, PC free.
+    Done (`integra/onda2-stroke-still-1612` `a6eb8407`): onset median 33.8 ms (was 65.0), 15 of 18
+    runs show 2/4/6 eighths in order (the rest are the walk's edges), 15 presents per run (was 10);
+    longest same picture 36.1 ms, p95 36.1, median 30.1 (was 66.4/60.5/42.3). 36.4 ms is the floor
+    for three instants at 165 Hz: a 20.65-refresh pose cannot split into four stretches of 5.
+    349 presents, 0 missed, 0 over 9 ms, 0 late. Pan 913 presents, 0 missed, max 6.09 ms.
 - [ ] 4. Cross-check: another episode with 2s and 3s drawing and a pan under it; no double outline,
   grain kept, still background still. Frame budget 6.06 ms at 165 Hz with restoration on
   (`timing.py`); if it does not fit, fewer interpolation phases, restoration stays.
