@@ -43,7 +43,7 @@ Today's rule puts the one invented picture in the last half of the last repeated
   ~107 ms), longest still ~68 ms (was ~110), 0 missed presents, 0 late refreshes; Completa pan
   50.5–56 s unchanged (913 presents, 0 missed). Misses 35 ms and 3 px by construction (one picture
   per pose): step 3 follows. `/code-review low`: no findings.
-- [ ] 3. Three advances per held pose: RIFE itself at t = 1/4, 1/2, 3/4 of the pair (decided 16/12:
+- [x] 3. Three advances per held pose: RIFE itself at t = 1/4, 1/2, 3/4 of the pair (decided 16/12:
   scaling the t = 0.5 flow to other instants draws the character's outline ahead of it, a double
   outline, by up to a quarter of the step; the network at its own t does not). Longest still P/4
   (31 ms on threes, 21 ms on twos), jump 13/4 px on the Orb walk; 7 advances (t = k/8) only if the
@@ -81,8 +81,22 @@ Today's rule puts the one invented picture in the last half of the last repeated
   grain kept, still background still. Frame budget 6.06 ms at 165 Hz with restoration on
   (`timing.py`); if it does not fit, fewer interpolation phases, restoration stays.
   Cost: ~15 min machine. 🔍 `/code-review low` (engine timing).
-- [ ] 5. Install over the installed base (copy-then-rename, rollback in
+  So far (GNOSIA E01, three instants before the fix, `hypr-isolado` 2560x1440@165): threes longest
+  36.2 ms (pose 66.4), twos median 18.1 / p95 24.1 (pose 42.1/48.2), mixed p95 36.1 (66.2), pan
+  unchanged; 0 missed, 0 over 9 ms, the 6.06 ms budget held. The dump showed two pairs of eyes at
+  2/8 and 6/8 on a 60 px head turn (670.5 s, 672.7 s): the bad-fit hold measured at those instants
+  (the far warp misfits on its own) pasted picture a over a face the network had right; without the
+  hold the int8 reference matches the original RIFE 4.26 (p99 4-9). Fixed in `65c573e0`: the middle
+  runs first and replays skip the fit and hold passes. Reference with the middle's maps reused:
+  p99 vs the original 21 -> 7 and 28 -> 11 on the bad pair, single face in the sheet; offscreen
+  timestep and hold-bounds tests green; `/code-review low` over `cfaf3f10..65c573e0`: no findings.
+  Armed: the player rerun with the fix (`$S/q/mid.sh`: g3, g2, gmix timing + d3, dmix dumps), which
+  waits for the displays to wake (the screen guard yields while they sleep).
+- [x] 5. Install over the installed base (copy-then-rename, rollback in
   `target/installed-before-pose-time/`, `warm-shader-cache.sh`, `handoff.md`).
+  Done 17/12 ~00:50 BRT: `integra/onda2-stroke-still-1612` `c70b6610` (= merge of `65c573e0`),
+  SHA-256 `3915f740…d3ae3c`, rollback `target/installed-before-three-instants/rpv` (`034a8187…`,
+  step 2); warm-shader-cache exit 0 (12 kinds of video).
 
 ## Risks
 
