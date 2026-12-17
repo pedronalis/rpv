@@ -4802,6 +4802,91 @@ fn camflow_preserves_native_grain_variance() {
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_keeps_a_pan_with_a_fixed_caption_on_one_edge() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280, 720);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let make = |step: usize| {
+        picture(
+            w,
+            h,
+            false,
+            step as i64,
+            &|x, y| match y {
+                298..346 => camflow_bg((x + step) as f64, y as f64),
+                598..670 => 24.0 + 5.0 * ((x / 24) % 2) as f32,
+                _ => 24.0,
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let a = motion.upload(&make(0)).unwrap();
+    let b = motion.upload(&make(24)).unwrap();
+    let pair = motion
+        .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    let [dx, dy] = pair.stats.global;
+    assert!((dx + 24.0).hypot(dy) < 0.3, "{:?}", pair.stats);
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_rejects_a_bright_foreground_step_over_a_dim_still_wall() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280, 720);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let make = |step: usize, pan: bool, sparse: bool| {
+        picture(
+            w,
+            h,
+            false,
+            step as i64,
+            &|x, y| {
+                let subject = if sparse { 552..728 } else { 384..896 };
+                if subject.contains(&x) {
+                    camflow_bg(x as f64, (y + step) as f64)
+                } else {
+                    let wall_y = if pan { y + step } else { y };
+                    if sparse {
+                        // Only a strip of wall has texture, some of it below the flat floor.
+                        let contrast = match x {
+                            0..216 => 5.0,
+                            216..300 => 2.0,
+                            _ => 0.0,
+                        };
+                        24.0 + contrast * (((wall_y + 8) / 24 + x / 80) % 2) as f32
+                    } else {
+                        24.0 + 5.0 * ((wall_y / 24 + x / 80) % 2) as f32
+                    }
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    for (sparse, pan) in [(false, true), (false, false), (true, true), (true, false)] {
+        let a = motion.upload(&make(0, false, sparse)).unwrap();
+        let b = motion.upload(&make(24, pan, sparse)).unwrap();
+        let pair = motion
+            .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        let [dx, dy] = pair.stats.global;
+        let expected = if pan { -24.0 } else { 0.0 };
+        assert_eq!(pair.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
+        assert!(
+            dx.hypot(dy - expected) < 0.3,
+            "sparse={sparse} pan={pan} {:?}",
+            pair.stats
+        );
+        assert_eq!(motion.camflow_ran(&pair), pan);
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
 fn camflow_skips_still_camera_with_moving_character() {
     ensure_camflow_bundle();
     let ctx = Arc::new(DeviceContext::headless().unwrap());

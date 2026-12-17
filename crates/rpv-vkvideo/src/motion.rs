@@ -2407,7 +2407,7 @@ impl Motion {
                 &flow,
                 [luma_a, luma_b],
                 &p,
-                detail.coarse_flow(),
+                detail,
             );
             self.record_stats_into(cmd, a, b, &flow, &p, true);
             let camflow_only = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
@@ -2783,8 +2783,9 @@ impl Motion {
         flow: &Arc<PairFlow>,
         [luma_a, luma_b]: [vk::ImageView; 2],
         base: &Params,
-        coarse_only: bool,
+        detail: AnalysisDetail,
     ) -> bool {
+        let coarse_only = detail.coarse_flow();
         let d = self.ctx.device.clone();
         let (slot_a, slot_b, rebuild_mask) =
             self.estimator.as_mut().unwrap().choose_slots(a_id, b_id);
@@ -2909,7 +2910,8 @@ impl Motion {
                 let [w, h] = size(est.levels[0].0);
                 p.nb[0] = [w, h, 0.0, 0.0];
                 p.nb[1] = [0.0, est.camera_at(0) as f32, est.sums_at() as f32, 0.0];
-                p.nb[2] = [grid.0 as f32, grid.1 as f32, 0.0, 0.0];
+                let camflow = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
+                p.nb[2] = [grid.0 as f32, grid.1 as f32, f32::from(camflow), 0.0];
                 push(&p);
                 d.cmd_bind_pipeline(
                     cmd,

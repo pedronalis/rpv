@@ -1148,7 +1148,13 @@ impl Interp {
         // one in analysis, if any, comes later.
         let repeats = !self.pics.is_empty() && self.flight.as_ref().is_none_or(|f| f.ns > t_ns);
         let moves = crate::motion_path::scaler_moves();
-        decide(self.mode, &self.path, span, repeats, t_ns, moves)
+        let camflow = self.mode == Mode::Camera
+            && self
+                .links
+                .front()
+                .and_then(Option::as_ref)
+                .is_some_and(|p| self.motion.as_ref().is_some_and(|m| m.camflow_ran(p)));
+        decide(self.mode, &self.path, span, repeats, t_ns, moves, camflow)
     }
 
     /// Builds the blend of one picture, the first waiting for it (see [`blend_target`]): camera
@@ -1834,6 +1840,7 @@ fn decide(
     repeats: bool,
     t_ns: i64,
     scaler_moves: bool,
+    camflow: bool,
 ) -> Choice {
     let Some((a, b, link)) = span else {
         return Choice::Hold(if repeats {
@@ -1870,7 +1877,8 @@ fn decide(
     // to see shows the held frame, or the two would alternate in steps of up to `STILL`.
     let stands = path.stands(a);
     let settled = |v: [f32; 2]| v[0].hypot(v[1]) < if stands { SETTLED } else { STILL };
-    if b - a > GAP_NS {
+    // Three frames at 24000/1001 fps span 125.125 ms, alternating 125 and 126 in millisecond files.
+    if b - a > GAP_NS && !(camflow && b - a <= GAP_NS + 1_000_000 && path.on_threes(a, b)) {
         let shift = path.shift(a, b, a, keep_shake);
         if stands && !path.brief(a) && !settled(rest(shift)) {
             return Choice::Between { alpha: 0.0, shift };
@@ -1973,7 +1981,7 @@ mod tests {
         repeats: bool,
         t_ns: i64,
     ) -> Choice {
-        super::decide(mode, path, span, repeats, t_ns, true)
+        super::decide(mode, path, span, repeats, t_ns, true, false)
     }
 
     /// Pedro's 720p anime with the whole image graph on a 165 Hz screen: a new picture's draw took
@@ -2148,7 +2156,7 @@ mod tests {
         );
         // A scaler that cannot move the frame (an axis at its own size): every mode builds it.
         for mode in [Mode::Camera, Mode::Steady, Mode::All] {
-            let built = super::decide(mode, &p, span, false, 7 * STEP, false);
+            let built = super::decide(mode, &p, span, false, 7 * STEP, false, false);
             assert!(
                 matches!(built, Choice::Between { .. }),
                 "{mode:?} {built:?}"
@@ -2281,6 +2289,41 @@ mod tests {
             decide(Mode::Camera, &p, None, true, 0),
             Choice::Hold(Kind::HoldDup)
         );
+    }
+
+    #[test]
+    fn camera_at_24p_keeps_even_threes_across_millisecond_rounding() {
+        let step = [4.0, 0.0];
+        let at = |camflow, repeats: &[i64], end: i64| {
+            let mut p = CameraPath::default();
+            p.push(0, None);
+            for &t in repeats {
+                p.push_repeat(t, [0.0; 2]);
+            }
+            p.push(end, Some(step));
+            super::decide(
+                Mode::Camera,
+                &p,
+                Some((0, end, Some(step))),
+                false,
+                end / 2,
+                true,
+                camflow,
+            )
+        };
+        for (repeats, end) in [
+            ([42_000_000, 84_000_000], 126_000_000),
+            ([41_708_333, 83_416_667], 125_125_000),
+        ] {
+            assert!(matches!(
+                at(true, &repeats, end),
+                Choice::Between { alpha: 0.5, .. }
+            ));
+            assert_eq!(at(false, &repeats, end), Choice::Hold(Kind::HoldGap));
+        }
+        for repeats in [&[][..], &[42_000_000], &[30_000_000, 84_000_000]] {
+            assert_eq!(at(true, repeats, 126_000_000), Choice::Hold(Kind::HoldGap));
+        }
     }
 
     #[test]
