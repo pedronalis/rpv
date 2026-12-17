@@ -575,12 +575,21 @@ pub fn emit_conv(
     let wg_a_v4_len = wg_a_words.div_ceil(4);
     let double_buf =
         key.stride == 1 && k_chunks >= 2 && (2 * wg_a_words).max(WG_C_WORDS) * 4 <= 32768;
+    let res_from_smem = matches!(key.epi, Epi::Res | Epi::ResL)
+        && k_chunks == 1
+        && key.stride == 1
+        && key.cin == key.cout
+        && (wg_a_words + WG_C_WORDS) * 4 <= 32768;
     let total_wg_a_words = if double_buf {
         2 * wg_a_words
     } else {
         wg_a_words
     };
-    let wg_smem_v4_len = total_wg_a_words.max(WG_C_WORDS).div_ceil(4);
+    let wg_smem_v4_len = if res_from_smem {
+        (wg_a_words + WG_C_WORDS).div_ceil(4)
+    } else {
+        total_wg_a_words.max(WG_C_WORDS).div_ceil(4)
+    };
 
     // Vectorized source load width (LDG.E.128 when cq % 4 == 0, LDG.E.64 when cq % 2 == 0).
     let load_vec: u32 = if src_cq.is_multiple_of(4) && b_wpc.is_multiple_of(4) {
@@ -1320,8 +1329,10 @@ pub fn emit_conv(
 
     if k_chunks == 1 {
         emit_k_chunk(&mut b, c_u0);
-        // Aliased wg_c overwrites wg_a; wait for all subgroups to finish reading wg_a before epilogue
-        b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        if !res_from_smem {
+            // Aliased wg_c overwrites wg_a; wait for all subgroups to finish reading wg_a before epilogue
+            b.fn_void(OP_CONTROL_BARRIER, &[c_u2, c_u2, c_u_sem]);
+        }
     } else {
         b.fn_void(OP_STORE, &[v_kc, c_u0]);
         let kc_hdr = b.id();
@@ -1358,8 +1369,13 @@ pub fn emit_conv(
         }
     }
 
-    // Epilogue: store each (ry, m, n) tile to wg_c[sg*320..] inside aliased wg_smem, hoisted parameters per n-tile
-    let sg_c_base_v4 = b.fn_inst(OP_IMUL, t_u32, &[sg, c_u_wg_c_sg_v4]);
+    // Epilogue: store each (ry, m, n) tile to wg_c inside wg_smem, hoisted parameters per n-tile
+    let wg_c_sg_base_v4 = b.fn_inst(OP_IMUL, t_u32, &[sg, c_u_wg_c_sg_v4]);
+    let sg_c_base_v4 = if res_from_smem {
+        b.fn_inst(OP_IADD, t_u32, &[wg_c_sg_base_v4, c_u_wg_a_v4_len])
+    } else {
+        wg_c_sg_base_v4
+    };
     let c_v4_0 = if needs_fmax || needs_lrelu { c_v4f0 } else { 0 };
     let slope_v4 = if needs_lrelu {
         let slope_f = b.fn_inst(OP_BITCAST, t_f32, &[p_c0]);
@@ -1695,6 +1711,17 @@ pub fn emit_conv(
             let oy_lt_oh = b.fn_inst(OP_ULT, t_bool, &[oy, p_oh]);
             let oy_row_off = b.fn_inst(OP_IMUL, t_u32, &[oy, p_ow]);
             let oy_and_oq = b.fn_inst(OP_LOGICAL_AND, t_bool, &[oy_lt_oh, oq_lt_oq]);
+            let ly_res_row = if res_from_smem {
+                let ly_res = if pad == 0 {
+                    sg_row
+                } else {
+                    let c_pad = c_u(&mut b, pad);
+                    b.fn_inst(OP_IADD, t_u32, &[sg_row, c_pad])
+                };
+                b.fn_inst(OP_IMUL, t_u32, &[ly_res, c_u_in_w])
+            } else {
+                0
+            };
 
             #[allow(clippy::needless_range_loop)]
             for m in 0..m_tiles as usize {
@@ -1785,17 +1812,41 @@ pub fn emit_conv(
                             y = b.fn_inst(OP_FMUL, t_v4f32, &[sum_ab, th]);
                         }
                         Epi::Res | Epi::ResL => {
-                            let h_ptr = if load_vec == 1 {
-                                b.fn_inst(OP_ACCESS_CHAIN, p_sb_u32, &[v_src, c_u0, o_idx])
+                            let h_u = if res_from_smem {
+                                let lx_res = if pad == 0 {
+                                    row_off_wg
+                                } else {
+                                    let c_pad = c_u(&mut b, pad);
+                                    b.fn_inst(OP_IADD, t_u32, &[row_off_wg, c_pad])
+                                };
+                                let a_pix = b.fn_inst(OP_IADD, t_u32, &[ly_res_row, lx_res]);
+                                let c_aw = c_u(&mut b, words_per_col);
+                                let a_w = b.fn_inst(OP_IMUL, t_u32, &[a_pix, c_aw]);
+                                let a_word = b.fn_inst(OP_IADD, t_u32, &[a_w, o_quad]);
+                                let v4_i = b.fn_inst(OP_SHR_U, t_u32, &[a_word, c_u2]);
+                                let comp_i = b.fn_inst(OP_BIT_AND, t_u32, &[a_word, c_u3]);
+                                let h_ptr = b.fn_inst(
+                                    OP_ACCESS_CHAIN,
+                                    p_wg_u32,
+                                    &[v_wg_smem, v4_i, comp_i],
+                                );
+                                b.fn_inst(OP_LOAD, t_u32, &[h_ptr, MEM_ACCESS_NON_PRIVATE_POINTER])
                             } else {
-                                let shift = if load_vec == 4 { c_u2 } else { c_u1 };
-                                let mask = if load_vec == 4 { c_u3 } else { c_u1 };
-                                let v_idx = b.fn_inst(OP_SHR_U, t_u32, &[o_idx, shift]);
-                                let v_lane = b.fn_inst(OP_BIT_AND, t_u32, &[o_idx, mask]);
-                                b.fn_inst(OP_ACCESS_CHAIN, p_sb_u32, &[v_src, c_u0, v_idx, v_lane])
+                                let h_ptr = if load_vec == 1 {
+                                    b.fn_inst(OP_ACCESS_CHAIN, p_sb_u32, &[v_src, c_u0, o_idx])
+                                } else {
+                                    let shift = if load_vec == 4 { c_u2 } else { c_u1 };
+                                    let mask = if load_vec == 4 { c_u3 } else { c_u1 };
+                                    let v_idx = b.fn_inst(OP_SHR_U, t_u32, &[o_idx, shift]);
+                                    let v_lane = b.fn_inst(OP_BIT_AND, t_u32, &[o_idx, mask]);
+                                    b.fn_inst(
+                                        OP_ACCESS_CHAIN,
+                                        p_sb_u32,
+                                        &[v_src, c_u0, v_idx, v_lane],
+                                    )
+                                };
+                                b.fn_inst(OP_LOAD, t_u32, &[h_ptr, MEM_ACCESS_NON_PRIVATE_POINTER])
                             };
-                            let h_u =
-                                b.fn_inst(OP_LOAD, t_u32, &[h_ptr, MEM_ACCESS_NON_PRIVATE_POINTER]);
                             let h_v4u =
                                 b.fn_inst(OP_COMPOSITE_CONSTRUCT, t_v4u32, &[h_u, h_u, h_u, h_u]);
                             let h_shl = b.fn_inst(OP_SHL, t_v4u32, &[h_v4u, c_v4u_shl_unpack]);

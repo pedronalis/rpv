@@ -15,15 +15,15 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
 
 ### Onda 3 — Motores Neurais (`rpv-nn` + `motion.rs`)
 
-- [ ] 3.0 **Criar worktree isolada, registrar base e capturar linha de base neural.**
+- [x] 3.0 **Criar worktree isolada, registrar base e capturar linha de base neural.**
   - **Escopo:** Confirmar `sha256sum ~/.local/bin/rpv`, criar `/home/pedro/dev/worktrees/rpv-ondas-3-4` (`perf/ondas-3-4-1612` sobre `c70b6610`), congelar `/tmp/rpv-ondas-3-4-bench/rpv-base-c70b6610`, compilar `rpv-nn-check` e `rpv-motion-bench` e capturar tempos quentes e após 2 s ociosa (`restore1x`, `restore2x`, `camflow-time` 1080p/4K e `rife-pair` 1080p) em COOP e `RPV_NN_NO_COOP=1`, mais `camflow-equal` e testes RIFE 0-ULP.
-  - **Prova:** `phase7-offscreen-guard.py` com `RPV_NN_VALIDATE=1` (`0` achados), `models.sha256` `4/4 SUCESSO`.
+  - **Prova:** Base registrada sob `RPV_NN_VALIDATE=1` (`0` achados), `models.sha256` `4/4 SUCESSO`, `camflow-equal` `3/3` pass (COOP/`NO_COOP`) e `7/7` testes `rpv-nn-check --ignored` ok. Base medida: `restore1x` 720p COOP `0.843 ms` (`0.844 ms` idle) / `NO_COOP` `1.450 ms` (`2.842 ms` idle); `restore2x` 720p COOP `1.250 ms` (`3.387 ms` idle) / `NO_COOP` `3.598 ms` (`9.941 ms` idle); `CamFlow` 1080p COOP `0.771 ms` (`0.786 ms` idle) / `NO_COOP` `1.228 ms` (`1.230 ms` idle); `CamFlow` 4K COOP `0.784 ms` (`0.784 ms` idle) / `NO_COOP` `1.241 ms` (`1.241 ms` idle); `RIFE` 1080p COOP `3.456 ms`/par / `NO_COOP` `6.575 ms`/par.
   - **Custo estimado:** ~20 min.
   - **Riscos:** Worktree sem symlink `test-data` ou GPU ocupada (`< 25%` exigido).
 
-- [ ] 3.1 **Tensor Cores: aliasing de SMEM, `vec4`, bancos exatos, double-buffering `stride==1` e micro-ajustes (`coop_spv.rs`).**
-  - **Escopo:** Unificar `wg_c`/`wg_a` em 1 `OpVariable Workgroup` `array<vec4<u32>>` (inserindo barreira `Workgroup` antes do epílogo quando `k_chunks == 1`), vetorizar `wg_a` (`STS.128`), `wg_c` (`LDS.128`) e `v_wts` (`vec4`), aplicar padding exato de bancos (`wpc = 10` em `stride == 2`, `wpc = 12` em `stride == 1` ajustando `uses_pack2`), ativar `wg_a[2]` somente em `stride == 1 && k_chunks >= 2`, fazer hoist/unroll de `nearest74` em `Shuffle2xAdd`, usar `OpBitFieldInsert` no pack INT8 e ler `h` via `wg_a` em `Epi::ResL` (`k_chunks == 1`), preservando `OP_FDIV` IEEE-754 intacto.
-  - **Prova:** A/B individual quente + `--idle`, `spirv-val --target-env vulkan1.3`, `camflow-equal` (`3/3`), dumps `restore1x`/`restore2x` `max_abs == 0.0`, `RPV_NN_VALIDATE=1`.
+- [x] 3.1 **Tensor Cores: aliasing de SMEM, `vec4`, bancos exatos, double-buffering `stride==1` e micro-ajustes (`coop_spv.rs`).**
+  - **Escopo:** Unificar `wg_c`/`wg_a` em 1 `OpVariable Workgroup` `array<vec4<u32>>` (inserindo barreira `Workgroup` antes do epílogo quando `k_chunks == 1`), vetorizar `wg_a` (`STS.128`), `wg_c` (`LDS.128`) e `v_wts` (`vec4`), aplicar padding exato de bancos (`wpc = 12` em `stride == 1`; testado e revertido `wpc = 10` em `stride == 2`), ativar `wg_a[2]` somente em `stride == 1 && k_chunks >= 2`, fazer hoist/unroll de `c1` (`<= 4`) em `Shuffle2xAdd`, usar `OpBitFieldInsert` (`201`) no pack INT8 e ler `h` via `wg_a` não-aliased em `Epi::Res|ResL` (`k_chunks == 1`), preservando `OP_FDIV` IEEE-754 intacto.
+  - **Prova:** Todos os itens aceitos passaram `spirv-val` (`3/3`), `camflow-equal` (`3/3`), `rpv_nn_check --ignored` (`7/7`), `block0`/`restore1x`/`restore2x` `max_abs = 0.0` e `0` achados Vulkan sob `RPV_NN_VALIDATE=1`. Ganhos acumulados em 3.1 sobre 3.0: `restore1x` `0.843 -> 0.833 ms`, `restore2x` `1.250 -> 1.228 ms`, `CamFlow 1080p` `0.771 -> 0.744 ms`, `CamFlow 4K` `0.784 -> 0.759 ms`, `RIFE 1080p` `3.456 -> 3.293 ms`/par.
   - **Custo estimado:** ~35 min.
   - **Riscos:** Falha de `spirv-val` no aliasing de ponteiro `i32`/`u32` (fallback: `array<vec4<i32>>` + `OP_BITCAST`); nunca usar `wpc = 12` nem `wg_a[2]` em `stride == 2`.
 
@@ -93,6 +93,6 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
 ## Decisões tomadas e descartadas
 
 - **Descartado na Onda 3 (`RPV_NN_FUSE2` e `AddY` em TC):** `RPV_NN_FUSE2` piora o roofline de `restore2x` na RTX 3080 Ti (+33,3% MMAs no tile `30×8` sobre passa de banda não-fundida + spill/ocupância); portar `24→3 AddY` para Tensor Cores desperdiçaria 93,75% da matriz 16×16.
-- **Descartado na Onda 3 (`wpc = 12` e `wg_a[2]`/`(16,8,64)` em `stride == 2`):** derrubam ocupância na Ampere e mantêm conflito de banco 2-way; substituídos por `wpc = 10` em `stride == 2` e restrição a `stride == 1`.
+- **Descartado na Onda 3 (`wpc = 12` e `wg_a[2]`/`(16,8,64)` em `stride == 2` + `wpc = 10` com `vec2<u32>` em `stride == 2`):** `wpc = 12` e `wg_a[2]`/`(16,8,64)` derrubam ocupância em `stride == 2`; no A/B empírico da etapa 3.1b, `a_wpc = 10` (`array<vec2<u32>>`, `STS.64`/`LDS.64`) manteve paridade `0.0` em `block4`, mas regrediu `RIFE` (`3.374 -> 3.392 ms`), `block3.0` (`0.0584 -> 0.0696 ms`) e `block4.0` (`0.1792 -> 0.1997 ms`), portanto revertido em favor de `wpc = 8` (`STS.128`/`LDS.128`) em `stride == 2`.
 - **Descartado na Onda 4 (dobramento simétrico `(-k, +k)` e FMA em `convolve_axis`):** mudam arredondamento `f32` em bordas `127.5` e quebram `bokurano-opening.pixels.sha256`; substituídos por strip-tiling em registradores na ordem exata `0..2r+1` sem FMA.
 - **Adotado na Onda 4 (`map_rows_parallel` em pool próprio):** evita deadlock e sobre-subscrição quando chamado de dentro dos workers de `ThreadPool`.
