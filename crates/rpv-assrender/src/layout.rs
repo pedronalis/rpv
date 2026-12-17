@@ -848,6 +848,8 @@ struct ShapeKey {
 }
 
 /// Font database plus the caches layout needs per face/glyph/size.
+type LastCharEntry = (Arc<str>, u16, bool, char, Option<FaceRef>);
+
 struct FontManager {
     selector: FontSelector,
     /// fontconfig substitutes unknown families with the system sans-serif; without linking
@@ -859,7 +861,7 @@ struct FontManager {
     chars: HashMap<(Arc<str>, u16, bool, char), Option<FaceRef>>,
     has_family_cache: HashMap<Arc<str>, bool>,
     last_primary: Option<(Arc<str>, u16, bool, Option<FaceRef>)>,
-    last_char: Option<(Arc<str>, u16, bool, char, Option<FaceRef>)>,
+    last_char: Option<LastCharEntry>,
     metrics: HashMap<(u32, u64), Option<FontMetrics>>,
     bounds: HashMap<(u32, u32, u64), Option<GlyphBounds>>,
     outlines: HashMap<(u32, u32, u64), Option<Arc<Outline>>>,
@@ -931,7 +933,8 @@ impl FontManager {
             cached
         } else {
             let found = self.selector.has_family(&style.family);
-            self.has_family_cache.insert(Arc::clone(&style.family), found);
+            self.has_family_cache
+                .insert(Arc::clone(&style.family), found);
             found
         };
         let family = if has_family {
@@ -958,13 +961,25 @@ impl FontManager {
         let char_key = (Arc::clone(&family), weight, italic, ch);
         if let Some(cached) = self.chars.get(&char_key) {
             let resolved = cached.clone().or_else(|| primary.clone());
-            self.last_char = Some((Arc::clone(&style.family), weight, italic, ch, resolved.clone()));
+            self.last_char = Some((
+                Arc::clone(&style.family),
+                weight,
+                italic,
+                ch,
+                resolved.clone(),
+            ));
             return resolved;
         }
         let Some(primary_face) = primary else {
             let selected = self.selector.select(&family, weight, italic, ch);
             self.chars.insert(char_key, selected.clone());
-            self.last_char = Some((Arc::clone(&style.family), weight, italic, ch, selected.clone()));
+            self.last_char = Some((
+                Arc::clone(&style.family),
+                weight,
+                italic,
+                ch,
+                selected.clone(),
+            ));
             return selected;
         };
         let covers = self
@@ -978,7 +993,13 @@ impl FontManager {
                 .or(Some(primary_face))
         };
         self.chars.insert(char_key, selected.clone());
-        self.last_char = Some((Arc::clone(&style.family), weight, italic, ch, selected.clone()));
+        self.last_char = Some((
+            Arc::clone(&style.family),
+            weight,
+            italic,
+            ch,
+            selected.clone(),
+        ));
         selected
     }
 
@@ -1234,7 +1255,10 @@ impl LayoutEngine {
 
     /// Evaluates frame reuse and static validity horizon in a single [`TimeIndex`] pass.
     pub fn render_probe(&mut self, time_ms: i64) -> (bool, Option<i64>) {
-        let hi = self.time_index.starts.partition_point(|&start| start <= time_ms);
+        let hi = self
+            .time_index
+            .starts
+            .partition_point(|&start| start <= time_ms);
         let mut until = self.time_index.starts.get(hi).copied().unwrap_or(i64::MAX);
         self.time_index
             .visible(&self.events, time_ms, 512, &mut self.visible_scratch);
@@ -3926,7 +3950,9 @@ Dialogue: 0,0:00:09.00,0:00:09.00,Default,,0,0,0,,never
                 })
                 .take(512)
                 .collect();
-            engine.time_index.visible(&engine.events, time, 512, &mut got);
+            engine
+                .time_index
+                .visible(&engine.events, time, 512, &mut got);
             assert_eq!(got, want, "at {time} ms");
         }
     }

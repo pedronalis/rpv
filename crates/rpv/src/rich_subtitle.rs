@@ -247,15 +247,12 @@ impl SubtitleWorker {
             .as_ref()
             .is_some_and(|r| r.time <= time && time < r.until);
         let skip_wake = same_scene
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|r| {
-                    r.id == scene.id
-                        && r.static_until
-                        && r.time <= time
-                        && time.saturating_add(220) < r.until
-                });
+            && self.current.as_ref().is_some_and(|r| {
+                r.id == scene.id
+                    && r.static_until
+                    && r.time <= time
+                    && time.saturating_add(220) < r.until
+            });
         if !skip_wake {
             if let Err(mpsc::TrySendError::Disconnected(_)) = self.jobs.as_ref()?.try_send(Job {
                 scene: Arc::clone(scene),
@@ -464,10 +461,12 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             }
             scene_bounds.sort_unstable();
             scene_bounds.dedup();
-            let target = start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
+            let target =
+                start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
             cursor = target;
         } else {
-            let target = start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
+            let target =
+                start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
             if (job.rewind && job.time < cursor)
                 || last_job_time.is_some_and(|prev| job.time < prev)
             {
@@ -640,13 +639,7 @@ fn next_boundary_cached(s: &Scene, bounds: &[i64], has_webvtt: bool, time: i64) 
     best
 }
 
-fn start_cursor_cached(
-    s: &Scene,
-    bounds: &[i64],
-    has_webvtt: bool,
-    time: i64,
-    step: i64,
-) -> i64 {
+fn start_cursor_cached(s: &Scene, bounds: &[i64], has_webvtt: bool, time: i64, step: i64) -> i64 {
     let mut cursor = time.div_euclid(step) * step;
     loop {
         let next = next_boundary_cached(s, bounds, has_webvtt, cursor);

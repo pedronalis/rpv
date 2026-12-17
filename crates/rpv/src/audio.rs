@@ -286,16 +286,18 @@ fn mark_output_lost(state: &Mutex<State>) {
 
 fn reserve_state_buffers(s: &mut State, rate: u32, channels: u16) {
     let ch = usize::from(channels.max(1));
+    let tail_cap = (ramp_frames(rate) as usize).saturating_mul(ch);
     let cap_samples = MAX_QUEUED_SECONDS
         .saturating_mul(rate.max(1) as usize)
-        .saturating_mul(ch);
+        .saturating_mul(ch)
+        .saturating_add(tail_cap)
+        .saturating_add((rate.max(1) as usize).saturating_mul(ch));
     if s.samples.capacity() < cap_samples {
         s.samples.reserve(cap_samples - s.samples.len());
     }
-    if s.blocks.capacity() < 256 {
-        s.blocks.reserve(256 - s.blocks.len());
+    if s.blocks.capacity() < 512 {
+        s.blocks.reserve(512 - s.blocks.len());
     }
-    let tail_cap = (ramp_frames(rate) as usize).saturating_mul(ch);
     if s.tail.capacity() < tail_cap {
         s.tail.reserve(tail_cap - s.tail.len());
     }

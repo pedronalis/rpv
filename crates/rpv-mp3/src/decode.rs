@@ -1466,8 +1466,7 @@ mod tests {
             dsp.imdct(&g, &mut overlap, &mut out);
 
             for i in 0..18 {
-                let cos_coeff =
-                    (PI / 72.0 * (2.0 * (18 + i) as f64 + 19.0)).cos() as f32;
+                let cos_coeff = (PI / 72.0 * (2.0 * (18 + i) as f64 + 19.0)).cos() as f32;
                 let expected = cos_coeff * dsp.window_long[0][18 + i];
                 assert!(
                     (overlap[0][i] - expected).abs() < 1e-6,
@@ -1491,11 +1490,14 @@ mod tests {
         for (i, &got) in out36.iter().enumerate() {
             let mut expected = 0.0f64;
             for (k, &x) in in18.iter().enumerate() {
-                expected +=
-                    f64::from(x) * (PI / 72.0 * (2.0 * i as f64 + 19.0) * (2.0 * k as f64 + 1.0)).cos();
+                expected += f64::from(x)
+                    * (PI / 72.0 * (2.0 * i as f64 + 19.0) * (2.0 * k as f64 + 1.0)).cos();
             }
             let diff = (got - expected as f32).abs();
-            assert!(diff < 1e-4, "imdct36 i={i}: got={got}, exp={expected}, diff={diff}");
+            assert!(
+                diff < 1e-4,
+                "imdct36 i={i}: got={got}, exp={expected}, diff={diff}"
+            );
         }
 
         let in12: [f32; 18] = std::array::from_fn(|k| ((k as f32 + 1.0) * 0.43).cos() * 2.5);
@@ -1509,7 +1511,10 @@ mod tests {
                         * (PI / 24.0 * (2.0 * i as f64 + 7.0) * (2.0 * k as f64 + 1.0)).cos();
                 }
                 let diff = (got - expected as f32).abs();
-                assert!(diff < 1e-4, "imdct12 w={w} i={i}: got={got}, exp={expected}, diff={diff}");
+                assert!(
+                    diff < 1e-4,
+                    "imdct12 w={w} i={i}: got={got}, exp={expected}, diff={diff}"
+                );
             }
         }
 
@@ -1518,11 +1523,13 @@ mod tests {
         for (i, &got) in out32.iter().enumerate() {
             let mut expected = 0.0f64;
             for (k, &x) in in32.iter().enumerate() {
-                expected +=
-                    f64::from(x) * (i as f64 * (2.0 * k as f64 + 1.0) * PI / 64.0).cos();
+                expected += f64::from(x) * (i as f64 * (2.0 * k as f64 + 1.0) * PI / 64.0).cos();
             }
             let diff = (got - expected as f32).abs();
-            assert!(diff < 1e-4, "dct32 i={i}: got={got}, exp={expected}, diff={diff}");
+            assert!(
+                diff < 1e-4,
+                "dct32 i={i}: got={got}, exp={expected}, diff={diff}"
+            );
         }
     }
 

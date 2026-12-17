@@ -146,6 +146,7 @@ pub(super) struct Subtitles {
     capacity: u64,
     mapped: [*mut u8; FRAMES_IN_FLIGHT],
     upload_len: u64,
+    upload_frame: usize,
     uploads: Vec<vk::BufferCopy>,
     resident: Option<Arc<PackedMasks>>,
     pending_resident: Option<Arc<PackedMasks>>,
@@ -342,6 +343,7 @@ impl Gpu {
                 capacity: 0,
                 mapped: [std::ptr::null_mut(); FRAMES_IN_FLIGHT],
                 upload_len: 0,
+                upload_frame: 0,
                 uploads: vec![],
                 resident: None,
                 pending_resident: None,
@@ -428,7 +430,13 @@ impl Gpu {
 
     pub(super) fn prepare_subtitles(&mut self) {
         if !self.subtitle_dirty {
-            return;
+            let unsubmitted_other_slot = self
+                .subtitles
+                .as_ref()
+                .is_some_and(|s| s.pending_resident.is_some() && s.upload_frame != self.frame);
+            if !unsubmitted_other_slot {
+                return;
+            }
         }
         if let Some(s) = &mut self.subtitles {
             if s.pending_resident.take().is_some() {
@@ -595,7 +603,7 @@ impl Gpu {
             }
         });
         let mut writes = Vec::with_capacity(FRAMES_IN_FLIGHT * 2);
-        for i in 0..FRAMES_IN_FLIGHT {
+        for (i, quad_info) in quad_infos.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(s.sets[i])
@@ -609,7 +617,7 @@ impl Gpu {
                         .dst_set(s.sets[i])
                         .dst_binding(1)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(std::slice::from_ref(&quad_infos[i])),
+                        .buffer_info(std::slice::from_ref(quad_info)),
                 );
             }
         }
@@ -698,6 +706,7 @@ impl Gpu {
                 s.uploaded_bytes += region.size;
                 s.upload_len = s.upload_len.max(region.dst_offset + region.size);
             }
+            s.upload_frame = self.frame;
             s.pending_resident = Some(packed.clone());
         }
         s.frame = frame.clone();
@@ -1487,7 +1496,11 @@ mod tests {
                 .map_memory(bmp_buf.memory, 0, 16, vk::MemoryMapFlags::empty())
                 .unwrap()
                 .cast::<u8>();
-            std::ptr::copy_nonoverlapping([255u8, 0, 0, 0, 0x20, 0x40, 0x80, 0xff].as_ptr(), bmp_ptr, 8);
+            std::ptr::copy_nonoverlapping(
+                [255u8, 0, 0, 0, 0x20, 0x40, 0x80, 0xff].as_ptr(),
+                bmp_ptr,
+                8,
+            );
             device.unmap_memory(bmp_buf.memory);
 
             let quad_ptr = device
@@ -1764,7 +1777,12 @@ mod tests {
             device.wait_for_fences(&[fence], true, u64::MAX).unwrap();
 
             let rb_ptr = device
-                .map_memory(readback_buf.memory, 0, 4 * 2 * 4, vk::MemoryMapFlags::empty())
+                .map_memory(
+                    readback_buf.memory,
+                    0,
+                    4 * 2 * 4,
+                    vk::MemoryMapFlags::empty(),
+                )
                 .unwrap()
                 .cast::<u8>();
             let pixels = std::slice::from_raw_parts(rb_ptr, 4 * 2 * 4).to_vec();
@@ -1794,6 +1812,10 @@ mod tests {
             }
             instance.destroy_instance(None);
         }
-        assert_eq!(findings.load(Ordering::Relaxed), 0, "Vulkan validation findings");
+        assert_eq!(
+            findings.load(Ordering::Relaxed),
+            0,
+            "Vulkan validation findings"
+        );
     }
 }

@@ -1538,7 +1538,8 @@ fn parse_header_cached(header: &str) -> std::sync::Arc<rpv_ass::Script> {
     use std::hash::{Hash, Hasher};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    static CACHE: OnceLock<Mutex<Option<(u64, String, Arc<rpv_ass::Script>)>>> = OnceLock::new();
+    type CachedHeaderScript = Option<(u64, String, Arc<rpv_ass::Script>)>;
+    static CACHE: OnceLock<Mutex<CachedHeaderScript>> = OnceLock::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     header.hash(&mut hasher);
     let hash = hasher.finish();
@@ -1624,10 +1625,10 @@ fn forced_cues_for(
         std::collections::HashMap::with_capacity(previous.len());
     let mut next = vec![usize::MAX; previous.len()];
     for (idx, p) in previous.iter().enumerate().rev() {
-        if let Some(a) = p.ass.as_ref() {
-            if let Some(prev_head) = head.insert((p.start.to_bits(), a.read_order), idx) {
-                next[idx] = prev_head;
-            }
+        if let Some(a) = p.ass.as_ref()
+            && let Some(prev_head) = head.insert((p.start.to_bits(), a.read_order), idx)
+        {
+            next[idx] = prev_head;
         }
     }
     cues.iter()
@@ -1801,10 +1802,10 @@ pub fn plain_as_ass(
         std::collections::HashSet::with_capacity(previous.len());
     let mut used_orders: std::collections::HashSet<u32> =
         std::collections::HashSet::with_capacity(cues.len());
-    let mut prev_by_span: std::collections::HashMap<
-        (u64, u64, &str),
-        Vec<(&crate::subtitle::Cue, u32)>,
-    > = std::collections::HashMap::with_capacity(previous.len());
+    type SpanCueBuckets<'a> =
+        std::collections::HashMap<(u64, u64, &'a str), Vec<(&'a crate::subtitle::Cue, u32)>>;
+    let mut prev_by_span: SpanCueBuckets<'_> =
+        std::collections::HashMap::with_capacity(previous.len());
     for p in previous {
         if let Some(a) = p.ass.as_ref() {
             prev_orders.insert(a.read_order);
@@ -1824,9 +1825,9 @@ pub fn plain_as_ass(
         // long as it stays loaded and a new cue never takes one still in use.
         if let Some(bucket) =
             prev_by_span.get(&(cue.start.to_bits(), cue.end.to_bits(), cue.text.as_str()))
-            && let Some(&(old, order)) = bucket
-                .iter()
-                .find(|&(p, order)| p.styled_text == cue.styled_text && !used_orders.contains(order))
+            && let Some(&(old, order)) = bucket.iter().find(|&(p, order)| {
+                p.styled_text == cue.styled_text && !used_orders.contains(order)
+            })
         {
             used_orders.insert(order);
             out.push(old.clone());

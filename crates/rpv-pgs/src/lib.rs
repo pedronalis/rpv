@@ -342,10 +342,7 @@ impl Decoder {
             .iter()
             .position(|palette| palette.id == self.presentation.palette_id)?;
         let mut clut_rgba = [[0u8; 4]; 256];
-        for (slot, &color) in clut_rgba
-            .iter_mut()
-            .zip(&self.palettes[palette_idx].clut)
-        {
+        for (slot, &color) in clut_rgba.iter_mut().zip(&self.palettes[palette_idx].clut) {
             *slot = [
                 (color >> 16) as u8,
                 (color >> 8) as u8,
@@ -419,9 +416,9 @@ impl Decoder {
                         let dst = &mut rgba[row * cw * 4..(row + 1) * cw * 4];
                         for (&index, pixel) in indices[start..start + cw]
                             .iter()
-                            .zip(dst.chunks_exact_mut(4))
+                            .zip(dst.as_chunks_mut::<4>().0)
                         {
-                            pixel.copy_from_slice(&clut_rgba[usize::from(index)]);
+                            *pixel = clut_rgba[usize::from(index)];
                         }
                     }
                     // `crop.x`/`crop.y` select the sub-rectangle inside the object bitmap;
@@ -430,8 +427,8 @@ impl Decoder {
                 }
                 _ => {
                     let mut rgba = vec![0u8; obj_w as usize * obj_h as usize * 4];
-                    for (&index, pixel) in indices.iter().zip(rgba.chunks_exact_mut(4)) {
-                        pixel.copy_from_slice(&clut_rgba[usize::from(index)]);
+                    for (&index, pixel) in indices.iter().zip(rgba.as_chunks_mut::<4>().0) {
+                        *pixel = clut_rgba[usize::from(index)];
                     }
                     (reference.x, reference.y, obj_w, obj_h, rgba)
                 }

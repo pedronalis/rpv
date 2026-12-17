@@ -143,14 +143,7 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
         true
     }
 
-    fn insert(
-        &mut self,
-        key: K,
-        value: V,
-        bytes: usize,
-        max_entries: usize,
-        max_bytes: usize,
-    ) {
+    fn insert(&mut self, key: K, value: V, bytes: usize, max_entries: usize, max_bytes: usize) {
         if max_entries == 0 || bytes > max_bytes {
             return;
         }
@@ -1231,7 +1224,9 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
     };
     // libass's `RASTERIZER_PRECISION` is 16/64 px, so a spline error of 0.25 is the reference
     // tessellation. Finer points only added edges and made the exact area pass slower.
-    let polylines = prepared.outline.transform_and_flatten(&prepared.matrix, 0.25);
+    let polylines = prepared
+        .outline
+        .transform_and_flatten(&prepared.matrix, 0.25);
     // A space has no ink but still carries its part of the opaque box.
     if polylines.is_empty() && glyph.border_style != 3 {
         return empty;
@@ -1972,7 +1967,13 @@ mod tests {
     fn parallel_run_with_nested_gaussian_blur_does_not_deadlock() {
         let src = Arc::new(
             (0..600 * 200)
-                .map(|i| if (i % 600) > 50 && (i % 600) < 550 { 200u8 } else { 0u8 })
+                .map(|i| {
+                    if (i % 600) > 50 && (i % 600) < 550 {
+                        200u8
+                    } else {
+                        0u8
+                    }
+                })
                 .collect::<Vec<_>>(),
         );
         let mask = Mask {

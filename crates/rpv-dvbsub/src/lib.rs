@@ -868,14 +868,14 @@ impl Decoder {
             let valid = pixels.min(region.pbuf.len());
             for (&color_index, pixel) in region.pbuf[..valid]
                 .iter()
-                .zip(rgba[..valid * 4].chunks_exact_mut(4))
+                .zip(rgba[..valid * 4].as_chunks_mut::<4>().0)
             {
-                pixel.copy_from_slice(&clut_rgba[usize::from(color_index)]);
+                *pixel = clut_rgba[usize::from(color_index)];
             }
             if valid < pixels {
                 let fallback = clut_rgba[0];
-                for pixel in rgba[valid * 4..].chunks_exact_mut(4) {
-                    pixel.copy_from_slice(&fallback);
+                for pixel in rgba[valid * 4..].as_chunks_mut::<4>().0 {
+                    *pixel = fallback;
                 }
             }
             total += pixels * 4;

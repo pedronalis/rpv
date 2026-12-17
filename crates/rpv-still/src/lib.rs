@@ -161,7 +161,7 @@ fn shrink(data: &[u8], sw: usize, sh: usize, size: usize, dw: usize, dh: usize) 
                     let src_row = &data[y * row_stride..(y + 1) * row_stride];
                     for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
                         let (mut s0, mut s1, mut s2, mut s3) = (0u32, 0u32, 0u32, 0u32);
-                        for px in src_row[x0 * 4..x1 * 4].chunks_exact(4) {
+                        for px in src_row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
                             s0 += u32::from(px[0]);
                             s1 += u32::from(px[1]);
                             s2 += u32::from(px[2]);

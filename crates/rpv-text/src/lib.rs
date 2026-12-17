@@ -147,9 +147,10 @@ fn rasterize(path: &Path) -> Bitmap {
             alpha: vec![],
         };
     }
+    type RowEdge = ((f32, f32), (f32, f32), f32, i32);
     let mut coverage = vec![0.0f32; (width * height) as usize];
     let mut intersections = Vec::new();
-    let mut row_edges: Vec<((f32, f32), (f32, f32), f32, i32)> = Vec::new();
+    let mut row_edges: Vec<RowEdge> = Vec::new();
     for row in 0..height {
         let row_top = top as f32 + row as f32;
         let row_min_sub = row_top + 0.5 / 8.0;
@@ -314,10 +315,7 @@ impl Font {
             .shaper(&face)
             .instance(self.shaper_instance.as_ref())
             .build();
-        let mut buffer = self
-            .unicode_buffer
-            .take()
-            .unwrap_or_else(harfrust::UnicodeBuffer::new);
+        let mut buffer = self.unicode_buffer.take().unwrap_or_default();
         buffer.push_str(text);
         buffer.guess_segment_properties();
         let glyphs = shaper.shape(

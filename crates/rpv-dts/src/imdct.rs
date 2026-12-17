@@ -329,7 +329,10 @@ mod tests {
             }
             let expected = (if second { -sum } else { sum }) as f32;
             let diff = (got - expected).abs();
-            assert!(diff < 1e-4, "n={n}: got={got}, expected={expected}, diff={diff}");
+            assert!(
+                diff < 1e-4,
+                "n={n}: got={got}, expected={expected}, diff={diff}"
+            );
         }
     }
 
@@ -355,7 +358,10 @@ mod tests {
             }
             let expected = (if second { -sum } else { sum }) as f32;
             let diff = (got - expected).abs();
-            assert!(diff < 1e-4, "n={n}: got={got}, expected={expected}, diff={diff}");
+            assert!(
+                diff < 1e-4,
+                "n={n}: got={got}, expected={expected}, diff={diff}"
+            );
         }
     }
 }

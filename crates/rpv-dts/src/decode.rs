@@ -1542,14 +1542,16 @@ impl CoreDecoder {
         let nsamples = (self.npcmblocks * PCMBLOCK_SAMPLES) << usize::from(x96);
         let mut present = [false; 28];
         let mut zeroed = [false; 28];
-        let ensure_plane =
-            |planes: &mut [Vec<f32>; 28], present: &[bool; 28], zeroed: &mut [bool; 28], idx: usize| {
-                if !present[idx] && !zeroed[idx] {
-                    planes[idx].resize(nsamples, 0.0);
-                    planes[idx][..nsamples].fill(0.0);
-                    zeroed[idx] = true;
-                }
-            };
+        let ensure_plane = |planes: &mut [Vec<f32>; 28],
+                            present: &[bool; 28],
+                            zeroed: &mut [bool; 28],
+                            idx: usize| {
+            if !present[idx] && !zeroed[idx] {
+                planes[idx].resize(nsamples, 0.0);
+                planes[idx][..nsamples].fill(0.0);
+                zeroed[idx] = true;
+            }
+        };
         if self.float_filter_mode != Some(x96) {
             for qmf in self.qmf.iter_mut() {
                 *qmf = Qmf::new();
@@ -1640,9 +1642,14 @@ impl CoreDecoder {
                 );
                 let tail = nsamples - half;
                 self.lfe_scratch.resize(tail, 0.0);
-                self.lfe_scratch.copy_from_slice(&self.planes[5][half..nsamples]);
+                self.lfe_scratch
+                    .copy_from_slice(&self.planes[5][half..nsamples]);
                 let mut hist = self.output_history_lfe_float;
-                lfe_x96(&mut self.planes[5][..nsamples], &self.lfe_scratch[..tail], &mut hist);
+                lfe_x96(
+                    &mut self.planes[5][..nsamples],
+                    &self.lfe_scratch[..tail],
+                    &mut hist,
+                );
                 self.output_history_lfe_float = hist;
             } else {
                 lfe_fir(

@@ -361,7 +361,12 @@ fn find_tag(tail: &str) -> Option<(&'static str, bool)> {
         b'3' => &[("3c", false), ("3a", false)],
         b'4' => &[("4c", false), ("4a", false)],
         b'a' => &[("alpha", false), ("an", false), ("a", false)],
-        b'b' => &[("blur", false), ("bord", false), ("be", false), ("b", false)],
+        b'b' => &[
+            ("blur", false),
+            ("bord", false),
+            ("be", false),
+            ("b", false),
+        ],
         b'c' => &[("clip", true), ("c", false)],
         b'f' => &[
             ("fax", false),

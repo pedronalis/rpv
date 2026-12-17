@@ -45,7 +45,7 @@ fn pgs_uses_its_canvas_and_an_empty_display_set_clears() {
         (100, 200, 2, 2)
     );
     assert_eq!(image.format, Format::Rgba);
-    assert_eq!(image.bytes.as_ref(), [255; 16]);
+    assert_eq!(image.bytes.as_slice(), [255; 16]);
     let clear = decoder
         .decode(
             &info,
@@ -208,7 +208,10 @@ fn vobsub_keeps_palette_canvas_and_relative_display_time() {
     let bitmap = cue.bitmap.unwrap();
     assert_eq!(bitmap.canvas, [720, 480]);
     assert_eq!((bitmap.images[0].x, bitmap.images[0].y), (10, 20));
-    assert_eq!(bitmap.images[0].bytes.as_ref(), [17, 34, 51, 255].repeat(4));
+    assert_eq!(
+        bitmap.images[0].bytes.as_slice(),
+        [17, 34, 51, 255].repeat(4)
+    );
 }
 #[test]
 fn dvb_definition_sets_canvas_instead_of_assuming_video_resolution() {
@@ -221,7 +224,7 @@ fn dvb_definition_sets_canvas_instead_of_assuming_video_resolution() {
     let bitmap = cue.bitmap.unwrap();
     assert_eq!(bitmap.canvas, [1920, 1080]);
     assert_eq!((bitmap.images[0].x, bitmap.images[0].y), (5, 6));
-    assert_eq!(bitmap.images[0].bytes.as_ref(), [255; 16]);
+    assert_eq!(bitmap.images[0].bytes.as_slice(), [255; 16]);
 }
 #[test]
 fn webvtt_is_parsed_instead_of_drawing_markup() {

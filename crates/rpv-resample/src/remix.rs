@@ -346,7 +346,7 @@ impl Remix {
             (6, 2) => {
                 let ml = &self.matrix[0..6];
                 let mr = &self.matrix[6..12];
-                for f in input.chunks_exact(6) {
+                for f in input.as_chunks::<6>().0 {
                     let l = f[0] * ml[0]
                         + f[1] * ml[1]
                         + f[2] * ml[2]
@@ -366,7 +366,7 @@ impl Remix {
             (8, 2) => {
                 let ml = &self.matrix[0..8];
                 let mr = &self.matrix[8..16];
-                for f in input.chunks_exact(8) {
+                for f in input.as_chunks::<8>().0 {
                     let l = f[0] * ml[0]
                         + f[1] * ml[1]
                         + f[2] * ml[2]

@@ -526,8 +526,8 @@ impl RawRect {
             ];
         }
         let mut rgba = vec![0u8; self.width * self.height * 4];
-        for (&index, pixel) in self.bitmap.iter().zip(rgba.chunks_exact_mut(4)) {
-            pixel.copy_from_slice(&clut_rgba[usize::from(index)]);
+        for (&index, pixel) in self.bitmap.iter().zip(rgba.as_chunks_mut::<4>().0) {
+            *pixel = clut_rgba[usize::from(index)];
         }
         Rect {
             x: self.x,

@@ -180,12 +180,9 @@ fn stroke_contours(
         let area = orientation.unwrap_or_else(|| signed_area(points));
         let direction = if area < 0.0 { -sign } else { sign };
         normalized.clear();
-        normalized.extend(
-            points
-                .iter()
-                .map(|p| Point::new(p.x * inv_x, p.y * inv_y)),
-        );
-        let mut offset = offset_closed(&normalized, &mut normals, direction, step_angle, cos_thresh);
+        normalized.extend(points.iter().map(|p| Point::new(p.x * inv_x, p.y * inv_y)));
+        let mut offset =
+            offset_closed(&normalized, &mut normals, direction, step_angle, cos_thresh);
         if offset.len() < 3 {
             continue;
         }

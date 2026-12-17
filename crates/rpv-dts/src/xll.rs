@@ -1091,8 +1091,8 @@ impl XllDecoder {
         let mut samples = Vec::with_capacity(out_len * channels);
         for n in 0..out_len {
             for &spkr in &order {
-                let (cs_idx, ch) = speakers[spkr]
-                    .ok_or_else(|| invalid("missing speaker samples"))?;
+                let (cs_idx, ch) =
+                    speakers[spkr].ok_or_else(|| invalid("missing speaker samples"))?;
                 let sample = if nfreqbands > 1 {
                     assembled[cs_idx][ch][n]
                 } else {

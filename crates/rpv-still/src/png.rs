@@ -360,11 +360,13 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
                 rgba[dst..dst + stride].copy_from_slice(row);
             } else if fast_8bit_row && header.color == 2 {
                 let dst = &mut rgba[(y0 + y * dy) * width * 4..(y0 + y * dy) * width * 4 + w * 4];
-                for (px, dst_px) in row.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
-                    dst_px[0] = px[0];
-                    dst_px[1] = px[1];
-                    dst_px[2] = px[2];
-                    dst_px[3] = 255;
+                for (px, dst_px) in row
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    *dst_px = [px[0], px[1], px[2], 255];
                 }
             } else {
                 let out_row = (y0 + y * dy) * width;

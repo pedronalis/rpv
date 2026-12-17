@@ -636,17 +636,19 @@ fn blur_pool() -> &'static BlurPool {
             let shared = Arc::clone(&queue);
             if std::thread::Builder::new()
                 .name(format!("rpv-blur-{index}"))
-                .spawn(move || loop {
-                    let task = {
-                        let (lock, ready) = &*shared;
-                        let mut pending = lock.lock().unwrap();
-                        while pending.is_empty() {
-                            pending = ready.wait(pending).unwrap();
+                .spawn(move || {
+                    loop {
+                        let task = {
+                            let (lock, ready) = &*shared;
+                            let mut pending = lock.lock().unwrap();
+                            while pending.is_empty() {
+                                pending = ready.wait(pending).unwrap();
+                            }
+                            pending.pop_front()
+                        };
+                        if let Some(run) = task {
+                            run();
                         }
-                        pending.pop_front()
-                    };
-                    if let Some(run) = task {
-                        run();
                     }
                 })
                 .is_ok()
@@ -842,9 +844,8 @@ fn shrink_axis(
         let out = run_rows_parallel(low_w, h, move |row, dst| {
             let line = &src[row * w..(row + 1) * w];
             let pairs = (w / 2).min(low_w);
-            for col in 0..pairs {
-                let a = 2 * col;
-                dst[col] = 0.5 * (line[a] + line[a + 1]);
+            for (d, pair) in dst[..pairs].iter_mut().zip(line.as_chunks::<2>().0) {
+                *d = 0.5 * (pair[0] + pair[1]);
             }
             if pairs < low_w {
                 dst[pairs] = line[2 * pairs];
@@ -905,7 +906,9 @@ fn expand_axis(
                     dst[odd] = line[k] * 0.75 + next * 0.25;
                 }
             }
-            for col in (2 * pairs).max(2)..target_w {
+            let tail_start = (2 * pairs).max(2);
+            for (offset, d) in dst[tail_start..target_w].iter_mut().enumerate() {
+                let col = tail_start + offset;
                 let x = (col as f64 - 0.5) * 0.5;
                 let base = x.floor() as isize;
                 let fraction = (x - base as f64) as f32;
@@ -920,7 +923,7 @@ fn expand_axis(
                 } else {
                     0.0
                 };
-                dst[col] = first * (1.0 - fraction) + second * fraction;
+                *d = first * (1.0 - fraction) + second * fraction;
             }
         })
     } else {
@@ -1078,9 +1081,7 @@ fn box_blur_once(buf: &mut [u8], w: usize, h: usize) {
                     1 => &*r1,
                     _ => &*r2,
                 };
-                for (dst, ((&u, &mid), &d)) in
-                    out.iter_mut().zip(up.iter().zip(curr).zip(down))
-                {
+                for (dst, ((&u, &mid), &d)) in out.iter_mut().zip(up.iter().zip(curr).zip(down)) {
                     *dst = ((u32::from(u) + 2 * u32::from(mid) + u32::from(d)) >> 4) as u8;
                 }
             }

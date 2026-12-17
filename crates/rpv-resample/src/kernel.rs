@@ -38,7 +38,9 @@ const TAP_GRANULARITY: usize = 8;
 const MIN_CUTOFF: f64 = 1e-4;
 const MAX_CUTOFF: f64 = 0.5;
 
-static KERNEL_CACHE: Mutex<Vec<((u32, u32), Arc<Kernel>)>> = Mutex::new(Vec::new());
+type KernelCacheEntry = ((u32, u32), Arc<Kernel>);
+
+static KERNEL_CACHE: Mutex<Vec<KernelCacheEntry>> = Mutex::new(Vec::new());
 
 /// A tabulated windowed-sinc low-pass kernel.
 pub(crate) struct Kernel {
@@ -245,8 +247,8 @@ fn build_table(
             let u = fraction - m;
             let value_f = if u.abs() < radius_f {
                 let normalized = u / radius_f;
-                let window = bessel_i0(beta * (1.0 - normalized * normalized).sqrt())
-                    / window_denominator;
+                let window =
+                    bessel_i0(beta * (1.0 - normalized * normalized).sqrt()) / window_denominator;
                 2.0 * cutoff * sinc(2.0 * cutoff * u) * window
             } else {
                 0.0
