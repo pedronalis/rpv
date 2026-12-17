@@ -2283,7 +2283,10 @@ impl Motion {
                         vk::Format::R8G8B8A8_UNORM,
                         vk::Format::R8G8B8A8_UNORM,
                         vk::OpticalFlowUsageFlagsNV::empty(),
-                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                        // `debug_cam_meta` copies it out.
+                        vk::ImageUsageFlags::STORAGE
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
                     )?;
                     let cz_plane = Plane::new(
                         &self.ctx,
@@ -2294,7 +2297,10 @@ impl Motion {
                         vk::Format::R8G8B8A8_UNORM,
                         vk::Format::R8G8B8A8_UNORM,
                         vk::OpticalFlowUsageFlagsNV::empty(),
-                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                        // `debug_cam_meta` copies it out.
+                        vk::ImageUsageFlags::STORAGE
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
                     )?;
                     (Some(cf_plane), Some(cm_plane), Some(cz_plane))
                 } else {
@@ -3541,20 +3547,17 @@ impl Motion {
             } else {
                 (None, None, None)
             };
-            // `camflow_zone`: the band around the fixed strokes, once per pair from the meta and how
-            // a and b agree, on the classify's bindings.
+            // `camflow_zone`: the band around the fixed strokes, once per pair from the meta.
             self.bind(
                 self.zone_sets[cslot],
-                &[
-                    (11, a.luma),
-                    (13, b.luma),
-                    (25, meta_img.shader),
-                    (26, zone_img.native),
-                ],
+                &[(25, meta_img.shader), (26, zone_img.native)],
                 &[],
             );
             let mut p_zone = self.params(&a);
             p_zone.flags = 16;
+            // The gate grows with the camera step.
+            p_zone.glob_x = stats.global[0] / self.scale as f32;
+            p_zone.glob_y = stats.global[1] / self.scale as f32;
             let cam_scale = self.camflow.as_ref().map_or(1, rpv_nn::CamFlow::cam_scale);
             if cam_scale == 2 {
                 p_zone.flags |= 32;
@@ -3923,20 +3926,22 @@ impl Motion {
             })
             .collect())
     }
-    /// Test aid: CamFlow's meta picture of a pair (occlusion, rigidity, trust, fixed stroke), its
-    /// width, read back after a synthesis has waited on it.
+    /// Test aid: CamFlow's meta picture of a pair (occlusion, rigidity, trust, fixed stroke), or
+    /// with `zone` the band around its fixed strokes at half size, and its width, read back after
+    /// a synthesis has waited on it.
     #[doc(hidden)]
-    pub fn debug_cam_meta(&mut self, pair: &Pair) -> Result<(Vec<[u8; 4]>, u32)> {
+    pub fn debug_cam_meta(&mut self, pair: &Pair, zone: bool) -> Result<(Vec<[u8; 4]>, u32)> {
         let flow = pair
             .flow
             .as_ref()
             .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
-        let (meta, cf) = flow
-            .cam_meta
+        let (meta, cf) = if zone { &flow.cam_zone } else { &flow.cam_meta }
             .as_ref()
             .zip(self.camflow.as_ref())
             .ok_or_else(|| Error::Invalid("pair has no CamFlow meta".into()))?;
-        let [width, height] = cf.meta_extent();
+        let [width, height] = cf
+            .meta_extent()
+            .map(|n| if zone { n.div_ceil(2) } else { n });
         let image = meta.image;
         let buffer = Buffer::new(
             &self.ctx,
@@ -4542,6 +4547,9 @@ impl Motion {
                     (0, target.a_view),
                     (2, target.b_view),
                     (5, flow.fwd.shader),
+                    // CamFlow's gate reads how still the pair itself stands.
+                    (11, a.luma),
+                    (13, b.luma),
                     (20, target.dst_view),
                     (24, cam_flow_view),
                     (25, cam_meta_view),
