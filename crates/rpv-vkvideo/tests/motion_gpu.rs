@@ -1599,13 +1599,25 @@ fn big_credits_over_a_pan_stay_whole() {
     let orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.\
                H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.\
                That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv";
-    let path = excerpt("orb01-49.9-1.mkv", orb, "49.9", "1");
     let ctx = Arc::new(DeviceContext::headless().unwrap());
-    let frames = decode(&path, &ctx);
-    unsafe { std::env::set_var("RPV_CAMFLOW", "0") };
-    let legacy = credit_errors(&ctx, &frames, false);
-    unsafe { std::env::remove_var("RPV_CAMFLOW") };
-    let camflow = credit_errors(&ctx, &frames, true);
+    // A slow horizontal pan under the first credits, then a ~8 px diagonal one under the big
+    // credits that follow.
+    for (start, what) in [("49.9", "slow pan"), ("53.0", "fast pan")] {
+        println!("{what}:");
+        let path = excerpt(&format!("orb01-{start}-1.mkv"), orb, start, "1");
+        let frames = decode(&path, &ctx);
+        unsafe { std::env::set_var("RPV_CAMFLOW", "0") };
+        let legacy = credit_errors(&ctx, &frames, false);
+        unsafe { std::env::remove_var("RPV_CAMFLOW") };
+        let camflow = credit_errors(&ctx, &frames, true);
+        credits_hold(&legacy, &camflow);
+    }
+}
+
+fn credits_hold(
+    legacy: &[(usize, f64, f64, usize, f64)],
+    camflow: &[(usize, f64, f64, usize, f64)],
+) {
     let worst = |v: &[(usize, f64, f64, usize, f64)], k: usize| {
         v.iter()
             .map(|p| if k == 0 { p.1 } else { p.2 })
@@ -1620,10 +1632,10 @@ fn big_credits_over_a_pan_stay_whole() {
     for (k, what) in ["stroke error", "ghost around"].iter().enumerate() {
         println!(
             "{what}: legacy mean {:.2} worst {:.2}; camflow mean {:.2} worst {:.2}",
-            mean(&legacy, k),
-            worst(&legacy, k),
-            mean(&camflow, k),
-            worst(&camflow, k)
+            mean(legacy, k),
+            worst(legacy, k),
+            mean(camflow, k),
+            worst(camflow, k)
         );
     }
     assert!(
@@ -1633,21 +1645,21 @@ fn big_credits_over_a_pan_stay_whole() {
     );
     for k in 0..2 {
         assert!(
-            mean(&camflow, k) <= mean(&legacy, k) + 1.5
-                && worst(&camflow, k) <= worst(&legacy, k) + 2.5,
+            mean(camflow, k) <= mean(legacy, k) + 1.5
+                && worst(camflow, k) <= worst(legacy, k) + 2.5,
             "credits tore against the legacy camera (measure {k})"
         );
     }
     let pieces = |v: &[(usize, f64, f64, usize, f64)]| v.iter().map(|p| p.3).max().unwrap_or(0);
     println!(
         "stroke pieces per in-between: legacy worst {}; camflow worst {}",
-        pieces(&legacy),
-        pieces(&camflow)
+        pieces(legacy),
+        pieces(camflow)
     );
     assert!(
-        pieces(&camflow) <= 10,
+        pieces(camflow) <= 10,
         "the scenery dragged {} pieces of the credits",
-        pieces(&camflow)
+        pieces(camflow)
     );
     let stuck = |v: &[(usize, f64, f64, usize, f64)]| {
         let mut s: Vec<f64> = v.iter().map(|p| p.4).collect();
@@ -1656,13 +1668,13 @@ fn big_credits_over_a_pan_stay_whole() {
     };
     println!(
         "stuck scenery by the credits, median: legacy {:.2}%; camflow {:.2}%",
-        100.0 * stuck(&legacy),
-        100.0 * stuck(&camflow)
+        100.0 * stuck(legacy),
+        100.0 * stuck(camflow)
     );
     assert!(
-        stuck(&camflow) <= 0.02,
+        stuck(camflow) <= 0.02,
         "the scenery by the credits stuck to a: {:.2}%",
-        100.0 * stuck(&camflow)
+        100.0 * stuck(camflow)
     );
 }
 
@@ -1684,7 +1696,7 @@ fn credit_errors(
     let dump = std::env::var_os("RPV_TEST_DUMP").map(std::path::PathBuf::from);
     let w = 1920usize;
     let mut out = Vec::new();
-    let mut worst = 0.0f64;
+    let mut worst = 0usize;
     for (i, fr) in frames.windows(2).enumerate() {
         let pair = motion
             .analyze_with_detail(&fr[0], &fr[1], rpv_vkvideo::AnalysisDetail::CameraOnly)
@@ -1707,7 +1719,7 @@ fn credit_errors(
             })
             .collect();
         let (a, b, m) = (&levels(&fr[0])[0], &levels(&fr[1])[0], &mids[0]);
-        let meta = camflow.then(|| motion.debug_cam_meta(&pair).unwrap());
+        let meta = camflow.then(|| motion.debug_cam_meta(&pair, false).unwrap());
         let lock = |x: usize, y: usize| {
             meta.as_ref()
                 .map_or(0, |(t, mw)| t[y * *mw as usize + x][3])
@@ -1721,8 +1733,8 @@ fn credit_errors(
             for x in 16..w - 16 {
                 let at = y * w + x;
                 let moved = ((y as isize + gy) as usize) * w + (x as isize + gx) as usize;
-                if a[at] > 200.0
-                    && b[at] > 200.0
+                if a[at] > 188.0
+                    && b[at] > 188.0
                     && (a[at] - b[at]).abs() < 10.0
                     && (a[at] - b[moved]).abs() > 40.0
                 {
@@ -1772,8 +1784,9 @@ fn credit_errors(
             .max()
             .unwrap_or(0);
         // Stuck: b carries a here by the camera and differs from a in place, so the scenery moves;
-        // the camera's in-between at alpha shows a from alpha * g back.
-        let at_a = |x: f32, y: f32| {
+        // the camera's in-between at alpha shows a from alpha * g back, which b from (1 - alpha) *
+        // g ahead confirms (else a credit or a parallax hides the scenery there).
+        let bilinear = |a: &[f32], x: f32, y: f32| {
             let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
             let (x0, y0) = (x.floor() as usize, y.floor() as usize);
             let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
@@ -1790,12 +1803,18 @@ fn credit_errors(
                     for x in 16..w - 16 {
                         let at = y * w + x;
                         let moved = ((y as isize + gy) as usize) * w + (x as isize + gx) as usize;
-                        let cam = at_a(x as f32 - alpha * g[0], y as f32 - alpha * g[1]);
+                        let cam = bilinear(a, x as f32 - alpha * g[0], y as f32 - alpha * g[1]);
+                        let cam_b = bilinear(
+                            b,
+                            x as f32 + (1.0 - alpha) * g[0],
+                            y as f32 + (1.0 - alpha) * g[1],
+                        );
                         if near[at]
                             && !credit[at]
                             && (a[at] - b[moved]).abs() < 6.0
                             && (a[at] - b[at]).abs() >= 15.0
                             && (cam - a[at]).abs() >= 15.0
+                            && (cam - cam_b).abs() < 6.0
                         {
                             moving += 1;
                             held += usize::from((m[at] - a[at]).abs() <= 5.0);
@@ -1812,7 +1831,7 @@ fn credit_errors(
             100.0 * locked as f64 / n as f64,
             100.0 * stuck
         );
-        if let Some(dir) = dump.as_ref().filter(|_| err > worst) {
+        if let Some(dir) = dump.as_ref().filter(|_| pieces > worst) {
             let pgm = |name: &str, v: &dyn Fn(usize) -> u8| {
                 let mut bytes = format!("P5 {w} {h} 255\n").into_bytes();
                 bytes.extend((0..w * h).map(v));
@@ -1825,9 +1844,16 @@ fn credit_errors(
             if let Some((t, mw)) = meta.as_ref() {
                 pgm("occ", &|k| t[(k / w) * *mw as usize + k % w][0]);
                 pgm("rigid", &|k| t[(k / w) * *mw as usize + k % w][1]);
+                let (z, zw) = motion.debug_cam_meta(&pair, true).unwrap();
+                for (c, name) in ["zheld", "zgate", "zband"].iter().enumerate() {
+                    pgm(name, &|k| z[(k / w / 2) * zw as usize + k % w / 2][c]);
+                }
+                for (m, name) in mids.iter().zip(["mid50", "mid25", "mid75"]) {
+                    pgm(name, &|k| m[k] as u8);
+                }
             }
         }
-        worst = worst.max(err);
+        worst = worst.max(pieces);
         out.push((i, err, ghost, pieces, stuck));
     }
     out
