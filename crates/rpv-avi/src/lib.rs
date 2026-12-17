@@ -988,7 +988,11 @@ impl AviDemuxer {
                 self.cursor.at = bound;
                 continue;
             }
-            let Some(header) = self.input.read(self.cursor.at, CHUNK_HEADER).ok() else {
+            let Some(header) = self
+                .input
+                .read_exact_array::<8>(self.cursor.at)
+                .ok()
+            else {
                 self.cursor.at = bound;
                 continue;
             };
@@ -998,7 +1002,7 @@ impl AviDemuxer {
             let next = data + size + (size & 1);
             if &id == b"LIST" {
                 if size >= 4
-                    && let Ok(kind) = self.input.read(data, 4)
+                    && let Ok(kind) = self.input.read_exact_array::<4>(data)
                     && &kind == b"rec "
                 {
                     self.cursor.stack.push((next, bound));

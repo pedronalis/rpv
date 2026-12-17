@@ -34,7 +34,7 @@ pub fn attachment(data: &[u8]) -> Option<Attachment> {
     Some(Attachment {
         name: format!("cover.{}", &mime[6..]).replace("jpeg", "jpg"),
         mime: mime.to_owned(),
-        data: data.to_vec(),
+        data: std::sync::Arc::from(data),
     })
 }
 
@@ -349,7 +349,7 @@ mod tests {
                 ],
             );
             let cover = id3v2(&tag).unwrap();
-            assert_eq!(cover.data, JPEG, "ID3v2.{major}");
+            assert_eq!(cover.data.as_ref(), JPEG, "ID3v2.{major}");
             assert_eq!(
                 (cover.name.as_str(), cover.mime.as_str()),
                 ("cover.jpg", "image/jpeg")
@@ -365,7 +365,7 @@ mod tests {
         let mut v22 = b"PIC".to_vec();
         v22.extend_from_slice(&(pic.len() as u32).to_be_bytes()[1..]);
         v22.extend_from_slice(&pic);
-        assert_eq!(id3v2(&tag(2, &[v22])).unwrap().data, PNG);
+        assert_eq!(id3v2(&tag(2, &[v22])).unwrap().data.as_ref(), PNG);
     }
 
     #[test]
@@ -373,7 +373,7 @@ mod tests {
         let tag = tag(3, &[frame(b"APIC", &apic_body(3, 0, JPEG), false)]);
         let mut input = std::io::Cursor::new([b"head".as_slice(), &tag].concat());
         input.seek(SeekFrom::Start(2)).unwrap();
-        assert_eq!(id3v2_at(&mut input, 4).unwrap().data, JPEG);
+        assert_eq!(id3v2_at(&mut input, 4).unwrap().data.as_ref(), JPEG);
         assert_eq!(input.stream_position().unwrap(), 2);
         assert!(id3v2_at(&mut input, 0).is_none());
         assert!(id3v2_at(&mut input, 999).is_none());
@@ -413,11 +413,11 @@ mod tests {
         let mut file = [b"audio".to_vec(), tag, b"TAG".to_vec(), vec![0; 125]].concat();
         let mut input = std::io::Cursor::new(&mut file);
         input.seek(SeekFrom::Start(3)).unwrap();
-        assert_eq!(ape_tag(&mut input).unwrap().data, JPEG);
+        assert_eq!(ape_tag(&mut input).unwrap().data.as_ref(), JPEG);
         assert_eq!(input.stream_position().unwrap(), 3);
         let back = ape(&[(b"Cover Art (Back)", 2, [b"b.png\0", PNG].concat())]);
         let mut input = std::io::Cursor::new(back);
-        assert_eq!(ape_tag(&mut input).unwrap().data, PNG);
+        assert_eq!(ape_tag(&mut input).unwrap().data.as_ref(), PNG);
         let text = ape(&[(b"Cover Art (Front)", 0, [b"f\0", JPEG].concat())]);
         assert!(ape_tag(&mut std::io::Cursor::new(text)).is_none());
     }
@@ -428,9 +428,9 @@ mod tests {
             name: name.into(),
             mime: mime.into(),
             data: if mime.starts_with("image/") {
-                JPEG.to_vec()
+                std::sync::Arc::from(JPEG)
             } else {
-                vec![0, 1, 0, 0]
+                std::sync::Arc::from(&[0, 1, 0, 0][..])
             },
         };
         let list = [

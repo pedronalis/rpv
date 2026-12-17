@@ -2,20 +2,21 @@
 use crate::{Error, Result};
 use std::{
     fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 pub const MAX_ELEMENT: u64 = 64 * 1024 * 1024;
 /// Initial read-ahead for random seeks / header probes, doubling up to `READ_AHEAD_MAX` on
-/// sequential forward streaming to amortize spinning-HDD and FUSE/NTFS read latency.
+/// sequential forward streaming or backward scans.
 const READ_AHEAD_MIN: usize = 64 * 1024;
 const READ_AHEAD_MAX: usize = 2 * 1024 * 1024;
-trait ReadSeek: Read + Seek + Send {}
-impl<T: Read + Seek + Send> ReadSeek for T {}
+enum Source {
+    File { file: File, pos: u64 },
+    Memory(Vec<u8>),
+}
 pub struct Input {
-    reader: Box<dyn ReadSeek>,
+    source: Source,
     pub len: u64,
-    buffered: bool,
     buf_at: u64,
     buf: Vec<u8>,
     window: usize,
@@ -25,9 +26,8 @@ impl Input {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         Ok(Self {
-            reader: Box::new(file),
+            source: Source::File { file, pos: 0 },
             len,
-            buffered: true,
             buf_at: 0,
             buf: Vec::new(),
             window: READ_AHEAD_MIN,
@@ -36,63 +36,112 @@ impl Input {
     pub fn memory(data: Vec<u8>) -> Self {
         let len = data.len() as u64;
         Self {
-            reader: Box::new(Cursor::new(data)),
+            source: Source::Memory(data),
             len,
-            buffered: false,
             buf_at: 0,
             buf: Vec::new(),
             window: READ_AHEAD_MIN,
         }
     }
-    pub fn read(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
+    fn ensure_bounds(&self, at: u64, len: u64) -> Result<()> {
         if len > MAX_ELEMENT || at.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(invalid("element exceeds input or allocation limit"));
         }
+        Ok(())
+    }
+    pub fn read_slice(&mut self, at: u64, len: usize) -> Result<&[u8]> {
+        self.ensure_bounds(at, len as u64)?;
+        if len == 0 {
+            return Ok(&[]);
+        }
+        match &mut self.source {
+            Source::Memory(data) => {
+                let start = at as usize;
+                Ok(&data[start..start + len])
+            }
+            Source::File { file, pos } => {
+                let end = at + len as u64;
+                let buf_end = self.buf_at.saturating_add(self.buf.len() as u64);
+                if at >= self.buf_at && end <= buf_end {
+                    let off = (at - self.buf_at) as usize;
+                    return Ok(&self.buf[off..off + len]);
+                }
+                let (fill_at, avail) = if len <= READ_AHEAD_MAX {
+                    // Sequential forward or short backward progress doubles the read-ahead up to 2 MiB;
+                    // random seeks reset to 64 KiB so metadata/Cues probes never over-read.
+                    let sequential = !self.buf.is_empty()
+                        && at >= self.buf_at
+                        && at <= buf_end.saturating_add(READ_AHEAD_MIN as u64);
+                    let backward = !self.buf.is_empty()
+                        && at < self.buf_at
+                        && self.buf_at - at <= READ_AHEAD_MIN as u64;
+                    self.window = if sequential || backward {
+                        (self.window.saturating_mul(2)).min(READ_AHEAD_MAX)
+                    } else {
+                        READ_AHEAD_MIN
+                    };
+                    let want = self.window.max(len).min(READ_AHEAD_MAX);
+                    let fill_at = if backward {
+                        let end_want = end.max(self.buf_at).min(self.len);
+                        end_want.saturating_sub(want as u64).min(at)
+                    } else {
+                        at
+                    };
+                    let avail = (self.len - fill_at).min(want as u64) as usize;
+                    if self.buf.capacity() > READ_AHEAD_MAX * 2 {
+                        self.buf.shrink_to(READ_AHEAD_MAX);
+                    }
+                    (fill_at, avail)
+                } else {
+                    self.window = READ_AHEAD_MIN;
+                    (at, len)
+                };
+                self.buf.resize(avail, 0);
+                if let Err(err) = read_file_exact(file, pos, fill_at, &mut self.buf) {
+                    self.buf.clear();
+                    return Err(err);
+                }
+                self.buf_at = fill_at;
+                let off = (at - fill_at) as usize;
+                Ok(&self.buf[off..off + len])
+            }
+        }
+    }
+    pub fn read_exact_array<const N: usize>(&mut self, at: u64) -> Result<[u8; N]> {
+        Ok(self.read_slice(at, N)?.try_into().unwrap())
+    }
+    pub fn read_into(&mut self, at: u64, dst: &mut [u8]) -> Result<()> {
+        self.ensure_bounds(at, dst.len() as u64)?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.source, Source::Memory(_)) || dst.len() <= READ_AHEAD_MAX {
+            let slice = self.read_slice(at, dst.len())?;
+            dst.copy_from_slice(slice);
+            return Ok(());
+        }
+        match &mut self.source {
+            Source::File { file, pos } => read_file_exact(file, pos, at, dst),
+            Source::Memory(_) => unreachable!(),
+        }
+    }
+    pub fn read(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
+        self.ensure_bounds(at, len)?;
         if len == 0 {
             return Ok(Vec::new());
         }
-        let end = at + len;
-        let buf_end = self.buf_at.saturating_add(self.buf.len() as u64);
-        if self.buffered && at >= self.buf_at && end <= buf_end {
-            let off = (at - self.buf_at) as usize;
-            return Ok(self.buf[off..off + len as usize].to_vec());
-        }
-        if self.buffered && len <= READ_AHEAD_MAX as u64 {
-            // Sequential forward progress (overlapping tail or advancing within 64 KiB past
-            // the previous window) doubles the read-ahead up to 2 MiB; random seeks reset to
-            // 64 KiB so metadata/Cues probes never over-read.
-            let sequential = !self.buf.is_empty()
-                && at >= self.buf_at
-                && at <= buf_end.saturating_add(READ_AHEAD_MIN as u64);
-            self.window = if sequential {
-                (self.window.saturating_mul(2)).min(READ_AHEAD_MAX)
-            } else {
-                READ_AHEAD_MIN
-            };
-            let want = self.window.max(len as usize).min(READ_AHEAD_MAX);
-            let avail = (self.len - at).min(want as u64) as usize;
-            self.buf.resize(avail, 0);
-            if let Err(err) = self
-                .reader
-                .seek(SeekFrom::Start(at))
-                .and_then(|_| self.reader.read_exact(&mut self.buf))
-            {
-                self.buf.clear();
-                return Err(err.into());
-            }
-            self.buf_at = at;
-            return Ok(self.buf[..len as usize].to_vec());
+        if matches!(self.source, Source::Memory(_)) || len <= READ_AHEAD_MAX as u64 {
+            return Ok(self.read_slice(at, len as usize)?.to_vec());
         }
         let mut bytes = vec![0; len as usize];
-        self.reader.seek(SeekFrom::Start(at))?;
-        self.reader.read_exact(&mut bytes)?;
+        self.read_into(at, &mut bytes)?;
         Ok(bytes)
     }
     pub fn ebml(&mut self, at: u64, end: u64) -> Result<Element> {
         if at >= end {
             return Err(Error::Eof);
         }
-        let data = self.read(at, (end - at).min(16))?;
+        let data = self.read_slice(at, (end - at).min(16) as usize)?;
         let mut cursor = 0;
         let (id, id_len) = vint(&data, &mut cursor, true)?;
         if id_len > 4 {
@@ -116,6 +165,20 @@ impl Input {
             unknown,
         })
     }
+}
+fn read_file_exact(file: &mut File, pos: &mut u64, at: u64, dst: &mut [u8]) -> Result<()> {
+    if *pos != at
+        && let Err(err) = file.seek(SeekFrom::Start(at))
+    {
+        *pos = u64::MAX;
+        return Err(err.into());
+    }
+    if let Err(err) = file.read_exact(dst) {
+        *pos = u64::MAX;
+        return Err(err.into());
+    }
+    *pos = at + dst.len() as u64;
+    Ok(())
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Element {
@@ -248,6 +311,35 @@ mod tests {
         }
         assert_eq!(file_in.window, READ_AHEAD_MIN);
         assert!(file_in.read(len as u64, 1).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn backward_scan_and_zero_copy_slice_helpers_match_memory() {
+        let len = 512 * 1024;
+        let data: Vec<u8> = (0..len).map(|i| ((i * 73 + 5) & 0xff) as u8).collect();
+        let path = std::env::temp_dir().join(format!("rpv-input-back-{}.bin", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let mut file_in = Input::open(&path).unwrap();
+        let mut mem_in = Input::memory(data);
+        let mut pos = (len - 188) as u64;
+        // First read establishes a buffer near the tail; subsequent 188B backward steps must align
+        // behind `pos` and hit cache cleanly across window boundaries.
+        for _ in 0..800 {
+            let f_arr = file_in.read_exact_array::<188>(pos).unwrap();
+            let m_arr = mem_in.read_exact_array::<188>(pos).unwrap();
+            assert_eq!(f_arr, m_arr);
+            assert_eq!(
+                file_in.read_slice(pos, 64).unwrap(),
+                mem_in.read_slice(pos, 64).unwrap()
+            );
+            pos -= 188;
+        }
+        let mut buf = vec![0u8; 320];
+        file_in.read_into(1234, &mut buf).unwrap();
+        assert_eq!(buf.as_slice(), mem_in.read_slice(1234, 320).unwrap());
+        assert!(file_in.read_exact_array::<8>(len as u64 - 4).is_err());
+        assert!(file_in.read_slice(u64::MAX - 2, 8).is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

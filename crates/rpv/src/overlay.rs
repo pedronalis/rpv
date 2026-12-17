@@ -45,10 +45,7 @@ impl TextRenderer {
             attachments
                 .iter()
                 .map(|a| {
-                    (
-                        a.name.clone(),
-                        std::sync::Arc::<[u8]>::from(a.data.as_slice()),
-                    )
+                    (a.name.clone(), std::sync::Arc::clone(&a.data))
                 })
                 .collect::<Vec<_>>(),
         );
@@ -388,7 +385,7 @@ impl OverlayThread {
         let shared: SharedAttachments = Arc::from(
             attachments
                 .iter()
-                .map(|a| (a.name.clone(), Arc::<[u8]>::from(a.data.as_slice())))
+                .map(|a| (a.name.clone(), Arc::clone(&a.data)))
                 .collect::<Vec<_>>(),
         );
         Self::new_shared(shared, font)

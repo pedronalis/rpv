@@ -27,7 +27,6 @@ const DVHS_PACKET: usize = 204;
 const SYNC: u8 = 0x47;
 const WRAP: i64 = 1 << 33;
 const WRAP_HALF: i64 = WRAP / 2;
-const CHUNK: u64 = 256 << 10;
 const PROBE: u64 = 5 << 20;
 const MAX_PES: usize = 64 << 20;
 const MAX_SECTION: usize = 4096;
@@ -36,52 +35,38 @@ const KEYFRAME_LOOKBACK: u64 = 48 << 20;
 /// Bytes read at the end of the file for its last timestamp.
 const TAIL: u64 = 1 << 20;
 
-/// A bounded random-access reader with a shared block cache, so sequential packet reads do not
-/// seek for every 188 bytes.
-struct Reader {
-    input: Input,
-    block: Vec<u8>,
-    at: u64,
-}
+/// Positional reader delegating directly to the shared `Input` buffer/window.
+struct Reader(Input);
 
 impl Reader {
     fn new(input: Input) -> Self {
-        Self {
-            input,
-            block: Vec::new(),
-            at: 0,
-        }
+        Self(input)
     }
 
     fn len(&self) -> u64 {
-        self.input.len
+        self.0.len
     }
 
     fn read(&mut self, at: u64, len: usize) -> Result<&[u8]> {
         let end = at
             .checked_add(len as u64)
             .ok_or_else(|| invalid("read offset overflow"))?;
-        if len == 0 {
-            return Ok(&[]);
-        }
-        if end > self.input.len {
+        if end > self.0.len {
             return Err(Error::Eof);
         }
-        if at < self.at || end > self.at + self.block.len() as u64 {
-            let want = CHUNK.max(len as u64).min(self.input.len - at);
-            self.block = self.input.read(at, want)?;
-            self.at = at;
-        }
-        let start = (at - self.at) as usize;
-        self.block
-            .get(start..start + len)
-            .ok_or_else(|| invalid("short read"))
+        self.0.read_slice(at, len)
     }
 
     fn packet(&mut self, at: u64, size: usize) -> Result<[u8; DVHS_PACKET]> {
         let len = size.min(DVHS_PACKET);
+        let end = at
+            .checked_add(len as u64)
+            .ok_or_else(|| invalid("read offset overflow"))?;
+        if end > self.0.len {
+            return Err(Error::Eof);
+        }
         let mut packet = [0u8; DVHS_PACKET];
-        packet[..len].copy_from_slice(self.read(at, len)?);
+        self.0.read_into(at, &mut packet[..len])?;
         Ok(packet)
     }
 }
@@ -142,7 +127,10 @@ struct Pes {
 
 impl Pes {
     fn start(&mut self, random_access: bool) {
+        let mut data = std::mem::take(&mut self.data);
+        data.clear();
         *self = Self {
+            data,
             started: true,
             random_access,
             ..Self::default()
@@ -520,37 +508,43 @@ impl Track {
     }
 }
 
-fn start_codes(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at + 3 <= data.len() {
-        if data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1 {
-            found.push((at + 3, 3));
-            at += 3;
-        } else if at + 4 <= data.len()
-            && data[at] == 0
-            && data[at + 1] == 0
-            && data[at + 2] == 0
-            && data[at + 3] == 1
-        {
-            found.push((at + 4, 4));
-            at += 4;
-        } else {
-            at += 1;
+struct StartCodes<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Iterator for StartCodes<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.at + 3 <= self.data.len() {
+            let b = &self.data[self.at..];
+            if b[0] == 0 && b[1] == 0 && b[2] == 1 {
+                let res = (self.at + 3, 3);
+                self.at += 3;
+                return Some(res);
+            }
+            if b.len() >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1 {
+                let res = (self.at + 4, 4);
+                self.at += 4;
+                return Some(res);
+            }
+            self.at += 1;
         }
+        None
     }
-    found
+}
+
+fn start_codes(data: &[u8]) -> StartCodes<'_> {
+    StartCodes { data, at: 0 }
 }
 
 fn h264_keyframe(data: &[u8]) -> bool {
-    start_codes(data)
-        .into_iter()
-        .any(|(at, _)| at < data.len() && data[at] & 0x1f == 5)
+    start_codes(data).any(|(at, _)| at < data.len() && data[at] & 0x1f == 5)
 }
 
 fn hevc_keyframe(data: &[u8]) -> bool {
     start_codes(data)
-        .into_iter()
         .any(|(at, _)| at + 1 < data.len() && (16..=21).contains(&((data[at] >> 1) & 0x3f)))
 }
 
@@ -790,6 +784,17 @@ impl TsDemuxer {
         let mut probe_bytes = 0usize;
         let mut pos = self.start;
         while pos + self.packet_size as u64 <= self.reader.len() && pos - self.start < PROBE {
+            if !self.tracks.values().any(|t| t.probe)
+                && (probe_bytes >= rpv_probe::TOTAL_LIMIT
+                    || self.tracks.iter().all(|(p, t)| {
+                        t.kind == StreamKind::Subtitle
+                            || probes
+                                .get(p)
+                                .is_some_and(|b| b.data.len() >= rpv_probe::TRACK_LIMIT)
+                    }))
+            {
+                break;
+            }
             let packet = self.reader.packet(pos, self.packet_size)?;
             let ts = &packet[self.sync_offset..self.sync_offset + PACKET];
             if ts[0] != SYNC {
@@ -1333,7 +1338,7 @@ impl TsDemuxer {
             (StreamKind::Subtitle, Codec::DvbSub)
         } else if data.len() >= 2 && data[0] == b'P' && data[1] == b'G' {
             (StreamKind::Subtitle, Codec::Pgs)
-        } else if let Some((at, _)) = start_codes(data).into_iter().next() {
+        } else if let Some((at, _)) = start_codes(data).next() {
             if at + 1 >= data.len() {
                 return;
             }
@@ -1734,7 +1739,7 @@ fn probe_score(data: &[u8]) -> bool {
 
 fn detect(reader: &mut Reader) -> Result<(usize, usize, u64)> {
     let take = reader.len().min(512 << 10) as usize;
-    let block = reader.read(0, take)?.to_vec();
+    let block = reader.read(0, take)?;
     let mut best: Option<(u32, usize, usize, u64)> = None;
     for (i, &byte) in block.iter().enumerate() {
         if byte != SYNC {

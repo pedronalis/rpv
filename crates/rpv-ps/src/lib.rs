@@ -615,7 +615,7 @@ impl PsDemuxer {
                     self.pos += 1;
                     left -= 1;
                 } else if (0xa0..=0xaf).contains(&id) && left >= 3 {
-                    let b = self.reader.read(self.pos, 3)?.to_vec();
+                    let b = self.reader.array::<3>(self.pos)?;
                     pcm_dvd = b[2] == 0x80;
                     if pcm_dvd {
                         let quant = (b[1] >> 6) & 3;
@@ -693,7 +693,7 @@ impl PsDemuxer {
             if i64::from(declared) - consumed < 4 {
                 return Ok(None);
             }
-            let rest = self.reader.read(self.pos, 4)?.to_vec();
+            let rest = self.reader.array::<4>(self.pos)?;
             self.pos += 4;
             consumed += 4;
             let value = read_pts5(c, &rest);
@@ -703,7 +703,7 @@ impl PsDemuxer {
                 if i64::from(declared) - consumed < 5 {
                     return Ok(None);
                 }
-                let data = self.reader.read(self.pos, 5)?.to_vec();
+                let data = self.reader.array::<5>(self.pos)?;
                 self.pos += 5;
                 consumed += 5;
                 dts = Some(read_pts(&data));
@@ -724,7 +724,7 @@ impl PsDemuxer {
                 if header_len < 5 {
                     return Ok(None);
                 }
-                let data = self.reader.read(self.pos, 5)?.to_vec();
+                let data = self.reader.array::<5>(self.pos)?;
                 self.pos += 5;
                 header_len -= 5;
                 let value = read_pts(&data);
@@ -734,7 +734,7 @@ impl PsDemuxer {
                     if header_len < 5 {
                         return Ok(None);
                     }
-                    let data = self.reader.read(self.pos, 5)?.to_vec();
+                    let data = self.reader.array::<5>(self.pos)?;
                     self.pos += 5;
                     header_len -= 5;
                     dts = Some(read_pts(&data));

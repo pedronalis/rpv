@@ -240,7 +240,7 @@ fn check(path: &Path) -> std::result::Result<Report, String> {
         .streams()
         .iter()
         .find_map(|s| bridge.attached_picture(s.index));
-    let ours = rpv_core::cover::choose(source.demux.attachments()).map(|a| a.data.as_slice());
+    let ours = rpv_core::cover::choose(source.demux.attachments()).map(|a| a.data.as_ref());
     if ours != theirs {
         return fail(format!(
             "cover of {:?} bytes instead of {:?}",

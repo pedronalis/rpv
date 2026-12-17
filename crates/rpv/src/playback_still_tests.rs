@@ -438,7 +438,7 @@ fn bridge_marks_attached_pictures_and_native_demuxers_keep_covers_out_of_the_cat
         assert_eq!(source.backend, "native", "{file}");
         assert_eq!(source.demux.streams().len(), 1, "{file}");
         let cover = rpv_core::cover::choose(source.demux.attachments()).expect(file);
-        assert_eq!(cover.data, cover_png(), "{file}");
+        assert_eq!(&*cover.data, cover_png().as_slice(), "{file}");
     }
 }
 

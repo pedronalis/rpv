@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string_lossy()
             .into_owned(),
         mime: "application/x-truetype-font".into(),
-        data: std::fs::read(&args[2])?,
+        data: std::sync::Arc::from(std::fs::read(&args[2])?),
     };
     let mut renderer = rpv_assrender::Renderer::new(
         &script,

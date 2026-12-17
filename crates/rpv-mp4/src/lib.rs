@@ -121,7 +121,7 @@ fn optional<'a>(d: &'a [u8], kind: &[u8; 4]) -> Result<Option<&'a [u8]>> {
         .find(|a| &a.kind == kind)
         .map(|a| a.data))
 }
-fn entries(d: &[u8], stride: usize) -> Result<Vec<&[u8]>> {
+fn table_slice(d: &[u8], stride: usize) -> Result<&[u8]> {
     let n = u32at(d, 4)? as usize;
     if n > MAX_TOTAL_SAMPLES
         || n.checked_mul(stride)
@@ -130,7 +130,7 @@ fn entries(d: &[u8], stride: usize) -> Result<Vec<&[u8]>> {
     {
         return Err(invalid("table count exceeds data"));
     }
-    Ok(d[8..8 + n * stride].chunks_exact(stride).collect())
+    Ok(&d[8..8 + n * stride])
 }
 fn sum(a: i64, b: i64) -> Result<i64> {
     a.checked_add(b)
@@ -191,6 +191,7 @@ struct Track {
     multi_edit: bool,
     samples: Vec<Sample>,
     cursor: usize,
+    next_micros: Option<i128>,
     all_keys: bool,
     key_indices: Vec<usize>,
     next_dts: i64,
@@ -202,6 +203,21 @@ struct Track {
     moov_next_dts: i64,
 }
 impl Track {
+    fn sample_micros(dts: i64, den: i64) -> i128 {
+        let den = den.max(1) as i128;
+        let ticks = dts as i128 * 1_000_000;
+        (ticks + if ticks >= 0 { den / 2 } else { -den / 2 }) / den
+    }
+    fn recompute_next_micros(&mut self) {
+        self.next_micros = self
+            .samples
+            .get(self.cursor)
+            .map(|s| Self::sample_micros(s.dts, self.info.time_base.den));
+    }
+    fn set_cursor(&mut self, pos: usize) {
+        self.cursor = pos;
+        self.recompute_next_micros();
+    }
     fn is_key(&self, idx: usize) -> bool {
         self.all_keys || self.key_indices.binary_search(&idx).is_ok()
     }
@@ -215,7 +231,11 @@ impl Track {
         } else if key {
             self.key_indices.push(idx);
         }
+        let update_next = self.cursor == idx;
         self.samples.push(sample);
+        if update_next {
+            self.recompute_next_micros();
+        }
     }
     fn reset_fragments(&mut self, budget: &mut SampleBudget) {
         if self.samples.len() > self.moov_samples {
@@ -225,7 +245,7 @@ impl Track {
         self.all_keys = self.moov_all_keys;
         self.key_indices.truncate(self.moov_keys);
         self.next_dts = self.moov_next_dts;
-        self.cursor = 0;
+        self.set_cursor(0);
     }
 }
 pub struct Mp4Demuxer {
@@ -251,12 +271,17 @@ pub struct Mp4Demuxer {
     /// Fragment random-access index from `mfra`/`tfra` and `sidx` boxes.
     frag_index: Vec<FragEntry>,
 }
-fn header(input: &mut Input, at: u64) -> Result<(Vec<u8>, u64, u64)> {
-    let bytes = input.read(at, (input.len - at).min(16))?;
-    let short = be(&bytes, 0, 4)?;
+fn header(input: &mut Input, at: u64) -> Result<([u8; 4], u64, u64)> {
+    let avail = (input.len - at).min(16) as usize;
+    if avail < 8 {
+        return Err(invalid("truncated atom"));
+    }
+    let mut bytes = [0u8; 16];
+    input.read_into(at, &mut bytes[..avail])?;
+    let short = be(&bytes[..avail], 0, 4)?;
     let (size, prefix) = match short {
         0 => (input.len - at, 8),
-        1 => (be(&bytes, 8, 8)?, 16),
+        1 => (be(&bytes[..avail], 8, 8)?, 16),
         v => (v, 8),
     };
     if size < prefix {
@@ -265,10 +290,7 @@ fn header(input: &mut Input, at: u64) -> Result<(Vec<u8>, u64, u64)> {
     let end = at
         .checked_add(size)
         .ok_or_else(|| invalid("atom offset overflow"))?;
-    let kind = bytes
-        .get(4..8)
-        .ok_or_else(|| invalid("truncated atom"))?
-        .to_vec();
+    let kind: [u8; 4] = bytes[4..8].try_into().unwrap();
     Ok((kind, at + prefix, end))
 }
 impl Mp4Demuxer {
@@ -314,11 +336,11 @@ impl Mp4Demuxer {
             if scanned > 1_000_000 {
                 return Err(invalid("too many atoms"));
             }
-            if kind == b"mdat" {
+            if &kind == b"mdat" {
                 media.push((start, end));
             }
             scan = end.min(input.len);
-            if kind == b"moov" {
+            if &kind == b"moov" {
                 movie = Some(input.read(start, end - start)?);
                 break;
             }
@@ -445,13 +467,13 @@ impl Mp4Demuxer {
         };
         self.scan = end.min(self.input.len);
         self.scanned += 1;
-        if kind == b"mdat" {
+        if &kind == b"mdat" {
             self.insert_media_range(start, end);
-        } else if kind == b"sidx"
+        } else if &kind == b"sidx"
             && let Ok(data) = self.input.read(start, end - start)
         {
             parse_sidx(&data, end, &self.tracks, &mut self.frag_index);
-        } else if kind == b"moof"
+        } else if &kind == b"moof"
             && let Ok(data) = self.input.read(start, end - start)
         {
             // An invalid fragment is isolated; previously indexed media remains playable.
@@ -622,10 +644,8 @@ impl Demuxer for Mp4Demuxer {
             while self.tracks.iter().all(|t| t.cursor >= t.samples.len()) && self.scan_next() {}
             let mut best: Option<(usize, Sample, i128)> = None;
             for (i, t) in self.tracks.iter().enumerate() {
-                if let Some(&s) = t.samples.get(t.cursor) {
-                    let den = t.info.time_base.den.max(1) as i128;
-                    let ticks = s.dts as i128 * 1_000_000;
-                    let micros = (ticks + if ticks >= 0 { den / 2 } else { -den / 2 }) / den;
+                if let Some(micros) = t.next_micros {
+                    let s = t.samples[t.cursor];
                     let choose = best.is_none_or(|(_, b, time)| {
                         let gap = micros.abs_diff(time);
                         (gap <= 1_000_000 && s.offset < b.offset)
@@ -640,7 +660,7 @@ impl Demuxer for Mp4Demuxer {
                 return Ok(None);
             };
             let sample_idx = self.tracks[slot].cursor;
-            self.tracks[slot].cursor += 1;
+            self.tracks[slot].set_cursor(sample_idx + 1);
             let key = self.tracks[slot].is_key(sample_idx);
             let stream = self.tracks[slot].info.index;
 
@@ -736,26 +756,26 @@ impl Demuxer for Mp4Demuxer {
         // Position every track in O(log N).
         for (slot, t) in self.tracks.iter_mut().enumerate() {
             if slot == anchor_slot {
-                t.cursor = key_idx;
+                t.set_cursor(key_idx);
                 continue;
             }
             let tb = t.info.time_base;
             if t.samples.is_empty() {
-                t.cursor = 0;
+                t.set_cursor(0);
                 continue;
             }
             if t.info.kind == StreamKind::Video && !t.all_keys {
-                t.cursor = find_sync_sample(t, key_time).unwrap_or(0);
+                t.set_cursor(find_sync_sample(t, key_time).unwrap_or(0));
             } else if t.info.kind == StreamKind::Subtitle {
                 // Include cues that started before `key_time` and are still active at `key_time`.
                 let pos = t.samples.partition_point(|s| {
                     seconds(s.pts.saturating_add(i64::from(s.duration)), tb) <= key_time
                 });
-                t.cursor = pos;
+                t.set_cursor(pos);
             } else {
                 // First sample with `pts >= key_time` (binary search over monotonic audio/sample timeline).
                 let pos = t.samples.partition_point(|s| seconds(s.pts, tb) < key_time);
-                t.cursor = pos;
+                t.set_cursor(pos);
             }
         }
         Ok(())
@@ -929,10 +949,11 @@ fn parse_track(
             return Err(invalid("edit version"));
         }
         let n = if v == 1 { 8 } else { 4 };
-        let rows = entries(elst, if v == 1 { 20 } else { 12 })?;
+        let stride = if v == 1 { 20 } else { 12 };
+        let rows = table_slice(elst, stride)?;
         let mut media_segments = 0usize;
         let mut timeline_pos = 0i64;
-        for row in &rows {
+        for row in rows.chunks_exact(stride) {
             let raw_dur = be(row, 0, n)?;
             let media_time = signed(row, n, n)?;
             if be(row, n * 2, 4)? != 0x10000 {
@@ -1003,6 +1024,7 @@ fn parse_track(
         multi_edit,
         samples: Vec::new(),
         cursor: 0,
+        next_micros: None,
         all_keys: true,
         key_indices: Vec::new(),
         next_dts: 0,
@@ -1016,6 +1038,7 @@ fn parse_track(
     if track.multi_edit && !track.samples.is_empty() {
         apply_multi_edits(&mut track, budget)?;
     }
+    track.recompute_next_micros();
     track.moov_samples = track.samples.len();
     track.moov_all_keys = track.all_keys;
     track.moov_keys = track.key_indices.len();
@@ -1607,7 +1630,7 @@ fn probe_mfra(input: &mut Input, tracks: &[Track], out: &mut Vec<FragEntry>) {
     let Ok((kind, start, end)) = header(input, mfra_at) else {
         return;
     };
-    if kind != b"mfra" || end != input.len {
+    if &kind != b"mfra" || end != input.len {
         return;
     }
     let Ok(data) = input.read(start, end - start) else {
@@ -1677,7 +1700,7 @@ fn probe_leading_sidx(input: &mut Input, from: u64, tracks: &[Track], out: &mut 
         if end <= at || end > input.len {
             break;
         }
-        if kind == b"sidx" {
+        if &kind == b"sidx" {
             if let Ok(data) = input.read(start, end - start) {
                 parse_sidx(&data, end, tracks, out);
             }
@@ -1767,7 +1790,7 @@ fn moof_has_tfdt(input: &mut Input, offset: u64) -> bool {
     let Ok((kind, start, end)) = header(input, offset) else {
         return false;
     };
-    if kind != b"moof" || end > input.len || end - start > MAX_ELEMENT {
+    if &kind != b"moof" || end > input.len || end - start > MAX_ELEMENT {
         return false;
     }
     let Ok(data) = input.read(start, end - start) else {
@@ -1933,9 +1956,9 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
             return Err(invalid("truncated sample sizes"));
         }
     }
-    let stts_rows = entries(child(stbl, b"stts")?, 8)?;
+    let stts_bytes = table_slice(child(stbl, b"stts")?, 8)?;
     let mut total_stts = 0usize;
-    for row in &stts_rows {
+    for row in stts_bytes.chunks_exact(8) {
         let count = u32at(row, 0)? as usize;
         total_stts = total_stts
             .checked_add(count)
@@ -1952,7 +1975,7 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
         }
         let mut runs = Vec::new();
         let mut total = 0usize;
-        for row in entries(ctts, 8)? {
+        for row in table_slice(ctts, 8)?.chunks_exact(8) {
             let count = u32at(row, 0)? as usize;
             total = total
                 .checked_add(count)
@@ -1970,18 +1993,18 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
         None
     };
     let chunks = if let Some(stco) = optional(stbl, b"stco")? {
-        entries(stco, 4)?
-            .iter()
+        table_slice(stco, 4)?
+            .chunks_exact(4)
             .map(|d| be(d, 0, 4))
             .collect::<Result<Vec<_>>>()?
     } else {
-        entries(child(stbl, b"co64")?, 8)?
-            .iter()
+        table_slice(child(stbl, b"co64")?, 8)?
+            .chunks_exact(8)
             .map(|d| be(d, 0, 8))
             .collect::<Result<Vec<_>>>()?
     };
-    let mapping = entries(child(stbl, b"stsc")?, 12)?
-        .into_iter()
+    let mapping = table_slice(child(stbl, b"stsc")?, 12)?
+        .chunks_exact(12)
         .map(|r| Ok((u32at(r, 0)?, u32at(r, 4)?, u32at(r, 8)?)))
         .collect::<Result<Vec<_>>>()?;
     if mapping.first().is_none_or(|m| m.0 != 1)
@@ -1992,7 +2015,7 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     }
     if let Some(stss) = optional(stbl, b"stss")? {
         let mut keys = Vec::new();
-        for r in entries(stss, 4)? {
+        for r in table_slice(stss, 4)?.chunks_exact(4) {
             let s = u32at(r, 0)? as usize;
             if s >= 1 && s <= n {
                 keys.push(s - 1);
@@ -2031,8 +2054,8 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     // (14 M samples) over the sample budget, and the whole sound track was dropped.
     if track.info.kind == StreamKind::Audio
         && fixed != 0
-        && stts_rows.len() == 1
-        && u32at(stts_rows[0], 4)? == 1
+        && stts_bytes.len() == 8
+        && u32at(stts_bytes, 4)? == 1
         && ctts_rows.is_none()
         && track.all_keys
     {
@@ -2081,7 +2104,7 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
         let mut offset = chunk_offset;
         for _ in 0..count {
             while stts_rem == 0 {
-                let r = stts_rows[stts_idx];
+                let r = &stts_bytes[stts_idx * 8..(stts_idx + 1) * 8];
                 stts_idx += 1;
                 stts_rem = u32at(r, 0)? as usize;
                 stts_delta = u32at(r, 4)?;
@@ -2530,7 +2553,7 @@ mod tests {
         assert_eq!(demux.streams().len(), 1);
         let cover = std::fs::read(path.with_file_name("cover.png")).unwrap();
         assert_eq!(demux.attachments().len(), 1);
-        assert_eq!(demux.attachments()[0].data, cover);
+        assert_eq!(demux.attachments()[0].data.as_ref(), cover.as_slice());
         assert_eq!(demux.attachments()[0].mime, "image/png");
         let base = demux.streams()[0].time_base;
         demux

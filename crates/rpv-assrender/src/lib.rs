@@ -44,17 +44,23 @@ impl FontSelector {
     /// standard font directories, so fontconfig family aliases (for example Courier to Nimbus
     /// Mono PS) are not applied.
     pub fn new(attachments: &[Attachment], embedded: &[EmbeddedFont]) -> FontSelector {
-        let fonts: Vec<(String, Vec<u8>)> = attachments
+        let fonts: Vec<(String, std::sync::Arc<[u8]>)> = attachments
             .iter()
-            .map(|attachment| (attachment.name.clone(), attachment.data.clone()))
-            .chain(
-                embedded
-                    .iter()
-                    .map(|font| (font.name.clone(), font.data.clone())),
-            )
+            .map(|attachment| {
+                (
+                    attachment.name.clone(),
+                    std::sync::Arc::clone(&attachment.data),
+                )
+            })
+            .chain(embedded.iter().map(|font| {
+                (
+                    font.name.clone(),
+                    std::sync::Arc::<[u8]>::from(font.data.as_slice()),
+                )
+            }))
             .collect();
         FontSelector {
-            catalog: std::sync::Arc::new(Catalog::discover(&fonts, None)),
+            catalog: std::sync::Arc::new(Catalog::discover_shared(&fonts, None)),
         }
     }
 
@@ -125,7 +131,7 @@ mod tests {
         Attachment {
             name: name.into(),
             mime: "application/x-truetype-font".into(),
-            data: read(path),
+            data: std::sync::Arc::from(read(path)),
         }
     }
 

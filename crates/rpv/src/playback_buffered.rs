@@ -315,7 +315,7 @@ impl Playback {
                         .demux
                         .attachments()
                         .iter()
-                        .map(|a| (a.name.clone(), Arc::<[u8]>::from(a.data.as_slice())))
+                        .map(|a| (a.name.clone(), Arc::clone(&a.data)))
                         .collect::<Vec<_>>(),
                 ),
                 attachments: media.demux.attachments().to_vec(),

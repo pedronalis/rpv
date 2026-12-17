@@ -135,6 +135,7 @@ pub struct MkvDemuxer {
     last_additions: Vec<BlockAddition>,
     /// `DiscardPadding` of the packet returned by the last `read_packet` call, in nanoseconds.
     last_discard_ns: Option<u64>,
+    block_scratch: Vec<u8>,
     /// After a seek without Cues: drop seek-stream packets until its next keyframe.
     need_key: bool,
     only_track: Option<u64>,
@@ -214,11 +215,8 @@ impl MkvDemuxer {
         self.subtitle_until(through);
         let from_ticks = (from.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
         let cue_pos = if from_ticks > 0 {
-            self.cues
-                .iter()
-                .rev()
-                .find(|c| c.time <= from_ticks)
-                .map(|c| c.cluster_pos)
+            let idx = self.cues.partition_point(|c| c.time <= from_ticks);
+            (idx > 0).then(|| self.cues[idx - 1].cluster_pos)
         } else {
             None
         };
@@ -254,10 +252,11 @@ impl MkvDemuxer {
         self.scan_until_byte = Some(max_byte);
         let from_ticks = (from.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
         let cue_pos = if from_ticks > 0 {
-            self.cues
+            let idx = self.cues.partition_point(|c| c.time <= from_ticks);
+            self.cues[..idx]
                 .iter()
                 .rev()
-                .find(|c| c.time <= from_ticks && c.cluster_pos <= max_byte)
+                .find(|c| c.cluster_pos <= max_byte)
                 .map(|c| c.cluster_pos)
         } else {
             None
@@ -510,6 +509,7 @@ impl MkvDemuxer {
             pending: VecDeque::new(),
             last_additions: vec![],
             last_discard_ns: None,
+            block_scratch: Vec::new(),
             need_key: false,
             only_track: None,
             scan_until: None,
@@ -1078,25 +1078,51 @@ impl MkvDemuxer {
             if file.id != 0x61a7 || size > MAX_ELEMENT || total + size as usize > MAX_ATTACHMENTS {
                 continue;
             }
-            let Ok(data) = self.input.read(file.data, size) else {
-                continue;
-            };
-            let Ok(children) = elements(&data) else {
-                continue;
-            };
-            let mut attachment = Attachment {
-                name: String::new(),
-                mime: String::new(),
-                data: vec![],
-            };
-            for (id, value) in children {
-                match id {
-                    0x466e => attachment.name = text(value),
-                    0x4660 => attachment.mime = text(value),
-                    0x465c => attachment.data = value.to_vec(),
+            let mut name = String::new();
+            let mut mime = String::new();
+            let mut data_range: Option<(u64, u64)> = None;
+            let mut child_at = file.data;
+            let mut malformed = false;
+            while child_at < file.end {
+                let Ok((child, truncated)) = header(&mut self.input, child_at, file.end) else {
+                    malformed = true;
+                    break;
+                };
+                if truncated || child.unknown || child.end <= child_at {
+                    malformed = true;
+                    break;
+                }
+                child_at = child.end;
+                let len = child.end - child.data;
+                match child.id {
+                    0x466e | 0x4660 => {
+                        let Ok(slice) = self.input.read_slice(child.data, len as usize) else {
+                            malformed = true;
+                            break;
+                        };
+                        if child.id == 0x466e {
+                            name = text(slice);
+                        } else {
+                            mime = text(slice);
+                        }
+                    }
+                    0x465c => data_range = Some((child.data, len)),
                     _ => (),
                 }
             }
+            if malformed {
+                continue;
+            }
+            let data: std::sync::Arc<[u8]> = match data_range {
+                Some((at, len)) => {
+                    let Ok(raw) = self.input.read(at, len) else {
+                        continue;
+                    };
+                    std::sync::Arc::from(raw)
+                }
+                None => std::sync::Arc::from([]),
+            };
+            let attachment = Attachment { name, mime, data };
             total += attachment.data.len();
             self.attachments.push(attachment);
         }
@@ -1147,6 +1173,7 @@ impl MkvDemuxer {
                 }
             }
         }
+        self.cues.sort_by_key(|c| c.time);
         Ok(())
     }
     fn block(
@@ -1779,17 +1806,26 @@ impl Demuxer for MkvDemuxer {
                 continue;
             }
             self.cursor = e.end;
+            if !matches!(e.id, TIMESTAMP | 0xa3 | 0xa0) {
+                continue;
+            }
             if self.only_track.is_some() && matches!(e.id, 0xa3 | 0xa0) && !self.selected_block(e) {
                 continue;
             }
-            let Ok(data) = self.input.read(e.data, e.end - e.data) else {
+            let raw_len = e.end - e.data;
+            if raw_len > MAX_ELEMENT {
                 self.resync(e.data);
                 continue;
-            };
+            }
+            let len = raw_len as usize;
             // A malformed block loses only itself: the cursor is already past it.
             match e.id {
                 TIMESTAMP => {
-                    if let Ok(time) = uint(&data) {
+                    let Ok(slice) = self.input.read_slice(e.data, len) else {
+                        self.resync(e.data);
+                        continue;
+                    };
+                    if let Ok(time) = uint(slice) {
                         cluster.time = time as i64;
                         if self.scan_until.is_some_and(|until| cluster.time > until) {
                             self.cluster = Some(cluster);
@@ -1802,28 +1838,45 @@ impl Demuxer for MkvDemuxer {
                     }
                 }
                 0xa3 => {
-                    let _ = self.block(&data, cluster.time, false, None, &[], None);
+                    let mut scratch = std::mem::take(&mut self.block_scratch);
+                    scratch.resize(len, 0);
+                    let ok = self.input.read_into(e.data, &mut scratch).is_ok();
+                    if ok {
+                        let _ = self.block(&scratch, cluster.time, false, None, &[], None);
+                    }
+                    self.block_scratch = scratch;
+                    if !ok {
+                        self.resync(e.data);
+                        continue;
+                    }
                 }
                 0xa0 => {
-                    let Ok(children) = elements(&data) else {
+                    let mut scratch = std::mem::take(&mut self.block_scratch);
+                    scratch.resize(len, 0);
+                    let ok = self.input.read_into(e.data, &mut scratch).is_ok();
+                    if ok && let Ok(children) = elements(&scratch) {
+                        let key = !children.iter().any(|(id, _)| *id == 0xfb);
+                        let duration = children
+                            .iter()
+                            .find(|(id, _)| *id == 0x9b)
+                            .and_then(|(_, v)| uint(v).ok());
+                        // DiscardPadding is a signed nanosecond count at the end of the block.
+                        let discard_ns = children
+                            .iter()
+                            .find(|(id, _)| *id == 0x75a2)
+                            .and_then(|(_, v)| signed(v))
+                            .filter(|&ns| ns > 0)
+                            .map(|ns| ns as u64);
+                        if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
+                            let additions = parse_additions(&children);
+                            let _ =
+                                self.block(block, cluster.time, key, duration, &additions, discard_ns);
+                        }
+                    }
+                    self.block_scratch = scratch;
+                    if !ok {
+                        self.resync(e.data);
                         continue;
-                    };
-                    let key = !children.iter().any(|(id, _)| *id == 0xfb);
-                    let duration = children
-                        .iter()
-                        .find(|(id, _)| *id == 0x9b)
-                        .and_then(|(_, v)| uint(v).ok());
-                    // DiscardPadding is a signed nanosecond count at the end of the block.
-                    let discard_ns = children
-                        .iter()
-                        .find(|(id, _)| *id == 0x75a2)
-                        .and_then(|(_, v)| signed(v))
-                        .filter(|&ns| ns > 0)
-                        .map(|ns| ns as u64);
-                    if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
-                        let additions = parse_additions(&children);
-                        let _ =
-                            self.block(block, cluster.time, key, duration, &additions, discard_ns);
                     }
                 }
                 _ => (),
@@ -1849,13 +1902,13 @@ impl Demuxer for MkvDemuxer {
     fn seek(&mut self, to: Duration, _mode: SeekMode) -> Result<()> {
         self.scan_until_byte = None;
         let ticks = (to.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
-        let cue = self
-            .cues
-            .iter()
-            .rev()
-            .find(|c| c.time <= ticks)
-            .or(self.cues.first())
-            .copied();
+        let idx = self.cues.partition_point(|c| c.time <= ticks);
+        let cue = if idx > 0 {
+            self.cues.get(idx - 1)
+        } else {
+            self.cues.first()
+        }
+        .copied();
         let (target_cluster, cue_time, block_cursor, need_key) = match cue {
             Some(c) if self.is_cluster(c.cluster_pos) => {
                 let resolved = self.resolve_cue_position(c);

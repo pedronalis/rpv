@@ -1050,12 +1050,12 @@ fn webvtt_css_font_size_scales_the_em_instead_of_ass_real_dimensions() {
     let font = Attachment {
         name: "css-metrics.ttf".into(),
         mime: "application/x-truetype-font".into(),
-        data: include_bytes!("fixtures/fonts/css-metrics.ttf").to_vec(),
+        data: std::sync::Arc::from(include_bytes!("fixtures/fonts/css-metrics.ttf").as_slice()),
     };
     let fallback = Attachment {
         name: "css-fallback.ttf".into(),
         mime: "application/x-truetype-font".into(),
-        data: include_bytes!("fixtures/fonts/css-fallback.ttf").to_vec(),
+        data: std::sync::Arc::from(include_bytes!("fixtures/fonts/css-fallback.ttf").as_slice()),
     };
     let mut renderer = rpv_assrender::Renderer::new(
         &script,

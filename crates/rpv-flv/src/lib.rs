@@ -75,6 +75,7 @@ pub struct FlvDemuxer {
     truncated: bool,
     /// The whole tag chain was scanned once to build the seek index.
     scanned_keyframes: bool,
+    tag_scratch: Vec<u8>,
     meta_width: u32,
     meta_height: u32,
     /// FLV header flags: bit 0 has video, bit 2 has audio.
@@ -170,6 +171,7 @@ impl FlvDemuxer {
             scanned_duration: false,
             truncated: false,
             scanned_keyframes: false,
+            tag_scratch: Vec::new(),
             meta_width: 0,
             meta_height: 0,
             header_flags: header[4],
@@ -302,7 +304,9 @@ impl FlvDemuxer {
             return Ok(());
         }
         let tag_start = self.position;
-        let header = self.input.read(self.position, TAG_HEADER)?;
+        let header = self
+            .input
+            .read_exact_array::<{ TAG_HEADER as usize }>(self.position)?;
         let tag_type = header[0] & 0x1f;
         let size = u24(&header[1..4]) as u64;
         let dts = u24(&header[4..7]) as i64 | ((header[7] as i64) << 24);
@@ -318,16 +322,38 @@ impl FlvDemuxer {
             self.truncated = true;
             return Ok(());
         }
-        let body = self.input.read(body_at, available)?;
-        if available < size {
+        if available > rpv_core::container::MAX_ELEMENT {
             self.truncated = true;
+            return Ok(());
         }
-        match tag_type {
-            TAG_AUDIO => self.media(StreamKind::Audio, &body, dts, tag_start)?,
-            TAG_VIDEO => self.media(StreamKind::Video, &body, dts, tag_start)?,
-            TAG_SCRIPT => self.script(&body, body_at + size),
-            _ => {}
+        let mut body = std::mem::take(&mut self.tag_scratch);
+        body.resize(available as usize, 0);
+        let read_res = self.input.read_into(body_at, &mut body);
+        if read_res.is_ok() {
+            if available < size {
+                self.truncated = true;
+            }
+            match tag_type {
+                TAG_AUDIO => {
+                    let res = self.media(StreamKind::Audio, &body, dts, tag_start);
+                    self.tag_scratch = body;
+                    res?;
+                }
+                TAG_VIDEO => {
+                    let res = self.media(StreamKind::Video, &body, dts, tag_start);
+                    self.tag_scratch = body;
+                    res?;
+                }
+                TAG_SCRIPT => {
+                    self.script(&body, body_at + size);
+                    self.tag_scratch = body;
+                }
+                _ => self.tag_scratch = body,
+            }
+            return Ok(());
         }
+        self.tag_scratch = body;
+        read_res?;
         Ok(())
     }
 
@@ -387,6 +413,7 @@ impl FlvDemuxer {
             .collect();
         entries.sort_by_key(|entry| entry.time);
         self.keyframes = entries;
+        self.scanned_keyframes = true;
     }
 
     fn media(&mut self, kind: StreamKind, body: &[u8], mut dts: i64, tag_pos: u64) -> Result<()> {

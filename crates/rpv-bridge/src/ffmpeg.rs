@@ -180,7 +180,10 @@ impl BridgeDemuxer {
                     this.attachments.push(Attachment {
                         name: tag(s.metadata, c"filename").unwrap_or_default(),
                         mime: tag(s.metadata, c"mimetype").unwrap_or_default(),
-                        data: bytes(p.extradata, p.extradata_size.max(0) as usize),
+                        data: std::sync::Arc::from(bytes(
+                            p.extradata,
+                            p.extradata_size.max(0) as usize,
+                        )),
                     });
                     continue;
                 }

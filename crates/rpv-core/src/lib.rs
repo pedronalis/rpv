@@ -94,7 +94,7 @@ pub struct Chapter {
 pub struct Attachment {
     pub name: String,
     pub mime: String,
-    pub data: Vec<u8>,
+    pub data: std::sync::Arc<[u8]>,
 }
 
 #[derive(Clone, Debug)]
