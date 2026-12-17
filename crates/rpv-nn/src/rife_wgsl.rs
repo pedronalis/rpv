@@ -1123,15 +1123,40 @@ fn main(
  @builtin(local_invocation_id) l: vec3<u32>,
  @builtin(local_invocation_index) li: u32
 ) {
-for (var i = li; i < 100u; i += 64u) {
-let gx = i32(wg_id.x * 8u + i % 10u) - 1;
-let gy = i32(wg_id.y * 8u + i / 10u) - 1;
-var em = 0.0;
-if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) {
-let e = abs(level(pic0(u32(gx), u32(gy))) - level(pic1(u32(gx), u32(gy))));
-em = max(e.x, max(e.y, e.z));
+var p0_self = vec4<f32>(0.0);
+var p1_self = vec4<f32>(0.0);
+var em_self = 0.0;
+if (id.x < p.w && id.y < p.h) {
+ p0_self = pic0(id.x, id.y);
+ p1_self = pic1(id.x, id.y);
+ let e = abs(level(p0_self) - level(p1_self));
+ em_self = max(e.x, max(e.y, e.z));
 }
-diff_tile[i] = em;
+diff_tile[(l.y + 1u) * 10u + (l.x + 1u)] = em_self;
+if (li < 36u) {
+ var tx: u32;
+ var ty: u32;
+ if (li < 10u) {
+  tx = li;
+  ty = 0u;
+ } else if (li < 20u) {
+  tx = li - 10u;
+  ty = 9u;
+ } else if (li < 28u) {
+  tx = 0u;
+  ty = 1u + (li - 20u);
+ } else {
+  tx = 9u;
+  ty = 1u + (li - 28u);
+ }
+ let gx = i32(wg_id.x * 8u + tx) - 1;
+ let gy = i32(wg_id.y * 8u + ty) - 1;
+ var em = 0.0;
+ if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) {
+  let e = abs(level(pic0(u32(gx), u32(gy))) - level(pic1(u32(gx), u32(gy))));
+  em = max(e.x, max(e.y, e.z));
+ }
+ diff_tile[ty * 10u + tx] = em;
 }
 "
         + &preload_warp_coarse()
@@ -1178,10 +1203,10 @@ d = max(d, max(diff_tile[row], max(diff_tile[row + 1u], diff_tile[row + 2u])));
 let t = clamp((d - 1.0) / 2.0, 0.0, 1.0);
 wg = nc((1.0 - nc(nc(t * t) * (3.0 - 2.0 * t))) * (1.0 - nc(nc(u * u) * (3.0 - 2.0 * u))));
 }
-let a = pic0(id.x, id.y);
+let a = p0_self;
 var o = rife;
 if (wg > 0.0) {
-let b = pic1(id.x, id.y);
+let b = p1_self;
 o = nc4(rife * (1.0 - wg)) + nc4(mix4(a, b, p.t) * wg);
 }
 let eq = cells(px, py);
@@ -1209,7 +1234,7 @@ n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
 }
 }
 let fr = nc(clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock);
-if (fr > 0.0) { o = nc4(o * (1.0 - fr)) + nc4(mix4(a, pic1(id.x, id.y), p.t) * fr); }
+if (fr > 0.0) { o = nc4(o * (1.0 - fr)) + nc4(mix4(a, p1_self, p.t) * fr); }
 }
 let h = max(clamp(nc((hs.x - 0.34) * 10.0), 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
 if (h > 0.0) { o = nc4(o * (1.0 - h)) + nc4(a * h); }
