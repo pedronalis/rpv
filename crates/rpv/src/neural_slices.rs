@@ -1007,9 +1007,10 @@ pub enum PairKind {
 
 /// The instants a pair invents, in eighths of the way: the middle one.
 pub const MIDDLE_INSTANT: &[u32] = &[4];
-/// The instants the pair after a drawing held on twos or threes invents: a quarter, half and three
-/// quarters of the way, in that order (the order the screen wants them).
-pub const HELD_INSTANTS: &[u32] = &[2, 4, 6];
+/// The instants the pair after a drawing held on twos or threes invents: half, a quarter and three
+/// quarters of the way, in that order. The middle runs first: its bad-fit hold (`Rife::replay`)
+/// decides for the other two; the screen picks each by its instant, whatever the order.
+pub const HELD_INSTANTS: &[u32] = &[4, 2, 6];
 
 /// A run to start: push file frame `id` into RIFE, with `cut` (no pair) when the run before was not
 /// for the frame right before `id`, or across a scene cut.
@@ -4638,7 +4639,7 @@ mod paired_tests {
             (first_step.rife, first_step.first, first_step.last),
             (0..4, true, true)
         );
-        assert_eq!((first_step.replay, first_step.eighths), (false, 2));
+        assert_eq!((first_step.replay, first_step.eighths), (false, 4));
         // Nothing ready yet: a quarter of the pose in, the stored picture, late once.
         assert_eq!(gated(&mut s, 10, Some(2)).adopt, Adopt::Classic);
         assert_eq!(s.pair_counts(), (0, 1));
@@ -4649,16 +4650,19 @@ mod paired_tests {
                 eighths,
             })
         };
-        assert_eq!(s.completed(), ready(2));
-        for k in [4, 6] {
+        assert_eq!(s.completed(), ready(4));
+        // The middle first: never shown a quarter in, shown from half way.
+        assert_eq!(gated(&mut s, 10, Some(2)).adopt, Adopt::Classic);
+        assert_eq!(gated(&mut s, 10, Some(4)).adopt, Adopt::Invented);
+        for k in [2, 6] {
             // The later instants replay the pair's steps, no input, each with its output.
             let step = s.step(false).unwrap();
             assert_eq!((step.rife, step.first, step.last), (2..4, false, true));
             assert_eq!((step.replay, step.eighths, step.generation), (true, k, 2));
-            // Never a later instant early; the latest ready one meanwhile.
+            assert_eq!(s.completed(), ready(k));
+            // Never a later instant early.
             assert_eq!(gated(&mut s, 10, Some(k)).adopt, Adopt::Invented);
             assert_eq!(gated(&mut s, 10, Some(1)).adopt, Adopt::Classic);
-            assert_eq!(s.completed(), ready(k));
         }
         assert_eq!(gated(&mut s, 11, Some(6)).adopt, Adopt::Invented);
         assert_eq!(s.pair_counts(), (0, 1), "one pair, counted once");
@@ -4702,7 +4706,7 @@ mod paired_tests {
         s.begin(start, 2, &rife, 0..4, true);
         s.step(false);
         assert!(!on_13(&mut s).abandoned, "a handed-out instant completes");
-        assert_eq!(s.completed().map(|r| r.eighths), Some(2));
+        assert_eq!(s.completed().map(|r| r.eighths), Some(4));
         assert!(s.step(false).is_none());
         assert_eq!(s.wants().map(|w| w.id), Some(14));
         // Its frame on screen in the middle of a replay: abandoned, never run again.
