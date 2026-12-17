@@ -19,7 +19,7 @@
 12 40 3 f
 3 16 3 f prelu
 3 24 3 f prelu p2
-3 32 3 f prelu
+3 32 3 f prelu p2
 3 16 3 f s2 lrelu
 16 16 2
 16 96 3 s2 x1 lrelu
