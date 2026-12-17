@@ -222,8 +222,8 @@ fn preload_block(
         "{{
 let lx = u32(clamp(i32(floor((f32({px_lo}) + 0.5) / {s}.0 - 0.5)), 0, i32({w} - 1u)));
 let ly = u32(clamp(i32(floor((f32({py_lo}) + 0.5) / {s}.0 - 0.5)), 0, i32({h} - 1u)));
-let hx = u32(min(max(i32(floor((f32({px_hi}) + 0.5) / {s}.0 - 0.5)) + 1, 0), i32({w} - 1u)));
-let hy = u32(min(max(i32(floor((f32({py_hi}) + 0.5) / {s}.0 - 0.5)) + 1, 0), i32({h} - 1u)));
+let hx = u32(min(max(i32(floor((f32({px_hi}) + 0.5) / {s}.0 - 0.5)), 0) + 1, i32({w} - 1u)));
+let hy = u32(min(max(i32(floor((f32({py_hi}) + 0.5) / {s}.0 - 0.5)), 0) + 1, i32({h} - 1u)));
 let ew = hx - lx + 1u;
 let cnt = ew * (hy - ly + 1u);
 if (li == 0u) {{ sm_box{j} = vec3<u32>(lx, ly, ew); }}
