@@ -826,6 +826,7 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
             },
         )
         .unwrap();
+        let unfused_has_head0 = r_unfused.step_names().iter().any(|s| s == "head.0");
         assert!(!r_unfused.fused_frame_in());
         assert!(!r_unfused.fused_frame_out());
         let mut frame_out = FrameOut::new(owner.clone(), size, r_unfused.output()).unwrap();
@@ -874,6 +875,12 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
         )
         .unwrap();
         assert!(r_fused.fused_frame_in());
+        if unfused_has_head0 {
+            assert!(
+                !r_fused.step_names().iter().any(|s| s == "head.0"),
+                "expected colour_yuv_head0 to fuse head.0"
+            );
+        }
         assert_eq!(r_fused.fused_frame_out(), expect_fused_out);
         let mut fallback_out = if r_fused.fused_frame_out() {
             None

@@ -365,6 +365,94 @@ dst[id.y * p.pw + id.x] = o;
     )
 }
 
+/// Fused colour_yuv + head.0 (cin=3, cout=16, k=3, stride=2, Lrelu + int8 quant) in 33x17 SMEM.
+/// Writes `RGB[k]` to binding 10 and packed `head.0` output to binding 3 using exact `wgsl_first_s2` fma order.
+pub fn colour_yuv_head0_wgsl() -> String {
+    let mut s = format!(
+        "{}@group(0) @binding(0) var luma: texture_2d<f32>;
+@group(0) @binding(1) var chroma: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> wts: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> pdst: array<u32>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+var<workgroup> sm_wt: array<vec4<f32>, 108>;
+var<workgroup> sm_b: array<vec4<f32>, 4>;
+var<workgroup> sm_rgb: array<vec4<f32>, 561>;
+@compute @workgroup_size(16, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {{
+ if (li < 108u) {{ sm_wt[li] = wts[p.w_off / 4u + li]; }}
+ if (li < 4u) {{ sm_b[li] = wts[p.b_off / 4u + li]; }}
+ let tile_x0 = i32(wg_id.x * 32u) - 1;
+ let tile_y0 = i32(wg_id.y * 16u) - 1;
+ for (var i = li; i < 561u; i += 128u) {{
+  let tx = i % 33u;
+  let ty = i / 33u;
+  let gx = tile_x0 + i32(tx);
+  let gy = tile_y0 + i32(ty);
+  var sm_v = vec4<f32>(0.0);
+  if (gx >= 0 && gx < i32(p.pw) && gy >= 0 && gy < i32(p.ph)) {{
+   let sx = min(u32(gx), p.w - 1u);
+   let sy = min(u32(gy), p.h - 1u);
+   let ly = textureLoad(luma, vec2<u32>(p.cx + sx, p.cy + sy), 0).x;
+   let lc = textureLoad(chroma, vec2<u32>(p.cx / 2u + sx / 2u, p.cy / 2u + sy / 2u), 0).xy;
+   let c = vec4<f32>(round(vec3<f32>(ly, lc.x, lc.y) * p.scale) / p.unit, 0.0);
+   {}
+   sm_v = o;
+   if (tx >= 1u && tx <= 32u && ty >= 1u && ty <= 16u) {{
+    dst[u32(gy) * p.pw + u32(gx)] = o;
+   }}
+  }}
+  sm_rgb[i] = sm_v;
+ }}
+ workgroupBarrier();
+ let ow = p.pw / 2u;
+ let oh = p.ph / 2u;
+ if (id.x >= ow || id.y >= oh) {{ return; }}
+ let bx = l.x * 2u;
+ let by = l.y * 2u;
+ var a0 = vec4<f32>(0.0);
+ var a1 = vec4<f32>(0.0);
+ var a2 = vec4<f32>(0.0);
+ var a3 = vec4<f32>(0.0);
+",
+        header_with_extra(", cx: u32, cy: u32, scale: f32, unit: f32, w_off: u32, b_off: u32, out_scale: f32, slope: u32"),
+        ycc_to_rgb_expr()
+    );
+    for (ci, lane) in ["x", "y", "z"].iter().enumerate() {
+        for row in 0..3usize {
+            for col in 0..3usize {
+                let wi = ((row * 3 + col) * 3 + ci) * 4;
+                s += &format!(
+                    "{{\nlet v = vec4<f32>(sm_rgb[(by + {row}u) * 33u + (bx + {col}u)].{lane});
+a0 = fma(v, sm_wt[{wi}u], a0);
+a1 = fma(v, sm_wt[{}u], a1);
+a2 = fma(v, sm_wt[{}u], a2);
+a3 = fma(v, sm_wt[{}u], a3);
+}}\n",
+                    wi + 1,
+                    wi + 2,
+                    wi + 3,
+                );
+            }
+        }
+    }
+    s += "let o = (id.y * ow + id.x) * 4u;\nlet slope = bitcast<f32>(p.slope);\n";
+    for j in 0..4u32 {
+        s += &format!(
+            "{{
+var y = a{j} + sm_b[{j}u];
+y = select(y * slope, y, y > vec4<f32>());
+pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));
+}}\n"
+        );
+    }
+    s + "}\n"
+}
+
 /// Block `i`'s input pass: per block-grid pixel the average of its full-size points (one at s = 1), the
 /// channels in the order of `kinds(i)`, as int8 codes `clamp(roundeven(x gain / s_quad), -127, 127)`, packed four
 /// per word (the first channel in the lowest byte), `ceil(cin / 4)` words per pixel (or `2 vec4<u32>` when
@@ -1080,7 +1168,7 @@ pub fn final_420_wgsl() -> String {
     final_impl(true)
 }
 
-/// The fifteen passes: colour, input 0..=4, final, fit, hold, colour_yuv, final_420, input 1..=4 padded to 32 B.
+/// The sixteen passes: colour, input 0..=4, final, fit, hold, colour_yuv, final_420, input 1..=4 padded to 32 B, colour_yuv_head0.
 pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
@@ -1090,5 +1178,6 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("colour_yuv".into(), colour_yuv_wgsl()));
     v.push(("final_420".into(), final_420_wgsl()));
     v.extend((1..5).map(|i| (format!("input{i}_p32"), input_wgsl_mode(i, true))));
+    v.push(("colour_yuv_head0".into(), colour_yuv_head0_wgsl()));
     v
 }

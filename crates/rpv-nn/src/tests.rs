@@ -2288,9 +2288,11 @@ fn rife_passes_compile_and_validate() {
                 );
             }
         }
-        // No builtin that may fuse or reorder what FORMAT spells out.
+        // No builtin that may fuse or reorder what FORMAT spells out (`colour_yuv_head0` preserves `wgsl_first_s2` `fma` order).
         assert!(
-            !source.contains("mix(") && !source.contains("smoothstep") && !source.contains("fma"),
+            !source.contains("mix(")
+                && !source.contains("smoothstep")
+                && (name == "colour_yuv_head0" || !source.contains("fma")),
             "{name}"
         );
         if i == 0 {

@@ -1363,31 +1363,58 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let bytes = std::fs::read(&manifest)?;
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let (q, f) = (gpu.queue, gpu.family);
-    let src = source_buffer(gpu, u64::from(w * h) * 16)?;
-    let mut r = Rife::new(
-        owner.clone(),
-        &manifest,
-        &sha256(&bytes),
-        [w, h],
-        (src.1, u64::from(w * h) * 16),
-    )?;
+    let fused = args.iter().any(|a| a == "--fused");
+    let src = if fused {
+        None
+    } else {
+        Some(source_buffer(gpu, u64::from(w * h) * 16)?)
+    };
+    let mut r = if fused {
+        Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &sha256(&bytes),
+            [w, h],
+            None,
+            NN_BUDGET,
+            rpv_nn::RifeOptions {
+                hold: std::env::var_os("RPV_RIFE_HOLD").as_deref()
+                    != Some(std::ffi::OsStr::new("0")),
+                keep_block4_feat: false,
+                fused_frame_in: true,
+                fused_frame_out: true,
+            },
+        )?
+    } else {
+        Rife::new(
+            owner.clone(),
+            &manifest,
+            &sha256(&bytes),
+            [w, h],
+            (src.as_ref().unwrap().1, u64::from(w * h) * 16),
+        )?
+    };
     let shape = [3, h as usize, w as usize];
-    if !r.hold() {
-        // Texels that would hold the whole picture: an off run that still read them shows picture k everywhere.
-        let (buffer, len) = r.buffer("hold").ok_or("buffer")?;
+    if !r.hold()
+        && let Some((buffer, len)) = r.buffer("hold")
+    {
         let ones: Vec<u8> = std::iter::repeat_n(1f32.to_le_bytes(), len as usize / 4)
             .flatten()
             .collect();
         upload(&*owner, q, f, buffer, &ones)?;
     }
-    for (i, input) in ["--input0", "--input1"].iter().enumerate() {
-        let picture = floats(std::path::Path::new(option(args, input)?))?;
-        if picture.len() != 3 * (w * h) as usize {
-            return Err(format!("{input}: {} floats, not 3 x {h} x {w}", picture.len()).into());
+    if let Some(src_buf) = src.as_ref() {
+        for (i, input) in ["--input0", "--input1"].iter().enumerate() {
+            let picture = floats(std::path::Path::new(option(args, input)?))?;
+            if picture.len() != 3 * (w * h) as usize {
+                return Err(format!("{input}: {} floats, not 3 x {h} x {w}", picture.len()).into());
+            }
+            upload(&*owner, q, f, src_buf.1, &to_quads(&picture, shape))?;
+            let (g, steps) = r.push(i == 0);
+            r.run(q, f, g, steps)?;
         }
-        upload(&*owner, q, f, src.1, &to_quads(&picture, shape))?;
-        let (g, steps) = r.push(i == 0);
-        r.run(q, f, g, steps)?;
+    } else {
+        let _ = r.push(true);
     }
     if let Ok(path) = option(args, "--dump") {
         let (buffer, len) = r.output();
