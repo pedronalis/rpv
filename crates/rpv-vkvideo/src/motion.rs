@@ -3487,7 +3487,6 @@ impl Motion {
                     .record_yuv(cam_cmd, &a_in, &b_in, reset_prev, out)
                     .map_err(|e| Error::Invalid(format!("camflow record_yuv: {e}")))?;
                 let d = &self.ctx.device;
-                compute_barrier(d, cam_cmd);
                 d.cmd_bind_pipeline(
                     cam_cmd,
                     vk::PipelineBindPoint::COMPUTE,

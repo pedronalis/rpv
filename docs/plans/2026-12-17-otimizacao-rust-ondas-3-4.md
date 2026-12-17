@@ -27,9 +27,9 @@ Objetivo: Acelerar os motores neurais (`rpv-nn` Tensor Cores, RIFE e fallback un
   - **Custo estimado:** ~35 min.
   - **Riscos:** Falha de `spirv-val` no aliasing de ponteiro `i32`/`u32` (fallback: `array<vec4<i32>>` + `OP_BITCAST`); nunca usar `wpc = 12` nem `wg_a[2]` em `stride == 2`.
 
-- [ ] 3.2 **Tensor Cores: epílogo `STG.E.128` coalescido, `tile_n` exato e fim de ociosidade de ondas (`coop_spv.rs`, `exec.rs`, `motion.rs`).**
-  - **Escopo:** Inverter o fluxo de saída mantendo `n` externo, estagiar words empacotados na `wg_a` morta e descarregar `STG.E.128` contíguo (e 3× `u32` coalescidos em `cout = 24`), corrigir `tile_n` múltiplo de 16 para `cout ∈ {48, 80, 208}`, ativar `tile_w = 16` em `stride == 1` quando `ow % 32 != 0 && ow % 16 == 0` ou `wgs < 320` (incl. `(16, 8, 64)` no RIFE `b3.res`), e remover barreira redundante em `motion.rs:3487`.
-  - **Prova:** A/B individual em `restore1x`, `restore2x`, `camflow-time` e `rife-pair` (quente + ociosa), bit-exato, `motion_gpu` e `RPV_NN_VALIDATE=1` (`0` achados de sync).
+- [x] 3.2 **Tensor Cores: epílogo `STG.E.128` coalescido (testado/revertido), `tile_n` exato, fim de ociosidade de ondas e barreira redundante (`coop_spv.rs`, `exec.rs`, `motion.rs`).**
+  - **Escopo:** Testados `stage_pdst_v4` (`3.2a1`) e `stage_cout24` (`3.2a2`) para epílogo via SMEM e revertidos por regressão medida em GPU; adotado `tile_n = 48` para `cout ∈ {48, 80, 208}` (`a92e0193`, superando `16`/`32`/`64`), adicionado `grid_hint = 4` `(16, 8, 64)` em `stride == 1` quando `!ow.is_multiple_of(32) && ow.is_multiple_of(16) && gz <= 2` ou `gx*gy*gz < 320` (`1326b2a0`, superando `(16, 4, 64)`), e removida `compute_barrier` redundante em `motion.rs:3490`.
+  - **Prova:** `coop_spv` `3/3` (`spirv-val`), `rpv_nn_check --ignored` `7/7`, `camflow-equal` `3/3`, `r1x`/`r2x`/`b4` `0`-diff, `6/6` testes `motion_gpu` CamFlow sob `RPV_NN_VALIDATE=1` + `VK_LAYER_KHRONOS_validation` (`0` achados de sync). Ganhos sobre `3.1`: `RIFE 1080p` `3.2929 -> 3.2458 ms` (`block2.0 0.0256 -> 0.0205`, `b3.res 0.0276 -> 0.0256`, `block3.28 0.0840 -> 0.0748`, `block4.28 0.0860 -> 0.0758`), `CamFlow 1080p` `0.744 -> 0.742 ms`, `4K` `0.759 -> 0.757 ms`, `restore2x` `1.228 -> 1.225 ms`.
   - **Custo estimado:** ~30 min.
   - **Riscos:** Pressão de registradores no epílogo se `n` deixar de ser o laço externo; nunca ativar `(16, 8, 64)` em `stride == 2`.
 
