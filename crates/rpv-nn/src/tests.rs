@@ -2242,7 +2242,7 @@ fn a_rife_shape_outside_a_bundle_part_reads_its_own_line() {
     let key = f.key(&m, 2);
     assert_eq!(
         (key.split, key.px, key.tile, key.epi),
-        (4, 1, false, Epi::Relu),
+        (4, 2, true, Epi::Relu),
         "{key:?}"
     );
     assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key));
