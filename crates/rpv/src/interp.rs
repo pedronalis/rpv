@@ -623,21 +623,23 @@ impl Interp {
         }
         let want = self.want_2x(t_ns, false);
         // The pair the rule names is (the file frame shown right before the next drawing, that
-        // drawing): a held drawing's repeats are not in `pics`, so the frame after the one on
-        // screen must be `pics[1]` itself.
+        // drawing): a held drawing's repeats are not in `pics`, so `pics[1]` must come right
+        // after the frame on screen, or after one repeat of it.
         let b = self.pics.get(1).map(|p| p.frame.identity());
-        let want = pair_2x(want, ahead[0], b);
         let ahead_kind = [
             ahead[0].and_then(|id| self.pair_kind_2x(id)),
             ahead[1].and_then(|id| self.pair_kind_2x(id)),
         ];
+        let repeat_ahead = ahead_kind[0] == Some(crate::neural_slices::PairKind::Duplicate);
+        let rule_pair = rule_pair_2x(ahead, repeat_ahead, b);
+        let want = pair_2x(want, rule_pair);
         let frame = match (invented, on_screen) {
             (Some(source), Some(on)) => {
                 source.pick(on, ahead, ahead_kind, want == Want2x::Invented, false)
             }
             _ => None,
         };
-        let (show, kind) = shown_2x(want, frame.is_some(), ahead[0].is_some() && ahead[0] == b);
+        let (show, kind) = shown_2x(want, frame.is_some(), rule_pair);
         match frame.filter(|_| show) {
             Some(f) => (Some(Frame::Gpu(f)), kind),
             None => (self.own(media).map(Frame::Gpu), kind),
@@ -1665,14 +1667,21 @@ fn copy_of<T: Clone, E>(
     Ok(frame)
 }
 
+/// "rife2x": whether the pair the rule names (the file frame right before `b`, `b`) is the
+/// scheduler's: the frame after the one on screen is `b`, or it repeats the drawing on screen
+/// (`repeat_ahead`) and `b` comes right after it.
+pub fn rule_pair_2x(ahead: [Option<u64>; 2], repeat_ahead: bool, b: Option<u64>) -> bool {
+    b.is_some() && (ahead[0] == b || (repeat_ahead && ahead[1] == b))
+}
+
 /// "rife2x": the rule's want for the scheduler's pair. The player picks the file frame half a
 /// refresh ahead of the instant the rule reads, so at a frame boundary the file frame on screen
-/// can already be `b` (`pics[1]`) while the instant is still before it: the frame after it
-/// (`next`) is then not `b`, the pair the rule names is not the scheduler's, and that refresh
-/// shows the file frame on screen, asking for no invented picture.
-pub fn pair_2x(want: Want2x, next: Option<u64>, b: Option<u64>) -> Want2x {
+/// can already be `b` (`pics[1]`) while the instant is still before it: the pair the rule names
+/// is then not the scheduler's ([`rule_pair_2x`]), and that refresh shows the file frame on
+/// screen, asking for no invented picture.
+pub fn pair_2x(want: Want2x, rule_pair: bool) -> Want2x {
     match want {
-        Want2x::Invented if next.is_none() || next != b => Want2x::Stored(Kind::Source),
+        Want2x::Invented if !rule_pair => Want2x::Stored(Kind::Source),
         w => w,
     }
 }
@@ -1732,7 +1741,8 @@ impl Want2x {
 }
 
 /// The "rife2x" rule: the refresh at `t_ns` shows the invented picture when
-/// `b - d/2 <= t < b`, `d` the time from the file frame before `b` to `b`, else `a` as stored. A
+/// `b - d/2 <= t < b`, `d` the time from the file frame before `b` to `b` (from `a` when `a` is
+/// held on twos or threes), else `a` as stored. A
 /// cut, a repeated pair or a change of scene ([`SCENE_CHANGE_DIFF`]) gets none. No gap limit, no
 /// camera shift, no blend. `held`: paused or starting, the player's own picture. `repeats` as in
 /// [`decide`] when there is no span.
@@ -1761,7 +1771,21 @@ pub fn want_2x(span: Option<Span2x>, repeats: bool, t_ns: i64, held: bool) -> Wa
     if stats.diff_mean > SCENE_CHANGE_DIFF {
         return Want2x::Stored(Kind::HoldCut);
     }
-    let d = s.b_ns - s.before_b_ns;
+    // A drawing held on twos or threes: the invented picture covers the last half of the pose, so
+    // the motion spreads over it instead of landing in the last half frame. Held longer, it is a
+    // pause, not a cadence: the last half frame, as for a pair without repeats.
+    let step = s.b_ns - s.before_b_ns;
+    let pose = s.b_ns - s.a_ns;
+    let held_on = if step > 0 {
+        (pose + step / 2) / step
+    } else {
+        0
+    };
+    let d = if (2..=3).contains(&held_on) {
+        pose
+    } else {
+        step
+    };
     // b - d/2 <= t, in whole nanoseconds
     if t_ns < s.b_ns && d > 0 && 2 * (s.b_ns - t_ns) <= d {
         Want2x::Invented
@@ -2503,26 +2527,44 @@ mod rife2x_tests {
     }
 
     #[test]
-    fn a_drawing_held_for_three_frames_gets_the_invented_picture_only_in_the_last_half_frame() {
-        // a at 0, its repeats at 1 and 2 file frames, b at 3: d is one file frame, not three
+    fn a_drawing_held_on_twos_or_threes_gets_the_invented_picture_over_the_last_half_of_the_pose() {
+        // on threes: a at 0, its repeats at 1 and 2 file frames, b at 3; d is the whole pose
         let s = span(0, 3 * STEP, 2 * STEP, Some(motion(6.0)));
         let got = refreshes(s, 0, 3 * STEP);
         assert_eq!(got.len(), 21);
         for (t, want) in &got {
-            let last_half = *t >= 3 * STEP - STEP / 2;
-            assert_eq!(*want == Want2x::Invented, last_half, "t = {t}");
+            assert_eq!(
+                *want == Want2x::Invented,
+                2 * (3 * STEP - t) <= 3 * STEP,
+                "t = {t}"
+            );
         }
         assert_eq!(
             got.iter().filter(|(_, w)| *w == Want2x::Invented).count(),
-            3
+            10
         );
-        // no 125 ms limit: a drawing held for four frames (167 ms) is the same
-        let s = span(0, 4 * STEP, 3 * STEP, Some(motion(6.0)));
-        assert_eq!(want_2x(s, false, 4 * STEP - 1, false), Want2x::Invented);
+        // on twos
+        let s = span(0, 2 * STEP, STEP, Some(motion(6.0)));
+        let got = refreshes(s, 0, 2 * STEP);
+        for (t, want) in &got {
+            assert_eq!(*want == Want2x::Invented, *t >= STEP, "t = {t}");
+        }
         assert_eq!(
-            want_2x(s, false, 3 * STEP, false),
-            Want2x::Stored(Kind::Source)
+            got.iter().filter(|(_, w)| *w == Want2x::Invented).count(),
+            7
         );
+        // a pose 1 ms longer (1001/1000 timestamps) is still on threes
+        let s = span(0, 3 * STEP + 1_000_000, 2 * STEP, Some(motion(6.0)));
+        assert_eq!(want_2x(s, false, 2 * STEP, false), Want2x::Invented);
+        // held for four frames or longer (a pause, not a cadence): the last half frame, as before
+        for b in [4 * STEP, 1_000_000_000] {
+            let s = span(0, b, b - STEP, Some(motion(6.0)));
+            assert_eq!(want_2x(s, false, b - STEP / 2, false), Want2x::Invented);
+            assert_eq!(
+                want_2x(s, false, b - STEP / 2 - 1, false),
+                Want2x::Stored(Kind::Source)
+            );
+        }
     }
 
     #[test]
@@ -2588,12 +2630,12 @@ mod rife2x_tests {
         }
         // 39 pairs, 3 or 4 refreshes in each last half (20.85 ms at 6.06 ms)
         assert!((39 * 3..=39 * 4).contains(&invented), "{invented}");
-        // a drawing held over two kept pictures: invented only before the next drawing
+        // a drawing held over two kept pictures: invented over the last half of its pose
         let s = span(kept[0], kept[2], kept[1], Some(motion(6.0)));
         for (t, want) in refreshes(s, kept[0], kept[2]) {
             assert_eq!(
                 want == Want2x::Invented,
-                2 * (kept[2] - t) <= kept[2] - kept[1]
+                2 * (kept[2] - t) <= kept[2] - kept[0]
             );
         }
     }
@@ -2641,17 +2683,19 @@ mod rife2x_tests {
     fn at_a_frame_boundary_the_file_frame_on_screen_never_shows_another_pairs_picture() {
         let (b, next_of_b) = (Some(2), Some(3));
         // The frame before `b` on screen: the rule's pair is the scheduler's.
-        assert_eq!(pair_2x(Want2x::Invented, b, b), Want2x::Invented);
+        assert!(rule_pair_2x([b, next_of_b], false, b));
+        assert_eq!(pair_2x(Want2x::Invented, true), Want2x::Invented);
+        // A repeat of the drawing on screen comes first, then `b`: still the rule's pair.
+        assert!(rule_pair_2x([Some(1), b], true, b));
+        assert!(!rule_pair_2x([Some(1), b], false, b));
         // `b` itself on screen while the instant is still before it: no ask, the file frame.
-        let early = pair_2x(Want2x::Invented, next_of_b, b);
+        assert!(!rule_pair_2x([next_of_b, Some(4)], true, b));
+        let early = pair_2x(Want2x::Invented, false);
         assert_eq!(early, Want2x::Stored(Kind::Source));
         assert_eq!(shown_2x(early, true, false), (false, Kind::Source));
-        assert_eq!(
-            pair_2x(Want2x::Invented, None, None),
-            Want2x::Stored(Kind::Source)
-        );
+        assert!(!rule_pair_2x([None, None], true, None));
         let stored = Want2x::Stored(Kind::HoldCut);
-        assert_eq!(pair_2x(stored, next_of_b, b), stored);
+        assert_eq!(pair_2x(stored, false), stored);
     }
 
     #[test]

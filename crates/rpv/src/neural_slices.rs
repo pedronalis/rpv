@@ -1258,8 +1258,16 @@ impl PairedScheduler {
         // Ready for exactly the pair on screen: a picture made for another next frame (one dropped
         // or reordered) is not this pair's, and counts as missed. Also gated on `restored_ok`
         // when running beside a restoration network so an unrestored invented frame never flashes.
-        let ready = ahead[0].is_some_and(|next| self.ready.contains(&(frame, next))) && restored_ok;
-        if invented && !paused && self.pair_frame != Some(frame) {
+        // A repeat of the drawing on screen ahead: the pair after it, the same motion, shows
+        // early; it is counted once, when its own first frame is on screen.
+        let across = self.ahead_kind[0] == Some(PairKind::Duplicate);
+        let pair = if across {
+            ahead[0].zip(ahead[1])
+        } else {
+            ahead[0].map(|next| (frame, next))
+        };
+        let ready = pair.is_some_and(|p| self.ready.contains(&p)) && restored_ok;
+        if invented && !paused && !across && self.pair_frame != Some(frame) {
             self.pair_frame = Some(frame);
             if ready {
                 self.pairs_shown += 1;
@@ -4054,6 +4062,64 @@ mod paired_tests {
                 before: 12,
             }
         );
+    }
+
+    #[test]
+    fn paired_adopts_the_next_drawings_picture_across_a_repeat_without_counting_it_twice() {
+        use PairKind::{Duplicate, Motion};
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        // 10 a, 11 and 12 its repeats, 13 b (on threes).
+        s.frame(10, [Some(11), Some(12)], false, false);
+        let first = s.wants().unwrap();
+        s.begin(first, 1, &[1.0], 0..1, false);
+        s.step(false);
+        assert!(s.completed().is_none());
+        s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(Duplicate), Some(Motion)],
+            false,
+            false,
+        );
+        let next = s.wants().unwrap();
+        assert_eq!((next.id, next.before), (13, 12));
+        // Asked across the repeat before the picture is ready: the stored one, not counted late.
+        let pick = s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(Duplicate), Some(Motion)],
+            true,
+            false,
+        );
+        assert_eq!(pick.adopt, Adopt::Classic);
+        assert_eq!(s.pair_counts(), (0, 0));
+        s.begin(next, 2, &[1.0], 0..1, true);
+        s.step(false);
+        assert_eq!(s.completed(), Some(Ready { before: 12, id: 13 }));
+        let pick = s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(Duplicate), Some(Motion)],
+            true,
+            false,
+        );
+        assert_eq!(pick.adopt, Adopt::Invented);
+        assert_eq!(s.pair_counts(), (0, 0));
+        // The frame before b on screen: counted once, as without the repeat.
+        let pick = s.frame_kinds(12, [Some(13), None], [Some(Motion), None], true, false);
+        assert_eq!(pick.adopt, Adopt::Invented);
+        assert_eq!(s.pair_counts(), (1, 0));
+        // A motion pair ahead is not a repeat: its picture is never borrowed.
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.ready.push_back((12, 13));
+        let pick = s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(Motion), Some(Motion)],
+            true,
+            false,
+        );
+        assert_eq!(pick.adopt, Adopt::Classic);
     }
 
     #[test]

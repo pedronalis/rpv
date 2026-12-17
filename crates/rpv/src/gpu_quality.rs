@@ -379,14 +379,24 @@ impl<T: Clone> PairFrames<T> {
         }
     }
     /// Releases the ready pairs whose first frame is neither on screen nor ahead, and returns the
-    /// frame of the pair (`on_screen`, the next frame).
-    fn shown(&mut self, on_screen: u64, ahead: [Option<u64>; 2]) -> Option<T> {
+    /// frame of the pair (`on_screen`, the next frame), or of the pair after the next frame when
+    /// that one repeats the drawing on screen.
+    fn shown(
+        &mut self,
+        on_screen: u64,
+        ahead: [Option<u64>; 2],
+        ahead_kind: [Option<neural_slices::PairKind>; 2],
+    ) -> Option<T> {
         self.ready
             .retain(|(b, _, _)| *b == on_screen || ahead.contains(&Some(*b)));
-        let next = ahead[0]?;
+        let pair = if ahead_kind[0] == Some(neural_slices::PairKind::Duplicate) {
+            ahead[0].zip(ahead[1])?
+        } else {
+            (on_screen, ahead[0]?)
+        };
         self.ready
             .iter()
-            .find(|(b, i, _)| (*b, *i) == (on_screen, next))
+            .find(|(b, i, _)| (*b, *i) == pair)
             .map(|(_, _, f)| f.clone())
     }
 }
@@ -399,7 +409,7 @@ impl rpv::interp::Invented for Paired {
         invented: bool,
         paused: bool,
     ) -> Option<rpv_vkvideo::GpuFrame> {
-        let frame = self.frames.shown(on_screen, ahead);
+        let frame = self.frames.shown(on_screen, ahead, ahead_kind);
         let restored_ok = match (self.restore_ready, &frame) {
             (Some(ids), Some(f)) => ids.contains(&Some(f.identity())),
             (Some(_), None) => false,
@@ -6216,10 +6226,17 @@ mod tests {
         f.completed(None);
         assert!(f.input.is_none() && f.writing.is_some());
         f.completed(Some(Ready { before: 1, id: 2 }));
-        assert!(f.shown(1, [Some(2), Some(3)]).is_some());
-        assert!(f.shown(1, [Some(3), None]).is_none());
+        let (dup, motion) = (
+            Some(neural_slices::PairKind::Duplicate),
+            Some(neural_slices::PairKind::Motion),
+        );
+        assert!(f.shown(1, [Some(2), Some(3)], [motion, motion]).is_some());
+        assert!(f.shown(1, [Some(3), None], [motion, None]).is_none());
+        // A repeat of the drawing on screen comes before the pair: its picture shows already.
+        assert!(f.shown(0, [Some(1), Some(2)], [dup, motion]).is_some());
+        assert!(f.shown(0, [Some(1), Some(2)], [motion, motion]).is_none());
         // Frame 1 is behind the screen: its pair goes back.
-        assert!(f.shown(2, [Some(3), None]).is_none());
+        assert!(f.shown(2, [Some(3), None], [motion, None]).is_none());
         assert_eq!(Rc::strong_count(&frame), 1);
         // A pair whose Ready never comes goes back on reset; one named otherwise, at once.
         f.writing = Some((3, 4, frame.clone()));
