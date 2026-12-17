@@ -1223,7 +1223,9 @@ impl Rife {
 
     /// Records `steps` of push `generation` again, on what its earlier ranges left (they must end at or before
     /// where the push has reached): the pair's steps run again after [`Rife::set_timestep`] invent another
-    /// instant of the same pair. The cache's place is unchanged.
+    /// instant of the same pair. The cache's place is unchanged. The fit and hold passes do not run again: the
+    /// bad-fit hold measured at the instant first recorded holds for every instant of the pair (measured off
+    /// the middle, the far warp's own misfit pasted picture k over a face the network had right).
     ///
     /// # Safety
     /// As [`Rife::record`].
@@ -1235,7 +1237,7 @@ impl Rife {
     ) -> Result<()> {
         let (len, push) = (self.steps.len(), self.push_steps);
         self.cache.admit(generation, &steps, len, push, true)?;
-        let result = unsafe { self.record_steps(cb, steps, None) };
+        let result = unsafe { self.record_steps(cb, steps, None, true) };
         if result.is_err() {
             self.cache.abandon();
         }
@@ -1482,7 +1484,7 @@ impl Rife {
         let (len, push) = (self.steps.len(), self.push_steps);
         self.cache.admit(generation, &steps, len, push, false)?;
         let end = steps.end;
-        match unsafe { self.record_steps(cb, steps, queries) } {
+        match unsafe { self.record_steps(cb, steps, queries, false) } {
             Ok(()) => {
                 self.cache.advance(end);
                 Ok(())
@@ -1495,12 +1497,13 @@ impl Rife {
         }
     }
 
-    /// [`Rife::record`]'s commands, for a range already admitted.
+    /// [`Rife::record`]'s commands, for a range already admitted; a `replay` leaves out the fit and hold passes.
     unsafe fn record_steps(
         &mut self,
         cb: vk::CommandBuffer,
         steps: Range<usize>,
         queries: Option<(vk::QueryPool, u32)>,
+        replay: bool,
     ) -> Result<()> {
         let owner = self.owner.clone();
         let d = owner.device();
@@ -1520,6 +1523,7 @@ impl Rife {
                 }
                 let mut end = at + 1;
                 match self.steps[at] {
+                    Step::Pass(7 | 8) if replay => {}
                     Step::Pass(0) if self.yuv_in.is_some() => {
                         let yuv = self.yuv_in.as_mut().unwrap();
                         let [luma, chroma] = yuv.pending_views.ok_or_else(|| {
@@ -1698,7 +1702,7 @@ impl Rife {
 
     /// Records `steps`, submits, waits and confirms (abandons on an error). For tests and tools; the player
     /// records into its own command buffer. A range that does not start where the push's previous one ended
-    /// is a replay, run again on what the earlier runs left: it must end at or before that point.
+    /// is a replay ([`Rife::replay`]), run again on what the earlier runs left: it must end at or before that point.
     pub fn run(
         &mut self,
         queue: vk::Queue,
@@ -1712,7 +1716,7 @@ impl Rife {
         let result = one_shot(&*owner, queue, queue_family, &mut |cb| unsafe {
             if replay {
                 self.cache.admit(generation, &steps, len, push, true)?;
-                self.record_steps(cb, steps.clone(), None)
+                self.record_steps(cb, steps.clone(), None, true)
             } else {
                 self.record(generation, cb, steps.clone(), None)
             }
