@@ -694,6 +694,9 @@ var<workgroup> row1: array<f32, 96>;
 var<workgroup> ev_tile: array<f32, 64>;
 var<workgroup> bal_tile: array<f32, 64>;
 var<workgroup> stroke: array<f32, 64>;
+var<workgroup> row_ev: array<f32, 8>;
+var<workgroup> row_bal: array<f32, 8>;
+var<workgroup> row_stroke: array<f32, 8>;
 var<workgroup> diff: array<vec4<f32>, 16>;
 var<workgroup> gray: array<f32, 16>;
 @compute @workgroup_size(8, 8, 1)
@@ -715,14 +718,15 @@ gray1[i] = lb.x + 2.0 * lb.y + lb.z;
         + "workgroupBarrier();
 let gx = wg_id.x * 8u + l.x;
 let gy = wg_id.y * 8u + l.y;
-if ((l.x & 1u) == 0u && (l.y & 1u) == 0u) {
+if (li < 16u) {
+let wx = wg_id.x * 8u + (li & 3u) * 2u;
+let wy = wg_id.y * 8u + (li >> 2u) * 2u;
 "
-        + &warps("gx", "gy")
+        + &warps("wx", "wy")
         + "let d = nc4((w0 - w1) * 255.0);
 let s = w0 + w1;
-let k = (l.y / 2u) * 4u + l.x / 2u;
-diff[k] = vec4<f32>(d.x, d.y, d.z, nc((4.0 * m) * (1.0 - m)));
-gray[k] = nc(((s.x + s.y) + s.z) * 255.0);
+diff[li] = vec4<f32>(d.x, d.y, d.z, nc((4.0 * m) * (1.0 - m)));
+gray[li] = nc(((s.x + s.y) + s.z) * 255.0);
 }
 for (var i = li; i < 96u; i += 64u) {
 let o = (i / 8u) * 12u + i % 8u;
@@ -747,6 +751,21 @@ ev_tile[li] = ev;
 bal_tile[li] = bal;
 stroke[li] = floor(min(2.0 * ev, 1.0) * 3.0 + 0.5);
 workgroupBarrier();
+if (li < 8u) {
+var se_r = 0.0;
+var sb_r = 0.0;
+for (var x = 0u; x < 8u; x++) {
+let idx = li * 8u + x;
+se_r += ev_tile[idx];
+sb_r += bal_tile[idx];
+}
+row_ev[li] = se_r;
+row_bal[li] = sb_r;
+var r = 0.0;
+for (var x = 8u; x > 0u; x--) { r = r * 4.0 + stroke[li * 8u + x - 1u]; }
+row_stroke[li] = r;
+}
+workgroupBarrier();
 if (li != 0u) { return; }
 var sum = vec4<f32>(0.0);
 var gsum = 0.0;
@@ -765,21 +784,15 @@ tex = tex + abs(gray[k] - gm);
 }
 var se = 0.0;
 var sb = 0.0;
-for (var i = 0u; i < 64u; i++) {
-se += ev_tile[i];
-sb += bal_tile[i];
-}
-var rows: array<f32, 8>;
 for (var y = 0u; y < 8u; y++) {
-var r = 0.0;
-for (var x = 8u; x > 0u; x--) { r = r * 4.0 + stroke[y * 8u + x - 1u]; }
-rows[y] = r;
+se += row_ev[y];
+sb += row_bal[y];
 }
 let o = (wg_id.y * (p.pw / 8u) + wg_id.x) * 4u;
 dst[o] = mean;
 dst[o + 1u] = vec4<f32>(dev, tex, se, sb);
-dst[o + 2u] = vec4<f32>(rows[0], rows[1], rows[2], rows[3]);
-dst[o + 3u] = vec4<f32>(rows[4], rows[5], rows[6], rows[7]);
+dst[o + 2u] = vec4<f32>(row_stroke[0], row_stroke[1], row_stroke[2], row_stroke[3]);
+dst[o + 3u] = vec4<f32>(row_stroke[4], row_stroke[5], row_stroke[6], row_stroke[7]);
 }
 "
 }
