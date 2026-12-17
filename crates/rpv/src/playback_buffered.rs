@@ -14,12 +14,14 @@ const READY: usize = 6;
 
 pub struct Metadata {
     attachments: Vec<Attachment>,
+    shared_attachments: Arc<[(String, Arc<[u8]>)]>,
     streams: Vec<StreamInfo>,
     chapters: Vec<Chapter>,
     dolby_vision_profiles: Vec<(u32, u8)>,
     default_frame_step_ns: Option<u64>,
     /// Keyframe times in player seconds, kept only while the main video decodes on the CPU.
     keyframes: Option<Vec<f64>>,
+    supports_live_subtitle: bool,
 }
 impl Metadata {
     /// Where an arrow from `from` toward `target` lands instead, on a keyframe the CPU decoder
@@ -34,6 +36,9 @@ impl Metadata {
     pub fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
+    pub fn shared_attachments(&self) -> Arc<[(String, Arc<[u8]>)]> {
+        Arc::clone(&self.shared_attachments)
+    }
     pub fn chapters(&self) -> &[Chapter] {
         &self.chapters
     }
@@ -47,21 +52,24 @@ impl Metadata {
     pub fn default_frame_step_ns(&self) -> Option<u64> {
         self.default_frame_step_ns
     }
+    /// True when the active container supports in-place subtitle lookback without seeking video.
+    pub fn supports_live_subtitle(&self) -> bool {
+        self.supports_live_subtitle
+    }
 }
 
 /// Like mpv's keyframe seeks: forward takes the first keyframe at or past `target`, backward the
-/// last one at or before it, so each arrow moves at least its own length; accepted when it is no
-/// farther from `target` than that length.
+/// last one at or before it, so each arrow moves at least its own length, however far that
+/// keyframe is. None (an exact seek) only when no keyframe lies that way.
 fn snap(keyframes: &[f64], from: f64, target: f64) -> Option<f64> {
-    let at = keyframes.partition_point(|&k| k < target);
-    let k = if target > from {
-        keyframes.get(at)
+    if target > from {
+        keyframes.get(keyframes.partition_point(|&k| k < target))
     } else if target < from {
         keyframes[..keyframes.partition_point(|&k| k <= target)].last()
     } else {
         None
-    }?;
-    ((k - target).abs() <= (target - from).abs()).then_some(*k)
+    }
+    .copied()
 }
 
 /// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
@@ -134,6 +142,8 @@ enum Command {
     /// The track and the instant it lands at, as the window read it.
     SelectAudio(u32, f64),
     SelectSubtitle(Option<u32>, f64),
+    /// In-place subtitle change carrying `sub_gen` so stale updates from prior switches drop.
+    SelectSubtitleLive(Option<u32>, f64, u64),
 }
 struct Snapshot {
     current: Option<Frame>,
@@ -157,11 +167,11 @@ impl Snapshot {
         }
     }
 }
-type CueSlot = Arc<std::sync::Mutex<Option<(u64, u64, Vec<crate::subtitle::Cue>)>>>;
+type CueSlot = Arc<std::sync::Mutex<Option<(u64, u64, u64, Vec<crate::subtitle::Cue>)>>>;
 enum Output {
     Cues(CueSlot),
     End(u64, Option<Duration>),
-    Tracks(u64, Option<u32>, Option<u32>),
+    Tracks(u64, u64, Option<u32>, Option<u32>),
     Reply(u64, Result<Snapshot>),
     /// The first picture after a seek's reposition, sent once while it decodes to its target.
     Preview(u64, Frame),
@@ -246,6 +256,9 @@ pub struct Playback {
     cues_epoch: u64,
     cue_slot: Option<CueSlot>,
     generation: u64,
+    subtitle_generation: u64,
+    subtitle_epoch: u64,
+    subtitle_switching: bool,
     /// The target of the seek still decoding (`seek_async`).
     seeking: Option<f64>,
     /// What the seek in flight has shown since the window last asked.
@@ -264,6 +277,28 @@ impl Playback {
     pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
         Ok(Self::from_decoder(Decoder::open_with(path, prefs)?))
     }
+    pub fn open_with_options(
+        path: &Path,
+        prefs: &crate::tracks::Preferences,
+        defer_video: bool,
+        video_device: Option<&Arc<DeviceContext>>,
+    ) -> Result<Self> {
+        let mut this = Self::from_decoder(Decoder::open_with_options(
+            path,
+            prefs,
+            defer_video,
+            video_device,
+        )?);
+        if this
+            .direct
+            .as_ref()
+            .and_then(|m| m.video.as_ref())
+            .is_some_and(|v| v.backend() == "vulkan")
+        {
+            this.demux.keyframes = None;
+        }
+        Ok(this)
+    }
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
             grain_scan: None,
@@ -275,6 +310,14 @@ impl Playback {
             content: crate::neural::Content::Unknown,
             anime_shelf: false,
             demux: Metadata {
+                shared_attachments: Arc::from(
+                    media
+                        .demux
+                        .attachments()
+                        .iter()
+                        .map(|a| (a.name.clone(), Arc::<[u8]>::from(a.data.as_slice())))
+                        .collect::<Vec<_>>(),
+                ),
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
                 chapters: media.demux.chapters().to_vec(),
@@ -304,6 +347,8 @@ impl Playback {
                     .filter(|v| v.backend() != "vulkan")
                     .and_then(|_| media.demux.keyframe_times())
                     .map(|times| times.iter().map(Duration::as_secs_f64).collect()),
+                supports_live_subtitle: media.subtitle_source.is_some()
+                    && media.demux.stream_byte_position().is_some(),
             },
             audio: media.audio.control(),
             current: media.current.take(),
@@ -319,6 +364,9 @@ impl Playback {
             cues_version: media.cues_version,
             cues_epoch: 0,
             generation: 0,
+            subtitle_generation: 0,
+            subtitle_epoch: 0,
+            subtitle_switching: false,
             seeking: None,
             jump: None,
             cue_slot: None,
@@ -399,6 +447,9 @@ impl Playback {
     pub fn content(&self) -> crate::neural::Content {
         self.content
     }
+    pub fn has_device(&self) -> bool {
+        self.direct.as_ref().is_some_and(Decoder::has_device)
+    }
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
         if self.current.is_some() {
             return Err(Error::Invalid(
@@ -469,6 +520,7 @@ impl Playback {
     fn apply(&mut self, state: Snapshot) {
         let cues_changed =
             self.cues_version != state.cues_version || self.cues.len() != state.cues.len();
+        self.subtitle_switching = false;
         self.current = state.current;
         self.duration = state.duration;
         self.eof = state.eof;
@@ -487,9 +539,13 @@ impl Playback {
                 self.eof = true;
                 self.duration = duration;
             }
-            Output::Tracks(generation, audio, subtitle) if generation == self.generation => {
+            Output::Tracks(generation, sub_gen, audio, subtitle)
+                if generation == self.generation =>
+            {
                 self.audio_index = audio;
-                self.subtitle_index = subtitle;
+                if sub_gen == self.subtitle_generation {
+                    self.subtitle_index = subtitle;
+                }
             }
             Output::Error(error) => return Err(error),
             Output::Reply(generation, state) if generation == self.generation => {
@@ -516,13 +572,16 @@ impl Playback {
             .cue_slot
             .as_ref()
             .and_then(|slot| slot.try_lock().ok().and_then(|mut slot| slot.take()));
-        if let Some((generation, version, cues)) = update
+        if let Some((generation, sub_gen, version, cues)) = update
             && generation == self.generation
-            && version != self.cues_version
+            && sub_gen == self.subtitle_generation
         {
-            self.cues = cues;
-            self.cues_version = version;
-            self.cues_epoch = self.cues_epoch.wrapping_add(1);
+            self.subtitle_switching = false;
+            if version != self.cues_version {
+                self.cues = cues;
+                self.cues_version = version;
+                self.cues_epoch = self.cues_epoch.wrapping_add(1);
+            }
         }
     }
     fn drain_notices(&mut self) -> Result<()> {
@@ -735,6 +794,8 @@ impl Playback {
             .map_err(|_| disconnected())?;
         worker.wake();
         self.generation = self.generation.wrapping_add(1);
+        self.subtitle_generation = 0;
+        self.subtitle_switching = false;
         self.pending.clear();
         self.eof = false;
         self.seeking = Some(time);
@@ -744,6 +805,10 @@ impl Playback {
     /// The target of the seek still decoding.
     pub fn seeking(&self) -> Option<f64> {
         self.seeking
+    }
+    /// True while an asynchronous live subtitle switch is waiting on the worker.
+    pub fn subtitle_switching(&self) -> bool {
+        self.subtitle_switching
     }
     /// What the seek in flight showed since the last call: its first picture, or its target.
     pub fn take_jump(&mut self) -> Option<Jump> {
@@ -951,6 +1016,31 @@ impl Playback {
     fn change_subtitle(&mut self, index: Option<u32>) -> Result<()> {
         self.check_subtitle(index)?;
         let time = self.track_change_time();
+        if let Some(worker) = self.worker.as_ref()
+            && self.seeking.is_none()
+            && (index.is_none() || self.demux.supports_live_subtitle())
+        {
+            let sub_gen = self.subtitle_generation.wrapping_add(1);
+            worker
+                .commands
+                .as_ref()
+                .unwrap()
+                .send((
+                    self.generation,
+                    Command::SelectSubtitleLive(index, time, sub_gen),
+                ))
+                .map_err(|_| disconnected())?;
+            worker.wake();
+            self.subtitle_generation = sub_gen;
+            self.subtitle_epoch = self.subtitle_epoch.wrapping_add(1);
+            self.subtitle_switching = true;
+            self.subtitle_index = index;
+            if !self.cues.is_empty() {
+                self.cues.clear();
+                self.cues_epoch = self.cues_epoch.wrapping_add(1);
+            }
+            return Ok(());
+        }
         self.command_async(Command::SelectSubtitle(index, time), time)?;
         self.subtitle_index = index;
         if self.seeking.is_some() && !self.cues.is_empty() {
@@ -962,7 +1052,7 @@ impl Playback {
     }
     pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
-            self.generation,
+            self.generation.wrapping_add(self.subtitle_epoch),
             // The embedded track decoding under the file beside the video changes nothing shown,
             // while dropping a new sidecar bumps `sidecar_version` so the scene rebuilds.
             if self.sidecar_shown {
@@ -1094,6 +1184,13 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
             media.choose_subtitle(index)?;
             media.seek(time)
         }
+        Command::SelectSubtitleLive(index, time, _) => {
+            if !media.switch_subtitle_live(index, time)? {
+                media.choose_subtitle(index)?;
+                media.seek(time)?;
+            }
+            Ok(())
+        }
     }
 }
 /// Every command repositions: its tracks are chosen, then the seek to its target begins.
@@ -1110,7 +1207,7 @@ fn begin(media: &mut Decoder, command: Command) -> Result<(f64, bool)> {
             media.choose_audio(index)?;
             (time, false)
         }
-        Command::SelectSubtitle(index, time) => {
+        Command::SelectSubtitle(index, time) | Command::SelectSubtitleLive(index, time, _) => {
             media.choose_subtitle(index)?;
             (time, false)
         }
@@ -1130,6 +1227,7 @@ fn decode(
     let mut ended = false;
     let mut backpressure = false;
     let mut cues_version = None;
+    let mut sub_gen = 0u64;
     let mut tracks = (media.audio_index, media.subtitle_index);
     let cue_slot: CueSlot = Arc::default();
     // The seek decoding toward its target, a slice per turn: (target, received, preview sent).
@@ -1149,6 +1247,50 @@ fn decode(
             Err(mpsc::TryRecvError::Disconnected) => return,
         };
         if let Some((next, command)) = command {
+            if let Command::SelectSubtitleLive(index, time, next_sub_gen) = command {
+                generation = next;
+                sub_gen = next_sub_gen;
+                media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
+                let live_time = media.audio.clock().max(time);
+                if let Err(error) = media.switch_subtitle_live(index, live_time) {
+                    let _ = output.send(Output::Error(error));
+                    return;
+                }
+                let current_tracks = (media.audio_index, media.subtitle_index);
+                if current_tracks != tracks {
+                    if output
+                        .send(Output::Tracks(
+                            generation,
+                            sub_gen,
+                            current_tracks.0,
+                            current_tracks.1,
+                        ))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tracks = current_tracks;
+                }
+                if cues_version != Some(media.cues_version) {
+                    let update = (
+                        generation,
+                        sub_gen,
+                        media.cues_version,
+                        media.subtitle_cues.clone(),
+                    );
+                    let notify = {
+                        let mut slot = cue_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        let notify = slot.is_none();
+                        *slot = Some(update);
+                        notify
+                    };
+                    if notify && output.send(Output::Cues(cue_slot.clone())).is_err() {
+                        return;
+                    }
+                    cues_version = Some(media.cues_version);
+                }
+                continue;
+            }
             // A newer command seeks too: it takes over the held clock.
             if let Some((_, received, _)) = seeking.take()
                 && let Some(stats) = media.seek_stats.take()
@@ -1159,6 +1301,7 @@ fn decode(
                 );
             }
             generation = next;
+            sub_gen = 0;
             media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
             let received = std::time::Instant::now();
             ended = false;
@@ -1215,6 +1358,7 @@ fn decode(
             if output
                 .send(Output::Tracks(
                     generation,
+                    sub_gen,
                     current_tracks.0,
                     current_tracks.1,
                 ))
@@ -1225,7 +1369,12 @@ fn decode(
             tracks = current_tracks;
         }
         if cues_version != Some(media.cues_version) {
-            let update = (generation, media.cues_version, media.subtitle_cues.clone());
+            let update = (
+                generation,
+                sub_gen,
+                media.cues_version,
+                media.subtitle_cues.clone(),
+            );
             let notify = {
                 let mut slot = cue_slot.lock().unwrap_or_else(|e| e.into_inner());
                 let notify = slot.is_none();
@@ -1266,13 +1415,18 @@ fn decode(
 mod snap_tests {
     use super::snap;
     const KEYS: [f64; 6] = [0.0, 3.5, 7.0, 10.2, 12.0, 30.0];
+    /// Keyframes of the 4:4:4 bench clip `target/h264-bench2/lh-444p10.mkv` (ffprobe
+    /// `-skip_frame nokey`).
+    const LH444_KEYS: [f64; 12] = [
+        0.0, 3.17, 6.882, 12.804, 22.689, 24.107, 27.611, 33.116, 38.121, 44.127, 52.177, 59.393,
+    ];
     #[test]
     fn forward_takes_the_first_keyframe_at_or_past_the_target() {
         assert_eq!(snap(&KEYS, 3.0, 8.0), Some(10.2));
         assert_eq!(snap(&KEYS, 6.0, 11.0), Some(12.0));
         assert_eq!(snap(&KEYS, 2.0, 7.0), Some(7.0));
-        // Only 30.0 lies past 17, 13 s beyond a 5 s arrow's target.
-        assert_eq!(snap(&KEYS, 12.0, 17.0), None);
+        // Only 30.0 lies past 17, 13 s beyond a 5 s arrow's target: it is still taken.
+        assert_eq!(snap(&KEYS, 12.0, 17.0), Some(30.0));
     }
     #[test]
     fn backward_takes_the_last_keyframe_at_or_before_the_target() {
@@ -1294,11 +1448,21 @@ mod snap_tests {
         }
     }
     #[test]
-    fn the_keyframe_must_be_within_the_arrow_length_of_the_target() {
+    fn any_keyframe_that_way_is_taken_however_far() {
         assert_eq!(snap(&KEYS, 20.0, 25.0), Some(30.0));
-        assert_eq!(snap(&KEYS, 18.0, 23.0), None);
+        assert_eq!(snap(&KEYS, 18.0, 23.0), Some(30.0));
+        assert_eq!(snap(&KEYS, 31.0, 36.0), None);
         assert_eq!(snap(&[], 5.0, 10.0), None);
         assert_eq!(snap(&KEYS, 5.0, 5.0), None);
+    }
+    #[test]
+    fn arrows_on_the_444_bench_clip_snap_without_a_distance_limit() {
+        let keys = LH444_KEYS;
+        // Back from 23.90: the last keyframe at or before 18.90 is 12.804, 6.1 s short of it.
+        assert_eq!(snap(&keys, 23.90, 18.90), Some(12.804));
+        // Forward past the last keyframe stays an exact seek.
+        let last = *keys.last().unwrap();
+        assert_eq!(snap(&keys, last + 0.5, last + 5.5), None);
     }
 }
 
@@ -1443,5 +1607,54 @@ mod scan_over_tests {
         playback.apply(snapshot);
         let rev3 = playback.subtitle_revision();
         assert_ne!(rev2, rev3);
+    }
+
+    #[test]
+    fn live_subtitle_switch_keeps_buffered_video_and_avoids_seek() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subtitles.mkv");
+        let mut playback = Playback::open(&path).unwrap();
+        let sub_idx = playback
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == super::StreamKind::Subtitle)
+            .map(|s| s.index)
+            .expect("subtitle stream in fixture");
+        assert!(playback.demux.supports_live_subtitle());
+        playback.audio.pause(true);
+        playback.select_subtitle(None).unwrap();
+        playback.start_buffering().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while playback.pending.len() < 2 && std::time::Instant::now() < deadline {
+            playback.advance(0.0).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !playback.pending.is_empty(),
+            "expected buffered video frames"
+        );
+        let clock_before = playback.audio.clock();
+        let gen_before = playback.generation;
+        playback.select_subtitle(Some(sub_idx)).unwrap();
+        assert!(playback.seeking().is_none(), "live enable must not seek");
+        assert_eq!(playback.generation, gen_before);
+        let cue_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while playback.cues.is_empty() && std::time::Instant::now() < cue_deadline {
+            playback.advance(clock_before).unwrap();
+            playback.poll_cues();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!playback.cues.is_empty(), "expected live subtitle cues");
+        let queued_before_off = playback.pending.len();
+        playback.select_subtitle(None).unwrap();
+        assert!(playback.seeking().is_none(), "live disable must not seek");
+        assert_eq!(playback.generation, gen_before);
+        assert!(
+            playback.cues.is_empty(),
+            "live disable must clear cues at once"
+        );
+        assert_eq!(playback.pending.len(), queued_before_off);
+        assert!((playback.audio.clock() - clock_before).abs() < 1e-6);
     }
 }

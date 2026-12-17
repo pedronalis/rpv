@@ -208,12 +208,10 @@ impl Splitter {
     }
 
     fn shift_incoming(&mut self, n: usize) {
+        // A PES that began inside the bytes just consumed holds the start of
+        // the next frame, so its timestamp belongs to that frame.
         if let Some((at, pts, dts)) = self.incoming {
-            self.incoming = if at >= n {
-                Some((at - n, pts, dts))
-            } else {
-                None
-            };
+            self.incoming = Some((at.saturating_sub(n), pts, dts));
         }
     }
 

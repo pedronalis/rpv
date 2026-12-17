@@ -169,7 +169,7 @@ fn switching_every_track_while_buffered_rebuilds_active_cues_and_changes_generat
         // when it lands.
         assert!(media.subtitle_cues().is_empty());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while media.seeking().is_some() {
+        while media.seeking().is_some() || media.subtitle_switching() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the change never landed"

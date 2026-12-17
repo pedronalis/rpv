@@ -1,11 +1,7 @@
 //! HEVC native parameter and picture chains, borrowing the common owned video session.
 use crate::{
-    CodecCaps, DeviceContext, hevc_validate,
-    resource::Buffer,
-    session::MAX_BITSTREAM,
-    validate::Limits,
-    video_session::{VideoSession, profile},
-    vk_error,
+    CodecCaps, DeviceContext, hevc_validate, session::MAX_BITSTREAM, validate::Limits,
+    video_session::VideoSession, vk_error,
 };
 use ash::{vk, vk::TaggedStructure};
 use rpv_core::{Codec, ColorInfo, Error, Result};
@@ -54,7 +50,6 @@ pub(crate) fn capabilities(ctx: &DeviceContext, p: &Params) -> Result<CodecCaps>
 pub(crate) struct Session {
     gpu: VideoSession,
     pub params: Params,
-    bitstream: Option<Buffer>,
 }
 impl std::ops::Deref for Session {
     type Target = VideoSession;
@@ -75,11 +70,7 @@ impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
         let gpu = VideoSession::new(ctx, caps, extent(&params), pool_layers(&params))?;
-        let mut s = Self {
-            gpu,
-            params,
-            bitstream: None,
-        };
+        let mut s = Self { gpu, params };
         s.set_params(s.params.clone())?;
         Ok(s)
     }
@@ -129,75 +120,64 @@ impl Session {
         self.params = params;
         Ok(())
     }
-    pub fn picture(&mut self, p: &Picture) -> Result<bool> {
-        let live: Vec<_> = self.slots.iter().map(Option::is_some).collect();
-        hevc_validate::picture(
-            p,
-            &Limits {
-                bytes: MAX_BITSTREAM,
-                slots: self.caps.max_dpb_slots,
-                refs: self.caps.max_active_refs,
-            },
-            &live,
-            &self.params,
-        )?;
+    pub fn picture(&mut self, p: &Picture, validated: bool) -> Result<bool> {
+        const MAX_REFS: usize = 16;
+        if !validated {
+            let mut live = [false; 64];
+            let live_len = self.slots.len().min(live.len());
+            for (dst, src) in live[..live_len].iter_mut().zip(&self.slots) {
+                *dst = src.is_some();
+            }
+            hevc_validate::picture(
+                p,
+                &Limits {
+                    bytes: MAX_BITSTREAM,
+                    slots: self.caps.max_dpb_slots,
+                    refs: self.caps.max_active_refs,
+                },
+                &live[..live_len],
+                &self.params,
+            )?;
+        }
+        let n = p.references.len();
+        if n > MAX_REFS {
+            return Err(Error::Invalid(
+                "HEVC reference count exceeds session limit".into(),
+            ));
+        }
         let image = self.gpu.acquire()?;
         let dst = image.resource();
-        let size =
-            (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
-        let buffer = crate::resource::reuse_sized(
-            &mut self.bitstream,
-            size,
-            |b| b.size,
-            || {
-                profile(&self.gpu.caps, |pr| {
-                    Buffer::new(
-                        &self.gpu.ctx,
-                        size.next_power_of_two()
-                            .max(256 * 1024)
-                            .next_multiple_of(self.gpu.caps.bitstream_size_alignment.max(1)),
-                        vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
-                        Some(pr),
-                    )
-                })
-            },
-        )?;
-        buffer.write(&p.bitstream)?;
-        let resources: Vec<_> = p
+        let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
+        let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
+        let mut infos = [vk::VideoDecodeH265DpbSlotInfoKHR::default(); MAX_REFS];
+        for (idx, (i, r)) in p.references.iter().enumerate() {
+            let frame = self
+                .slots
+                .get(*i as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Invalid("inactive HEVC reference slot".into()))?;
+            resources[idx] = frame.lease.image.resource();
+            infos[idx] = vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(r);
+        }
+        let mut references = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS];
+        let mut bound = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS + 1];
+        for (idx, (((i, _), res), info)) in p
             .references
             .iter()
-            .map(|(i, _)| {
-                self.slots[*i as usize]
-                    .as_ref()
-                    .unwrap()
-                    .lease
-                    .image
-                    .resource()
-            })
-            .collect();
-        let mut infos: Vec<_> = p
-            .references
-            .iter()
-            .map(|(_, r)| vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(r))
-            .collect();
-        let references: Vec<_> = p
-            .references
-            .iter()
-            .zip(&resources)
-            .zip(&mut infos)
-            .map(|(((i, _), r), info)| {
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(*i as i32)
-                    .picture_resource(r)
-                    .push(info)
-            })
-            .collect();
-        let mut bound = references.clone();
-        bound.push(
-            vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(-1)
-                .picture_resource(&dst),
-        );
+            .zip(&resources[..n])
+            .zip(&mut infos[..n])
+            .enumerate()
+        {
+            let slot_ref = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(*i as i32)
+                .picture_resource(res)
+                .push(info);
+            references[idx] = slot_ref;
+            bound[idx] = slot_ref;
+        }
+        bound[n] = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(-1)
+            .picture_resource(&dst);
         let mut flags = vk::native::StdVideoDecodeH265ReferenceInfoFlags {
             _bitfield_align_1: [],
             _bitfield_1: vk::native::__BindgenBitfieldUnit::new([0; 1]),
@@ -221,12 +201,9 @@ impl Session {
             .src_buffer_range(size)
             .dst_picture_resource(dst)
             .setup_reference_slot(&setup)
-            .reference_slots(&references)
+            .reference_slots(&references[..n])
             .push(&mut codec);
-        let (success, reused) = self.gpu.submit_reusing(&info, &bound, &image, buffer)?;
-        if let Some(b) = reused {
-            self.bitstream = Some(b);
-        }
+        let success = self.gpu.submit(&info, &bound[..=n], &image, buffer)?;
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {

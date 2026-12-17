@@ -571,10 +571,17 @@ pub fn emit_conv(
     } else {
         1
     };
-    let vecs_per_pix = if pack2 { 1 } else { words_per_col / load_vec };
+    // A 24-channel pixel has three vec2 loads and one padded pair. Stage the whole pixel
+    // at once so the spatial check and address calculation are shared by all three loads.
+    let whole_24 = k_tile == 32 && src_cq == 6;
+    let vecs_per_pix = if pack2 || whole_24 {
+        1
+    } else {
+        words_per_col / load_vec
+    };
     let src_vecs_per_pix = src_cq / load_vec;
     let total_load_vecs = in_h * in_w * vecs_per_pix;
-    let needs_q_check = !pack2 && src_cq < k_chunks * words_per_col;
+    let needs_q_check = !pack2 && !whole_24 && src_cq < k_chunks * words_per_col;
 
     let uses_sa = matches!(key.epi, Epi::Attn | Epi::ResF | Epi::Shuffle2xAdd);
     let uses_sb = key.epi == Epi::Attn;
@@ -1039,25 +1046,59 @@ pub fn emit_conv(
         let pix_g = b.fn_inst(OP_IADD, t_u32, &[row_off, gx_u]);
         let q_off = b.fn_inst(OP_IMUL, t_u32, &[pix_g, c_u_src_vecs]);
         let src_idx = b.fn_inst(OP_IADD, t_u32, &[q_off, q_global]);
-        let src_ptr = b.fn_inst(OP_ACCESS_CHAIN, src_ptr_ty, &[v_src, c_u0, src_idx]);
-        let loaded_src = b.fn_inst(
-            OP_LOAD,
-            src_elem_ty,
-            &[src_ptr, MEM_ACCESS_NON_PRIVATE_POINTER],
-        );
+        let mut source = [0; 3];
+        let vectors = if whole_24 { 3 } else { 1 };
+        for (vector, loaded) in source[..vectors].iter_mut().enumerate() {
+            let at = if vector == 0 {
+                src_idx
+            } else {
+                let offset = c_u(b, vector as u32);
+                b.fn_inst(OP_IADD, t_u32, &[src_idx, offset])
+            };
+            let src_ptr = b.fn_inst(OP_ACCESS_CHAIN, src_ptr_ty, &[v_src, c_u0, at]);
+            *loaded = b.fn_inst(
+                OP_LOAD,
+                src_elem_ty,
+                &[src_ptr, MEM_ACCESS_NON_PRIVATE_POINTER],
+            );
+        }
         b.fn_void(OP_BRANCH, &[ld_merge]);
 
         b.label(ld_merge);
-        let val_phi = b.id();
-        push_inst(
-            &mut b.funcs,
-            OP_PHI,
-            &[src_elem_ty, val_phi, loaded_src, ld_then, src_zero, ld_body],
-        );
-        let wg_stride_words = if pack2 { words_per_col } else { load_vec };
+        for value in &mut source[..vectors] {
+            let val_phi = b.id();
+            push_inst(
+                &mut b.funcs,
+                OP_PHI,
+                &[src_elem_ty, val_phi, *value, ld_then, src_zero, ld_body],
+            );
+            *value = val_phi;
+        }
+        let val_phi = source[0];
+        let wg_stride_words = if pack2 || whole_24 {
+            words_per_col
+        } else {
+            load_vec
+        };
         let c_lv = c_u(b, wg_stride_words);
         let wg_a_base = b.fn_inst(OP_IMUL, t_u32, &[idx_cur, c_lv]);
-        if load_vec == 1 {
+        if whole_24 {
+            for lane_i in 0..8u32 {
+                let comp = if lane_i < 6 {
+                    b.fn_inst(
+                        OP_COMPOSITE_EXTRACT,
+                        t_u32,
+                        &[source[(lane_i / 2) as usize], lane_i % 2],
+                    )
+                } else {
+                    c_u0
+                };
+                let offset = c_u(b, lane_i);
+                let dst_i = b.fn_inst(OP_IADD, t_u32, &[wg_a_base, offset]);
+                let ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, dst_i]);
+                b.fn_void(OP_STORE, &[ptr, comp, MEM_ACCESS_NON_PRIVATE_POINTER]);
+            }
+        } else if load_vec == 1 {
             let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, wg_a_base]);
             b.fn_void(
                 OP_STORE,

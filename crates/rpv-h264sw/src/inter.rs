@@ -17,6 +17,7 @@ use crate::entropy::{Entropy, Front};
 use crate::mc::{RefPic, chroma_block, luma_block};
 use crate::picture::{Motion, Picture, store_mvd, store_refidx};
 use crate::refs::RefMeta;
+use crate::simd;
 use rpv_core::{Error, Result};
 use rpv_h264::syntax::{Pps, PredWeights, Slice, Sps};
 
@@ -246,7 +247,7 @@ fn predict_p_skip(pic: &Picture, mb: usize) -> [i32; 2] {
 /// How the two list predictions of one component combine (clauses 8.4.2.3
 /// and 8.4.3): default averaging, explicit weights from the prediction
 /// weight table, or implicit weights from the picture order counts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Weighting {
     Default,
     /// `(log2_denom, weight_l0, weight_l1, offset_l0, offset_l1)`.
@@ -293,6 +294,20 @@ impl Weighting {
         dst: &mut [u16],
         row: usize,
     ) {
+        let vector = match (self, pred) {
+            (Weighting::Explicit(log2, w0, w1, o0, o1), [true, true]) => {
+                let round = ((o0 + o1 + 1) | 1) << log2;
+                simd::bi_weight::<W>(l0, l1, (w0, w1, round, log2), max, dst, row)
+            }
+            (Weighting::Explicit(log2, w0, w1, o0, o1), [first, second]) if first != second => {
+                let (s, w, o) = if first { (l0, w0, o0) } else { (l1, w1, o1) };
+                simd::weight::<W>(s, (w, o, log2), max, dst, row)
+            }
+            _ => false,
+        };
+        if vector {
+            return;
+        }
         match (self, pred) {
             (_, [false, false]) => rows::<W>(l0, l1, dst, row, |_, _, d| *d = [0; W]),
             (Weighting::Default, [true, false]) => rows::<W>(l0, l1, dst, row, |a, _, d| *d = *a),
@@ -377,6 +392,49 @@ pub struct InterCtx<'a> {
     /// The slice's explicit weight table has a non-default entry.
     pub use_weight: bool,
     pub weights: &'a PredWeights,
+    /// The slice's weighted prediction, resolved once by [`InterCtx::resolve_weights`].
+    pub weight_mode: WeightMode,
+    /// Implicit list 0 weight per reference pair, `list1.len()` per list 0 entry
+    /// ([`WeightMode::Implicit`] only).
+    pub implicit: Vec<i32>,
+}
+
+/// The weighted prediction of a slice (clauses 8.4.2.3 and 8.4.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WeightMode {
+    Default,
+    /// The explicit table, on list 0 of P slices or both lists of B slices.
+    Explicit {
+        bipred: bool,
+    },
+    /// Implicit weights on bipredicted samples of B slices.
+    Implicit,
+}
+
+impl InterCtx<'_> {
+    /// Resolves the slice's weighted prediction once, instead of once per partition and
+    /// component.
+    pub fn resolve_weights(&mut self) {
+        self.weight_mode = if self.slice.kind % 5 == 1 {
+            match self.pps.weighted_bipred {
+                1 if self.use_weight => WeightMode::Explicit { bipred: true },
+                2 => WeightMode::Implicit,
+                _ => WeightMode::Default,
+            }
+        } else if self.pps.weighted && self.use_weight {
+            WeightMode::Explicit { bipred: false }
+        } else {
+            WeightMode::Default
+        };
+        self.implicit = if self.weight_mode == WeightMode::Implicit {
+            (0..self.list0.len())
+                .flat_map(|r0| (0..self.list1.len()).map(move |r1| (r0, r1)))
+                .map(|(r0, r1)| implicit_weight(self, r0, r1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
 }
 
 /// Where the motion data and slice map of a colocated picture live.
@@ -557,9 +615,59 @@ fn implicit_weight(ctx: &InterCtx, ref0: usize, ref1: usize) -> i32 {
     w
 }
 
+/// The weighting of the three components of one partition from the slice's resolved
+/// [`WeightMode`]: [`weighting`] per component.
+fn weightings(ctx: &InterCtx, pred: [bool; 2], refidx: [usize; 2]) -> [Weighting; 3] {
+    match ctx.weight_mode {
+        WeightMode::Default => [Weighting::Default; 3],
+        WeightMode::Implicit => {
+            let w = if pred == [true, true] {
+                // An index outside the lists fails right after, when its picture is looked up.
+                ctx.implicit
+                    .get(refidx[0] * ctx.list1.len() + refidx[1])
+                    .filter(|_| refidx[1] < ctx.list1.len())
+                    .copied()
+                    .unwrap_or(32)
+            } else {
+                32
+            };
+            if w == 32 {
+                [Weighting::Default; 3]
+            } else {
+                [Weighting::Explicit(5, w, 64 - w, 0, 0); 3]
+            }
+        }
+        WeightMode::Explicit { bipred } => {
+            let table = ctx.weights;
+            let (depth_luma, depth_chroma) = (ctx.sps.depth_luma, ctx.sps.depth_chroma);
+            std::array::from_fn(|c| {
+                let entry = |list: usize| -> (i32, i32) {
+                    let ((weight, offset), depth) = if c == 0 {
+                        (table.luma[list][refidx[list]], depth_luma)
+                    } else {
+                        (table.chroma[list][refidx[list]][c - 1], depth_chroma)
+                    };
+                    // Equations 8-286..8-292: coded offsets are in 8-bit units.
+                    (weight, offset * (1 << (depth - 8)))
+                };
+                let log2 = i32::from(if c == 0 {
+                    table.luma_log2
+                } else {
+                    table.chroma_log2
+                });
+                let (w0, o0) = entry(0);
+                let (w1, o1) = if bipred { entry(1) } else { (1, 0) };
+                Weighting::Explicit(log2, w0, w1, o0, o1)
+            })
+        }
+    }
+}
+
 /// The weighting of one component of one partition (clauses 8.4.2.3 and
 /// 8.4.3): implicit weights apply to bipredicted samples only, explicit
 /// ones to every prediction of the slice when the table is non-default.
+/// The per-partition definition, kept as the oracle of [`weightings`].
+#[cfg(test)]
 fn weighting(ctx: &InterCtx, comp: usize, pred: [bool; 2], refidx: [usize; 2]) -> Weighting {
     let table = ctx.weights;
     let entry = |list: usize, i: usize, c: usize| -> (i32, i32) {
@@ -647,22 +755,26 @@ impl Partition {
         // 4:4:4 predicts Cb and Cr with the luma interpolation and the
         // luma geometry (clause 8.4.2.2); 4:2:0/4:2:2 halve the width.
         let chroma444 = ctx.sps.chroma == 3;
+        // Log2 of the chroma subsampling factors.
         let (sub_x, sub_y) = match ctx.sps.chroma {
-            1 => (2, 2),
-            2 => (2, 1),
-            _ => (1, 1),
+            1 => (1u32, 1u32),
+            2 => (1, 0),
+            _ => (0, 0),
         };
-        let chroma_row = 16 / sub_x;
-        let (cw, ch) = (w / sub_x, h / sub_y);
+        let chroma_row = 16 >> sub_x;
+        let (cw, ch) = (w >> sub_x, h >> sub_y);
         let InterMb {
             pred_luma,
             pred_chroma,
             lists,
             ..
         } = out;
+        let weightings = weightings(ctx, self.pred, idx);
+        // Luma is read right away; chroma loads while luma is filtered.
+        self.prefetch_chroma(ctx, mb_x, mb_y);
         for comp in 0..3 {
             let (pw, ph) = if comp == 0 { (w, h) } else { (cw, ch) };
-            let weighting = weighting(ctx, comp, self.pred, idx);
+            let weighting = weightings[comp];
             let (dst, row, at) = if comp == 0 {
                 (
                     &mut pred_luma[..],
@@ -673,8 +785,7 @@ impl Partition {
                 (
                     &mut pred_chroma[comp - 1][..],
                     chroma_row,
-                    (self.y / sub_y as i32) as usize * chroma_row
-                        + (self.x / sub_x as i32) as usize,
+                    (self.y as usize >> sub_y) * chroma_row + (self.x as usize >> sub_x),
                 )
             };
             let dst = &mut dst[at..];
@@ -720,6 +831,40 @@ impl Partition {
             }
         }
         Ok(())
+    }
+
+    /// Starts loading the chroma reference samples the partition reads, so they arrive while its
+    /// luma is filtered. Only published rows are touched; nothing waits.
+    fn prefetch_chroma(&self, ctx: &InterCtx, mb_x: i32, mb_y: i32) {
+        let full = [mb_x + self.x, mb_y + self.y];
+        let (w, h) = (self.w as usize, self.h as usize);
+        for list in 0..2 {
+            if !self.pred[list] {
+                continue;
+            }
+            let Ok(entry) = Self::entry(ctx, list, self.refidx[list]) else {
+                continue;
+            };
+            let Some(pic) = ctx.refs.get(entry) else {
+                continue;
+            };
+            let mv = self.mv[list];
+            if ctx.sps.chroma == 3 {
+                // The six-tap window: two samples before, three after.
+                let (lx, ly) = (full[0] + (mv[0] >> 2) - 2, full[1] + (mv[1] >> 2) - 2);
+                let dims = (pic.width, pic.height);
+                for p in 1..3 {
+                    pic.prefetch(p, dims, lx, ly, w + 5, h + 5);
+                }
+            } else {
+                let (cx, cy, _) = pic.chroma_source(full[0], full[1], mv);
+                let ch = if ctx.sps.chroma == 1 { h >> 1 } else { h };
+                let dims = (pic.chroma_width, pic.chroma_height);
+                for p in 1..3 {
+                    pic.prefetch(p, dims, cx, cy, (w >> 1) + 1, ch + 1);
+                }
+            }
+        }
     }
 
     fn entry(ctx: &InterCtx, list: usize, refidx: u8) -> Result<usize> {
@@ -1554,6 +1699,94 @@ mod tests {
         }
     }
 
+    /// `blend` (AVX2 where the processor has it) against the per-sample oracle: every width
+    /// and height of a partition, 8 and 10 bit, predictions all 0, all maximum and random,
+    /// default averaging, implicit weights and explicit weights with every log2 denominator,
+    /// negative weights and offsets, list 0, list 1 and both.
+    #[test]
+    fn vector_blend_matches_the_sample_oracle() {
+        fn check<const W: usize>(
+            rand: &mut impl FnMut() -> u64,
+            weighting: Weighting,
+            pred: [bool; 2],
+            max: i32,
+            kind: usize,
+        ) -> usize {
+            const ROW: usize = 16;
+            let mut cases = 0;
+            for h in [2, 4, 8, 16] {
+                let n = W * h;
+                let l: [Vec<u16>; 2] = std::array::from_fn(|_| {
+                    (0..n)
+                        .map(|_| match kind {
+                            0 => 0,
+                            1 => max as u16,
+                            _ => (rand() % (max as u64 + 1)) as u16,
+                        })
+                        .collect()
+                });
+                let mut got = [0xaaaau16; 16 * ROW];
+                weighting.blend::<W>(pred, &l[0], &l[1], max, &mut got, ROW);
+                for (k, &v) in got.iter().enumerate() {
+                    let (x, y) = (k % ROW, k / ROW);
+                    let want = if x < W && y < h {
+                        let at = y * W + x;
+                        let (a, b) = (i32::from(l[0][at]), i32::from(l[1][at]));
+                        weighting.sample(pred, a, b, max) as u16
+                    } else {
+                        0xaaaa
+                    };
+                    assert_eq!(
+                        v, want,
+                        "{weighting:?} {pred:?} {W}x{h} max {max} at {x},{y}"
+                    );
+                }
+                cases += 1;
+            }
+            cases
+        }
+        eprintln!("avx2 kernels: {}", simd::avx2());
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut cases = 0;
+        for depth in [8, 10] {
+            let max = (1 << depth) - 1;
+            let o_max = 127 << (depth - 8);
+            let mut all = vec![Weighting::Default];
+            for w in [-64, 0, 21, 32, 64, 128] {
+                all.push(Weighting::Explicit(5, w, 64 - w, 0, 0));
+            }
+            for log2 in 0..=7 {
+                let mut pairs = vec![(1 << log2, 1 << log2), (-128, 127), (127, -128), (0, 0)];
+                for _ in 0..4 {
+                    let mut w = || (rand() % 256) as i32 - 128;
+                    pairs.push((w(), w()));
+                }
+                for (w0, w1) in pairs {
+                    for (o0, o1) in [(0, 0), (-o_max - 1, o_max), (o_max, -o_max - 1), (-3, 5)] {
+                        all.push(Weighting::Explicit(log2, w0, w1, o0, o1));
+                    }
+                }
+            }
+            for w in all {
+                for pred in [[true, false], [false, true], [true, true]] {
+                    for kind in 0..3 {
+                        cases += check::<16>(&mut rand, w, pred, max, kind);
+                        cases += check::<8>(&mut rand, w, pred, max, kind);
+                        cases += check::<4>(&mut rand, w, pred, max, kind);
+                        cases += check::<2>(&mut rand, w, pred, max, kind);
+                    }
+                }
+            }
+        }
+        eprintln!("blend cases: {cases}");
+    }
+
     #[test]
     fn distant_legal_pocs_clip_before_temporal_scaling() {
         let sps = crate::tests::test_sps();
@@ -1593,10 +1826,91 @@ mod tests {
             poc: -1_499_999_900,
             use_weight: false,
             weights: &weights,
+            weight_mode: WeightMode::Default,
+            implicit: Vec::new(),
         };
         // td=127, tb=100, tx=129: DSF=202; implicit L0 weight=14.
         assert_eq!(dist_scale_factor(&ctx, 1_500_000_000, 0), 202);
         assert_eq!(implicit_weight(&ctx, 0, 0), 14);
+    }
+
+    /// The weighting resolved once per slice equals the per-partition definition for every slice
+    /// kind, table mode, list pair and component.
+    #[test]
+    fn slice_resolved_weights_match_the_per_partition_weighting() {
+        let mut sps = crate::tests::test_sps();
+        sps.depth_luma = 10;
+        sps.depth_chroma = 10;
+        let mut pic = crate::tests::test_picture();
+        let meta: Vec<RefMeta> = (0u16..6)
+            .map(|i| RefMeta {
+                slot: i as u8,
+                frame_num: i,
+                long: (i == 4).then_some(u32::from(i)),
+                poc: [-8, 4, 12, -2, 20, 6][i as usize],
+                missing: false,
+            })
+            .collect();
+        let mut weights = PredWeights {
+            luma_log2: 5,
+            chroma_log2: 3,
+            luma: [[(1, 0); 32]; 2],
+            chroma: [[[(1, 0); 2]; 32]; 2],
+        };
+        for list in 0..2 {
+            for i in 0..32 {
+                let v = (list * 32 + i) as i32;
+                weights.luma[list][i] = (v * 7 % 255 - 128, v * 5 % 255 - 128);
+                weights.chroma[list][i] = [(v * 3 % 255 - 128, -v), (v * 11 % 255 - 128, v)];
+            }
+        }
+        let (list0, list1) = ([0u32, 3, 1, 4], [2u32, 5, 4]);
+        let mut cases = 0;
+        for kind in [0, 1, 5, 6] {
+            for weighted in [false, true] {
+                for bipred_idc in 0..3 {
+                    for use_weight in [false, true] {
+                        pic.slices[0].kind = kind;
+                        let mut pps = crate::tests::test_pps();
+                        pps.weighted = weighted;
+                        pps.weighted_bipred = bipred_idc;
+                        let mut ctx = InterCtx {
+                            sps: &sps,
+                            pps: &pps,
+                            slice: &pic.slices[0],
+                            refs: &[],
+                            meta: &meta,
+                            list0: &list0,
+                            list1: &list1,
+                            col: None,
+                            poc: 3,
+                            use_weight,
+                            weights: &weights,
+                            weight_mode: WeightMode::Default,
+                            implicit: Vec::new(),
+                        };
+                        ctx.resolve_weights();
+                        for pred in [[true, false], [false, true], [true, true]] {
+                            for r0 in 0..list0.len() {
+                                for r1 in 0..list1.len() {
+                                    let got = weightings(&ctx, pred, [r0, r1]);
+                                    for (c, got) in got.iter().enumerate() {
+                                        assert_eq!(
+                                            *got,
+                                            weighting(&ctx, c, pred, [r0, r1]),
+                                            "kind={kind} weighted={weighted} idc={bipred_idc} \
+                                             use={use_weight} pred={pred:?} refs={r0}/{r1} comp={c}"
+                                        );
+                                        cases += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4 * 2 * 3 * 2 * 3 * 12 * 3);
     }
 
     /// Motion data of one 4x4 block for the colocated read tests: each

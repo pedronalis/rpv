@@ -8,8 +8,12 @@ var<immediate> p: Params;
 fn chroma(pos: vec2<u32>) -> vec2<f32> {
     let at = min(pos * vec2(p.cw,p.ch) / vec2(p.width,p.height),vec2(p.cw-1u,p.ch-1u)) + vec2(p.crop_x/2u,p.crop_y/2u);
     let scale = select(65535.0,255.0,p.depth==8u);
-    var uv=vec2(textureLoad(u_plane,vec2<i32>(at),0).r,textureLoad(v_plane,vec2<i32>(at),0).r);
-    if p.packed!=0u { uv=textureLoad(u_plane,vec2<i32>(at),0).rg; }
+    var uv: vec2<f32>;
+    if p.packed != 0u {
+        uv = textureLoad(u_plane, vec2<i32>(at), 0).rg;
+    } else {
+        uv = vec2(textureLoad(u_plane, vec2<i32>(at), 0).r, textureLoad(v_plane, vec2<i32>(at), 0).r);
+    }
     return round(uv*scale)/select(1.0,64.0,p.depth==10u && p.top!=0u);
 }
 @compute @workgroup_size(8, 8)

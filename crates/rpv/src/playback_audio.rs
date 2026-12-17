@@ -190,6 +190,16 @@ impl Decoder {
     pub fn time_base(&self) -> Rational {
         self.info.time_base
     }
+    /// Maximum priming window (seconds) before a seek target for codecs whose state is
+    /// strictly finite-horizon without persistent PRNG or out-of-band sync headers.
+    /// `None` means decode every pre-target packet to preserve bit-exact output.
+    pub fn seek_priming_seconds(&self) -> Option<f64> {
+        match self.info.codec {
+            Codec::Pcm | Codec::Flac | Codec::Alac => Some(0.25),
+            Codec::Other(ref name) if name.starts_with("pcm_") => Some(0.25),
+            _ => None,
+        }
+    }
     fn bridge(info: &StreamInfo, coding: AudioCoding) -> Result<BridgeAudioDecoder> {
         BridgeAudioDecoder::with_coding(&Self::bridge_info(info), coding)
     }
@@ -430,12 +440,16 @@ impl Decoder {
                 0 => common(),
                 mask => Some(u64::from(mask)),
             },
-            Inner::Native(_) => match self.info.codec {
+            Inner::Native(decoder) => match self.info.codec {
                 Codec::Alac if channels == 4 => Some(0x107),
                 Codec::Alac | Codec::Flac | Codec::Vorbis | Codec::Mp2 | Codec::Mp3 => common(),
-                // A speaker mask the container states (WAV).
+                // A speaker mask the stream (Blu-ray LPCM) or the container (WAV) states.
+                _ if decoder.channel_mask().is_some() => decoder.channel_mask(),
                 _ if self.channel_mask.is_some() => self.channel_mask,
                 _ if channels <= 2 => common(),
+                // Uncompressed sound without a stated layout takes FFmpeg's default for its
+                // channel count; there is no FFmpeg fallback in the shipped player.
+                _ if rpv_pcm::SampleFormat::from_codec(&self.info.codec).is_ok() => common(),
                 _ => None,
             },
             Inner::Bridge(_) => Some(3),
@@ -1583,6 +1597,184 @@ mod tests {
             assert!(native.iter().any(|sample| sample.abs() > 0.1), "{name}");
             assert_eq!(native, bridge, "{name}");
         }
+    }
+
+    /// One file per uncompressed-sound defect once found (A-law, µ-law, 64 bit, DVD LPCM, the
+    /// container bit depth of AVI, ASF and Matroska), from `generate-pcm-matrix.sh --fixtures`.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn pcm_fixtures_decode_natively_and_equal_the_bridge() {
+        pcm_files_decode_natively_and_equal_the_bridge(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pcm"),
+        );
+    }
+
+    /// Uncompressed sound in every container the player reads: each file written by
+    /// `scripts/generate-pcm-matrix.sh` (in `RPV_PCM_MATRIX`, default `target/pcm-matrix`).
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    #[ignore = "needs the output of scripts/generate-pcm-matrix.sh"]
+    fn pcm_matrix_decodes_natively_and_equals_the_bridge() {
+        let dir = std::env::var_os("RPV_PCM_MATRIX")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pcm-matrix")
+            });
+        pcm_files_decode_natively_and_equal_the_bridge(&dir);
+    }
+
+    /// Every media file in `dir` must decode on the native path, with FFmpeg's sample count and
+    /// FFmpeg's samples; all files run before the verdict so one report lists every failure.
+    #[cfg(feature = "ffmpeg")]
+    fn pcm_files_decode_natively_and_equal_the_bridge(dir: &Path) {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("{dir:?}: {error}"))
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext != "txt"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "{dir:?} is empty");
+        let mut failures = Vec::new();
+        for path in &files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let verdict =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pcm_matrix_case(path)))
+                    .unwrap_or_else(|panic| {
+                        Err(panic
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "panic".into()))
+                    });
+            match verdict {
+                Ok(summary) => eprintln!("PCM-MATRIX ok\t{name}\t{summary}"),
+                Err(reason) => {
+                    eprintln!("PCM-MATRIX FAIL\t{name}\t{reason}");
+                    failures.push(format!("{name}: {reason}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} failed:\n{}",
+            failures.len(),
+            files.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// One matrix file: native demux and decode against the bridge demux and FFmpeg decode.
+    #[cfg(feature = "ffmpeg")]
+    fn pcm_matrix_case(path: &Path) -> std::result::Result<String, String> {
+        let mut source =
+            crate::playback_source::open(path).map_err(|error| format!("open: {error}"))?;
+        let mut reference = rpv_bridge::BridgeDemuxer::open(path)
+            .map_err(|error| format!("bridge open: {error}"))?;
+        let audio = |streams: &[StreamInfo]| {
+            streams
+                .iter()
+                .find(|s| s.kind == StreamKind::Audio)
+                .cloned()
+        };
+        let info = audio(source.demux.streams()).ok_or("no native audio stream")?;
+        let expected = audio(reference.streams()).ok_or("no bridge audio stream")?;
+        let mut actual = Decoder::from_demux(&info, source.demux.as_ref(), true)
+            .map_err(|error| format!("{:?}: decoder: {error}", info.codec))?;
+        if actual.backend() != "native" {
+            return Err(format!("{:?} falls back to FFmpeg", info.codec));
+        }
+        let mut oracle = Decoder::from_demux(&expected, &reference, true).unwrap();
+        oracle.inner = Decoder::oracle(&expected, reference.audio_coding(expected.index)).unwrap();
+        // Real library files: compare only the first RPV_PCM_MATRIX_SECONDS of sound.
+        let seconds: Option<i64> = std::env::var("RPV_PCM_MATRIX_SECONDS")
+            .ok()
+            .and_then(|value| value.parse().ok());
+        let mut outputs = Vec::new();
+        for (decoder, demux, index) in [
+            (&mut actual, source.demux.as_mut(), info.index),
+            (
+                &mut oracle,
+                &mut reference as &mut dyn Demuxer,
+                expected.index,
+            ),
+        ] {
+            let mut pcm = Vec::new();
+            while let Some(packet) = demux
+                .read_packet()
+                .map_err(|error| format!("read: {error}"))?
+            {
+                if packet.stream == index {
+                    let tb = demux
+                        .streams()
+                        .iter()
+                        .find(|s| s.index == index)
+                        .unwrap()
+                        .time_base;
+                    if let (Some(limit), Some(pts)) = (seconds, packet.pts)
+                        && i128::from(pts) * i128::from(tb.num)
+                            > i128::from(limit) * i128::from(tb.den)
+                    {
+                        break;
+                    }
+                    decoder
+                        .send(&packet, None)
+                        .map_err(|error| format!("decode: {error}"))?;
+                    while let Some(frame) = decoder.receive().map_err(|e| e.to_string())? {
+                        pcm.extend(frame.samples);
+                    }
+                }
+            }
+            decoder
+                .finish()
+                .map_err(|error| format!("finish: {error}"))?;
+            while let Some(frame) = decoder.receive().map_err(|e| e.to_string())? {
+                pcm.extend(frame.samples);
+            }
+            outputs.push(pcm);
+        }
+        if actual.backend() != "native" {
+            return Err(format!(
+                "{:?} falls back to FFmpeg while decoding",
+                info.codec
+            ));
+        }
+        if seconds.is_some() {
+            let common = outputs[0].len().min(outputs[1].len());
+            outputs.iter_mut().for_each(|pcm| pcm.truncate(common));
+        }
+        let (native, bridge) = (&outputs[0], &outputs[1]);
+        let codec = format!("{:?}", info.codec);
+        if native.len() != bridge.len() {
+            return Err(format!(
+                "{codec}: {} stereo samples, FFmpeg {}",
+                native.len() / 2,
+                bridge.len() / 2
+            ));
+        }
+        if !native.iter().any(|sample| sample.abs() > 0.05) {
+            return Err(format!("{codec}: silent"));
+        }
+        let (worst, at) = native
+            .iter()
+            .zip(bridge)
+            .map(|(a, b)| (a - b).abs())
+            .enumerate()
+            .fold(
+                (0f32, 0),
+                |best, (i, d)| if d > best.0 { (d, i) } else { best },
+            );
+        if worst > 0.0 {
+            return Err(format!(
+                "{codec}: differs by up to {worst:e} (stereo sample {}, native {} FFmpeg {})",
+                at / 2,
+                native[at],
+                bridge[at]
+            ));
+        }
+        Ok(format!(
+            "{codec}, {} stereo samples equal",
+            native.len() / 2
+        ))
     }
 
     #[cfg(not(feature = "ffmpeg"))]

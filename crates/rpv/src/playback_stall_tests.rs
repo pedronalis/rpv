@@ -340,7 +340,7 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
         panic!("expected initial captions")
     };
     let guard = slot.lock().unwrap();
-    let (_, _, cues) = guard.as_ref().unwrap();
+    let (_, _, _, cues) = guard.as_ref().unwrap();
     assert_eq!(cues.len(), 5000);
     assert!(std::sync::Arc::ptr_eq(cues[0].ass.as_ref().unwrap(), &rich));
     assert_eq!(cues[0].ass.as_ref().unwrap().event.style, "Signs");
@@ -483,7 +483,7 @@ fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
         }
         if let Some(slot) = &cue_slot {
             let update = slot.lock().unwrap().take();
-            let Some((_, _, cues)) = update else {
+            let Some((_, _, _, cues)) = update else {
                 continue;
             };
             cleared = cues

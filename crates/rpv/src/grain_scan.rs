@@ -622,8 +622,7 @@ pub fn scan(path: &Path, cancel: &AtomicBool) -> ScanResult {
         return Err("grain scan decoded no keyframes".into());
     }
     let borrowed = frames.iter().map(Owned::borrowed).collect::<Vec<_>>();
-    let model = grain::measure(&borrowed).map_err(|e| e.to_string())?;
-    let floor = grain::floor(&borrowed).map_err(|e| e.to_string())?;
+    let (model, floor) = grain::measure_with_floor(&borrowed).map_err(|e| e.to_string())?;
     check(cancel)?;
     let high_db = median(frames.iter().filter_map(Owned::high_band_db).collect());
     let content_frames: Vec<kind::Frame> = frames.iter().filter_map(Owned::content).collect();

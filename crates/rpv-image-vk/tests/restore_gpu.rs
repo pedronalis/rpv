@@ -88,6 +88,7 @@ struct Device {
     errors: Arc<AtomicUsize>,
     /// shaderInt8 and shaderIntegerDotProduct were enabled (the network's int8 path).
     int8: bool,
+    storage16: bool,
 }
 // This oracle owns the device until every pipeline and submission is retired.
 unsafe impl DeviceOwner for Device {
@@ -115,6 +116,9 @@ unsafe impl DeviceOwner for Device {
     }
     fn int8_dot_enabled(&self) -> bool {
         self.int8
+    }
+    fn storage16_enabled(&self) -> bool {
+        self.storage16
     }
     fn check(&self) -> rpv_image_vk::Result<()> {
         if self.errors.load(Ordering::SeqCst) == 0 {
@@ -187,6 +191,12 @@ impl Device {
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .unwrap() as u32;
+            let storage16 = instance
+                .get_physical_device_features(physical)
+                .shader_storage_image_extended_formats
+                != 0;
+            let enabled_features = vk::PhysicalDeviceFeatures::default()
+                .shader_storage_image_extended_formats(storage16);
             let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
             instance.get_physical_device_features2(
@@ -207,6 +217,7 @@ impl Device {
                         .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
                             .queue_family_index(family)
                             .queue_priorities(&[1.0])])
+                        .enabled_features(&enabled_features)
                         .push(&mut features)
                         .push(&mut features12),
                     None,
@@ -222,6 +233,7 @@ impl Device {
                 messenger,
                 errors,
                 int8,
+                storage16,
             })
         }
     }
@@ -1635,4 +1647,576 @@ fn extended_h273_matrices_and_primaries_match_cpu_reference() {
         }
     }
     assert_eq!(ctx.errors.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn polar_domain_source_store_covers_sdr_aperture_and_hdr_pq() {
+    let Some(ctx) = guarded_device("polar_domain_source_store_covers_sdr_aperture_and_hdr_pq")
+    else {
+        return;
+    };
+    let check_case = |mut s: Settings, bytes: &[u8], label: &str| {
+        s.filter = Filter::PolarCubic;
+        let (_restored, actual, retained) =
+            run_quantized(ctx.clone(), s.clone(), bytes, 1, false, None);
+        assert_eq!(actual, retained, "{label}: retained mismatch");
+        assert_eq!(
+            actual.len(),
+            (s.canvas[0] * s.canvas[1] * 4) as usize,
+            "{label}: output length"
+        );
+        assert!(
+            actual.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            "{label}: expected opaque alpha"
+        );
+        let lo = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0])
+            .min()
+            .unwrap();
+        let hi = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0])
+            .max()
+            .unwrap();
+        assert!(
+            hi > lo + 10,
+            "{label}: expected non-trivial output range, got [{lo}, {hi}]"
+        );
+    };
+
+    let mut diagonal_bytes = vec![0u8; 64 * 48 + 32 * 24 * 2];
+    for y in 0..48usize {
+        for x in 0..64usize {
+            diagonal_bytes[y * 64 + x] = if x + y > 48 { 200 } else { 40 };
+        }
+    }
+    diagonal_bytes[64 * 48..].fill(128);
+
+    // SDR BT.709 (aperture_enabled shortcut), plain & guided chroma.
+    for guided in [false, true] {
+        let mut s = settings([64, 48], 8, false);
+        s.output = [128, 96];
+        s.canvas = [128, 96];
+        s.chroma_guided = guided;
+        check_case(s, &diagonal_bytes, &format!("sdr-709-guided={guided}"));
+    }
+
+    // SDR Gamma 2.2 & sRGB fallback paths.
+    for transfer in [4u16, 13u16] {
+        let mut s = settings([64, 48], 8, false);
+        s.color.transfer = transfer;
+        s.output = [128, 96];
+        s.canvas = [128, 96];
+        check_case(s, &diagonal_bytes, &format!("sdr-transfer={transfer}"));
+    }
+
+    // Edge-directed 2x luma conversion feeding PolarCubic.
+    let mut edge_bytes = vec![0u8; 32 * 24 + 16 * 12 * 2];
+    for y in 0..24usize {
+        for x in 0..32usize {
+            edge_bytes[y * 32 + x] = if x + y > 24 { 200 } else { 40 };
+        }
+    }
+    edge_bytes[32 * 24..].fill(128);
+    let mut edge_s = settings([32, 24], 8, false);
+    edge_s.edge = true;
+    edge_s.output = [96, 72];
+    edge_s.canvas = [96, 72];
+    check_case(edge_s, &edge_bytes, "edge-polar");
+
+    // HDR PQ & HLG (Domain::Pq shortcut & HLG fallback).
+    let mut pq_bytes = Vec::with_capacity(64 * 48 * 2 + 32 * 24 * 4);
+    for y in 0..48u32 {
+        for x in 0..64u32 {
+            let luma = if x + y > 48 { 680u16 } else { 140u16 };
+            pq_bytes.extend_from_slice(&(luma << 6).to_le_bytes());
+        }
+    }
+    for _ in 0..(32 * 24 * 2) {
+        pq_bytes.extend_from_slice(&(512u16 << 6).to_le_bytes());
+    }
+    for transfer in [16u16, 18u16] {
+        let mut s = settings([64, 48], 10, false);
+        s.color.matrix = 9;
+        s.color.primaries = 9;
+        s.color.transfer = transfer;
+        s.source_peak_nits = 1000.0;
+        s.tone_domain = ToneDomain::Ipt;
+        s.output = [128, 96];
+        s.canvas = [128, 96];
+        check_case(s, &pq_bytes, &format!("hdr-transfer={transfer}"));
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn direct_encode_matches_unfused_across_convert_polar_scalev_and_tone() {
+    let Some(ctx) =
+        guarded_device("direct_encode_matches_unfused_across_convert_polar_scalev_and_tone")
+    else {
+        return;
+    };
+    let run_pair = |s: Settings, bytes: &[u8], label: &str| {
+        let mut unfused_s = s.clone();
+        unfused_s.linear_fp16 = false;
+        let bpp = if s.target.bit_depth <= 8 { 4u64 } else { 8u64 };
+        let byte_len = u64::from(s.canvas[0]) * u64::from(s.canvas[1]) * bpp;
+        let q = Some(restore::level::Quantizer::h26x(
+            restore::level::Codec::Hevc,
+            36,
+        ));
+        let run_one = |plan_s: Settings,
+                       direct: bool|
+         -> (Vec<u8>, Option<[f32; 2]>, Option<[u32; 256]>) {
+            let mut p = Pipeline::new(
+                ctx.clone(),
+                Plan::new(plan_s.clone(), bytes.len() as u64).unwrap(),
+                bytes.len() as u64,
+            )
+            .unwrap();
+            let out = Buffer::new(ctx.clone(), byte_len);
+            unsafe {
+                p.prepare_frame(Input::Cpu(bytes), 0x1234_5678, q, 1.0 / 24.0, false)
+                    .unwrap();
+                p.set_timing(1.0 / 24.0, true).unwrap();
+            }
+            if direct {
+                assert!(p.can_direct_encode(), "{label}: expected direct encode");
+            }
+            submit(&ctx, |cb| unsafe {
+                if direct {
+                    p.record_video_direct_encode(cb).unwrap();
+                } else {
+                    p.record_video(cb).unwrap();
+                    p.record_encode(cb).unwrap();
+                }
+                ctx.device.cmd_copy_image_to_buffer(
+                    cb,
+                    p.encoded().0,
+                    vk::ImageLayout::GENERAL,
+                    out.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: plan_s.canvas[0],
+                            height: plan_s.canvas[1],
+                            depth: 1,
+                        })],
+                );
+                ctx.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                );
+            });
+            let (peak, hist) = if plan_s.measure_peak {
+                unsafe { (Some(p.peak().unwrap()), Some(p.histogram().unwrap())) }
+            } else {
+                (None, None)
+            };
+            (out.bytes(), peak, hist)
+        };
+        let (want, want_peak, want_hist) = run_one(unfused_s, false);
+        let (got, got_peak, got_hist) = run_one(s, true);
+        assert_eq!(got, want, "{label}: fused direct encode mismatch");
+        assert_eq!(got_peak, want_peak, "{label}: peak mismatch");
+        assert_eq!(got_hist, want_hist, "{label}: histogram mismatch");
+    };
+
+    // Varied luma/chroma test pattern covering shadows, midtones, saturated regions and edges.
+    let make_yuv = |[w, h]: [u32; 2], depth: u8| -> Vec<u8> {
+        let mut bytes = vec![];
+        let shift = depth - 8;
+        let mut put = |v: u16| {
+            if depth == 8 {
+                bytes.push(v as u8);
+            } else {
+                bytes.extend_from_slice(&(v << 6).to_le_bytes());
+            }
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let code = 20 + (((x * 13 + y * 29) % 210) as u16);
+                put(code << shift);
+            }
+        }
+        for cy in 0..h.div_ceil(2) {
+            for cx in 0..w.div_ceil(2) {
+                let cb = 48 + (((cx * 17 + cy * 7) % 160) as u16);
+                let cr = 48 + (((cx * 11 + cy * 23) % 160) as u16);
+                put(cb << shift);
+                put(cr << shift);
+            }
+        }
+        bytes
+    };
+
+    let yuv_64x48_8 = make_yuv([64, 48], 8);
+    let yuv_192x108_10 = make_yuv([192, 108], 10);
+
+    // 1. Convert (1:1 SDR): 8-bit & 10-bit target, plain & guided, dither, margins, and sRGB (non-fma).
+    for target_depth in [8u8, 10u8] {
+        for guided in [false, true] {
+            for dither in [false, true] {
+                for (origin, canvas) in [([0u32, 0u32], [64u32, 48u32]), ([7, 5], [80, 60])] {
+                    let mut s = settings([64, 48], 8, true);
+                    s.target.bit_depth = target_depth;
+                    s.chroma_guided = guided;
+                    s.dither = dither;
+                    s.origin = origin;
+                    s.canvas = canvas;
+                    run_pair(
+                        s,
+                        &yuv_64x48_8,
+                        &format!("convert td={target_depth} g={guided} d={dither} o={origin:?}"),
+                    );
+                }
+            }
+        }
+    }
+    {
+        let mut s = settings([64, 48], 8, false);
+        s.color.transfer = 13;
+        s.target.bit_depth = 10;
+        s.dither = true;
+        s.origin = [7, 5];
+        s.canvas = [80, 60];
+        run_pair(s, &yuv_64x48_8, "convert srgb non-fma td=10");
+    }
+
+    // 2. Polar (PolarCubic upscale): 64x48 -> 128x96, 8/10-bit, dither, odd margins.
+    for target_depth in [8u8, 10u8] {
+        for dither in [false, true] {
+            let mut s = settings([64, 48], 8, false);
+            s.filter = Filter::PolarCubic;
+            s.output = [128, 96];
+            s.origin = [7, 5];
+            s.canvas = [144, 108];
+            s.target.bit_depth = target_depth;
+            s.dither = dither;
+            run_pair(
+                s,
+                &yuv_64x48_8,
+                &format!("polar td={target_depth} d={dither}"),
+            );
+        }
+    }
+
+    // 3. ScaleV (separable CatmullRom downscale 192x108 -> 128x72) with restore, margins, dither.
+    for target_depth in [8u8, 10u8] {
+        let mut s = settings([192, 108], 10, true);
+        s.dering = true;
+        s.filter = Filter::CatmullRom;
+        s.output = [128, 72];
+        s.origin = [8, 6];
+        s.canvas = [144, 84];
+        s.target.bit_depth = target_depth;
+        s.dither = true;
+        run_pair(s, &yuv_192x108_10, &format!("scalev td={target_depth}"));
+    }
+
+    // 4. Tone (HDR PQ -> SDR BT.2390 IPT), separable and PolarCubic, with & without measure_peak.
+    for target_depth in [8u8, 10u8] {
+        for measure_peak in [false, true] {
+            let mut sep = settings([192, 108], 10, false);
+            sep.color.matrix = 9;
+            sep.color.primaries = 9;
+            sep.color.transfer = 16;
+            sep.source_peak_nits = 1000.0;
+            sep.tone_domain = ToneDomain::Ipt;
+            sep.filter = Filter::CatmullRom;
+            sep.output = [128, 72];
+            sep.origin = [8, 6];
+            sep.canvas = [144, 84];
+            sep.target.bit_depth = target_depth;
+            sep.dither = true;
+            sep.measure_peak = measure_peak;
+            run_pair(
+                sep,
+                &yuv_192x108_10,
+                &format!("tone-sep td={target_depth} peak={measure_peak}"),
+            );
+
+            let mut pol = settings([64, 48], 8, false);
+            pol.color.matrix = 9;
+            pol.color.primaries = 9;
+            pol.color.transfer = 16;
+            pol.source_peak_nits = 1000.0;
+            pol.tone_domain = ToneDomain::Ipt;
+            pol.filter = Filter::PolarCubic;
+            pol.output = [128, 96];
+            pol.origin = [7, 5];
+            pol.canvas = [144, 108];
+            pol.target.bit_depth = target_depth;
+            pol.dither = true;
+            pol.measure_peak = measure_peak;
+            run_pair(
+                pol,
+                &yuv_64x48_8,
+                &format!("tone-polar td={target_depth} peak={measure_peak}"),
+            );
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+pub(crate) fn restored_chroma_region(stages: [bool; 6]) -> Option<usize> {
+    let [deblock, clean, dering, denoise, guard, deband] = stages;
+    if deband || (!denoise && !guard) {
+        return Some(0);
+    }
+    let count = stages.iter().filter(|&&b| b).count();
+    let region = |idx: usize| {
+        let before = stages[..idx].iter().filter(|&&b| b).count();
+        usize::from((count - before) % 2 == 0)
+    };
+    if dering {
+        Some(region(2))
+    } else if clean {
+        Some(region(1))
+    } else if deblock {
+        Some(region(0))
+    } else {
+        None
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn skip_uv_copy_preserves_chroma_across_multistage_restore_chains() {
+    let Some(ctx) =
+        guarded_device("skip_uv_copy_preserves_chroma_across_multistage_restore_chains")
+    else {
+        return;
+    };
+    let quant = Some(restore::level::Quantizer::h26x(
+        restore::level::Codec::Hevc,
+        40,
+    ));
+    let floor = [0.5; 8];
+    let extent = [64u32, 48u32];
+    let row_words = extent[0].div_ceil(2) as usize;
+    let uv_offset = row_words * extent[1] as usize;
+    let uv_words = row_words * extent[1].div_ceil(2) as usize;
+    let compact_words = uv_offset + uv_words;
+
+    let make_yuv = |depth: u8, flat_luma: bool| {
+        let mut bytes = Vec::new();
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let code = if flat_luma {
+                    if depth == 8 { 128u16 } else { 512u16 }
+                } else {
+                    let base = 40 + ((x * 3 + y * 5) % 140);
+                    let stripe = if (x ^ y) & 1 == 0 { 10 } else { 0 };
+                    let v = base + stripe;
+                    if depth == 8 {
+                        v as u16
+                    } else {
+                        (v << 2) as u16
+                    }
+                };
+                if depth == 8 {
+                    bytes.push(code as u8);
+                } else {
+                    bytes.extend_from_slice(&(code << 6).to_le_bytes());
+                }
+            }
+        }
+        // Colored block steps in Cb and Cr so deblock/clean/dering/deband all act on chroma.
+        for plane in 0..2u32 {
+            for cy in 0..24u32 {
+                for cx in 0..32u32 {
+                    let block = ((cx / 8) + (cy / 8) + plane) & 1;
+                    let code8 = if block == 0 {
+                        84 + (cx % 8) * 3 + (cy % 8) * 2
+                    } else {
+                        172 - (cx % 8) * 3 - (cy % 8) * 2
+                    };
+                    if depth == 8 {
+                        bytes.push(code8 as u8);
+                    } else {
+                        bytes.extend_from_slice(&(((code8 << 2) as u16) << 6).to_le_bytes());
+                    }
+                }
+            }
+        }
+        bytes
+    };
+
+    let configure = |depth: u8, flags: [bool; 6]| {
+        let mut s = settings(extent, depth, false);
+        s.filter = Filter::CatmullRom;
+        s.deblock = flags[0];
+        s.clean = flags[1];
+        s.dering = flags[2];
+        s.denoise = flags[3];
+        s.guard = flags[4];
+        s.deband.enabled = flags[5];
+        s
+    };
+
+    for depth in [8u8, 10u8] {
+        let yuv_flat = make_yuv(depth, true);
+        let yuv_noisy = make_yuv(depth, false);
+
+        let chains: [(&str, [bool; 6], [bool; 6]); 7] = [
+            (
+                "clean_dering_denoise_guard",
+                [false, true, true, true, true, false],
+                [false, true, true, false, false, false],
+            ),
+            (
+                "clean_denoise_guard",
+                [false, true, false, true, true, false],
+                [false, true, false, false, false, false],
+            ),
+            (
+                "deblock_clean_dering_denoise_guard_deband",
+                [true, true, true, true, true, true],
+                [true, true, true, false, false, true],
+            ),
+            (
+                "clean_dering_denoise_guard_deband",
+                [false, true, true, true, true, true],
+                [false, true, true, false, false, true],
+            ),
+            (
+                "dering_denoise",
+                [false, false, true, true, false, false],
+                [false, false, true, false, false, false],
+            ),
+            (
+                "deblock_guard",
+                [true, false, false, false, true, false],
+                [true, false, false, false, false, false],
+            ),
+            (
+                "denoise_guard",
+                [false, false, false, true, true, false],
+                [false, false, false, false, false, false],
+            ),
+        ];
+
+        for (name, full_flags, base_flags) in chains {
+            let mut s_full = configure(depth, full_flags);
+            s_full.output = extent;
+            s_full.canvas = extent;
+            let mut s_base = configure(depth, base_flags);
+            s_base.output = extent;
+            s_base.canvas = extent;
+
+            // Flat luma makes denoise/guard a no-op on Y while skip_uv_copy leaves chroma untouched:
+            // full chain output must match the pre-denoise/guard baseline bit-for-bit.
+            let (full_flat_restored, full_flat_out, full_flat_ret) = run_floored(
+                ctx.clone(),
+                s_full.clone(),
+                &yuv_flat,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(full_flat_out, full_flat_ret, "{name} td={depth} flat ret");
+            let (base_flat_restored, base_flat_out, base_flat_ret) = run_floored(
+                ctx.clone(),
+                s_base.clone(),
+                &yuv_flat,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(base_flat_out, base_flat_ret, "{name} td={depth} base ret");
+            assert_eq!(
+                full_flat_out, base_flat_out,
+                "{name} td={depth}: skip_uv_copy diverged from baseline on encoded RGB"
+            );
+
+            // On `[clean, dering, denoise, guard]` region 0 holds dering's UV directly.
+            if name == "clean_dering_denoise_guard" {
+                let fr = full_flat_restored.as_ref().unwrap();
+                let br = base_flat_restored.as_ref().unwrap();
+                assert_eq!(
+                    &fr[uv_offset..compact_words],
+                    &br[uv_offset..compact_words],
+                    "{name} td={depth}: compact region 0 UV changed"
+                );
+            }
+
+            // Noisy luma + colored chroma exercises active denoise/guard + chroma scaling paths.
+            let (full_noisy_restored, full_noisy_out, full_noisy_ret) = run_floored(
+                ctx.clone(),
+                s_full.clone(),
+                &yuv_noisy,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(
+                full_noisy_out, full_noisy_ret,
+                "{name} td={depth} noisy ret"
+            );
+            if name == "clean_dering_denoise_guard" {
+                let (base_noisy_restored, _, _) = run_floored(
+                    ctx.clone(),
+                    s_base.clone(),
+                    &yuv_noisy,
+                    7,
+                    false,
+                    quant,
+                    (None, false),
+                    &floor,
+                );
+                let fr = full_noisy_restored.as_ref().unwrap();
+                let br = base_noisy_restored.as_ref().unwrap();
+                assert_eq!(
+                    &fr[uv_offset..compact_words],
+                    &br[uv_offset..compact_words],
+                    "{name} td={depth}: noisy compact region 0 UV diverged from [clean, dering]"
+                );
+                assert_ne!(
+                    &fr[..uv_offset],
+                    &br[..uv_offset],
+                    "{name} td={depth}: expected denoise/guard to modify noisy luma"
+                );
+            }
+
+            // Also exercise non-1:1 separable scale so sample_code/sample_code_uv run on scaled path.
+            let mut s_scaled = s_full;
+            s_scaled.output = [96, 72];
+            s_scaled.canvas = [96, 72];
+            let (_, scaled_out, scaled_ret) = run_floored(
+                ctx.clone(),
+                s_scaled,
+                &yuv_noisy,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(scaled_out, scaled_ret, "{name} td={depth} scaled ret");
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }

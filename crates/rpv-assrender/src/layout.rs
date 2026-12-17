@@ -734,6 +734,9 @@ struct FontManager {
     shapers: HashMap<u32, FaceShaper>,
     primary: HashMap<(String, u16, bool), Option<FaceRef>>,
     chars: HashMap<(String, u16, bool, char), Option<FaceRef>>,
+    has_family_cache: HashMap<String, bool>,
+    last_primary: Option<(String, u16, bool, Option<FaceRef>)>,
+    last_char: Option<(String, u16, bool, char, Option<FaceRef>)>,
     metrics: HashMap<(u32, u64), Option<FontMetrics>>,
     bounds: HashMap<(u32, u32, u64), Option<GlyphBounds>>,
     outlines: HashMap<(u32, u32, u64), Option<Arc<Outline>>>,
@@ -762,6 +765,9 @@ impl FontManager {
             shapers: HashMap::new(),
             primary: HashMap::new(),
             chars: HashMap::new(),
+            has_family_cache: HashMap::new(),
+            last_primary: None,
+            last_char: None,
             metrics: HashMap::new(),
             bounds: HashMap::new(),
             outlines: HashMap::new(),
@@ -788,26 +794,55 @@ impl FontManager {
     }
 
     fn face_for(&mut self, style: &GlyphStyle, ch: char) -> Option<FaceRef> {
-        let family = if self.selector.has_family(&style.family) {
-            style.family.clone()
+        let weight = style.weight();
+        let italic = style.italic();
+        if let Some((f, w, it, c, res)) = &self.last_char
+            && *w == weight
+            && *it == italic
+            && *c == ch
+            && f == &style.family
+        {
+            return res.clone();
+        }
+        let has_family = if let Some(&cached) = self.has_family_cache.get(&style.family) {
+            cached
         } else {
-            self.default_family
-                .clone()
-                .unwrap_or_else(|| style.family.clone())
+            let found = self.selector.has_family(&style.family);
+            self.has_family_cache.insert(style.family.clone(), found);
+            found
         };
-        let key = (family, style.weight(), style.italic());
-        let primary = self
-            .primary
-            .entry(key.clone())
-            .or_insert_with(|| self.selector.select(&key.0, key.1, key.2, '\0'))
-            .clone();
-        let char_key = (key.0.clone(), key.1, key.2, ch);
+        let family_owned: Option<String> = if has_family {
+            None
+        } else {
+            self.default_family.clone()
+        };
+        let family = family_owned.as_deref().unwrap_or(style.family.as_str());
+        let primary = if let Some((f, w, it, res)) = &self.last_primary
+            && *w == weight
+            && *it == italic
+            && f == family
+        {
+            res.clone()
+        } else {
+            let key = (family.to_owned(), weight, italic);
+            let res = self
+                .primary
+                .entry(key)
+                .or_insert_with(|| self.selector.select(family, weight, italic, '\0'))
+                .clone();
+            self.last_primary = Some((family.to_owned(), weight, italic, res.clone()));
+            res
+        };
+        let char_key = (family.to_owned(), weight, italic, ch);
         if let Some(cached) = self.chars.get(&char_key) {
-            return cached.clone().or_else(|| primary.clone());
+            let resolved = cached.clone().or_else(|| primary.clone());
+            self.last_char = Some((style.family.clone(), weight, italic, ch, resolved.clone()));
+            return resolved;
         }
         let Some(primary_face) = primary else {
-            let selected = self.selector.select(&key.0, key.1, key.2, ch);
+            let selected = self.selector.select(family, weight, italic, ch);
             self.chars.insert(char_key, selected.clone());
+            self.last_char = Some((style.family.clone(), weight, italic, ch, selected.clone()));
             return selected;
         };
         let covers = self
@@ -817,10 +852,11 @@ impl FontManager {
             Some(primary_face)
         } else {
             self.selector
-                .select(&key.0, key.1, key.2, ch)
+                .select(family, weight, italic, ch)
                 .or(Some(primary_face))
         };
         self.chars.insert(char_key, selected.clone());
+        self.last_char = Some((style.family.clone(), weight, italic, ch, selected.clone()));
         selected
     }
 

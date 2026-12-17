@@ -22,6 +22,10 @@ fn regular_and_fragmented_packets_match_bridge() {
                 "mp4-mp3.mp4",
                 "mp4-alac.mp4",
                 "mov-aac51.mov",
+                "mov-pcm-s24le.mov",
+                "mov-pcm-s24be.mov",
+                "mov-pcm-s32le.mov",
+                "mov-pcm-f32le.mov",
             ]
             .into_iter()
             .map(String::from),

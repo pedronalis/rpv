@@ -58,6 +58,25 @@ impl FontSelector {
         }
     }
 
+    pub fn new_shared(
+        attachments: &[(String, std::sync::Arc<[u8]>)],
+        embedded: &[EmbeddedFont],
+    ) -> FontSelector {
+        let fonts: Vec<(String, std::sync::Arc<[u8]>)> = attachments
+            .iter()
+            .map(|(name, data)| (name.clone(), std::sync::Arc::clone(data)))
+            .chain(embedded.iter().map(|font| {
+                (
+                    font.name.clone(),
+                    std::sync::Arc::<[u8]>::from(font.data.as_slice()),
+                )
+            }))
+            .collect();
+        FontSelector {
+            catalog: std::sync::Arc::new(Catalog::discover_shared(&fonts, None)),
+        }
+    }
+
     /// Chooses the face libass 0.17 would use for this ASS font request.
     ///
     /// * `family` is matched against every localized family, full and PostScript name, ignoring

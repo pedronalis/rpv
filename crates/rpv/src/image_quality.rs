@@ -212,19 +212,20 @@ pub fn canonical_len(frame: &VideoFrame) -> Result<u64> {
     Ok(total as u64)
 }
 
-/// Packs `frame`'s planes tightly into `out`, reusing its capacity without heap reallocation.
-pub fn canonical_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<()> {
+/// Writes `frame`'s planes tightly into `dst` (returning total bytes written), using a single
+/// contiguous copy per plane when `stride == row`.
+pub fn write_canonical_into(frame: &VideoFrame, dst: &mut [u8]) -> Result<usize> {
     let total = canonical_len(frame)? as usize;
+    if dst.len() < total {
+        return Err(Error::Invalid("quality upload destination bound"));
+    }
     let (packing, sub, depth) = layout(frame.format);
     let [w, h] = [frame.width, frame.height];
     let cw = w.div_ceil(1 << sub[0]);
     let ch = h.div_ceil(1 << sub[1]);
     let component = if depth > 8 { 2usize } else { 1 };
     let packed = matches!(packing, Packing::Nv12 | Packing::P010);
-    out.clear();
-    if out.capacity() < total {
-        out.reserve(total - out.capacity());
-    }
+    let mut offset = 0usize;
     for (i, p) in frame.planes.iter().enumerate() {
         let row = if i == 0 {
             w
@@ -233,10 +234,26 @@ pub fn canonical_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<()> {
         } as usize
             * component;
         let rows = if i == 0 { h } else { ch } as usize;
-        for y in 0..rows {
-            out.extend_from_slice(&p.data[y * p.stride..y * p.stride + row]);
+        if p.stride == row {
+            let bytes = row * rows;
+            dst[offset..offset + bytes].copy_from_slice(&p.data[..bytes]);
+            offset += bytes;
+        } else {
+            for y in 0..rows {
+                dst[offset..offset + row]
+                    .copy_from_slice(&p.data[y * p.stride..y * p.stride + row]);
+                offset += row;
+            }
         }
     }
+    Ok(total)
+}
+
+/// Packs `frame`'s planes tightly into `out`, reusing its capacity without heap reallocation.
+pub fn canonical_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<()> {
+    let total = canonical_len(frame)? as usize;
+    out.resize(total, 0);
+    write_canonical_into(frame, out)?;
     Ok(())
 }
 
@@ -914,5 +931,46 @@ mod tests {
             assert_eq!(scratch.as_ptr(), ptr, "{fmt:?} reallocated scratch");
             assert_eq!(scratch.capacity(), cap);
         }
+    }
+
+    #[test]
+    fn write_canonical_into_contiguous_fast_path_matches_padded_rows() {
+        let mut tightly_packed = VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: 4,
+            height: 2,
+            format: PixelFormat::Yuv420p,
+            color: ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![
+                Plane {
+                    stride: 4,
+                    data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                },
+                Plane {
+                    stride: 2,
+                    data: vec![9, 10],
+                },
+                Plane {
+                    stride: 2,
+                    data: vec![11, 12],
+                },
+            ],
+        });
+        let expected = canonical(&tightly_packed).unwrap();
+        let mut direct = vec![0u8; canonical_len(&tightly_packed).unwrap() as usize];
+        let written = write_canonical_into(&tightly_packed, &mut direct).unwrap();
+        assert_eq!(written, expected.len());
+        assert_eq!(direct, expected);
+
+        tightly_packed.planes[0] = Plane {
+            stride: 6,
+            data: vec![1, 2, 3, 4, 99, 99, 5, 6, 7, 8, 99, 99],
+        };
+        assert_eq!(canonical(&tightly_packed).unwrap(), expected);
     }
 }

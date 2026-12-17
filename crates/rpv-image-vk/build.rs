@@ -105,6 +105,7 @@ fn main() {
         "kernels",
     );
     println!("cargo:rerun-if-changed=src/production.wgsl");
+    println!("cargo:rerun-if-changed=src/scale_tile.wgsl");
     println!("cargo:rerun-if-changed=shader_source.rs");
     println!("cargo:rerun-if-changed=../rpv-vkvideo/src/grain.wgsl");
     let kernels = std::fs::read_to_string("src/kernels.wgsl").unwrap();
@@ -122,10 +123,16 @@ fn main() {
     for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
         let source =
             shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float");
+        let encode_source =
+            shader_source::specialized(&production, 22, transfer).replace("FORMAT", "rgba8unorm");
         for (name, guided) in [("plain", false), ("guided", true)] {
             compile(
                 &shader_source::with_guided_chroma(&source, guided),
                 &format!("production-convert-{name}-{transfer}"),
+            );
+            compile(
+                &shader_source::with_guided_chroma(&encode_source, guided),
+                &format!("production-convert-encode-{name}-{transfer}"),
             );
         }
     }
@@ -138,8 +145,20 @@ fn main() {
         "production-pass-1-polar",
     );
     compile(
+        &shader_source::specialized_pass1_polar_encode(&production).replace("FORMAT", "rgba8unorm"),
+        "production-pass-1-polar-encode",
+    );
+    compile(
         &shader_source::specialized_pass2(&production).replace("FORMAT", "rgba32float"),
         "production-pass-2",
+    );
+    compile(
+        &shader_source::specialized_pass2_encode(&production).replace("FORMAT", "rgba8unorm"),
+        "production-pass-2-encode",
+    );
+    compile(
+        &shader_source::specialized(&production, 26, 1).replace("FORMAT", "rgba8unorm"),
+        "production-pass-3-encode",
     );
     for mode in [3, 5, 6, 7, 8, 9, 10] {
         compile(
@@ -199,10 +218,7 @@ fn main() {
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
         for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
             compile(
-                &upscale
-                    .replace("dispatch.mode", "19u")
-                    .replace("params[130u]", &format!("{transfer}u"))
-                    .replace("FORMAT", format),
+                &shader_source::specialized(&upscale, 19, transfer).replace("FORMAT", format),
                 &format!("production-neural-convert-encode-{depth}-{transfer}"),
             );
         }

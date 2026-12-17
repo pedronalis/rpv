@@ -90,6 +90,41 @@ pub fn patch_storage_format_rgba16f(words: &mut [u32]) -> usize {
     patched
 }
 
+/// Rewrites `Rgba8` storage image declarations (format `4`) to `Rgba16` (`10`) and ensures
+/// `OpCapability StorageImageExtendedFormats` (`49`) is present so one compiled SPIR-V module
+/// serves both 8-bit and >8-bit output targets.
+pub fn patch_storage_format_rgba16(words: &mut Vec<u32>) -> usize {
+    let mut patched = 0;
+    let mut has_ext_formats = false;
+    let mut cap_insert = None;
+    let mut at = 5;
+    while at < words.len() {
+        let wc = (words[at] >> 16) as usize;
+        if wc == 0 || at + wc > words.len() {
+            break;
+        }
+        let op = words[at] & 0xffff;
+        if op == 17 {
+            if wc >= 2 && words[at + 1] == 49 {
+                has_ext_formats = true;
+            }
+        } else if cap_insert.is_none() {
+            cap_insert = Some(at);
+        }
+        // OpTypeImage = 25: img_fmt 4 = Rgba8 -> 10 = Rgba16.
+        if op == 25 && wc >= 9 && words[at + 7] == 2 && words[at + 8] == 4 {
+            words[at + 8] = 10;
+            patched += 1;
+        }
+        at += wc;
+    }
+    if patched > 0 && !has_ext_formats {
+        let pos = cap_insert.unwrap_or(words.len());
+        words.splice(pos..pos, [(2 << 16) | 17, 49]);
+    }
+    patched
+}
+
 pub struct Context {
     _entry: ash::Entry,
     pub(crate) instance: ash::Instance,
@@ -97,6 +132,7 @@ pub struct Context {
     pub(crate) device: Option<ash::Device>,
     pub(crate) family: u32,
     pub(crate) fma32_enabled: bool,
+    pub(crate) pipeline_creation_cache_control: bool,
     debug: ash::ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
     errors: Arc<AtomicUsize>,
@@ -141,6 +177,7 @@ impl Context {
             device: None,
             family: 0,
             fma32_enabled: false,
+            pipeline_creation_cache_control: false,
             debug,
             messenger: vk::DebugUtilsMessengerEXT::null(),
             errors: Arc::new(AtomicUsize::new(0)),
@@ -222,12 +259,15 @@ impl Context {
         ctx.fma32_enabled = advertised
             && fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
+        ctx.pipeline_creation_cache_control = supported13.pipeline_creation_cache_control != 0;
         let extensions = if ctx.fma32_enabled {
             vec![ash::khr::shader_fma::NAME.as_ptr()]
         } else {
             vec![]
         };
-        let mut enabled13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let mut enabled13 = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .pipeline_creation_cache_control(ctx.pipeline_creation_cache_control);
         let mut enabled_fma =
             vk::PhysicalDeviceShaderFmaFeaturesKHR::default().shader_fma_float32(true);
         let queues = [queue];
@@ -338,3 +378,24 @@ unsafe extern "system" fn validation(
 #[cfg(test)]
 #[path = "../shader_source.rs"]
 mod shader_source;
+
+#[cfg(test)]
+mod spirv_patch_tests {
+    use super::*;
+
+    #[test]
+    fn patch_storage_format_rgba16_matches_native_rgba16_encode_spirv() {
+        let mut words = decompress_spv(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-encode-8.spv.z"
+        )))
+        .unwrap();
+        let want = decompress_spv(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-encode-16.spv.z"
+        )))
+        .unwrap();
+        assert_eq!(patch_storage_format_rgba16(&mut words), 1);
+        assert_eq!(words, want);
+    }
+}

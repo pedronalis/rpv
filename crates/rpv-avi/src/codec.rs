@@ -385,7 +385,7 @@ pub fn audio(tag: u16, bits: u16) -> Codec {
 
 /// Channel-mask GUID sub-format used by WAVEFORMATEXTENSIBLE. Only the formats AVI actually
 /// carries are special-cased; the standard base GUID falls through to the 16-bit tag.
-pub fn guid(subformat: &[u8; 16]) -> Option<Codec> {
+pub fn guid(subformat: &[u8; 16], bits: u16) -> Option<Codec> {
     const EAC3: [u8; 16] = [
         0xaf, 0x87, 0xfb, 0xa7, 0x02, 0x2d, 0xfb, 0x42, 0xa4, 0xd4, 0x05, 0xcd, 0x93, 0x84, 0x3b,
         0xdd,
@@ -410,7 +410,7 @@ pub fn guid(subformat: &[u8; 16]) -> Option<Codec> {
         ]
     {
         let tag = u16::from_le_bytes([subformat[0], subformat[1]]);
-        Some(audio(tag, 0))
+        Some(audio(tag, bits))
     } else {
         None
     }

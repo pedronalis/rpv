@@ -192,6 +192,9 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
     let mut explicit_ps = false;
     let mut ext_index = 0usize;
     let mut ext_rate = 0u32;
+    // ISO/IEC 14496-3 1.6.2.1: the core rate and channels come before the SBR extension.
+    let (sampling_index, sample_rate) = read_sampling(&mut bits)?;
+    let channel_config = bits.read(4)? as u8;
     if object_type == 5 || object_type == 29 {
         explicit_sbr = true;
         explicit_ps = object_type == 29;
@@ -200,8 +203,6 @@ fn parse_audio_specific_config(data: &[u8]) -> Result<AudioConfig> {
         ext_rate = rate;
         object_type = read_aot(&mut bits)?;
     }
-    let (sampling_index, sample_rate) = read_sampling(&mut bits)?;
-    let channel_config = bits.read(4)? as u8;
     if bits.bits_left() < 1 {
         return Err(Error::Invalid("aac: truncated AudioSpecificConfig".into()));
     }
@@ -1865,6 +1866,17 @@ mod asc_tests {
         let mut pce = decoder;
         pce.positional = false;
         assert_eq!(pce.slot(CPE, 2, &[(SCE, 0), (CPE, 0)]), (CPE, 2));
+    }
+
+    #[test]
+    fn explicit_he_aac_reads_the_core_rate_and_channels_before_the_extension() {
+        // Instagram MP4: AOT 5, core 22.05 kHz stereo, SBR at 44.1 kHz, core AAC-LC.
+        let config = parse_audio_specific_config(&[0x2b, 0x92, 0x08, 0x00]).unwrap();
+        assert_eq!(config.object_type, AOT_LC);
+        assert_eq!(config.sample_rate, 22050);
+        assert_eq!(config.ext_sample_rate, 44100);
+        assert_eq!(config.sbr, 1);
+        assert_eq!(config.layout, vec![(CPE, 0, FRONT, 0)]);
     }
 
     #[test]

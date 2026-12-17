@@ -59,14 +59,15 @@ impl Vp9Decoder {
                 })
             })
         };
-        let mut caps = self.session.as_ref().map(|s| s.caps.clone());
-        let mut params = self.session.as_ref().map(|s| s.params.clone());
+        let mut updated_caps: Option<crate::CodecCaps> = None;
+        let mut updated_params: Option<rpv_vp9::Params> = None;
         let mut reserved = self.session.as_ref().map(|s| s.reserved);
         for e in &events {
             match e {
                 Event::Params(p) => {
-                    let changed = params
+                    let changed = updated_params
                         .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params))
                         .is_some_and(|old| old.profile != p.profile || old.depth != p.depth);
                     if changed && live.iter().any(|&v| v) {
                         return Err(Error::Invalid(
@@ -84,12 +85,17 @@ impl Vp9Decoder {
                         reserved = Some(session::reservation(c.max_extent, p.width, p.height));
                     }
                     session::within_reservation(reserved.unwrap(), p.width, p.height)?;
-                    caps = Some(c);
-                    params = Some(p.clone());
+                    updated_caps = Some(c);
+                    updated_params = Some(p.clone());
                 }
                 Event::Decode(p) => {
-                    let c = caps
+                    let c = updated_caps
                         .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.caps))
+                        .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
+                    let cur_params = updated_params
+                        .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params))
                         .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
                     crate::validate::reference_sizes(
                         p.header.width,
@@ -105,9 +111,7 @@ impl Vp9Decoder {
                             refs: c.max_active_refs,
                         },
                         &live,
-                        params
-                            .as_ref()
-                            .ok_or_else(|| Error::Invalid("picture before parameters".into()))?,
+                        cur_params,
                     )?;
                     dimensions[p.slot as usize] = Some((p.header.width, p.header.height));
                     live[p.slot as usize] = true;
@@ -152,7 +156,7 @@ impl Vp9Decoder {
                         if was_concealing && random_access {
                             session.reset();
                         }
-                        let success = session.picture(&p)?;
+                        let success = session.picture(&p, !was_concealing)?;
                         self.recovery.status(success);
                     }
                     self.live[p.slot as usize] = true;

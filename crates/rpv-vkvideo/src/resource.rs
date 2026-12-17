@@ -3,16 +3,64 @@ use ash::{vk, vk::TaggedStructure};
 use rpv_core::{Error, Result};
 use std::sync::Arc;
 
-/// Select an idle allocation before asking the driver for another one.
-pub(crate) fn reuse_sized<T>(
-    idle: &mut Option<T>,
-    required: u64,
-    capacity: impl FnOnce(&T) -> u64,
-    create: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    match idle.take().filter(|buffer| capacity(buffer) >= required) {
-        Some(buffer) => Ok(buffer),
-        None => create(),
+/// Bounded pool of reusable GPU buffers keyed by byte capacity.
+pub(crate) struct SizedPool<T> {
+    idle: Vec<T>,
+    max_idle: usize,
+}
+
+impl<T> SizedPool<T> {
+    pub fn new(max_idle: usize) -> Self {
+        Self {
+            idle: Vec::with_capacity(max_idle),
+            max_idle,
+        }
+    }
+
+    pub fn take_or_create(
+        &mut self,
+        required: u64,
+        capacity: impl Fn(&T) -> u64,
+        create: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let best = self
+            .idle
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| capacity(b) >= required)
+            .min_by_key(|(_, b)| capacity(b))
+            .map(|(i, _)| i);
+        if let Some(i) = best {
+            return Ok(self.idle.swap_remove(i));
+        }
+        if let Some((smallest, _)) = self
+            .idle
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| capacity(b))
+        {
+            self.idle.swap_remove(smallest);
+        }
+        create()
+    }
+
+    pub fn recycle(&mut self, item: T, capacity: impl Fn(&T) -> u64) {
+        if self.max_idle == 0 {
+            return;
+        }
+        if self.idle.len() < self.max_idle {
+            self.idle.push(item);
+            return;
+        }
+        if let Some((smallest, _)) = self
+            .idle
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| capacity(b))
+            && capacity(&item) > capacity(&self.idle[smallest])
+        {
+            self.idle[smallest] = item;
+        }
     }
 }
 
@@ -22,26 +70,64 @@ mod reuse_tests {
 
     #[test]
     fn completed_bitstream_reuses_capacity_and_grows_only_when_needed() {
-        let mut idle = None;
+        let mut pool = SizedPool::new(4);
         let mut allocations = 0;
         for required in [4096, 1024, 4096, 8192, 2048] {
-            let allocation = reuse_sized(
-                &mut idle,
-                required,
-                |b| *b,
-                || {
-                    allocations += 1;
-                    Ok(required)
-                },
-            )
-            .unwrap();
+            let allocation = pool
+                .take_or_create(
+                    required,
+                    |b| *b,
+                    || {
+                        allocations += 1;
+                        Ok(required)
+                    },
+                )
+                .unwrap();
             assert!(allocation >= required);
-            idle = Some(allocation);
+            pool.recycle(allocation, |b| *b);
         }
         assert_eq!(
             allocations, 2,
             "completed allocations must survive smaller packets"
         );
+    }
+
+    #[test]
+    fn sized_pool_caps_idle_count_and_keeps_largest_buffers() {
+        let mut pool = SizedPool::new(4);
+        for cap in [256u64, 512, 1024, 2048, 4096] {
+            pool.recycle(cap, |b| *b);
+        }
+        assert_eq!(pool.idle.len(), 4);
+        assert!(!pool.idle.contains(&256));
+        let mut allocs = 0;
+        let got = pool
+            .take_or_create(
+                1000,
+                |b| *b,
+                || {
+                    allocs += 1;
+                    Ok(1000)
+                },
+            )
+            .unwrap();
+        assert_eq!(got, 1024);
+        assert_eq!(allocs, 0);
+        // Oversized request evicts smallest undersized entry before allocating.
+        let big = pool
+            .take_or_create(
+                16384,
+                |b| *b,
+                || {
+                    allocs += 1;
+                    Ok(16384)
+                },
+            )
+            .unwrap();
+        assert_eq!(big, 16384);
+        assert_eq!(allocs, 1);
+        assert_eq!(pool.idle.len(), 2);
+        assert!(!pool.idle.contains(&512));
     }
 }
 
@@ -164,12 +250,15 @@ impl Buffer {
         Ok(b)
     }
     pub fn write(&self, data: &[u8]) -> Result<()> {
+        self.write_padded(data, data.len().next_multiple_of(256))
+    }
+    /// Copies `data` and zeroes trailing bytes up to `padded_len` (clamped to buffer capacity) so
+    /// pooled buffers reused with larger driver alignment ranges never expose stale payload bytes.
+    pub fn write_padded(&self, data: &[u8], padded_len: usize) -> Result<()> {
         if data.len() as u64 > self.size {
             return Err(Error::Invalid("bitstream exceeds buffer".into()));
         }
-        // Zero only the alignment tail (<= 256 B) past `data.len()` instead of clearing
-        // the entire multi-megabyte bitstream capacity on every packet.
-        let tail_end = data.len().next_multiple_of(256).min(self.size as usize);
+        let tail_end = padded_tail_end(data.len(), padded_len, self.size as usize);
         if !self.mapped.is_null() {
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped, data.len());
@@ -244,11 +333,63 @@ pub(crate) struct Image {
     pub view: vk::ImageView,
     pub luma: vk::ImageView,
     pub chroma: vk::ImageView,
+    pub luma_storage: vk::ImageView,
+    pub chroma_storage: vk::ImageView,
     pub extent: vk::Extent2D,
     pub format: vk::Format,
     pub initialized: std::sync::atomic::AtomicBool,
 }
 impl Image {
+    pub fn plane_formats(format: vk::Format) -> Option<(vk::Format, vk::Format)> {
+        match format {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM => {
+                Some((vk::Format::R8_UNORM, vk::Format::R8G8_UNORM))
+            }
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => {
+                Some((vk::Format::R16_UNORM, vk::Format::R16G16_UNORM))
+            }
+            _ => None,
+        }
+    }
+    pub fn supports_plain_storage(ctx: &DeviceContext, format: vk::Format) -> bool {
+        if !ctx.storage16_enabled || std::env::var_os("RPV_AV1_GRAIN_SSBO").is_some() {
+            return false;
+        }
+        let Some((luma_fmt, chroma_fmt)) = Self::plane_formats(format) else {
+            return false;
+        };
+        let luma_ok = unsafe {
+            ctx.instance
+                .get_physical_device_format_properties(ctx.pdev, luma_fmt)
+        }
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+        let chroma_ok = unsafe {
+            ctx.instance
+                .get_physical_device_format_properties(ctx.pdev, chroma_fmt)
+        }
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+        if !luma_ok || !chroma_ok {
+            return false;
+        }
+        let query = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::STORAGE,
+            )
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+        let mut properties = vk::ImageFormatProperties2::default();
+        unsafe {
+            ctx.instance
+                .get_physical_device_image_format_properties2(ctx.pdev, &query, &mut properties)
+                .is_ok()
+        }
+    }
     pub fn array(
         ctx: &Arc<DeviceContext>,
         extent: vk::Extent2D,
@@ -256,14 +397,21 @@ impl Image {
         profile: &vk::VideoProfileInfoKHR<'_>,
         layers: u32,
     ) -> Result<Vec<Arc<Self>>> {
-        Self::create(ctx, extent, format, Some(profile), layers)
+        Self::create(ctx, extent, format, Some(profile), layers, false)
     }
     pub fn plain(
         ctx: &Arc<DeviceContext>,
         extent: vk::Extent2D,
         format: vk::Format,
     ) -> Result<Arc<Self>> {
-        Ok(Self::create(ctx, extent, format, None, 1)?.remove(0))
+        Ok(Self::create(ctx, extent, format, None, 1, false)?.remove(0))
+    }
+    pub fn plain_storage(
+        ctx: &Arc<DeviceContext>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Result<Arc<Self>> {
+        Ok(Self::create(ctx, extent, format, None, 1, true)?.remove(0))
     }
     fn create(
         ctx: &Arc<DeviceContext>,
@@ -271,6 +419,7 @@ impl Image {
         format: vk::Format,
         profile: Option<&vk::VideoProfileInfoKHR<'_>>,
         layers: u32,
+        storage: bool,
     ) -> Result<Vec<Arc<Self>>> {
         let extent = planar_extent(extent, format)?;
         let profiles = profile.map(|p| [*p]);
@@ -285,6 +434,8 @@ impl Image {
             | if profile.is_some() {
                 vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
                     | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+            } else if storage {
+                vk::ImageUsageFlags::STORAGE
             } else {
                 vk::ImageUsageFlags::TRANSFER_DST
             };
@@ -374,6 +525,8 @@ impl Image {
                 view: vk::ImageView::null(),
                 luma: vk::ImageView::null(),
                 chroma: vk::ImageView::null(),
+                luma_storage: vk::ImageView::null(),
+                chroma_storage: vk::ImageView::null(),
                 extent,
                 format,
                 initialized: std::sync::atomic::AtomicBool::new(false),
@@ -386,11 +539,8 @@ impl Image {
                         | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                 )?;
             }
-            let (luma, chroma) = if format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
-                (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
-            } else {
-                (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
-            };
+            let (luma, chroma) = Self::plane_formats(format)
+                .ok_or_else(|| Error::Unsupported("unsupported planar format".into()))?;
             i.luma = i.create_view(
                 luma,
                 vk::ImageAspectFlags::PLANE_0,
@@ -401,6 +551,18 @@ impl Image {
                 vk::ImageAspectFlags::PLANE_1,
                 vk::ImageUsageFlags::SAMPLED,
             )?;
+            if storage {
+                i.luma_storage = i.create_view(
+                    luma,
+                    vk::ImageAspectFlags::PLANE_0,
+                    vk::ImageUsageFlags::STORAGE,
+                )?;
+                i.chroma_storage = i.create_view(
+                    chroma,
+                    vk::ImageAspectFlags::PLANE_1,
+                    vk::ImageUsageFlags::STORAGE,
+                )?;
+            }
             images.push(Arc::new(i));
         }
         Ok(images)
@@ -440,7 +602,13 @@ impl Image {
 impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
-            for v in [self.chroma, self.luma, self.view] {
+            for v in [
+                self.chroma_storage,
+                self.luma_storage,
+                self.chroma,
+                self.luma,
+                self.view,
+            ] {
                 if v != vk::ImageView::null() {
                     self.ctx.device.destroy_image_view(v, None);
                 }
@@ -569,6 +737,10 @@ mod tests {
     }
 }
 
+fn padded_tail_end(data_len: usize, padded_len: usize, capacity: usize) -> usize {
+    padded_len.max(data_len).min(capacity)
+}
+
 pub(crate) fn planar_extent(extent: vk::Extent2D, format: vk::Format) -> Result<vk::Extent2D> {
     if extent.width == 0 || extent.height == 0 {
         return Err(Error::Invalid("zero image extent".into()));
@@ -615,5 +787,12 @@ mod planar_tests {
                 }
             );
         }
+    }
+    #[test]
+    fn padded_tail_end_covers_driver_alignment_past_256() {
+        assert_eq!(padded_tail_end(300, 512, 262_144), 512);
+        assert_eq!(padded_tail_end(300, 4096, 262_144), 4096);
+        assert_eq!(padded_tail_end(4096, 4096, 262_144), 4096);
+        assert_eq!(padded_tail_end(500, 4096, 1024), 1024);
     }
 }

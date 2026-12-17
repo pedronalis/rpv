@@ -144,3 +144,61 @@ fn av1_seek_and_rejected_packet_preserve_output_and_old_leases() {
     assert_eq!(hash(held.unwrap().download()), want[0].1);
     println!("144 AV1 hashes and timestamps equal across seek and CPU rejection; old lease valid");
 }
+
+#[test]
+#[ignore = "known-good AV1 8-bit and 10-bit film grain GPU parity; monitor Xid"]
+fn av1_film_grain_8bit_and_10bit_match_dav1d_bit_for_bit() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    for rel in [
+        "../../test-data/conformance/av1/fate/av1-1-b8-23-film_grain-50.ivf",
+        "../../test-data/conformance/av1/fate/av1-1-b10-23-film_grain-50.ivf",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let mut d = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let info = d
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut gpu = VkDecoder::new(&ctx, &info).unwrap();
+        let mut cpu = BridgeVideoDecoder::new(&info).unwrap();
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        let mut held = None;
+        while let Some(pkt) = d.read_packet().unwrap() {
+            if pkt.stream != info.index {
+                continue;
+            }
+            gpu.send(&pkt).unwrap();
+            cpu.send(&pkt).unwrap();
+            while let Some(f) = gpu.receive().unwrap() {
+                if held.is_none() {
+                    held = Some(f.clone());
+                }
+                got.push((f.pts, hash(f.download())));
+            }
+            while let Some(f) = cpu.receive().unwrap() {
+                want.push((f.pts, hash(f)));
+            }
+        }
+        gpu.finish().unwrap();
+        cpu.finish().unwrap();
+        while let Some(f) = gpu.receive().unwrap() {
+            if held.is_none() {
+                held = Some(f.clone());
+            }
+            got.push((f.pts, hash(f.download())));
+        }
+        while let Some(f) = cpu.receive().unwrap() {
+            want.push((f.pts, hash(f)));
+        }
+        assert_eq!(got, want, "{rel}");
+        assert!(!got.is_empty(), "{rel}");
+        drop(gpu);
+        assert_eq!(
+            hash(held.unwrap().download()),
+            want[0].1,
+            "{rel} held lease"
+        );
+    }
+}

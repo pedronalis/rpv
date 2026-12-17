@@ -3,12 +3,15 @@
 use super::*;
 use skrifa::{Tag, attribute::Style, string::StringId};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path as FilePath, PathBuf},
-    sync::{Arc, Mutex},
-    time::SystemTime,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone)]
@@ -72,8 +75,6 @@ struct Face {
     postscript_outlines: bool,
     variable: bool,
     score: u32,
-    /// Insertion order; attached fonts are inserted before system fonts.
-    order: usize,
     attachment_name: Option<String>,
 }
 
@@ -131,12 +132,11 @@ impl Face {
             postscript_outlines: false,
             variable: false,
             score: 0,
-            order: 0,
             attachment_name: None,
         }
     }
 
-    fn face_ref(&self) -> FaceRef {
+    fn face_ref(&self, order: usize) -> FaceRef {
         FaceRef {
             family: self.families.first().cloned().unwrap_or_default(),
             full_name: self.name.clone(),
@@ -154,7 +154,7 @@ impl Face {
             italic: self.italic,
             bold: self.bold,
             postscript_outlines: self.postscript_outlines,
-            order: self.order as u32,
+            order: order as u32,
             instance: self.instance,
         }
     }
@@ -509,17 +509,429 @@ fn family_candidates(family: &str) -> Vec<&str> {
     candidates
 }
 
-/// A system font file as last read: its length and modification time then, and its faces.
-type FontFile = (u64, Option<SystemTime>, Vec<Face>);
+/// A system font file as last read: its length and modification time then, and its shared faces.
+type FontFile = (u64, Option<SystemTime>, Vec<Arc<Face>>);
+
+struct FontStore {
+    loaded_disk: bool,
+    files: BTreeMap<PathBuf, FontFile>,
+}
 
 /// Every system font file read by this process. Reading them all takes longer than anything else
 /// in opening a video, and the overlay, the subtitles and the font lists each ask for them.
-static FILES: Mutex<BTreeMap<PathBuf, FontFile>> = Mutex::new(BTreeMap::new());
+static FILES: Mutex<FontStore> = Mutex::new(FontStore {
+    loaded_disk: false,
+    files: BTreeMap::new(),
+});
+
+const DISK_CACHE_MAGIC: &[u8; 8] = b"RPVFNT01";
+const DISK_CACHE_VERSION: u32 = 2;
+
+fn font_catalog_cache_path() -> Option<PathBuf> {
+    if std::env::var_os("RPV_TEST_NO_FONT_CACHE").is_some() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("rpv").join("font-catalog.bin"))
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })?;
+        Some(base.join("rpv").join("font-catalog.bin"))
+    }
+}
+
+fn write_u8(w: &mut impl Write, v: u8) -> std::io::Result<()> {
+    w.write_all(&[v])
+}
+
+fn write_u16(w: &mut impl Write, v: u16) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_u32(w: &mut impl Write, v: u32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_i32(w: &mut impl Write, v: i32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_u64(w: &mut impl Write, v: u64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_f32(w: &mut impl Write, v: f32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_str(w: &mut impl Write, s: &str) -> std::io::Result<()> {
+    let bytes = s.as_bytes();
+    let len = u32::try_from(bytes.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    write_u32(w, len)?;
+    w.write_all(bytes)
+}
+
+fn write_str_list(w: &mut impl Write, list: &[String]) -> std::io::Result<()> {
+    let len = u32::try_from(list.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    write_u32(w, len)?;
+    for s in list {
+        write_str(w, s)?;
+    }
+    Ok(())
+}
+
+fn read_u8(r: &mut impl Read) -> std::io::Result<u8> {
+    let mut buf = [0u8; 1];
+    r.read_exact(&mut buf)?;
+    Ok(buf[0])
+}
+
+fn read_u16(r: &mut impl Read) -> std::io::Result<u16> {
+    let mut buf = [0u8; 2];
+    r.read_exact(&mut buf)?;
+    Ok(u16::from_le_bytes(buf))
+}
+
+fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_i32(r: &mut impl Read) -> std::io::Result<i32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(i32::from_le_bytes(buf))
+}
+
+fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_f32(r: &mut impl Read) -> std::io::Result<f32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(f32::from_le_bytes(buf))
+}
+
+fn read_str(r: &mut impl Read) -> std::io::Result<String> {
+    let len = read_u32(r)? as usize;
+    if len > 1024 * 1024 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
+fn read_str_list(r: &mut impl Read) -> std::io::Result<Vec<String>> {
+    let len = read_u32(r)? as usize;
+    if len > 4096 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(read_str(r)?);
+    }
+    Ok(out)
+}
+
+fn encode_time(t: Option<SystemTime>) -> Option<(u64, u32)> {
+    let dur = t?.duration_since(UNIX_EPOCH).ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn write_coverage_ranges(w: &mut impl Write, cov: &[u32]) -> std::io::Result<()> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &cp in cov {
+        if let Some((start, count)) = ranges.last_mut()
+            && *start + *count == cp
+        {
+            *count += 1;
+        } else {
+            ranges.push((cp, 1));
+        }
+    }
+    let len = u32::try_from(ranges.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    write_u32(w, len)?;
+    for (start, count) in ranges {
+        write_u32(w, start)?;
+        write_u32(w, count)?;
+    }
+    Ok(())
+}
+
+fn save_disk_cache(cache_path: &FilePath, files: &BTreeMap<PathBuf, FontFile>) {
+    let Some(parent) = cache_path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let valid_files: Vec<(&str, &FontFile)> = files
+        .iter()
+        .filter_map(|(path, entry)| path.to_str().map(|s| (s, entry)))
+        .collect();
+    let tmp = cache_path.with_extension(format!("bin.tmp.{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let file = File::create(&tmp)?;
+        let mut w = BufWriter::new(file);
+        w.write_all(DISK_CACHE_MAGIC)?;
+        write_u32(&mut w, DISK_CACHE_VERSION)?;
+        let count =
+            u32::try_from(valid_files.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        write_u32(&mut w, count)?;
+        for (path_str, (len, modified, faces)) in valid_files {
+            write_str(&mut w, path_str)?;
+            write_u64(&mut w, *len)?;
+            match encode_time(*modified) {
+                Some((secs, nanos)) => {
+                    write_u8(&mut w, 1)?;
+                    write_u64(&mut w, secs)?;
+                    write_u32(&mut w, nanos)?;
+                }
+                None => write_u8(&mut w, 0)?,
+            }
+            let nfaces =
+                u32::try_from(faces.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            write_u32(&mut w, nfaces)?;
+            let mut prev: Option<(u32, &Arc<[u32]>)> = None;
+            for face in faces {
+                write_u32(&mut w, face.index)?;
+                match face.instance {
+                    Some(inst) => {
+                        write_u8(&mut w, 1)?;
+                        write_u16(&mut w, inst)?;
+                    }
+                    None => write_u8(&mut w, 0)?,
+                }
+                if let Some((prev_idx, prev_cov)) = prev
+                    && prev_idx == face.index
+                    && Arc::ptr_eq(prev_cov, &face.coverage)
+                {
+                    write_u8(&mut w, 1)?;
+                } else {
+                    write_u8(&mut w, 0)?;
+                    write_coverage_ranges(&mut w, &face.coverage)?;
+                }
+                prev = Some((face.index, &face.coverage));
+                write_str(&mut w, &face.name)?;
+                write_str_list(&mut w, &face.families)?;
+                write_str_list(&mut w, &face.fullnames)?;
+                write_str_list(&mut w, &face.postscript_names)?;
+                match &face.postscript {
+                    Some(ps) => {
+                        write_u8(&mut w, 1)?;
+                        write_str(&mut w, ps)?;
+                    }
+                    None => write_u8(&mut w, 0)?,
+                }
+                write_i32(&mut w, face.tt_weight)?;
+                write_f32(&mut w, face.weight)?;
+                write_u8(&mut w, u8::from(face.italic))?;
+                write_u8(&mut w, u8::from(face.bold))?;
+                write_u8(&mut w, u8::from(face.postscript_outlines))?;
+                write_u8(&mut w, u8::from(face.variable))?;
+                write_u32(&mut w, face.score)?;
+            }
+        }
+        w.flush()
+    })();
+    if write_res.is_ok() {
+        let _ = std::fs::rename(&tmp, cache_path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn load_disk_cache(cache_path: &FilePath) -> BTreeMap<PathBuf, FontFile> {
+    let mut out = BTreeMap::new();
+    let Ok(file) = File::open(cache_path) else {
+        return out;
+    };
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 8];
+    if r.read_exact(&mut magic).is_err() || &magic != DISK_CACHE_MAGIC {
+        return out;
+    }
+    if read_u32(&mut r).ok() != Some(DISK_CACHE_VERSION) {
+        return out;
+    }
+    let Ok(count) = read_u32(&mut r) else {
+        return out;
+    };
+    if count > 100_000 {
+        return out;
+    }
+    for _ in 0..count {
+        let Ok(path_str) = read_str(&mut r) else {
+            return BTreeMap::new();
+        };
+        let path = PathBuf::from(path_str);
+        let Ok(len) = read_u64(&mut r) else {
+            return BTreeMap::new();
+        };
+        let Ok(has_time) = read_u8(&mut r) else {
+            return BTreeMap::new();
+        };
+        let modified = if has_time == 1 {
+            let (Ok(secs), Ok(nanos)) = (read_u64(&mut r), read_u32(&mut r)) else {
+                return BTreeMap::new();
+            };
+            Some(UNIX_EPOCH + Duration::new(secs, nanos))
+        } else {
+            None
+        };
+        let Ok(nfaces) = read_u32(&mut r) else {
+            return BTreeMap::new();
+        };
+        if nfaces > 256 {
+            return BTreeMap::new();
+        }
+        let source = Source::File(path.clone());
+        let mut faces = Vec::with_capacity(nfaces as usize);
+        let mut prev: Option<(u32, Arc<[u32]>)> = None;
+        for _ in 0..nfaces {
+            let Ok(index) = read_u32(&mut r) else {
+                return BTreeMap::new();
+            };
+            let Ok(has_inst) = read_u8(&mut r) else {
+                return BTreeMap::new();
+            };
+            let instance = if has_inst == 1 {
+                let Ok(inst) = read_u16(&mut r) else {
+                    return BTreeMap::new();
+                };
+                Some(inst)
+            } else {
+                None
+            };
+            let Ok(cov_mode) = read_u8(&mut r) else {
+                return BTreeMap::new();
+            };
+            let coverage: Arc<[u32]> = match cov_mode {
+                1 => {
+                    let Some((prev_idx, prev_cov)) = &prev else {
+                        return BTreeMap::new();
+                    };
+                    if *prev_idx != index {
+                        return BTreeMap::new();
+                    }
+                    Arc::clone(prev_cov)
+                }
+                0 => {
+                    let Ok(range_count) = read_u32(&mut r) else {
+                        return BTreeMap::new();
+                    };
+                    if range_count > 262_144 {
+                        return BTreeMap::new();
+                    }
+                    let mut total = 0usize;
+                    let mut expanded = Vec::new();
+                    for _ in 0..range_count {
+                        let (Ok(start), Ok(cnt)) = (read_u32(&mut r), read_u32(&mut r)) else {
+                            return BTreeMap::new();
+                        };
+                        let cnt_usize = cnt as usize;
+                        total = total.saturating_add(cnt_usize);
+                        if total > 1_200_000 || (cnt > 0 && start.checked_add(cnt - 1).is_none()) {
+                            return BTreeMap::new();
+                        }
+                        expanded.reserve(cnt_usize);
+                        for offset in 0..cnt {
+                            expanded.push(start + offset);
+                        }
+                    }
+                    Arc::from(expanded)
+                }
+                _ => return BTreeMap::new(),
+            };
+            let (Ok(name), Ok(families), Ok(fullnames), Ok(postscript_names), Ok(has_ps)) = (
+                read_str(&mut r),
+                read_str_list(&mut r),
+                read_str_list(&mut r),
+                read_str_list(&mut r),
+                read_u8(&mut r),
+            ) else {
+                return BTreeMap::new();
+            };
+            let postscript = if has_ps == 1 {
+                let Ok(ps) = read_str(&mut r) else {
+                    return BTreeMap::new();
+                };
+                Some(ps)
+            } else {
+                None
+            };
+            let (
+                Ok(tt_weight),
+                Ok(weight),
+                Ok(italic),
+                Ok(bold),
+                Ok(postscript_outlines),
+                Ok(variable),
+                Ok(score),
+            ) = (
+                read_i32(&mut r),
+                read_f32(&mut r),
+                read_u8(&mut r),
+                read_u8(&mut r),
+                read_u8(&mut r),
+                read_u8(&mut r),
+                read_u32(&mut r),
+            )
+            else {
+                return BTreeMap::new();
+            };
+            let mut face = Face::new(source.clone(), index);
+            face.instance = instance;
+            face.coverage = coverage.clone();
+            prev = Some((index, coverage));
+            face.name = name;
+            face.families = families;
+            face.fullnames = fullnames;
+            face.postscript_names = postscript_names;
+            face.postscript = postscript;
+            face.tt_weight = tt_weight;
+            face.weight = weight;
+            face.italic = italic != 0;
+            face.bold = bold != 0;
+            face.postscript_outlines = postscript_outlines != 0;
+            face.variable = variable != 0;
+            face.score = score;
+            faces.push(Arc::new(face));
+        }
+        out.insert(path, (len, modified, faces));
+    }
+    out
+}
+
+#[derive(Clone)]
+struct CatalogEntry {
+    face: Arc<Face>,
+    order: usize,
+}
 
 pub struct Catalog {
-    faces: Vec<Face>,
-    /// Faces drawn so far, by their index in `faces`.
+    entries: Vec<CatalogEntry>,
+    /// Faces drawn so far, by their index in `entries`.
     loaded: BTreeMap<usize, Font>,
+    order_to_idx: Vec<usize>,
+    by_family: HashMap<String, Vec<usize>>,
+    by_full_or_ps: HashMap<String, Vec<usize>>,
     pub selected: Vec<String>,
 }
 
@@ -529,21 +941,39 @@ impl Catalog {
     /// Attachments stay ahead of system fonts in every tie, matching libass's embedded font
     /// provider. `override_font` is still supported for the renderer's explicit font option.
     pub fn discover(attachments: &[(String, Vec<u8>)], override_font: Option<&FilePath>) -> Self {
+        let shared: Vec<(String, Arc<[u8]>)> = attachments
+            .iter()
+            .map(|(name, data)| (name.clone(), Arc::from(data.as_slice())))
+            .collect();
+        Self::discover_shared(&shared, override_font)
+    }
+
+    /// Discovers attached fonts backed by shared byte slices and then system fonts.
+    pub fn discover_shared(
+        attachments: &[(String, Arc<[u8]>)],
+        override_font: Option<&FilePath>,
+    ) -> Self {
         let mut this = Self {
-            faces: vec![],
+            entries: vec![],
             loaded: BTreeMap::new(),
+            order_to_idx: vec![],
+            by_family: HashMap::new(),
+            by_full_or_ps: HashMap::new(),
             selected: vec![],
         };
-        this.add_sources(attachments, override_font);
+        this.add_sources_shared(attachments, override_font);
         this.add_system_fonts();
         this.finish()
     }
 
-    fn add_sources(&mut self, attachments: &[(String, Vec<u8>)], override_font: Option<&FilePath>) {
+    fn add_sources_shared(
+        &mut self,
+        attachments: &[(String, Arc<[u8]>)],
+        override_font: Option<&FilePath>,
+    ) {
         for (name, data) in attachments {
-            let data: Arc<[u8]> = Arc::from(data.as_slice());
-            self.add(faces(
-                &data,
+            self.add_owned(faces(
+                data,
                 &Source::Attached(data.clone()),
                 Some(name),
                 true,
@@ -552,7 +982,7 @@ impl Catalog {
         if let Some(path) = override_font
             && let Ok(data) = std::fs::read(path)
         {
-            self.add(faces(&data, &Source::File(path.into()), None, true));
+            self.add_owned(faces(&data, &Source::File(path.into()), None, true));
         }
     }
 
@@ -600,50 +1030,187 @@ impl Catalog {
     }
 
     fn add_files(&mut self, files: BTreeSet<PathBuf>) {
-        let mut known = FILES.lock().unwrap_or_else(|e| e.into_inner());
-        known.retain(|path, _| files.contains(path));
+        let cache_path = font_catalog_cache_path();
+        self.add_files_with_cache(files, cache_path.as_deref(), true);
+    }
+
+    fn add_files_with_cache(
+        &mut self,
+        files: BTreeSet<PathBuf>,
+        cache_path: Option<&FilePath>,
+        use_global: bool,
+    ) {
+        let mut local_store = FontStore {
+            loaded_disk: false,
+            files: BTreeMap::new(),
+        };
+        let mut global_guard = use_global.then(|| FILES.lock().unwrap_or_else(|e| e.into_inner()));
+        let store = match global_guard.as_deref_mut() {
+            Some(s) => s,
+            None => &mut local_store,
+        };
+        let mut dirty = false;
+        if !store.loaded_disk {
+            if let Some(path) = cache_path {
+                let disk = load_disk_cache(path);
+                for (k, v) in disk {
+                    store.files.entry(k).or_insert(v);
+                }
+            }
+            store.loaded_disk = true;
+        }
+        let before_len = store.files.len();
+        store.files.retain(|path, _| files.contains(path));
+        if store.files.len() != before_len {
+            dirty = true;
+        }
+        let mut ordered_paths = Vec::with_capacity(files.len());
+        let mut misses: Vec<(PathBuf, u64, Option<SystemTime>)> = Vec::new();
         for path in files {
             let Ok(meta) = std::fs::metadata(&path) else {
+                if store.files.remove(&path).is_some() {
+                    dirty = true;
+                }
                 continue;
             };
             let (len, modified) = (meta.len(), meta.modified().ok());
             if len > 64 * 1024 * 1024 {
                 continue;
             }
-            if !known
+            if !store
+                .files
                 .get(&path)
                 .is_some_and(|f| (f.0, f.1) == (len, modified))
             {
-                let Some(faces) = file_faces(&path, len) else {
-                    continue;
-                };
-                known.insert(path.clone(), (len, modified, faces));
+                misses.push((path.clone(), len, modified));
             }
-            self.add(known[&path].2.clone());
+            ordered_paths.push(path);
+        }
+        if !misses.is_empty() {
+            let parsed: Vec<Option<Vec<Arc<Face>>>> = if misses.len() >= 8 {
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 4)
+                    .min(misses.len());
+                let next = AtomicUsize::new(0);
+                let out: Vec<Mutex<Option<Vec<Arc<Face>>>>> =
+                    (0..misses.len()).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= misses.len() {
+                                    break;
+                                }
+                                let (ref path, len, _) = misses[idx];
+                                if let Some(parsed_faces) = file_faces(path, len) {
+                                    let shared: Vec<Arc<Face>> =
+                                        parsed_faces.into_iter().map(Arc::new).collect();
+                                    *out[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(shared);
+                                }
+                            }
+                        });
+                    }
+                });
+                out.into_iter()
+                    .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                    .collect()
+            } else {
+                misses
+                    .iter()
+                    .map(|(path, len, _)| {
+                        file_faces(path, *len).map(|v| v.into_iter().map(Arc::new).collect())
+                    })
+                    .collect()
+            };
+            for ((path, len, modified), faces_opt) in misses.into_iter().zip(parsed) {
+                if let Some(shared) = faces_opt {
+                    store.files.insert(path, (len, modified, shared));
+                    dirty = true;
+                } else if store.files.remove(&path).is_some() {
+                    dirty = true;
+                }
+            }
+        }
+        if dirty && let Some(path) = cache_path {
+            save_disk_cache(path, &store.files);
+        }
+        for path in ordered_paths {
+            if let Some((_, _, shared)) = store.files.get(&path) {
+                self.add_shared(shared);
+            }
         }
     }
 
-    fn add(&mut self, faces: Vec<Face>) {
-        for mut face in faces {
-            face.order = self.faces.len();
-            self.faces.push(face);
+    fn add_owned(&mut self, faces: Vec<Face>) {
+        for face in faces {
+            let order = self.entries.len();
+            self.entries.push(CatalogEntry {
+                face: Arc::new(face),
+                order,
+            });
+        }
+    }
+
+    fn add_shared(&mut self, faces: &[Arc<Face>]) {
+        for face in faces {
+            let order = self.entries.len();
+            self.entries.push(CatalogEntry {
+                face: face.clone(),
+                order,
+            });
         }
     }
 
     fn finish(mut self) -> Self {
-        self.faces.sort_by_key(|f| f.score);
-        eprintln!("rpv: {} font faces discovered by cmap", self.faces.len());
+        self.entries.sort_by_key(|e| e.face.score);
+        self.build_indices();
+        eprintln!("rpv: {} font faces discovered by cmap", self.entries.len());
         self
+    }
+
+    fn build_indices(&mut self) {
+        let max_order = self.entries.iter().map(|e| e.order).max().unwrap_or(0);
+        self.order_to_idx = vec![0; max_order.saturating_add(1)];
+        self.by_family.clear();
+        self.by_full_or_ps.clear();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.order < self.order_to_idx.len() {
+                self.order_to_idx[entry.order] = idx;
+            }
+            for fam in &entry.face.families {
+                let key = fam.to_ascii_lowercase();
+                let list = self.by_family.entry(key).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
+                }
+            }
+            for name in entry
+                .face
+                .fullnames
+                .iter()
+                .chain(entry.face.postscript_names.iter())
+            {
+                let key = name.to_ascii_lowercase();
+                let list = self.by_full_or_ps.entry(key).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
+                }
+            }
+        }
     }
 
     /// The families a subtitle look can ask for, once each: the attached fonts first, in
     /// their order, then the system's in alphabetical order.
     pub fn families(&self) -> Vec<String> {
         let first = |attached: bool| {
-            self.faces
+            self.entries
                 .iter()
-                .filter(move |f| matches!(f.source, Source::Attached(_)) == attached)
-                .filter_map(|f| f.families.first().cloned())
+                .filter(move |e| matches!(e.face.source, Source::Attached(_)) == attached)
+                .filter_map(|e| e.face.families.first().cloned())
         };
         let mut system: Vec<String> = first(false).collect();
         system.sort_by_key(|name| name.to_lowercase());
@@ -659,9 +1226,15 @@ impl Catalog {
     /// Whether a family, full name or PostScript name matches any discovered face.
     pub fn has_family(&self, family: &str) -> bool {
         let family = family.strip_prefix('@').unwrap_or(family);
-        self.faces
-            .iter()
-            .any(|face| face.matches_family(family) || face.matches_full_or_postscript(family))
+        let key = family.to_ascii_lowercase();
+        if self.by_family.contains_key(&key) {
+            return true;
+        }
+        self.by_full_or_ps.get(&key).is_some_and(|indices| {
+            indices
+                .iter()
+                .any(|&idx| self.entries[idx].face.matches_full_or_postscript(family))
+        })
     }
 
     /// Font bytes behind a selected face, for shaping and outline extraction.
@@ -669,20 +1242,21 @@ impl Catalog {
     /// Attached faces are identified by their attachment name and face index; system faces by
     /// their path and index. The returned bytes are shared with the catalog, not copied.
     pub fn face_data(&self, face: &FaceRef) -> Option<Arc<[u8]>> {
-        let found = self
-            .faces
-            .iter()
-            .find(|candidate| candidate.order as u32 == face.order)?;
-        match &found.source {
+        let idx = *self.order_to_idx.get(face.order as usize)?;
+        let entry = self.entries.get(idx)?;
+        if entry.order as u32 != face.order {
+            return None;
+        }
+        match &entry.face.source {
             Source::File(path) => std::fs::read(path).ok().map(Arc::from),
             Source::Attached(data) => Some(data.clone()),
         }
     }
 
     fn font_for(&self, c: char) -> Option<usize> {
-        self.faces
+        self.entries
             .iter()
-            .position(|f| f.coverage.binary_search(&(c as u32)).is_ok())
+            .position(|e| e.face.coverage.binary_search(&(c as u32)).is_ok())
     }
 
     /// Chooses a face for an ASS font request, following libass 0.17's `ass_fontselect.c`.
@@ -718,22 +1292,37 @@ impl Catalog {
             // fontconfig returns the requested name followed by its substitutions; libass tries
             // them in that order and stops at the first name that matches a face with the glyph.
             for candidate in family_candidates(family) {
+                let cand_lower = candidate.to_ascii_lowercase();
                 let mut candidate_best: Option<(u32, usize)> = None;
-                for face in &self.faces {
-                    let score = if face.matches_family(candidate) {
-                        face.similarity(requested_weight, italic)
-                    } else if face.matches_full_or_postscript(candidate) {
-                        0
-                    } else {
-                        continue;
-                    };
-                    if !face.has_glyph(ch) {
-                        continue;
+                if let Some(indices) = self.by_family.get(&cand_lower) {
+                    for &idx in indices {
+                        let entry = &self.entries[idx];
+                        if !entry.face.has_glyph(ch) {
+                            continue;
+                        }
+                        let score = entry.face.similarity(requested_weight, italic);
+                        if candidate_best.is_none_or(|(best_score, best_order)| {
+                            (score, entry.order) < (best_score, best_order)
+                        }) {
+                            candidate_best = Some((score, entry.order));
+                        }
                     }
-                    if candidate_best.is_none_or(|(best_score, best_order)| {
-                        (score, face.order) < (best_score, best_order)
-                    }) {
-                        candidate_best = Some((score, face.order));
+                }
+                if let Some(indices) = self.by_full_or_ps.get(&cand_lower) {
+                    for &idx in indices {
+                        let entry = &self.entries[idx];
+                        if entry.face.matches_family(candidate)
+                            || !entry.face.matches_full_or_postscript(candidate)
+                            || !entry.face.has_glyph(ch)
+                        {
+                            continue;
+                        }
+                        let score = 0u32;
+                        if candidate_best.is_none_or(|(best_score, best_order)| {
+                            (score, entry.order) < (best_score, best_order)
+                        }) {
+                            candidate_best = Some((score, entry.order));
+                        }
                     }
                 }
                 if candidate_best.is_some() {
@@ -749,15 +1338,15 @@ impl Catalog {
         // insertion order.
         if best.is_none() {
             let mut fallback_best: Option<(u32, u32, u8, usize)> = None;
-            for face in &self.faces {
-                if !face.has_glyph(ch) {
+            for entry in &self.entries {
+                if !entry.face.has_glyph(ch) {
                     continue;
                 }
                 let key = (
-                    face.similarity(requested_weight, italic),
-                    face.score,
-                    script_region_rank(face, ch),
-                    face.order,
+                    entry.face.similarity(requested_weight, italic),
+                    entry.face.score,
+                    script_region_rank(&entry.face, ch),
+                    entry.order,
                 );
                 if fallback_best.is_none_or(|best_key| key < best_key) {
                     fallback_best = Some(key);
@@ -767,10 +1356,9 @@ impl Catalog {
         }
 
         let (_, order) = best?;
-        self.faces
-            .iter()
-            .find(|face| face.order == order)
-            .map(Face::face_ref)
+        let idx = *self.order_to_idx.get(order)?;
+        let entry = self.entries.get(idx)?;
+        (entry.order == order).then(|| entry.face.face_ref(entry.order))
     }
 
     pub fn pack(
@@ -802,7 +1390,7 @@ impl Catalog {
             let mut line_quads = Vec::new();
             let mut x = 0;
             for (index, run) in runs {
-                let face = &self.faces[index];
+                let face = &self.entries[index].face;
                 if !self.loaded.contains_key(&index) {
                     let data = match &face.source {
                         Source::File(path) => std::fs::read(path).map_err(|e| e.to_string())?,
@@ -1426,11 +2014,18 @@ mod tests {
 
     fn attachment_catalog(paths: &[&str]) -> Catalog {
         let mut catalog = Catalog {
-            faces: vec![],
+            entries: vec![],
             loaded: BTreeMap::new(),
+            order_to_idx: vec![],
+            by_family: HashMap::new(),
+            by_full_or_ps: HashMap::new(),
             selected: vec![],
         };
-        catalog.add_sources(&fonts(paths), None);
+        let shared: Vec<(String, Arc<[u8]>)> = fonts(paths)
+            .into_iter()
+            .map(|(n, d)| (n, Arc::from(d)))
+            .collect();
+        catalog.add_sources_shared(&shared, None);
         catalog.finish()
     }
 
@@ -1716,10 +2311,11 @@ mod tests {
         let show = |faces: Vec<Face>| {
             faces
                 .iter()
-                .map(|f| {
+                .enumerate()
+                .map(|(idx, f)| {
                     format!(
                         "{:?} {:?} {:?} {:?} {:?} {} {} {} {}",
-                        f.face_ref(),
+                        f.face_ref(idx),
                         f.families,
                         f.fullnames,
                         f.postscript_names,
@@ -1798,15 +2394,19 @@ mod tests {
         let path = dir.join("replaced.ttf");
         let names = |path: &Path| {
             let mut catalog = Catalog {
-                faces: vec![],
+                entries: vec![],
                 loaded: BTreeMap::new(),
+                order_to_idx: vec![],
+                by_family: HashMap::new(),
+                by_full_or_ps: HashMap::new(),
                 selected: vec![],
             };
             catalog.add_files(BTreeSet::from([path.to_path_buf()]));
+            catalog.build_indices();
             catalog
                 .families()
                 .into_iter()
-                .chain(catalog.faces.iter().map(|f| f.name.clone()))
+                .chain(catalog.entries.iter().map(|e| e.face.name.clone()))
                 .collect::<Vec<_>>()
         };
         std::fs::copy(ARIAL, &path).unwrap();
@@ -1847,27 +2447,35 @@ mod tests {
         a.families = vec!["A030".into()];
         a.coverage = Arc::from([b'A' as u32, '漢' as u32]);
         a.score = 14000;
-        a.order = 0;
 
         let mut noto_kr = Face::new(Source::File(PathBuf::from("z_kr.ttf")), 0);
         noto_kr.name = "Noto Sans CJK KR".into();
         noto_kr.families = vec!["Noto Sans CJK KR".into()];
         noto_kr.coverage = Arc::from([b'A' as u32, '漢' as u32, '한' as u32]);
         noto_kr.score = 10000;
-        noto_kr.order = 1;
 
         let mut noto_jp = Face::new(Source::File(PathBuf::from("z_jp.ttf")), 0);
         noto_jp.name = "Noto Sans CJK JP".into();
         noto_jp.families = vec!["Noto Sans CJK JP".into()];
         noto_jp.coverage = Arc::from([b'A' as u32, '漢' as u32]);
         noto_jp.score = 10000;
-        noto_jp.order = 2;
 
-        let catalog = Catalog {
-            faces: vec![a, noto_kr, noto_jp],
+        let mut catalog = Catalog {
+            entries: [a, noto_kr, noto_jp]
+                .into_iter()
+                .enumerate()
+                .map(|(order, face)| CatalogEntry {
+                    face: Arc::new(face),
+                    order,
+                })
+                .collect(),
             loaded: BTreeMap::new(),
+            order_to_idx: vec![],
+            by_family: HashMap::new(),
+            by_full_or_ps: HashMap::new(),
             selected: vec![],
         };
+        catalog.build_indices();
         let jp = catalog
             .select("NonExistentFamily", 400, false, '漢')
             .unwrap();
@@ -1878,5 +2486,151 @@ mod tests {
         assert_eq!(kr.full_name, "Noto Sans CJK KR");
         assert!(family_candidates("MS Gothic").contains(&"Noto Sans CJK JP"));
         assert!(family_candidates("Consolas").contains(&"Liberation Mono"));
+    }
+
+    fn linear_select_oracle(
+        catalog: &Catalog,
+        family: &str,
+        bold_weight: u16,
+        italic: bool,
+        ch: char,
+    ) -> Option<FaceRef> {
+        let family = family.strip_prefix('@').unwrap_or(family);
+        let requested_weight = match bold_weight {
+            0 => 400,
+            1 => 700,
+            weight if weight >= 100 => weight as i32,
+            _ => 400,
+        };
+        let mut best: Option<(u32, usize)> = None;
+        if !family.is_empty() {
+            for candidate in family_candidates(family) {
+                let mut candidate_best: Option<(u32, usize)> = None;
+                for entry in &catalog.entries {
+                    let score = if entry.face.matches_family(candidate) {
+                        entry.face.similarity(requested_weight, italic)
+                    } else if entry.face.matches_full_or_postscript(candidate) {
+                        0
+                    } else {
+                        continue;
+                    };
+                    if !entry.face.has_glyph(ch) {
+                        continue;
+                    }
+                    if candidate_best.is_none_or(|(best_score, best_order)| {
+                        (score, entry.order) < (best_score, best_order)
+                    }) {
+                        candidate_best = Some((score, entry.order));
+                    }
+                }
+                if candidate_best.is_some() {
+                    best = candidate_best;
+                    break;
+                }
+            }
+        }
+        if best.is_none() {
+            let mut fallback_best: Option<(u32, u32, u8, usize)> = None;
+            for entry in &catalog.entries {
+                if !entry.face.has_glyph(ch) {
+                    continue;
+                }
+                let key = (
+                    entry.face.similarity(requested_weight, italic),
+                    entry.face.score,
+                    script_region_rank(&entry.face, ch),
+                    entry.order,
+                );
+                if fallback_best.is_none_or(|best_key| key < best_key) {
+                    fallback_best = Some(key);
+                }
+            }
+            best = fallback_best.map(|(sim, _, _, order)| (sim, order));
+        }
+        let (_, order) = best?;
+        catalog
+            .entries
+            .iter()
+            .find(|entry| entry.order == order)
+            .map(|entry| entry.face.face_ref(entry.order))
+    }
+
+    #[test]
+    fn indexed_select_and_has_family_match_linear_scan() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let catalog = Catalog::discover(&fonts(&[ARIAL, ARIAL_BOLD, CJK]), None);
+        let queries = [
+            ("Arial", 400, false, 'A'),
+            ("@Arial", 700, false, 'A'),
+            ("Arial Bold", 400, false, 'A'),
+            ("MS Gothic", 400, false, 'A'),
+            ("MS Gothic", 400, false, '漢'),
+            ("NonExistentFamily", 400, false, 'A'),
+            ("NonExistentFamily", 400, true, '漢'),
+            ("", 400, false, 'A'),
+        ];
+        for (fam, w, it, ch) in queries {
+            assert_eq!(
+                catalog.select(fam, w, it, ch),
+                linear_select_oracle(&catalog, fam, w, it, ch),
+                "select mismatch for ({fam}, {w}, {it}, {ch})"
+            );
+            assert_eq!(
+                catalog.has_family(fam),
+                catalog.entries.iter().any(|e| {
+                    let f = fam.strip_prefix('@').unwrap_or(fam);
+                    e.face.matches_family(f) || e.face.matches_full_or_postscript(f)
+                }),
+                "has_family mismatch for {fam}"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_cache_round_trips_invalidates_and_recovers_from_corruption() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rpv-font-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let font_a = dir.join("a.ttf");
+        let cache_bin = dir.join("font-catalog.bin");
+        std::fs::copy(ARIAL, &font_a).unwrap();
+
+        let load_with = |files: BTreeSet<PathBuf>| {
+            let mut cat = Catalog {
+                entries: vec![],
+                loaded: BTreeMap::new(),
+                order_to_idx: vec![],
+                by_family: HashMap::new(),
+                by_full_or_ps: HashMap::new(),
+                selected: vec![],
+            };
+            cat.add_files_with_cache(files, Some(&cache_bin), false);
+            cat.finish()
+        };
+
+        let c1 = load_with(BTreeSet::from([font_a.clone()]));
+        assert!(cache_bin.exists());
+        assert!(c1.has_family("Arial"));
+        assert!(!c1.has_family("Arial Bold"));
+
+        std::fs::write(&cache_bin, b"corrupted-font-cache").unwrap();
+        let c2 = load_with(BTreeSet::from([font_a.clone()]));
+        assert!(c2.has_family("Arial"));
+
+        std::fs::copy(ARIAL_BOLD, &font_a).unwrap();
+        let c3 = load_with(BTreeSet::from([font_a.clone()]));
+        assert!(c3.entries.iter().any(|e| e.face.name == "Arial Bold"));
+
+        std::fs::remove_file(&font_a).unwrap();
+        let c4 = load_with(BTreeSet::new());
+        assert!(c4.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

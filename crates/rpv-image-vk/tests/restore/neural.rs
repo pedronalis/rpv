@@ -877,6 +877,88 @@ fn a_sliced_run_gives_the_bytes_of_the_whole_run_1x_and_2x() {
 }
 
 #[test]
+#[ignore = "GPU proof; run only through the offscreen guard"]
+fn fresh_2x_pipeline_can_run_slices_before_its_first_redraw() {
+    let Some(ctx) =
+        guarded_device("neural::fresh_2x_pipeline_can_run_slices_before_its_first_redraw")
+    else {
+        return;
+    };
+    let model = model("net_A_64x48").expect("official 2x network fixture");
+    let extent = [64, 48];
+    let canvas = [96, 72];
+    for depth in [8, 10] {
+        let (_, bytes_a) = fixture(extent, depth);
+        let mut bytes_b = bytes_a.clone();
+        bytes_b[17 * usize::from(depth.div_ceil(8)) + usize::from(depth == 10)] ^= 0x10;
+        let mut s = neural_settings(extent, depth);
+        s.edge = true;
+        s.output = canvas;
+        s.canvas = canvas;
+        let upload_bytes = bytes_a.len() as u64;
+        let build = || {
+            Pipeline::new(
+                ctx.clone(),
+                Plan::new(s.clone(), upload_bytes).unwrap(),
+                upload_bytes,
+            )
+            .unwrap()
+        };
+        for native in [true, false] {
+            let mut p = build();
+            let net = rpv_nn::Plan::new_ping_pong(
+                ctx.clone(),
+                &model,
+                extent,
+                rpv_nn::Precision::Fp32,
+                rpv_nn::NN_BUDGET,
+            )
+            .unwrap();
+            p.attach_neural(Box::new(net)).unwrap();
+            p.enable_slicing().unwrap();
+            p.sliced_start_before_first_draw();
+            assert!(p.sliced_is_ping_pong());
+            let steps = p.neural_steps();
+            let middle = steps / 2;
+            assert!(middle > 0);
+            for (id, bytes) in [(1, &bytes_a), (2, &bytes_b)] {
+                let images = native.then(|| upload(ctx.clone(), bytes, depth, extent));
+                let input = || match &images {
+                    Some(images) => Input::Gpu(SourceViews {
+                        views: [images[0].view, images[1].view, images[1].view],
+                        layout: vk::ImageLayout::GENERAL,
+                    }),
+                    None => Input::Cpu(bytes),
+                };
+                unsafe { p.sliced_begin(input()).unwrap() };
+                submit(&ctx, |cb| unsafe {
+                    p.sliced_record(cb, 0..middle, true).unwrap()
+                });
+                if id == 1 {
+                    p.sliced_first_submitted();
+                }
+                assert!(!p.sliced_finish_first_slice());
+                submit(&ctx, |cb| unsafe {
+                    p.sliced_record(cb, middle..steps, false).unwrap()
+                });
+                assert!(p.sliced_adopt_ready(id));
+                unsafe { p.prepare(input(), id).unwrap() };
+                p.sliced_show(true).unwrap();
+                let actual = picture(&ctx, &mut p, canvas);
+                let mut whole = stage(&ctx, &model, s.clone(), bytes, rpv_nn::Precision::Fp32);
+                unsafe { whole.pipeline.prepare(input(), id).unwrap() };
+                assert_eq!(
+                    actual,
+                    picture(&ctx, &mut whole.pipeline, canvas),
+                    "{depth}-bit, native={native}, frame={id}"
+                );
+            }
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn a_late_1x_frame_is_the_classic_picture() {
     let Some(ctx) = guarded_device("neural::a_late_1x_frame_is_the_classic_picture") else {

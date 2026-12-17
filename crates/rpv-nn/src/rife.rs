@@ -20,8 +20,9 @@ use rpv_image_vk::production::DeviceOwner;
 use serde_json::Value;
 use std::{ops::Range, path::Path, sync::Arc};
 
-/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, colour_yuv, final_420 (`rife_wgsl::passes`).
-static PASSES: [&[u8]; 11] = [
+/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420
+/// (`rife_wgsl::passes`).
+static PASSES: [&[u8]; 12] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -31,12 +32,14 @@ static PASSES: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-fit.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-hold.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_420.spv.z")),
 ];
 const BINDINGS: u32 = 12;
-/// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, plus optional `ten` and `uv` for `final_420`.
-const PUSH_BYTES: usize = 40;
+/// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, `ten` and `uv` for
+/// `final_420`, then the blocks' timestep `t` (f32).
+const PUSH_BYTES: usize = 44;
 /// `colour_yuv` push constants: 8 shared `HEADER` words + `cx`, `cy`, `scale`, `unit`.
 const PUSH_BYTES_YUV: usize = 48;
 
@@ -404,7 +407,7 @@ impl Cache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A pass: 0 colour / colour_yuv, 1 + i block i's input, 6 final / final_420, 7 fit, 8 hold.
+    /// A pass: 0 colour / colour_yuv, 1 + i block i's input, 6 final / final_420, 7 fit, 8 hold, 9 close.
     Pass(usize),
     Head(usize),
     Block(usize, usize),
@@ -423,6 +426,7 @@ pub(crate) fn step_list(head: usize, blocks: [usize; 5], hold: bool) -> (Vec<Ste
     v.push(Step::Pass(7));
     if hold {
         v.push(Step::Pass(8));
+        v.push(Step::Pass(9));
     }
     v.push(Step::Pass(6));
     (v, push)
@@ -587,6 +591,31 @@ impl Rife {
         budget: u64,
         options: RifeOptions,
     ) -> Result<Rife> {
+        Self::new_with_options_and_bank(
+            owner,
+            manifest,
+            manifest_sha256,
+            size,
+            source,
+            budget,
+            options,
+            None,
+        )
+    }
+
+    /// Same as [`Rife::new_with_options`], optionally reusing a caller-supplied [`PipelineBank`]
+    /// so shared neural shaders stay deduplicated and avoid re-probing the pipeline cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options_and_bank(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: Option<(vk::Buffer, u64)>,
+        budget: u64,
+        options: RifeOptions,
+        shared_bank: Option<Arc<PipelineBank>>,
+    ) -> Result<Rife> {
         let [w, h] = size;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err(inv("picture size"));
@@ -622,7 +651,10 @@ impl Rife {
         let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
         // The generic loop is 80-300 times slower than the packed variants: no int8, no RIFE.
         Plan::probe(&*owner)?;
-        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        let bank = match shared_bank {
+            Some(b) => b,
+            None => Arc::new(PipelineBank::new(owner.clone())?),
+        };
 
         let head_model = load(&parts[0])?;
         let head_prep = Plan::prepare(
@@ -877,9 +909,22 @@ impl Rife {
 
         let hold_flags = u32::from(options.hold) | (u32::from(!options.keep_block4_feat) << 1);
         let (uv_init, _) = crate::FrameOut::layout(size, false);
-        let mut words = [w, h, pw, ph, 0, hold_flags, 0, 0, 0, (uv_init / 4) as u32]
-            .into_iter()
-            .flat_map(|x| x.to_le_bytes());
+        let half = 0.5f32.to_bits();
+        let mut words = [
+            w,
+            h,
+            pw,
+            ph,
+            0,
+            hold_flags,
+            0,
+            0,
+            0,
+            (uv_init / 4) as u32,
+            half,
+        ]
+        .into_iter()
+        .flat_map(|x| x.to_le_bytes());
         let push_init: [u8; PUSH_BYTES] = std::array::from_fn(|_| words.next().unwrap());
 
         let (head_steps, block_steps) = (
@@ -895,17 +940,22 @@ impl Rife {
             head,
             blocks,
             buffers: std::mem::take(&mut rife_bufs.bufs),
-            pipelines: Vec::with_capacity(9),
+            pipelines: Vec::with_capacity(10),
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pool: vk::DescriptorPool::null(),
-            sets: Vec::with_capacity(9),
+            sets: Vec::with_capacity(10),
             yuv_in: None,
             fused_frame_out,
             ten: false,
             groups: std::iter::once(g(pw, ph))
                 .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
-                .chain([g(w, h), [pw / 8, ph / 8, 1], g(pw / 32, ph / 32)])
+                .chain([
+                    g(w, h),
+                    [pw / 8, ph / 8, 1],
+                    g(pw / 32, ph / 32),
+                    g(pw / 32, ph / 32),
+                ])
                 .collect(),
             steps,
             push_steps,
@@ -938,54 +988,39 @@ impl Rife {
                         .size(PUSH_BYTES as u32)]),
                 None,
             )?;
-            let cache_lock = owner.pipeline_cache();
-            let compile = |code: &[u8], layout: vk::PipelineLayout| -> Result<vk::Pipeline> {
-                let words = crate::decode_spv(code)?;
-                let module = d.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )?;
-                let cache_guard = cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-                let cache = cache_guard
-                    .as_deref()
-                    .copied()
-                    .unwrap_or(vk::PipelineCache::null());
-                let made = d.create_compute_pipelines(
-                    cache,
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .layout(layout)
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(module)
-                                .name(c"main"),
-                        )],
-                    None,
-                );
-                drop(cache_guard);
-                d.destroy_shader_module(module, None);
-                match made {
-                    Ok(v) => Ok(v[0]),
-                    Err((partial, e)) => {
-                        for p in partial {
-                            d.destroy_pipeline(p, None);
-                        }
-                        Err(e.into())
-                    }
-                }
-            };
-
-            for (pass, &code) in PASSES.iter().enumerate().take(9usize) {
-                let pipeline = match pass {
-                    0 if options.fused_frame_in => vk::Pipeline::null(),
-                    6 if fused_frame_out => compile(PASSES[10], r.layout)?,
-                    8 if !options.hold => vk::Pipeline::null(),
-                    _ => compile(code, r.layout)?,
+            let mut batch_passes = Vec::with_capacity(10);
+            let mut batch_words = Vec::with_capacity(10);
+            for (pass, &code) in PASSES.iter().enumerate().take(10usize) {
+                let selected = match pass {
+                    0 if options.fused_frame_in => None,
+                    6 if fused_frame_out => Some(PASSES[11]),
+                    8 | 9 if !options.hold => None,
+                    _ => Some(code),
                 };
-                r.pipelines.push(pipeline);
+                if let Some(spv) = selected {
+                    batch_passes.push(pass);
+                    batch_words.push(crate::decode_spv(spv)?);
+                }
+            }
+            let specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = batch_words
+                .iter()
+                .map(|words| rpv_image_vk::production::ComputePipelineSpec {
+                    layout: r.layout,
+                    words,
+                    entry: c"main",
+                    flags: vk::PipelineCreateFlags::empty(),
+                    required_subgroup_size: None,
+                })
+                .collect();
+            let compiled = rpv_image_vk::production::compile_compute_pipelines_cached(
+                &*r.owner, &specs, false,
+            )?;
+            r.pipelines.resize(10, vk::Pipeline::null());
+            for (pass, pipe) in batch_passes.into_iter().zip(compiled) {
+                r.pipelines[pass] = pipe;
             }
 
-            let active_std_passes = (0..9usize)
+            let active_std_passes = (0..10usize)
                 .filter(|&p| r.pipelines[p] != vk::Pipeline::null())
                 .count() as u32;
             let sets_count = 2 * active_std_passes;
@@ -998,7 +1033,7 @@ impl Rife {
                 None,
             )?;
 
-            for pass in 0..9usize {
+            for pass in 0..10usize {
                 if r.pipelines[pass] == vk::Pipeline::null() {
                     r.sets.push([vk::DescriptorSet::null(); 2]);
                     continue;
@@ -1019,6 +1054,7 @@ impl Rife {
                         6 => of.extend(outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))])),
                         7 => of.extend(outputs(5).chain([(10, b(FIT))])),
                         8 => of = vec![(2, b(FIT)), (10, b(HOLD))],
+                        9 => of = vec![(10, b(HOLD))],
                         _ => {
                             let i = pass - 1;
                             of.extend([(2, b(FEAT + 1 - k)), (3, b(FEAT + k))]);
@@ -1096,7 +1132,18 @@ impl Rife {
                             .size(PUSH_BYTES_YUV as u32)]),
                     None,
                 )?;
-                yuv.pipeline = compile(PASSES[9], yuv.layout)?;
+                let yuv_words = crate::decode_spv(PASSES[10])?;
+                yuv.pipeline = rpv_image_vk::production::compile_compute_pipelines_cached(
+                    &*r.owner,
+                    &[rpv_image_vk::production::ComputePipelineSpec {
+                        layout: yuv.layout,
+                        words: &yuv_words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    }],
+                    false,
+                )?[0];
                 let yuv_sets = 2 * FRAME_IN_SETS as u32;
                 yuv.pool = d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1163,6 +1210,47 @@ impl Rife {
         let (uv, _) = crate::FrameOut::layout(self.size, ten);
         self.push[32..36].copy_from_slice(&u32::from(ten).to_le_bytes());
         self.push[36..40].copy_from_slice(&((uv / 4) as u32).to_le_bytes());
+    }
+
+    /// Sets the instant between the pair's pictures that the blocks' steps recorded after it invent: `eighths`
+    /// / 8, `eighths` 1..=7 (the manifest's int8 timestep code is 128 t, exact at every eighth). Starts at 4.
+    pub fn set_timestep(&mut self, eighths: u32) -> Result<()> {
+        if !(1..=7).contains(&eighths) {
+            return Err(inv(format!(
+                "timestep {eighths}/8 is not strictly between 0 and 1"
+            )));
+        }
+        let t = eighths as f32 / 8.0;
+        self.push[40..44].copy_from_slice(&t.to_bits().to_le_bytes());
+        Ok(())
+    }
+
+    /// The pair's steps (past a push's own colour and head steps): what [`Rife::replay`] records again.
+    pub fn pair_steps(&self) -> Range<usize> {
+        self.push_steps..self.steps.len()
+    }
+
+    /// Records `steps` of push `generation` again, on what its earlier ranges left (they must end at or before
+    /// where the push has reached): the pair's steps run again after [`Rife::set_timestep`] invent another
+    /// instant of the same pair. The cache's place is unchanged. The fit, hold and close passes do not run again:
+    /// the bad-fit hold measured at the instant first recorded holds for every instant of the pair (measured off
+    /// the middle, the far warp's own misfit pasted picture k over a face the network had right).
+    ///
+    /// # Safety
+    /// As [`Rife::record`].
+    pub unsafe fn replay(
+        &mut self,
+        generation: u64,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+    ) -> Result<()> {
+        let (len, push) = (self.steps.len(), self.push_steps);
+        self.cache.admit(generation, &steps, len, push, true)?;
+        let result = unsafe { self.record_steps(cb, steps, None, true) };
+        if result.is_err() {
+            self.cache.abandon();
+        }
+        result
     }
 
     pub fn fused_frame_in(&self) -> bool {
@@ -1317,7 +1405,7 @@ impl Rife {
         self.steps.contains(&Step::Pass(8))
     }
 
-    /// A name per step: colour, head.N, inputI, blockI.N, fit, hold, final.
+    /// A name per step: colour, head.N, inputI, blockI.N, fit, hold, close, final.
     pub fn step_names(&self) -> Vec<String> {
         self.steps
             .iter()
@@ -1326,6 +1414,7 @@ impl Rife {
                 Step::Pass(6) => "final".into(),
                 Step::Pass(7) => "fit".into(),
                 Step::Pass(8) => "hold".into(),
+                Step::Pass(9) => "close".into(),
                 Step::Pass(p) => format!("input{}", p - 1),
                 Step::Head(k) => format!("head.{k}"),
                 Step::Block(i, k) => format!("block{i}.{k}"),
@@ -1405,7 +1494,7 @@ impl Rife {
         let (len, push) = (self.steps.len(), self.push_steps);
         self.cache.admit(generation, &steps, len, push, false)?;
         let end = steps.end;
-        match unsafe { self.record_steps(cb, steps, queries) } {
+        match unsafe { self.record_steps(cb, steps, queries, false) } {
             Ok(()) => {
                 self.cache.advance(end);
                 Ok(())
@@ -1418,12 +1507,14 @@ impl Rife {
         }
     }
 
-    /// [`Rife::record`]'s commands, for a range already admitted.
+    /// [`Rife::record`]'s commands, for a range already admitted; a `replay` leaves out the fit, hold and close
+    /// passes.
     unsafe fn record_steps(
         &mut self,
         cb: vk::CommandBuffer,
         steps: Range<usize>,
         queries: Option<(vk::QueryPool, u32)>,
+        replay: bool,
     ) -> Result<()> {
         let owner = self.owner.clone();
         let d = owner.device();
@@ -1443,6 +1534,7 @@ impl Rife {
                 }
                 let mut end = at + 1;
                 match self.steps[at] {
+                    Step::Pass(7..=9) if replay => {}
                     Step::Pass(0) if self.yuv_in.is_some() => {
                         let yuv = self.yuv_in.as_mut().unwrap();
                         let [luma, chroma] = yuv.pending_views.ok_or_else(|| {
@@ -1621,7 +1713,7 @@ impl Rife {
 
     /// Records `steps`, submits, waits and confirms (abandons on an error). For tests and tools; the player
     /// records into its own command buffer. A range that does not start where the push's previous one ended
-    /// is a replay, run again on what the earlier runs left: it must end at or before that point.
+    /// is a replay ([`Rife::replay`]), run again on what the earlier runs left: it must end at or before that point.
     pub fn run(
         &mut self,
         queue: vk::Queue,
@@ -1635,7 +1727,7 @@ impl Rife {
         let result = one_shot(&*owner, queue, queue_family, &mut |cb| unsafe {
             if replay {
                 self.cache.admit(generation, &steps, len, push, true)?;
-                self.record_steps(cb, steps.clone(), None)
+                self.record_steps(cb, steps.clone(), None, true)
             } else {
                 self.record(generation, cb, steps.clone(), None)
             }

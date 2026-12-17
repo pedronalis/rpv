@@ -63,20 +63,28 @@ impl Av1Decoder {
                 })
             })
         };
-        let mut caps = self.session.as_ref().map(|s| s.caps.clone());
-        let mut params = self.session.as_ref().map(|s| s.params.clone());
+        let mut updated_caps: Option<crate::CodecCaps> = None;
+        let mut updated_params: Option<rpv_av1::Params> = None;
         for e in &events {
             match e {
                 Event::Params(p) => {
-                    if let Some(old) = &params {
+                    if let Some(old) = updated_params
+                        .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params))
+                    {
                         validate::sequence_change(old, p, live.iter().any(|&v| v))?;
                     }
-                    caps = Some(session::capabilities(&self.ctx, p)?);
-                    params = Some(p.clone());
+                    updated_caps = Some(session::capabilities(&self.ctx, p)?);
+                    updated_params = Some(p.clone());
                 }
                 Event::Decode(p) => {
-                    let c = caps
+                    let c = updated_caps
                         .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.caps))
+                        .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
+                    let cur_params = updated_params
+                        .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params))
                         .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
                     session::frame_extent(c, &p.header)?;
                     if p.header.data.flags.apply_grain() != 0 {
@@ -102,9 +110,7 @@ impl Av1Decoder {
                             refs: c.max_active_refs,
                         },
                         &live,
-                        params
-                            .as_ref()
-                            .ok_or_else(|| Error::Invalid("picture before parameters".into()))?,
+                        cur_params,
                     )?;
                     dimensions[p.slot as usize] = Some((p.header.upscaled, p.header.height));
                     live[p.slot as usize] = true;
@@ -150,7 +156,7 @@ impl Av1Decoder {
                         if was_concealing && random_access {
                             session.reset();
                         }
-                        let success = session.picture(&p)?;
+                        let success = session.picture(&p, !was_concealing)?;
                         self.recovery.status(success);
                     }
                     self.headers[p.slot as usize] = Some(p.header.clone());

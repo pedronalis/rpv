@@ -49,14 +49,16 @@ impl<'a> RefPic<'a> {
     pub(crate) fn chroma_source(&self, x: i32, y: i32, mv: [i32; 2]) -> (i32, i32, [i32; 4]) {
         // 4:2:2 chroma has full vertical resolution: its vertical vector
         // has quarter-sample units of the half height (equation 8-230).
+        // Origins are partition corners (non-negative) or even: halving is a shift.
+        debug_assert!((x >= 0 || x % 2 == 0) && (y >= 0 || y % 2 == 0));
         let (mv_y, cy) = if self.chroma_height == self.height {
             (mv[1] * 2, y)
         } else {
-            (mv[1], y / 2)
+            (mv[1], y >> 1)
         };
         let (fx, fy) = (mv[0] & 7, mv_y & 7);
         let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
-        (x / 2 + (mv[0] >> 3), cy + (mv_y >> 3), weights)
+        ((x >> 1) + (mv[0] >> 3), cy + (mv_y >> 3), weights)
     }
 
     pub(crate) fn sample_max(&self) -> i32 {
@@ -103,11 +105,68 @@ impl<'a> RefPic<'a> {
         let (mv, cy) = if full_height {
             (mv_y * 2, y)
         } else {
-            (mv_y, y / 2)
+            (mv_y, y >> 1)
         };
         // Bilinear interpolation reads one row below the partition.
         let last = (cy + (mv >> 3) + h as i32).clamp(0, self.chroma_height as i32 - 1) as usize;
-        decoded.wait_rows(last / decoded.chroma_mb_height() + 1)
+        decoded.wait_rows((last >> decoded.chroma_mb_shift()) + 1)
+    }
+
+    /// Points `out[..n]` at rows `ys..ys + n` of plane `p`, clamped to its `height` rows (equations
+    /// 8-240 and 8-229), each `len` samples from column `xs`, which the caller has checked lie
+    /// inside the plane. A banded picture is resolved once per band, not once per row.
+    #[inline(always)]
+    pub(crate) fn rows(
+        &self,
+        p: usize,
+        height: usize,
+        (xs, len): (usize, usize),
+        ys: i32,
+        n: usize,
+        out: &mut [&'a [u16]; TILE],
+    ) {
+        let last = height as i32 - 1;
+        let out = &mut out[..n];
+        let (data, shift, stride, decoded) = match self.planes {
+            Planes::Flat { luma, cb, cr } => {
+                let (data, stride) = match p {
+                    0 => (luma, self.stride),
+                    1 => (cb, self.chroma_stride),
+                    _ => (cr, self.chroma_stride),
+                };
+                // One band holding the whole plane.
+                (data, usize::BITS - 1, stride, None)
+            }
+            Planes::Banded(decoded) => {
+                let (shift, stride) = decoded.band_geometry(p);
+                (&[][..], shift, stride, Some(decoded))
+            }
+        };
+        let mask = (1usize << shift) - 1;
+        let mut i = 0;
+        while i < n {
+            let yi = ys + i as i32;
+            let y = yi.clamp(0, last) as usize;
+            let band = y >> shift;
+            let data = match decoded {
+                Some(decoded) => decoded.band_plane(p, band),
+                None => data,
+            };
+            // Rows outside the plane repeat its edge row one at a time; rows inside run to the
+            // end of the band or of the plane.
+            let end = if yi != y as i32 {
+                i + 1
+            } else {
+                let band_end = ((band + 1) << shift).min(height);
+                n.min(i + (band_end - y))
+            };
+            let mut at = (y & mask) * stride + xs;
+            for r in &mut out[i..end] {
+                *r = &data[at..at + len];
+                at += stride;
+            }
+            i = end;
+        }
     }
 
     /// The `th` rows of `tw` samples of plane `p` whose top-left sample
@@ -126,15 +185,72 @@ impl<'a> RefPic<'a> {
         th: usize,
         scratch: &mut [[u16; TILE_W]; TILE],
     ) {
-        let clamp_y = |i: usize| (y + i as i32).clamp(0, height as i32 - 1) as usize;
         let inside = x >= 0 && x as usize + TILE_W <= width;
         if inside {
-            let x = x as usize;
-            for (i, dst) in scratch.iter_mut().enumerate().take(th) {
-                dst.copy_from_slice(&self.row(p, clamp_y(i))[x..x + TILE_W]);
+            let mut rows: [&[u16]; TILE] = [&[]; TILE];
+            self.rows(p, height, (x as usize, TILE_W), y, th, &mut rows);
+            for (dst, src) in scratch.iter_mut().zip(&rows[..th]) {
+                dst.copy_from_slice(src);
             }
             return;
         }
+        self.window_clamped(p, (width, height), x, y, tw, th, scratch);
+    }
+
+    /// Asks the processor to start loading the `w`x`h` samples of plane `p` (of `width`x`height`)
+    /// from `(x, y)`, clamped to the plane, without waiting: rows of bands not yet published are
+    /// skipped. Only a hint; nothing is read.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn prefetch(
+        &self,
+        p: usize,
+        (width, height): (usize, usize),
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+    ) {
+        let Planes::Banded(decoded) = self.planes else {
+            return;
+        };
+        let (shift, stride) = decoded.band_geometry(p);
+        let mask = (1usize << shift) - 1;
+        let x0 = x.clamp(0, width as i32 - 1) as usize;
+        let x1 = (x + w as i32 - 1).clamp(0, width as i32 - 1) as usize;
+        let (y0, y1) = (
+            y.clamp(0, height as i32 - 1) as usize,
+            (y + h as i32 - 1).clamp(0, height as i32 - 1) as usize,
+        );
+        let mut y = y0;
+        while y <= y1 {
+            let band = y >> shift;
+            let Some(data) = decoded.band_plane_if_published(p, band) else {
+                return;
+            };
+            let end = (((band + 1) << shift) - 1).min(y1);
+            let mut at = (y & mask) * stride;
+            for _ in y..=end {
+                crate::simd::prefetch(&data[at + x0..=at + x1]);
+                at += stride;
+            }
+            y = end + 1;
+        }
+    }
+
+    /// [`Self::window`] sample by sample, clamping every coordinate.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn window_clamped(
+        &self,
+        p: usize,
+        (width, height): (usize, usize),
+        x: i32,
+        y: i32,
+        tw: usize,
+        th: usize,
+        scratch: &mut [[u16; TILE_W]; TILE],
+    ) {
+        let clamp_y = |i: usize| (y + i as i32).clamp(0, height as i32 - 1) as usize;
         for (i, dst) in scratch.iter_mut().enumerate().take(th) {
             let src = self.row(p, clamp_y(i));
             for (t, d) in dst.iter_mut().enumerate().take(tw) {
@@ -273,6 +389,37 @@ pub(crate) fn luma_block_impl(
     h: usize,
     out: &mut [u16],
 ) {
+    luma_gathered(pic, plane, x, y, mv, (w, h), out, false)
+}
+
+/// [`luma_block_impl`] with every source sample gathered by the clamping path (tests).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn luma_block_clamped(
+    pic: &RefPic,
+    plane: usize,
+    x: i32,
+    y: i32,
+    mv: [i32; 2],
+    w: usize,
+    h: usize,
+    out: &mut [u16],
+) {
+    luma_gathered(pic, plane, x, y, mv, (w, h), out, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn luma_gathered(
+    pic: &RefPic,
+    plane: usize,
+    x: i32,
+    y: i32,
+    mv: [i32; 2],
+    (w, h): (usize, usize),
+    out: &mut [u16],
+    clamped: bool,
+) {
     let (x0, y0) = (x + (mv[0] >> 2), y + (mv[1] >> 2));
     let (fx, fy) = (mv[0] & 3, mv[1] & 3);
     if w > 16 || h > 16 || !w.is_power_of_two() {
@@ -290,15 +437,12 @@ pub(crate) fn luma_block_impl(
         h + if fy == 0 { 0 } else { 5 },
     );
     let mut scratch = [[0u16; TILE_W]; TILE];
-    pic.window(
-        plane,
-        (pic.width, pic.height),
-        x0 - left,
-        y0 - top,
-        tw,
-        th,
-        &mut scratch,
-    );
+    let (xs, ys) = (x0 - left, y0 - top);
+    if clamped {
+        pic.window_clamped(plane, (pic.width, pic.height), xs, ys, tw, th, &mut scratch);
+    } else {
+        pic.window(plane, (pic.width, pic.height), xs, ys, tw, th, &mut scratch);
+    }
     let max = pic.sample_max();
     // Literal widths let the row loops specialise and vectorise.
     match w {
@@ -455,6 +599,37 @@ pub(crate) fn chroma_block_impl(
     h: usize,
     out: &mut [u16],
 ) {
+    chroma_gathered(pic, comp, x, y, mv, (w, h), out, false)
+}
+
+/// [`chroma_block_impl`] with every source sample gathered by the clamping path (tests).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chroma_block_clamped(
+    pic: &RefPic,
+    comp: usize,
+    x: i32,
+    y: i32,
+    mv: [i32; 2],
+    w: usize,
+    h: usize,
+    out: &mut [u16],
+) {
+    chroma_gathered(pic, comp, x, y, mv, (w, h), out, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn chroma_gathered(
+    pic: &RefPic,
+    comp: usize,
+    x: i32,
+    y: i32,
+    mv: [i32; 2],
+    (w, h): (usize, usize),
+    out: &mut [u16],
+    clamped: bool,
+) {
     let (cw, ch) = (pic.chroma_width, pic.chroma_height);
     let sub_y = if ch == pic.height { 1 } else { 2 };
     let (x0, y0, weights) = pic.chroma_source(x, y, mv);
@@ -479,7 +654,11 @@ pub(crate) fn chroma_block_impl(
         return;
     }
     let mut scratch = [[0u16; TILE_W]; TILE];
-    pic.window(1 + comp, (cw, ch), x0, y0, w + 1, h + 1, &mut scratch);
+    if clamped {
+        pic.window_clamped(1 + comp, (cw, ch), x0, y0, w + 1, h + 1, &mut scratch);
+    } else {
+        pic.window(1 + comp, (cw, ch), x0, y0, w + 1, h + 1, &mut scratch);
+    }
     match w {
         8 => chroma_filter::<8>(&scratch, h, weights, out),
         4 => chroma_filter::<4>(&scratch, h, weights, out),

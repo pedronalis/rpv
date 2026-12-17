@@ -431,7 +431,11 @@ impl Atlas {
                 u32::from(q.solid),
             ]);
         }
-        words.extend(self.alpha.iter().map(|&v| v as u32));
+        let packed_words = self.alpha.len() / 4;
+        words.reserve(packed_words);
+        for chunk in self.alpha.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
         words
     }
 }

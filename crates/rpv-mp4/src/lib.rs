@@ -1487,6 +1487,21 @@ fn parse_description(
                         info.codec = codec;
                         info.extradata = extra;
                     }
+                    // `enda` with a low byte of 1 marks little-endian samples (FFmpeg's
+                    // mov_read_enda): what FFmpeg itself writes for `in24`/`in32`/`fl32`/`fl64`.
+                    if &nested.kind == b"enda"
+                        && be(nested.data, 0, 2).is_ok_and(|v| v & 0xff == 1)
+                        && let Codec::Other(name) = &mut info.codec
+                        && let Some(le) = match name.as_str() {
+                            "pcm_s24be" => Some("pcm_s24le"),
+                            "pcm_s32be" => Some("pcm_s32le"),
+                            "pcm_f32be" => Some("pcm_f32le"),
+                            "pcm_f64be" => Some("pcm_f64le"),
+                            _ => None,
+                        }
+                    {
+                        *name = le.into();
+                    }
                 }
             }
             b"dOps" => {
@@ -1909,7 +1924,6 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     if n == 0 {
         return Ok(());
     }
-    budget.try_reserve(n)?;
     if fixed == 0 {
         let need = n
             .checked_mul(4)
@@ -1993,8 +2007,66 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
         track.key_indices.clear();
     }
 
+    let apply_shift = if track.multi_edit { 0 } else { track.shift };
+    // Samples per chunk, the last chunks cut at the sample count: FFmpeg's mov_build_index stops
+    // there ("wrong sample count") where a last chunk claims more samples than the table holds.
+    let mut row = 0usize;
+    let mut left = n;
+    let per_chunk: Vec<usize> = (0..chunks.len())
+        .map(|i| {
+            while row + 1 < mapping.len() && mapping[row + 1].0 as usize <= i + 1 {
+                row += 1;
+            }
+            let count = (mapping[row].1 as usize).min(left);
+            left -= count;
+            count
+        })
+        .collect();
+    if left != 0 {
+        return Err(invalid("incomplete chunks"));
+    }
+
+    // Uncompressed sound (fixed size, one tick per sample) is read as FFmpeg reads it: each chunk
+    // cut into packets of up to 1024 samples. One entry per sample put a 5-minute 48 kHz PCM track
+    // (14 M samples) over the sample budget, and the whole sound track was dropped.
+    if track.info.kind == StreamKind::Audio
+        && fixed != 0
+        && stts_rows.len() == 1
+        && u32at(stts_rows[0], 4)? == 1
+        && ctts_rows.is_none()
+        && track.all_keys
+    {
+        const PACKET: usize = 1024;
+        budget.try_reserve(per_chunk.iter().map(|c| c.div_ceil(PACKET)).sum())?;
+        let mut dts = 0i64;
+        for (&chunk_offset, &count) in chunks.iter().zip(&per_chunk) {
+            let mut offset = chunk_offset;
+            for start in (0..count).step_by(PACKET) {
+                let samples = (count - start).min(PACKET) as u32;
+                let size = samples
+                    .checked_mul(fixed)
+                    .ok_or_else(|| invalid("sample size overflow"))?;
+                let shifted = sum(dts, apply_shift)?;
+                track.samples.push(Sample {
+                    offset,
+                    size,
+                    dts: shifted,
+                    pts: shifted,
+                    duration: samples,
+                });
+                offset = offset
+                    .checked_add(u64::from(size))
+                    .ok_or_else(|| invalid("sample offset overflow"))?;
+                dts = sum(dts, i64::from(samples))?;
+            }
+        }
+        track.next_dts = dts;
+        return Ok(());
+    }
+
     // Stream through run-length `stts` and `ctts` tables directly into `track.samples`
     // without allocating temporary `Vec<u32>` / `Vec<i64>` copies of size `n`.
+    budget.try_reserve(n)?;
     track.samples.reserve_exact(n);
     let mut stts_idx = 0usize;
     let mut stts_rem = 0usize;
@@ -2002,19 +2074,10 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     let mut ctts_idx = 0usize;
     let mut ctts_rem = 0usize;
     let mut ctts_val = 0i64;
-    let apply_shift = if track.multi_edit { 0 } else { track.shift };
 
     let mut sample = 0usize;
-    let mut row = 0usize;
     let mut dts = 0i64;
-    for (i, &chunk_offset) in chunks.iter().enumerate() {
-        while row + 1 < mapping.len() && mapping[row + 1].0 as usize <= i + 1 {
-            row += 1;
-        }
-        let count = mapping[row].1 as usize;
-        if sample + count > n {
-            return Err(invalid("chunk exceeds sample count"));
-        }
+    for (&chunk_offset, &count) in chunks.iter().zip(&per_chunk) {
         let mut offset = chunk_offset;
         for _ in 0..count {
             while stts_rem == 0 {
@@ -2058,9 +2121,6 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
             dts = sum(dts, i64::from(duration))?;
             sample += 1;
         }
-    }
-    if sample != n {
-        return Err(invalid("incomplete chunks"));
     }
     track.next_dts = dts;
     Ok(())
@@ -2540,6 +2600,52 @@ mod tests {
     }
 
     #[test]
+    fn quicktime_pcm_follows_the_enda_byte_order() {
+        // The v1 `in24` sound description FFmpeg writes for pcm_s24le, `wave`/`enda` included.
+        const IN24_LE: &str = "00000072696e3234000000000000000100010000000000000002001000000000\
+            bb8000000000000100000003000000060000000200000026776176650000000c66726d61696e3234\
+            0000000a656e646100010000000800000000000000186368616e0000000000650002000000000000\
+            0000";
+        let entry: Vec<u8> = (0..IN24_LE.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&IN24_LE[i..i + 2], 16).unwrap())
+            .collect();
+        let enda = entry.windows(4).position(|w| w == b"enda").unwrap() + 5;
+        let codec = |entry: &[u8]| {
+            let stsd = stsd_one(entry);
+            let mut info = StreamInfo {
+                index: 0,
+                kind: StreamKind::Audio,
+                codec: Codec::Other(String::new()),
+                time_base: Rational { num: 1, den: 48000 },
+                language: None,
+                title: None,
+                default: true,
+                forced: false,
+                extradata: vec![],
+                width: 0,
+                height: 0,
+                sample_rate: 0,
+                channels: 0,
+            };
+            let (mut meta, mut dv, mut shape) = (None, None, None);
+            parse_description(&stsd[8..], 48000, &mut info, &mut meta, &mut dv, &mut shape)
+                .unwrap();
+            assert_eq!((info.sample_rate, info.channels), (48000, 2));
+            info.codec
+        };
+        assert_eq!(codec(&entry), Codec::Other("pcm_s24le".into()));
+        // `enda` 0 (FFmpeg's pcm_s24be) and a camera's `in24` without `wave` stay big-endian.
+        let mut big = entry.clone();
+        big[enda] = 0;
+        assert_eq!(codec(&big), Codec::Other("pcm_s24be".into()));
+        assert_eq!(
+            codec(&audio_entry_v0(b"in24", 2, 48000, &[])),
+            Codec::Other("pcm_s24be".into())
+        );
+    }
+
+    #[test]
     fn high_sample_rates_above_65535_resolve_via_srat_esds_and_mdhd() {
         let parse_rate = |entry: Vec<u8>, mdhd_scale: u32| -> u32 {
             let stsd = stsd_one(&entry);
@@ -2673,15 +2779,84 @@ mod tests {
         assert_eq!(got, [(0, 0), (1000, 1), (3000, 4), (4000, 5), (5000, 0)]);
     }
 
+    /// One sound track: `count` samples of 4 bytes and `delta` ticks, all in a chunk that
+    /// claims `per_chunk` of them.
+    fn sound_track(count: u32, delta: u32, per_chunk: u32) -> Mp4Demuxer {
+        let stbl = atom(
+            b"stbl",
+            &[
+                stsd_one(&audio_entry_v0(b"sowt", 2, 48_000, &[])),
+                stts_uniform(count, delta),
+                stsc_one_chunk(per_chunk),
+                stsz_fixed(4, count),
+                stco_one(8),
+            ]
+            .concat(),
+        );
+        let ticks = count * delta;
+        let trak = atom(
+            b"trak",
+            &[
+                tkhd_v0(1, ticks, identity_matrix(), 0, 0),
+                atom(
+                    b"mdia",
+                    &[mdhd_v0(48_000, ticks), hdlr(b"soun"), atom(b"minf", &stbl)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let payload: Vec<u8> = (0..count).flat_map(|i| [i as u8; 4]).collect();
+        Mp4Demuxer::from_bytes(build_mp4(&[mvhd_v0(1000, 1), trak], &payload)).unwrap()
+    }
+
+    fn packets(demux: &mut Mp4Demuxer) -> Vec<(Option<i64>, Option<i64>, usize, u8)> {
+        let mut got = Vec::new();
+        while let Some(p) = demux.read_packet().unwrap() {
+            got.push((p.pts, p.duration, p.data.len(), p.data[0]));
+        }
+        got
+    }
+
+    #[test]
+    fn uncompressed_sound_reads_in_packets_of_1024_samples_like_ffmpeg() {
+        // One-tick samples of fixed size: FFmpeg's mov_build_index cuts each chunk into packets of
+        // up to 1024 samples. One entry per sample put a 5-minute 48 kHz PCM track (14 M samples)
+        // over the sample budget, and the whole sound track was dropped.
+        let mut demux = sound_track(3000, 1, 3000);
+        assert_eq!(
+            packets(&mut demux),
+            [
+                (Some(0), Some(1024), 4096, 0),
+                (Some(1024), Some(1024), 4096, 0),
+                (Some(2048), Some(952), 3808, 0)
+            ]
+        );
+        assert_eq!(sound_track(14_029_504, 1, 14_029_504).streams().len(), 1);
+    }
+
+    #[test]
+    fn a_last_chunk_claiming_more_samples_than_the_table_stops_at_the_sample_count() {
+        // A ProRes export's PCM track: `stsc` gives its last chunk 1216 samples where `stsz` holds
+        // only 704 more. FFmpeg's mov_build_index stops at the sample count; so does this, rather
+        // than dropping the whole sound track.
+        assert_eq!(
+            packets(&mut sound_track(4, 1, 6)),
+            [(Some(0), Some(4), 16, 0)]
+        );
+        let got = packets(&mut sound_track(4, 2, 6));
+        assert_eq!(got.iter().map(|p| p.3).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
     #[test]
     fn sample_memory_budget_exceeds_old_2m_cap_and_rejects_oversized_tables() {
         // 2,000,050 samples (above the old 2,000,000 limit) fit cleanly within the 256 MiB budget.
+        // Two-tick samples keep one entry each (one-tick sound is read in 1024-sample packets).
         let n = 2_000_050u32;
         let stbl = atom(
             b"stbl",
             &[
                 stsd_one(&audio_entry_v0(b"sowt", 2, 48_000, &[])),
-                stts_uniform(n, 1),
+                stts_uniform(n, 2),
                 stsc_one_chunk(n),
                 stsz_fixed(1, n),
                 stco_one(8),
@@ -2694,7 +2869,7 @@ mod tests {
                 tkhd_v0(1, n, identity_matrix(), 0, 0),
                 atom(
                     b"mdia",
-                    &[mdhd_v0(1000, n), hdlr(b"soun"), atom(b"minf", &stbl)].concat(),
+                    &[mdhd_v0(1000, 2 * n), hdlr(b"soun"), atom(b"minf", &stbl)].concat(),
                 ),
             ]
             .concat(),
@@ -2706,7 +2881,7 @@ mod tests {
         demux
             .seek(Duration::from_millis(1_500_000), SeekMode::Keyframe)
             .unwrap();
-        assert_eq!(demux.tracks[0].cursor, 1_500_000);
+        assert_eq!(demux.tracks[0].cursor, 750_000);
 
         // Claiming 17M samples exceeds the memory/count cap and is rejected before allocating.
         let too_many = 17_000_000u32;
@@ -2714,7 +2889,7 @@ mod tests {
             b"stbl",
             &[
                 stsd_one(&audio_entry_v0(b"sowt", 2, 48_000, &[])),
-                stts_uniform(too_many, 1),
+                stts_uniform(too_many, 2),
                 stsc_one_chunk(too_many),
                 stsz_fixed(1, too_many),
                 stco_one(8),

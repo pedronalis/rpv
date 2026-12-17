@@ -57,12 +57,15 @@ impl HevcDecoder {
     // Validate the whole event batch before any command from this packet reaches the queue.
     fn events(&mut self, events: Vec<Event>, reset: bool) -> Result<()> {
         let mut live = if reset { [false; 16] } else { self.live };
-        let mut caps = self.session.as_ref().map(|s| s.caps.clone());
-        let mut params = self.session.as_ref().map(|s| s.params.clone());
+        let mut updated_caps: Option<crate::CodecCaps> = None;
+        let mut updated_params: Option<rpv_hevc::Params> = None;
         for e in &events {
             match e {
                 Event::Params(p) => {
-                    if params.as_ref().is_some_and(|old| {
+                    let cur_params = updated_params
+                        .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params));
+                    if cur_params.is_some_and(|old| {
                         session::extent(old) != session::extent(p)
                             || old.sps.profile.general_profile_idc
                                 != p.sps.profile.general_profile_idc
@@ -73,12 +76,17 @@ impl HevcDecoder {
                             "HEVC coded format changed with live DPB slots".into(),
                         ));
                     }
-                    caps = Some(session::capabilities(&self.ctx, p)?);
-                    params = Some(p.clone());
+                    updated_caps = Some(session::capabilities(&self.ctx, p)?);
+                    updated_params = Some(p.clone());
                 }
                 Event::Decode(p) => {
-                    let c = caps
+                    let c = updated_caps
                         .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.caps))
+                        .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
+                    let cur_params = updated_params
+                        .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params))
                         .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
                     validate::picture(
                         p,
@@ -88,9 +96,7 @@ impl HevcDecoder {
                             refs: c.max_active_refs,
                         },
                         &live,
-                        params
-                            .as_ref()
-                            .ok_or_else(|| Error::Invalid("picture before parameters".into()))?,
+                        cur_params,
                     )?;
                     live[p.slot as usize] = true;
                 }
@@ -133,7 +139,7 @@ impl HevcDecoder {
                         if was_concealing && random_access {
                             session.reset();
                         }
-                        let success = session.picture(&p)?;
+                        let success = session.picture(&p, !was_concealing)?;
                         self.recovery.status(success);
                     }
                     self.live[p.slot as usize] = true;
@@ -185,36 +191,40 @@ impl HevcDecoder {
             self.reject_batch();
             return Err(Error::Invalid("HEVC packet exceeds bitstream limit".into()));
         }
-        let nals = match rpv_hevc::nal_units(&pkt.data, self.length_size) {
-            Ok(v) => v,
-            Err(e) => {
-                self.reject_batch();
-                return Err(e);
+        let reset = if self.recovery.concealing() {
+            let nals = match rpv_hevc::nal_units(&pkt.data, self.length_size) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.reject_batch();
+                    return Err(e);
+                }
+            };
+            let irap = nals.iter().any(|nal| {
+                nal.len() >= 2
+                    && nal[0] & 0x81 == 0
+                    && nal[1] >> 3 == 0
+                    && matches!(nal[0] >> 1 & 63, 16..=21)
+            });
+            if !irap {
+                // Keep in-band parameter sets, but no dependent picture reaches native validation.
+                let mut candidate = self.parser.clone();
+                if candidate.push(pkt).is_ok() {
+                    self.parser = candidate;
+                } else {
+                    self.parser.reset();
+                }
+                let vcl = nals
+                    .iter()
+                    .any(|nal| nal.len() >= 2 && nal[0] >> 1 & 63 <= 31);
+                if vcl {
+                    self.conceal_packet(pkt);
+                }
+                return Ok(());
             }
+            true
+        } else {
+            false
         };
-        let irap = nals.iter().any(|nal| {
-            nal.len() >= 2
-                && nal[0] & 0x81 == 0
-                && nal[1] >> 3 == 0
-                && matches!(nal[0] >> 1 & 63, 16..=21)
-        });
-        let vcl = nals
-            .iter()
-            .any(|nal| nal.len() >= 2 && nal[0] >> 1 & 63 <= 31);
-        if self.recovery.concealing() && !irap {
-            // Keep in-band parameter sets, but no dependent picture reaches native validation.
-            let mut candidate = self.parser.clone();
-            if candidate.push(pkt).is_ok() {
-                self.parser = candidate;
-            } else {
-                self.parser.reset();
-            }
-            if vcl {
-                self.conceal_packet(pkt);
-            }
-            return Ok(());
-        }
-        let reset = self.recovery.concealing() && irap;
         let mut candidate = self.parser.clone();
         if reset {
             candidate.reset();

@@ -24,7 +24,7 @@ pub enum Precision {
 
 const PUSH_WORDS: usize = 24;
 const BINDINGS: u32 = 6;
-const SHADERS: [&[u8]; 8] = [
+const SHADERS: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv.z")),
@@ -33,6 +33,8 @@ const SHADERS: [&[u8]; 8] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-bundle.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-same3.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-group1.spv.z")),
 ];
 include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
 const CONV: usize = 0;
@@ -44,6 +46,8 @@ const QUANT: usize = 5;
 const CONCATQ: usize = 6;
 /// Leaky ReLU and the residual add with the int8 skip of a bundle part, outside a variant.
 const BUNDLE: usize = 7;
+const CONV_SAME3: usize = 8;
+const CONV_GROUP1: usize = 9;
 
 /// Row band grain: a step that costs more than this is recorded as bands of rows of its output.
 pub const BAND_GRAIN_MS: f64 = 0.5;
@@ -80,9 +84,9 @@ struct Dispatch {
     sets: [vk::DescriptorSet; 2],
 }
 
-/// The pipelines that run a convolution (the generic one and every packed variant): the ones a step is banded by.
+/// The pipelines that run a convolution (generic and packed variants): the ones a step is banded by.
 fn is_conv(pipeline: usize) -> bool {
-    pipeline == CONV || pipeline >= SHADERS.len()
+    matches!(pipeline, CONV | CONV_SAME3 | CONV_GROUP1) || pipeline >= SHADERS.len()
 }
 
 /// Shared compute pipeline bank across plans on the same device (e.g. RIFE's head + 5 blocks).
@@ -233,17 +237,14 @@ impl PipelineBank {
         }
     }
 
-    fn get_or_create(&self, id: PipelineId) -> Result<vk::Pipeline> {
-        {
-            let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&p) = map.get(&id) {
-                return Ok(p);
-            }
-        }
-        let d = self.owner.device();
+    fn prepare_spv(&self, id: PipelineId) -> Result<(Vec<u32>, bool, bool)> {
         let need_sg32 = self.owner.coop_matrix_needs_subgroup_size_control();
-        let (words, req_sg32, dispatch_base): (Vec<u32>, bool, bool) = match id {
-            PipelineId::Base(idx) => (crate::decode_spv(SHADERS[idx])?, false, idx == CONV),
+        Ok(match id {
+            PipelineId::Base(idx) => (
+                crate::decode_spv(SHADERS[idx])?,
+                false,
+                matches!(idx, CONV | CONV_SAME3 | CONV_GROUP1),
+            ),
             PipelineId::Variant(k, k_tile, prelu_neg1, grid_hint, pad_src_32) if k_tile > 0 => (
                 coop_spv::emit_conv(k, k_tile, prelu_neg1, grid_hint, pad_src_32),
                 need_sg32,
@@ -262,7 +263,74 @@ impl PipelineBank {
                     .1;
                 (crate::decode_spv(bytes)?, false, true)
             }
+        })
+    }
+
+    fn precompile(&self, ids: &[PipelineId]) -> Result<()> {
+        let missing: Vec<PipelineId> = {
+            let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            let mut missing = Vec::new();
+            for &id in ids {
+                if !map.contains_key(&id) && !missing.contains(&id) {
+                    missing.push(id);
+                }
+            }
+            missing
         };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if missing.len() == 1 {
+            self.get_or_create(missing[0])?;
+            return Ok(());
+        }
+        let mut prepared = Vec::with_capacity(missing.len());
+        for &id in &missing {
+            prepared.push(self.prepare_spv(id)?);
+        }
+        let specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = prepared
+            .iter()
+            .map(
+                |(words, req_sg32, dispatch_base)| rpv_image_vk::production::ComputePipelineSpec {
+                    layout: self.layout,
+                    words,
+                    entry: c"main",
+                    flags: if *dispatch_base {
+                        vk::PipelineCreateFlags::DISPATCH_BASE
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    },
+                    required_subgroup_size: req_sg32.then_some(32),
+                },
+            )
+            .collect();
+        let built = unsafe {
+            rpv_image_vk::production::compile_compute_pipelines_cached(&*self.owner, &specs, false)?
+        };
+        let d = self.owner.device();
+        let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, pipe) in missing.into_iter().zip(built) {
+            match map.entry(id) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(pipe);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => unsafe {
+                    d.destroy_pipeline(pipe, None);
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn get_or_create(&self, id: PipelineId) -> Result<vk::Pipeline> {
+        {
+            let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&p) = map.get(&id) {
+                return Ok(p);
+            }
+        }
+        let d = self.owner.device();
+        let (words, req_sg32, dispatch_base) = self.prepare_spv(id)?;
         let pipeline = unsafe {
             let module =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
@@ -1010,7 +1078,16 @@ fn build_steps(
                 dilation,
                 groups,
             } => vec![one(
-                CONV,
+                if model.bundle || groups != 1 {
+                    CONV
+                } else if (k, stride, pad, dilation) == (3, 1, 1, 1)
+                    && cin == cout
+                    && matches!(cout, 24 | 32)
+                {
+                    CONV_SAME3
+                } else {
+                    CONV_GROUP1
+                },
                 same,
                 &[
                     iw,
@@ -1512,6 +1589,14 @@ impl Plan {
                 base_used[dispatch.pipeline] = true;
             }
         }
+        let mut needed_ids = Vec::with_capacity(base_used.len() + prepared.used.len());
+        for (idx, &needed) in base_used.iter().enumerate() {
+            if needed {
+                needed_ids.push(PipelineId::Base(idx));
+            }
+        }
+        needed_ids.extend_from_slice(&prepared.used);
+        plan.bank.precompile(&needed_ids)?;
         for (idx, &needed) in base_used.iter().enumerate() {
             if needed {
                 plan.pipelines

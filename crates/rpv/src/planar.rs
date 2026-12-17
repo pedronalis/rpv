@@ -20,9 +20,8 @@ pub struct UploadLayout {
     pub payload: u64,
 }
 
-/// Packs `frame`'s planes tightly into `out` (reusing its allocation) and returns the plane layout.
-pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout> {
-    let (sx, sy, depth, packed, top, gbr) = match frame.format {
+fn pixel_spec(frame: &VideoFrame) -> Result<(u32, u32, u32, bool, bool, bool)> {
+    let spec = match frame.format {
         PixelFormat::Yuv420p => (2, 2, 8, false, false, false),
         PixelFormat::Yuv420p10 => (2, 2, 10, false, false, false),
         PixelFormat::Yuv422p => (2, 1, 8, false, false, false),
@@ -40,7 +39,7 @@ pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout>
         PixelFormat::Gbrp10 => (1, 1, 10, false, false, true),
         PixelFormat::Gbrp12 => (1, 1, 12, false, false, true),
     };
-    let expected_planes = if packed { 2 } else { 3 };
+    let expected_planes = if spec.3 { 2 } else { 3 };
     if frame.width == 0
         || frame.height == 0
         || frame.width > 16384
@@ -49,6 +48,12 @@ pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout>
     {
         return Err(Error::Invalid("invalid planar frame geometry".into()));
     }
+    Ok(spec)
+}
+
+/// Validates `frame` and computes its contiguous padded [`UploadLayout`] and byte length without copying.
+pub fn layout_of(frame: &VideoFrame) -> Result<(UploadLayout, usize)> {
+    let (sx, sy, depth, packed, top, gbr) = pixel_spec(frame)?;
     let widths = [
         frame.width,
         frame.width.div_ceil(sx),
@@ -60,13 +65,6 @@ pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout>
         frame.height.div_ceil(sy),
     ];
     let comp = if depth == 8 { 1 } else { 2 };
-    let est = widths[0] as usize * heights[0] as usize * comp
-        + 2 * widths[1] as usize * heights[1] as usize * comp
-        + 16;
-    out.clear();
-    if out.capacity() < est {
-        out.reserve(est - out.capacity());
-    }
     let mut layout = UploadLayout {
         offsets: [0; 3],
         widths,
@@ -76,6 +74,7 @@ pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout>
         gbr,
         payload: 0,
     };
+    let mut cursor = 0usize;
     if packed {
         let y_plane = &frame.planes[0];
         let y_row = widths[0] as usize * comp;
@@ -101,26 +100,18 @@ pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout>
                 "truncated planar frame or invalid stride".into(),
             ));
         }
+        let y_bytes = y_row * y_h;
         layout.offsets[0] = 0;
-        for y in 0..y_h {
-            out.extend_from_slice(&y_plane.data[y * y_plane.stride..y * y_plane.stride + y_row]);
-        }
-        layout.payload += (y_row * y_h) as u64;
-        // Split interleaved UV into separate U and V uploads so the compat shader reads
-        // identical single-channel planes for both planar and semi-planar software frames.
+        cursor += y_bytes;
+        layout.payload += y_bytes as u64;
+        let uv_bytes = widths[1] as usize * comp * uv_h;
         for ch in 0..2 {
-            out.resize(out.len().next_multiple_of(4), 0);
-            layout.offsets[1 + ch] = out.len() as u64;
-            for y in 0..uv_h {
-                let row = &uv_plane.data[y * uv_plane.stride..y * uv_plane.stride + uv_row];
-                for x in 0..widths[1] as usize {
-                    let at = (x * 2 + ch) * comp;
-                    out.extend_from_slice(&row[at..at + comp]);
-                }
-            }
-            layout.payload += (widths[1] as usize * comp * uv_h) as u64;
+            cursor = cursor.next_multiple_of(4);
+            layout.offsets[1 + ch] = cursor as u64;
+            cursor += uv_bytes;
+            layout.payload += uv_bytes as u64;
         }
-        return Ok(layout);
+        return Ok((layout, cursor));
     }
     // Planar GBR stores planes as (G, B, R); reorder to (R, G, B) so matrix 0 reads directly.
     let order = if gbr { [2, 0, 1] } else { [0, 1, 2] };
@@ -137,13 +128,105 @@ pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout>
                 "truncated planar frame or invalid stride".into(),
             ));
         }
-        out.resize(out.len().next_multiple_of(4), 0);
-        layout.offsets[i] = out.len() as u64;
-        for y in 0..height {
-            out.extend_from_slice(&plane.data[y * plane.stride..y * plane.stride + row]);
+        if i > 0 {
+            cursor = cursor.next_multiple_of(4);
         }
-        layout.payload += (row * height) as u64;
+        layout.offsets[i] = cursor as u64;
+        let bytes = row * height;
+        cursor += bytes;
+        layout.payload += bytes as u64;
     }
+    Ok((layout, cursor))
+}
+
+fn copy_plane(src: &[u8], stride: usize, row: usize, height: usize, dst: &mut [u8]) {
+    if stride == row {
+        dst.copy_from_slice(&src[..row * height]);
+    } else {
+        for y in 0..height {
+            dst[y * row..(y + 1) * row].copy_from_slice(&src[y * stride..y * stride + row]);
+        }
+    }
+}
+
+/// Validates and copies `frame`'s planes directly into `dst` (e.g. a persistently mapped staging
+/// buffer), deinterleaving NV12/P010 UV in a single pass.
+pub fn write_into_slice(frame: &VideoFrame, dst: &mut [u8]) -> Result<(UploadLayout, usize)> {
+    let (layout, total) = layout_of(frame)?;
+    if dst.len() < total {
+        return Err(Error::Invalid(
+            "planar staging destination too small".into(),
+        ));
+    }
+    let comp = if layout.depth == 8 { 1 } else { 2 };
+    let packed = matches!(frame.format, PixelFormat::Nv12 | PixelFormat::P010);
+    if packed {
+        let y_plane = &frame.planes[0];
+        let y_row = layout.widths[0] as usize * comp;
+        let y_h = layout.heights[0] as usize;
+        let y_bytes = y_row * y_h;
+        copy_plane(
+            &y_plane.data,
+            y_plane.stride,
+            y_row,
+            y_h,
+            &mut dst[..y_bytes],
+        );
+        dst[y_bytes..layout.offsets[1] as usize].fill(0);
+        let uv_plane = &frame.planes[1];
+        let cw = layout.widths[1] as usize;
+        let uv_row = cw * comp * 2;
+        let uv_h = layout.heights[1] as usize;
+        let u_off = layout.offsets[1] as usize;
+        let v_off = layout.offsets[2] as usize;
+        let uv_bytes = cw * comp * uv_h;
+        dst[u_off + uv_bytes..v_off].fill(0);
+        let (left, right) = dst.split_at_mut(v_off);
+        let u_dst = &mut left[u_off..u_off + uv_bytes];
+        let v_dst = &mut right[..uv_bytes];
+        if comp == 1 {
+            for y in 0..uv_h {
+                let src = &uv_plane.data[y * uv_plane.stride..y * uv_plane.stride + uv_row];
+                let row_off = y * cw;
+                for x in 0..cw {
+                    u_dst[row_off + x] = src[x * 2];
+                    v_dst[row_off + x] = src[x * 2 + 1];
+                }
+            }
+        } else {
+            for y in 0..uv_h {
+                let src = &uv_plane.data[y * uv_plane.stride..y * uv_plane.stride + uv_row];
+                let row_off = y * cw * 2;
+                for x in 0..cw {
+                    let s = x * 4;
+                    let d = row_off + x * 2;
+                    u_dst[d..d + 2].copy_from_slice(&src[s..s + 2]);
+                    v_dst[d..d + 2].copy_from_slice(&src[s + 2..s + 4]);
+                }
+            }
+        }
+        return Ok((layout, total));
+    }
+    let order = if layout.gbr { [2, 0, 1] } else { [0, 1, 2] };
+    let mut prev_end = 0usize;
+    for (i, src_idx) in order.into_iter().enumerate() {
+        let plane = &frame.planes[src_idx];
+        let row = layout.widths[i] as usize * comp;
+        let height = layout.heights[i] as usize;
+        let off = layout.offsets[i] as usize;
+        dst[prev_end..off].fill(0);
+        let end = off + row * height;
+        copy_plane(&plane.data, plane.stride, row, height, &mut dst[off..end]);
+        prev_end = end;
+    }
+    Ok((layout, total))
+}
+
+/// Packs `frame`'s planes tightly into `out` (reusing its allocation) and returns the plane layout.
+pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout> {
+    let (_, total) = layout_of(frame)?;
+    out.resize(total, 0);
+    let (layout, _) = write_into_slice(frame, out)?;
     Ok(layout)
 }
 
@@ -397,5 +480,12 @@ mod tests {
         assert_eq!(scratch, expected.bytes);
         assert_eq!(scratch.as_ptr(), ptr_before);
         assert_eq!(scratch.capacity(), cap_before);
+
+        let (_, total) = layout_of(&f).unwrap();
+        let mut staging = vec![0xA5u8; total + 8];
+        let (slice_layout, written) = write_into_slice(&f, &mut staging).unwrap();
+        assert_eq!(written, expected.bytes.len());
+        assert_eq!(slice_layout.offsets, expected.offsets);
+        assert_eq!(&staging[..written], expected.bytes.as_slice());
     }
 }

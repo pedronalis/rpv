@@ -346,6 +346,7 @@ pub(super) struct Decoder {
     cues_version: u64,
     subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
     subtitle_source: Option<std::path::PathBuf>,
+    subtitle_lookback_demux: Option<rpv_mkv::MkvDemuxer>,
     subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
     subtitle_lookback_end: Option<u64>,
     subtitle_pending: VecDeque<(Packet, Option<Vec<u8>>)>,
@@ -367,12 +368,38 @@ impl Decoder {
     }
     /// Opens `path` with the tracks `prefs` prefers (the player passes `rpv.conf`'s).
     pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
-        Self::from_source(path, crate::playback_source::open(path)?, prefs)
+        Self::open_with_options(path, prefs, false, None)
     }
+    /// Opens `path` with optional deferred software video initialization (for `use_device`) or an
+    /// already-initialized Vulkan Video device context.
+    pub fn open_with_options(
+        path: &Path,
+        prefs: &crate::tracks::Preferences,
+        defer_video: bool,
+        video_device: Option<&Arc<DeviceContext>>,
+    ) -> Result<Self> {
+        Self::from_source_with(
+            path,
+            crate::playback_source::open(path)?,
+            prefs,
+            defer_video,
+            video_device,
+        )
+    }
+    #[cfg(test)]
     pub(super) fn from_source(
         path: &Path,
         source: crate::playback_source::Source,
         prefs: &crate::tracks::Preferences,
+    ) -> Result<Self> {
+        Self::from_source_with(path, source, prefs, false, None)
+    }
+    fn from_source_with(
+        path: &Path,
+        source: crate::playback_source::Source,
+        prefs: &crate::tracks::Preferences,
+        defer_video: bool,
+        video_device: Option<&Arc<DeviceContext>>,
     ) -> Result<Self> {
         eprintln!("rpv: demux={}", source.backend);
         let subtitle_source = source.matroska.then(|| path.to_owned());
@@ -385,7 +412,11 @@ impl Decoder {
             .cloned();
         let video = info
             .as_ref()
-            .map(|info| Video::new(info, None))
+            .map(|info| match (video_device, defer_video) {
+                (Some(ctx), _) => Video::new(info, Some(ctx)),
+                (None, true) => Video::new_deferred(info),
+                (None, false) => Video::new(info, None),
+            })
             .transpose()?;
         let still = info.is_none().then(|| Still::of(demux.as_ref()));
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
@@ -421,6 +452,7 @@ impl Decoder {
             cues_version: 0,
             subtitle_decoder: None,
             subtitle_source,
+            subtitle_lookback_demux: None,
             subtitle_reader: None,
             subtitle_lookback_end: None,
             subtitle_pending: VecDeque::new(),
@@ -449,7 +481,7 @@ impl Decoder {
                 .as_ref()
                 .map_or(Rational { num: 1, den: 1000 }, |info| info.time_base),
             video_segment: None,
-            device: None,
+            device: video_device.cloned(),
             demux,
             video,
             still_due: still.is_some(),
@@ -471,6 +503,9 @@ impl Decoder {
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
     pub fn set_cadence(&mut self, state: Arc<std::sync::atomic::AtomicU8>, step: f64) {
         self.cadence = Some(crate::cadence::Dedup::new(state, step, self.time_base));
+    }
+    pub fn has_device(&self) -> bool {
+        self.device.is_some()
     }
     /// Bind before decoding starts; the renderer and decoder must share this device.
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
@@ -533,15 +568,86 @@ impl Decoder {
             self.cues_version = self.cues_version.wrapping_add(1);
         }
     }
+    fn recover_subtitles_before(
+        &mut self,
+        index: u32,
+        time: f64,
+        end_byte: u64,
+        cancel: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    ) -> Result<crate::subtitle_decode::SubtitleRecovery> {
+        let Some(path) = self.subtitle_source.as_deref() else {
+            return Err(Error::Invalid("missing subtitle lookback source".into()));
+        };
+        if self.subtitle_lookback_demux.is_none() {
+            self.subtitle_lookback_demux = Some(rpv_mkv::MkvDemuxer::open_subtitle_only(path)?);
+        }
+        let result = crate::subtitle_decode::SubtitleReader::recover_before_with_demux(
+            self.subtitle_lookback_demux.as_mut().unwrap(),
+            index,
+            time,
+            end_byte,
+            &mut self.subtitle_cues,
+            cancel,
+        );
+        if result.is_err() {
+            self.subtitle_lookback_demux = None;
+        }
+        result
+    }
+    /// Switches the active subtitle track live at `time` without seeking video/audio or dropping
+    /// buffered frames. Returns `Ok(false)` when live recovery isn't supported for `index`.
+    pub(crate) fn switch_subtitle_live(&mut self, index: Option<u32>, time: f64) -> Result<bool> {
+        let end_byte = if index.is_some() {
+            if self.subtitle_source.is_none() {
+                return Ok(false);
+            }
+            let Some(pos) = self.demux.stream_byte_position() else {
+                return Ok(false);
+            };
+            Some(pos)
+        } else {
+            None
+        };
+        self.choose_subtitle(index)?;
+        self.subtitle_cues.clear();
+        self.subtitle_decoder = None;
+        self.subtitle_reader = None;
+        self.subtitle_pending.clear();
+        self.subtitle_demux_deferred.clear();
+        self.subtitle_lookback_end = None;
+        self.cues_version = self.cues_version.wrapping_add(1);
+        if let (Some(idx), Some(end_byte)) = (index, end_byte) {
+            let cancel = self.cancel.as_ref().map(|c| (c.clone(), self.cancel_epoch));
+            if cancel
+                .as_ref()
+                .is_none_or(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) == *epoch)
+            {
+                match self.recover_subtitles_before(idx, time, end_byte, cancel) {
+                    Ok(rec) => {
+                        self.subtitle_decoder = Some((idx, rec.decoder));
+                        self.subtitle_pending.extend(rec.future);
+                    }
+                    Err(error) => eprintln!("rpv: subtitle recovery: {error}"),
+                }
+            }
+        }
+        self.drain_pending_subtitles(time);
+        self.prune_subtitles(time);
+        Ok(true)
+    }
     fn maybe_recover_subtitles(&mut self, time: f64) {
         let Some(end_byte) = self.subtitle_lookback_end else {
             return;
         };
         self.subtitle_lookback_end = None;
-        let (Some(path), Some(index)) = (&self.subtitle_source, self.subtitle_index) else {
+        let Some(index) = self.subtitle_index else {
             self.subtitle_demux_deferred.clear();
             return;
         };
+        if self.subtitle_source.is_none() {
+            self.subtitle_demux_deferred.clear();
+            return;
+        }
         let cancel = self.cancel.as_ref().map(|c| (c.clone(), self.cancel_epoch));
         if cancel
             .as_ref()
@@ -550,14 +656,7 @@ impl Decoder {
             self.subtitle_demux_deferred.clear();
             return;
         }
-        match crate::subtitle_decode::SubtitleReader::recover_before_cancellable(
-            path,
-            index,
-            time,
-            end_byte,
-            &mut self.subtitle_cues,
-            cancel,
-        ) {
+        match self.recover_subtitles_before(index, time, end_byte, cancel) {
             Ok(rec) => {
                 self.subtitle_decoder = Some((index, rec.decoder));
                 if rec.changed {
@@ -836,6 +935,30 @@ impl Decoder {
         let Some(mut decoder) = self.audio_decoder.take() else {
             return Ok(false);
         };
+        #[cfg(test)]
+        let allow_skip = !self.disable_seek_skip;
+        #[cfg(not(test))]
+        let allow_skip = true;
+        if allow_skip
+            && let Some(target) = self.discard_audio_before
+            && let Some(priming) = decoder.seek_priming_seconds()
+            && target > priming
+            && packet.stream == decoder.stream_index()
+            && self
+                .demux
+                .packet_stream_info(decoder.stream_index())
+                .is_none()
+            && let Some(pts) = packet.pts
+        {
+            let packet_end = match packet.duration {
+                Some(d) if d > 0 => seconds(pts.saturating_add(d), decoder.time_base()),
+                _ => seconds(pts, decoder.time_base()),
+            };
+            if packet_end < target - priming {
+                self.audio_decoder = Some(decoder);
+                return Ok(true);
+            }
+        }
         let result =
             decoder.send_demuxed_with_mask(packet, self.demux.as_ref(), |frame, mask, tb| {
                 Self::enqueue_audio(
@@ -1013,6 +1136,7 @@ impl Decoder {
         let held = self.seek_paused;
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
+            video.set_seek_target(None);
         }
         self.seek_stats = None;
         self.demux
@@ -1076,6 +1200,7 @@ impl Decoder {
             && let Some(video) = self.video.as_mut()
         {
             video.set_seek_discard_before(Some(time - 0.25));
+            video.set_seek_target(Some(time));
         }
         // Set last, after every step that can fail: only a begun seek ever ends it.
         if let Some(video) = self.video.as_mut() {
@@ -1106,6 +1231,7 @@ impl Decoder {
     fn finish_seek_video(&mut self) {
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
+            video.set_seek_target(None);
             video.set_seeking(false);
             if let Some(stats) = &mut self.seek_stats {
                 (stats.packets, stats.discarded) = video.take_packet_counts();
@@ -1359,6 +1485,110 @@ mod seek_parity_tests {
                     assert_eq!(whole.audio.clock(), sliced.audio.clock());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn skipping_pre_target_audio_during_seek_preserves_exact_samples() {
+        for (rel, times, expect_skip_eligible) in [
+            (
+                "../../test-data/matrix-av1-aac.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
+            (
+                "../../test-data/matrix-h264-ac3.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
+            (
+                "../../test-data/matrix-h264-eac3.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
+            (
+                "../../test-data/matrix-h264-flac.mkv",
+                [1.5].as_slice(),
+                true,
+            ),
+            (
+                "../../test-data/matrix-h264-libopus.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
+            ("../../test-data/mp4-mp3.mp4", [1.0].as_slice(), false),
+            ("../../test-data/mp4-alac.mp4", [1.0].as_slice(), true),
+            ("../../test-data/pcm16be.mka", [1.0].as_slice(), true),
+            ("../../test-data/ts-mpeg2-mp2.ts", [1.5].as_slice(), false),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let mut fast = Decoder::open(&path).unwrap();
+            let mut full = Decoder::open(&path).unwrap();
+            full.disable_seek_skip = true;
+            fast.audio.enable_test_buffer();
+            full.audio.enable_test_buffer();
+            fast.audio.pause(true);
+            full.audio.pause(true);
+            for &t in times {
+                fast.seek(t).unwrap();
+                full.seek(t).unwrap();
+                if expect_skip_eligible {
+                    assert!(
+                        fast.audio_decoder
+                            .as_ref()
+                            .unwrap()
+                            .seek_priming_seconds()
+                            .is_some(),
+                        "{rel} should opt into bounded pre-target audio skip"
+                    );
+                }
+                fast.advance(t + 0.5).unwrap();
+                full.advance(t + 0.5).unwrap();
+                let a = fast.audio.control().test_queued_samples();
+                let b = full.audio.control().test_queued_samples();
+                let n = a.len().min(b.len());
+                assert!(n >= 9_600, "{rel} at {t}s produced only {n} shared samples");
+                assert_eq!(a[..n], b[..n], "{rel} at {t}s audio sample parity mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn reused_subtitle_lookback_demux_matches_fresh_lookback_across_seeks() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/subtitles.mkv");
+        let mut reused = Decoder::open(&path).unwrap();
+        let sub_idx = reused
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Subtitle)
+            .map(|s| s.index)
+            .expect("subtitle stream in fixture");
+        reused.choose_subtitle(Some(sub_idx)).unwrap();
+        reused.audio.pause(true);
+        for t in [1.0, 3.0, 2.0] {
+            reused.seek(t).unwrap();
+            reused.maybe_recover_subtitles(t);
+            assert!(
+                reused.subtitle_lookback_demux.is_some(),
+                "lookback demux should stay open after seek to {t}s"
+            );
+            let mut fresh = Decoder::open(&path).unwrap();
+            fresh.choose_subtitle(Some(sub_idx)).unwrap();
+            fresh.audio.pause(true);
+            fresh.seek(t).unwrap();
+            fresh.maybe_recover_subtitles(t);
+            let reused_times: Vec<_> = reused
+                .subtitle_cues
+                .iter()
+                .map(|c| (c.start, c.end, c.text.clone()))
+                .collect();
+            let fresh_times: Vec<_> = fresh
+                .subtitle_cues
+                .iter()
+                .map(|c| (c.start, c.end, c.text.clone()))
+                .collect();
+            assert_eq!(reused_times, fresh_times, "cues mismatch at {t}s");
         }
     }
 }
@@ -2205,6 +2435,54 @@ mod audio_ahead_tests {
             "healthy video needs no audio extension"
         );
         assert!(!media.eof);
+    }
+
+    #[test]
+    fn deferred_video_decodes_identical_first_frame_and_reports_no_device() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/h264.mp4");
+        let prefs = Default::default();
+        let mut eager = Decoder::open_with_options(&path, &prefs, false, None).unwrap();
+        let mut lazy = Decoder::open_with_options(&path, &prefs, true, None).unwrap();
+        assert!(!lazy.has_device());
+        assert!(lazy.video.as_ref().is_some_and(Video::is_deferred));
+        eager.audio.pause(true);
+        lazy.audio.pause(true);
+        eager.advance(0.0).unwrap();
+        lazy.advance(0.0).unwrap();
+        assert!(lazy.video.as_ref().is_some_and(|v| !v.is_deferred()));
+        let Frame::Cpu(f1) = eager.current.take().unwrap() else {
+            panic!("expected cpu frame");
+        };
+        let Frame::Cpu(f2) = lazy.current.take().unwrap() else {
+            panic!("expected cpu frame");
+        };
+        assert_eq!(f1.width, f2.width);
+        assert_eq!(f1.height, f2.height);
+        assert_eq!(f1.planes.len(), f2.planes.len());
+        for (a, b) in f1.planes.iter().zip(f2.planes.iter()) {
+            assert_eq!(a.stride, b.stride);
+            assert_eq!(a.data, b.data);
+        }
+    }
+
+    #[test]
+    fn deferred_video_rejects_unsupported_codec_at_open() {
+        let info = StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: Codec::Other("not-a-real-codec".into()),
+            time_base: Rational { num: 1, den: 1000 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: Vec::new(),
+            width: 64,
+            height: 64,
+            sample_rate: 0,
+            channels: 0,
+        };
+        assert!(Video::new_deferred(&info).is_err());
     }
 
     #[test]

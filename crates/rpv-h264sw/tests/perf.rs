@@ -261,3 +261,74 @@ fn perf_seek_first_frame() {
         );
     }
 }
+
+/// Exact-seek latency: for each keyframe after the first, `flush`, turn on
+/// seeking and send from it until a frame at or past a target
+/// RPV_PERF_SEEK_AHEAD (default 24) frames into it comes out, receiving
+/// every frame on the way as a player does. Prints the milliseconds and the
+/// frames received; the summary line holds their sum.
+#[test]
+#[ignore = "external CPU-only input; RPV_PERF_FILE and RPV_PERF_THREADS as above"]
+fn perf_exact_seek() {
+    let path = PathBuf::from(std::env::var("RPV_PERF_FILE").unwrap());
+    let mut demux = BridgeDemuxer::open(&path).unwrap();
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut packets = Vec::new();
+    while let Some(pkt) = demux.read_packet().unwrap() {
+        if pkt.stream == info.index {
+            packets.push(pkt);
+        }
+    }
+    let ahead = std::env::var("RPV_PERF_SEEK_AHEAD")
+        .ok()
+        .map_or(24, |v| v.parse::<usize>().unwrap());
+    let keys: Vec<usize> = (1..packets.len())
+        .filter(|&i| packets[i].keyframe && i + 2 * ahead < packets.len())
+        .take(12)
+        .collect();
+    let threads = std::env::var("RPV_PERF_THREADS")
+        .ok()
+        .map_or(1, |v| v.parse::<usize>().unwrap());
+    let mut dec = Decoder::new(&info).unwrap();
+    dec.set_threads(threads).unwrap();
+    let mut total = 0.0;
+    for &key in &keys {
+        let mut ahead_pts: Vec<i64> = packets[key..key + 2 * ahead]
+            .iter()
+            .filter_map(|p| p.pts)
+            .collect();
+        ahead_pts.sort_unstable();
+        let target = ahead_pts[ahead];
+        dec.flush();
+        dec.set_seeking(true);
+        dec.set_seek_target(Some(target));
+        let start = Instant::now();
+        let mut received = 0;
+        'seek: {
+            for pkt in &packets[key..] {
+                dec.send(pkt).unwrap();
+                while let Some(frame) = dec.receive().unwrap() {
+                    received += 1;
+                    if frame.pts >= target {
+                        break 'seek;
+                    }
+                }
+            }
+            panic!("no frame at {target} after keyframe {key}");
+        }
+        dec.set_seek_target(None);
+        dec.set_seeking(false);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        total += ms;
+        println!("exact key={key} target={target} received={received} ms={ms:.1}");
+    }
+    println!(
+        "exact total_ms={total:.1} seeks={} threads={threads}",
+        keys.len()
+    );
+}

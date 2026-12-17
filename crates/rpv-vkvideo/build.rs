@@ -161,6 +161,7 @@ fn main() {
             "blend",
             "synth_canvas",
             "warp_seed",
+            "camflow_zone",
             "warp_rows",
             "warp_cols",
             "est_search",
@@ -175,43 +176,29 @@ fn main() {
             "blend_mean_max_luma",
         ],
     );
-    let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];
-    let source = files
-        .iter()
-        .map(|file| {
-            println!("cargo:rerun-if-changed={file}");
-            std::fs::read_to_string(file).unwrap()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let module = naga::front::wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .unwrap();
-    let grain_options = spv_options();
-    for entry in ["prepare", "main"] {
-        let words = naga::back::spv::write_vec(
-            &module,
-            &info,
-            &grain_options,
-            Some(&naga::back::spv::PipelineOptions {
-                shader_stage: naga::ShaderStage::Compute,
-                entry_point: entry.into(),
-            }),
-        )
-        .unwrap();
-        std::fs::write(
-            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
-                .join(format!("grain-{entry}.spv")),
-            words
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+    println!("cargo:rerun-if-changed=src/grain.wgsl");
+    println!("cargo:rerun-if-changed=src/grain-storage.wgsl");
+    let grain_src = std::fs::read_to_string("src/grain.wgsl").unwrap();
+    compile(&grain_src, "grain", &["main"]);
+    let start_marker = "// --- grain-math-start ---";
+    let end_marker = "// --- grain-math-end ---";
+    let math_start = grain_src
+        .find(start_marker)
+        .expect("missing grain-math-start in grain.wgsl");
+    let math_end = grain_src
+        .find(end_marker)
+        .expect("missing grain-math-end in grain.wgsl");
+    let math_core = &grain_src[math_start..math_end + end_marker.len()];
+    let storage_tpl = std::fs::read_to_string("src/grain-storage.wgsl")
+        .unwrap()
+        .replace("GRAIN_MATH_CORE", math_core);
+    for (suffix, y_fmt, uv_fmt) in [
+        ("storage8", "r8unorm", "rg8unorm"),
+        ("storage10", "r16unorm", "rg16unorm"),
+    ] {
+        let src = storage_tpl
+            .replace("OUT_Y_FMT", y_fmt)
+            .replace("OUT_UV_FMT", uv_fmt);
+        compile(&src, &format!("grain-{suffix}"), &["main_storage"]);
     }
 }

@@ -196,11 +196,22 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                     }
 
                     let refs = [luma, cb, cr];
+                    let chroma_reg =
+                        crate::restored_chroma_region([true, clean, dering, false, guard, deband]);
+                    let row_words = extent[0].div_ceil(2) as usize;
+                    let compact_words = row_words * (extent[1] + extent[1].div_ceil(2)) as usize;
+                    let uv_offset = row_words * extent[1] as usize;
                     for (c, reference) in refs.iter().enumerate() {
                         let [w, _h] = if c == 0 {
                             extent
                         } else {
                             extent.map(|v| v.div_ceil(2))
+                        };
+                        let reg = if c == 0 {
+                            0
+                        } else {
+                            let Some(r) = chroma_reg else { continue };
+                            r
                         };
                         let mut worst = 0.0_f64;
                         for (i, &expected) in reference.iter().enumerate() {
@@ -211,7 +222,7 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                                     (i % w as usize) % 2,
                                 )
                             } else {
-                                ((extent[0].div_ceil(2) * extent[1]) as usize + i, c - 1)
+                                (reg * compact_words + uv_offset + i, c - 1)
                             };
                             let actual =
                                 f64::from((packed[word] >> (16 * lane)) & 65535) / 65535.0 * max;

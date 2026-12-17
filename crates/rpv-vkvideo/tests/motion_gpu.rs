@@ -1546,6 +1546,319 @@ fn a_held_shot_stays_held_to_its_cut() {
     }
 }
 
+/// A 1080p H.264 picture lives in 1920x1088 storage. The classification measures the pan on the
+/// picture, not on the storage: sampling b by the picture's height stretched it 0.7% (8 px at the
+/// bottom), so the camera never explained a 1080p pan and Camera held every one of them.
+#[test]
+#[ignore = "flow accelerator and a local episode; run under the GPU guard"]
+fn a_clean_pan_in_padded_storage_is_not_held() {
+    let orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.\
+               H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.\
+               That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv";
+    // Opening credits over a diagonal pan (49.8 s): the decoder's leases bound the pictures.
+    let path = excerpt("orb01-49.9-1.mkv", orb, "49.9", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    assert_eq!(frames[0].extent(), [1920, 1088]);
+    let mut motion = Motion::new(&ctx, 1920, 1080, 41_708_333).unwrap();
+    motion.prepare(false, Some(frames[0].extent())).unwrap();
+    motion.set_hold_above(1.8); // the shipped limit, whatever RPV_CAMERA_HOLD says
+    let (mut pan, mut over, mut worst) = (0, 0, 0.0f64);
+    for w in frames.windows(2) {
+        let pair = motion.analyze(&w[0], &w[1]).unwrap();
+        let g = pair.stats.global;
+        if pair.stats.verdict() != PairVerdict::Motion || g[0].hypot(g[1]) < 2.0 {
+            continue;
+        }
+        motion
+            .synth(
+                &pair, &w[0], &w[1], &w[0], &w[1], 0.5, [0.0; 2], [0.0; 2], false,
+            )
+            .unwrap();
+        let hold = motion.debug_hold(&pair).unwrap();
+        let own = hold[0] as f64 / 64.0 / hold[1].max(1) as f64;
+        pan += 1;
+        over += usize::from(own >= 1.8);
+        worst = worst.max(own);
+    }
+    println!("{pan} pan pairs, {over} over the limit, worst {worst:.2}");
+    assert!(pan >= 10, "{pan} pan pairs");
+    assert_eq!(over, 0, "worst {worst:.2}");
+}
+
+/// Big credits over a pan stay as drawn. CamFlow's stroke lock asked both directions to miss the
+/// camera, and inside a 5-8 px stroke one of them lands on the same stroke, so the credits of a
+/// 1080p opening rode with the pan and tore. The legacy camera path is the yardstick. Then the
+/// scenery around the lock dragged pieces of the strokes, their shadow and rim along, each back in
+/// place at the next real frame: the credits flickered at 24 Hz. A band holding a around them fixed
+/// that, but it held the moving scenery by the letters too: that scenery juddered at 24 Hz.
+#[test]
+#[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
+fn big_credits_over_a_pan_stay_whole() {
+    ensure_camflow_bundle();
+    let orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.\
+               H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.\
+               That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv";
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    // A slow horizontal pan under the first credits, then a ~8 px diagonal one under the big
+    // credits that follow.
+    for (start, what) in [("49.9", "slow pan"), ("53.0", "fast pan")] {
+        println!("{what}:");
+        let path = excerpt(&format!("orb01-{start}-1.mkv"), orb, start, "1");
+        let frames = decode(&path, &ctx);
+        unsafe { std::env::set_var("RPV_CAMFLOW", "0") };
+        let legacy = credit_errors(&ctx, &frames, false);
+        unsafe { std::env::remove_var("RPV_CAMFLOW") };
+        let camflow = credit_errors(&ctx, &frames, true);
+        credits_hold(&legacy, &camflow);
+    }
+}
+
+fn credits_hold(
+    legacy: &[(usize, f64, f64, usize, f64)],
+    camflow: &[(usize, f64, f64, usize, f64)],
+) {
+    let worst = |v: &[(usize, f64, f64, usize, f64)], k: usize| {
+        v.iter()
+            .map(|p| if k == 0 { p.1 } else { p.2 })
+            .fold(0.0f64, f64::max)
+    };
+    let mean = |v: &[(usize, f64, f64, usize, f64)], k: usize| {
+        v.iter()
+            .map(|p| if k == 0 { p.1 } else { p.2 })
+            .sum::<f64>()
+            / v.len().max(1) as f64
+    };
+    for (k, what) in ["stroke error", "ghost around"].iter().enumerate() {
+        println!(
+            "{what}: legacy mean {:.2} worst {:.2}; camflow mean {:.2} worst {:.2}",
+            mean(legacy, k),
+            worst(legacy, k),
+            mean(camflow, k),
+            worst(camflow, k)
+        );
+    }
+    assert!(
+        camflow.len() >= 5,
+        "{} pan pairs with credits",
+        camflow.len()
+    );
+    for k in 0..2 {
+        assert!(
+            mean(camflow, k) <= mean(legacy, k) + 1.5
+                && worst(camflow, k) <= worst(legacy, k) + 2.5,
+            "credits tore against the legacy camera (measure {k})"
+        );
+    }
+    let pieces = |v: &[(usize, f64, f64, usize, f64)]| v.iter().map(|p| p.3).max().unwrap_or(0);
+    println!(
+        "stroke pieces per in-between: legacy worst {}; camflow worst {}",
+        pieces(legacy),
+        pieces(camflow)
+    );
+    assert!(
+        pieces(camflow) <= 10,
+        "the scenery dragged {} pieces of the credits",
+        pieces(camflow)
+    );
+    let stuck = |v: &[(usize, f64, f64, usize, f64)]| {
+        let mut s: Vec<f64> = v.iter().map(|p| p.4).collect();
+        s.sort_by(f64::total_cmp);
+        s[s.len() / 2]
+    };
+    println!(
+        "stuck scenery by the credits, median: legacy {:.2}%; camflow {:.2}%",
+        100.0 * stuck(legacy),
+        100.0 * stuck(camflow)
+    );
+    assert!(
+        stuck(camflow) <= 0.02,
+        "the scenery by the credits stuck to a: {:.2}%",
+        100.0 * stuck(camflow)
+    );
+}
+
+/// Per pan pair with credits: its index, the mean error of the credits at t = 0.5 against a, the
+/// ghost around them (light the middle adds over both pictures within 3 px of a credit stroke) and
+/// the stroke pieces: the most pixels within 8 px of a stroke that one of the in-betweens at t =
+/// 0.25, 0.5 and 0.75 lights more than 50 levels over both pictures; and the stuck scenery: of the
+/// scenery within 8 px of a stroke that rides the camera, the worst fraction an in-between keeps
+/// within 5 levels of a where the camera takes it at least 15 away (a 24 Hz judder by the letters).
+/// `RPV_TEST_DUMP=<dir>` keeps the worst pair's a, middle and stroke lock as PGM.
+fn credit_errors(
+    ctx: &Arc<DeviceContext>,
+    frames: &[GpuFrame],
+    camflow: bool,
+) -> Vec<(usize, f64, f64, usize, f64)> {
+    let mut motion = Motion::new(ctx, 1920, 1080, 41_708_333).unwrap();
+    motion.prepare(false, Some(frames[0].extent())).unwrap();
+    motion.set_hold_above(1.8);
+    let dump = std::env::var_os("RPV_TEST_DUMP").map(std::path::PathBuf::from);
+    let w = 1920usize;
+    let mut out = Vec::new();
+    let mut worst = 0usize;
+    for (i, fr) in frames.windows(2).enumerate() {
+        let pair = motion
+            .analyze_with_detail(&fr[0], &fr[1], rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        let g = pair.stats.global;
+        if pair.stats.verdict() != PairVerdict::Motion || g[0].hypot(g[1]) < 2.0 {
+            continue;
+        }
+        assert_eq!(motion.camflow_ran(&pair), camflow, "pair {i}: CamFlow ran");
+        let mids: Vec<Vec<f32>> = [0.5f32, 0.25, 0.75]
+            .iter()
+            .map(|&alpha| {
+                let mid = motion
+                    .synth(
+                        &pair, &fr[0], &fr[1], &fr[0], &fr[1], alpha, [0.0; 2], [0.0; 2], false,
+                    )
+                    .unwrap();
+                wait(ctx, &mid);
+                levels(&mid)[0].clone()
+            })
+            .collect();
+        let (a, b, m) = (&levels(&fr[0])[0], &levels(&fr[1])[0], &mids[0]);
+        let meta = camflow.then(|| motion.debug_cam_meta(&pair, false).unwrap());
+        let lock = |x: usize, y: usize| {
+            meta.as_ref()
+                .map_or(0, |(t, mw)| t[y * *mw as usize + x][3])
+        };
+        let h = (m.len() / w).min(a.len() / w).min(1080);
+        let (gx, gy) = (g[0].round() as isize, g[1].round() as isize);
+        // Credits: bright and still in both pictures, where the camera does not carry a onto b.
+        let mut credit = vec![false; w * h];
+        let (mut n, mut err, mut locked) = (0usize, 0.0f64, 0usize);
+        for y in 16..h - 16 {
+            for x in 16..w - 16 {
+                let at = y * w + x;
+                let moved = ((y as isize + gy) as usize) * w + (x as isize + gx) as usize;
+                if a[at] > 188.0
+                    && b[at] > 188.0
+                    && (a[at] - b[at]).abs() < 10.0
+                    && (a[at] - b[moved]).abs() > 40.0
+                {
+                    credit[at] = true;
+                    n += 1;
+                    err += f64::from((m[at] - a[at]).abs());
+                    locked += usize::from(lock(x, y) > 127);
+                }
+            }
+        }
+        if n < 2000 {
+            continue;
+        }
+        let err = err / n as f64;
+        // Ghost: dark pixels next to a credit stroke that the middle lights over both pictures.
+        let (mut rn, mut ghost) = (0usize, 0.0f64);
+        for y in 19..h - 19 {
+            for x in 19..w - 19 {
+                let at = y * w + x;
+                let near = (y - 3..=y + 3).any(|v| (x - 3..=x + 3).any(|u| credit[v * w + u]));
+                if near && a[at] < 160.0 && b[at] < 160.0 {
+                    rn += 1;
+                    ghost += f64::from((m[at] - a[at].max(b[at])).max(0.0));
+                }
+            }
+        }
+        let ghost = ghost / rn.max(1) as f64;
+        // Pieces: within 8 px of a credit stroke (a separable dilation), lit over both pictures.
+        let dilate = |src: &[bool], step: usize, len: usize, at: &dyn Fn(usize) -> usize| {
+            (0..w * h)
+                .map(|k| {
+                    let c = at(k);
+                    (c.saturating_sub(8)..=(c + 8).min(len - 1))
+                        .any(|v| src[k - c * step + v * step])
+                })
+                .collect::<Vec<bool>>()
+        };
+        let rows = dilate(&credit, 1, w, &|k| k % w);
+        let near = dilate(&rows, w, h, &|k| k / w);
+        let pieces = mids
+            .iter()
+            .map(|m| {
+                (0..w * h)
+                    .filter(|&k| near[k] && !credit[k] && m[k] - a[k].max(b[k]) > 50.0)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        // Stuck: b carries a here by the camera and differs from a in place, so the scenery moves;
+        // the camera's in-between at alpha shows a from alpha * g back, which b from (1 - alpha) *
+        // g ahead confirms (else a credit or a parallax hides the scenery there).
+        let bilinear = |a: &[f32], x: f32, y: f32| {
+            let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+            let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+            let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+            let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+            let row = |y: usize| a[y * w + x0] * (1.0 - fx) + a[y * w + x1] * fx;
+            row(y0) * (1.0 - fy) + row(y1) * fy
+        };
+        let stuck = [0.5f32, 0.25, 0.75]
+            .iter()
+            .zip(&mids)
+            .map(|(&alpha, m)| {
+                let (mut moving, mut held) = (0usize, 0usize);
+                for y in 16..h - 16 {
+                    for x in 16..w - 16 {
+                        let at = y * w + x;
+                        let moved = ((y as isize + gy) as usize) * w + (x as isize + gx) as usize;
+                        let cam = bilinear(a, x as f32 - alpha * g[0], y as f32 - alpha * g[1]);
+                        let cam_b = bilinear(
+                            b,
+                            x as f32 + (1.0 - alpha) * g[0],
+                            y as f32 + (1.0 - alpha) * g[1],
+                        );
+                        if near[at]
+                            && !credit[at]
+                            && (a[at] - b[moved]).abs() < 6.0
+                            && (a[at] - b[at]).abs() >= 15.0
+                            && (cam - a[at]).abs() >= 15.0
+                            && (cam - cam_b).abs() < 6.0
+                        {
+                            moving += 1;
+                            held += usize::from((m[at] - a[at]).abs() <= 5.0);
+                        }
+                    }
+                }
+                held as f64 / moving.max(1) as f64
+            })
+            .fold(0.0f64, f64::max);
+        println!(
+            "camflow {camflow} pair {i}: g ({:.1}, {:.1}), {n} credit px, error {err:.2}, locked {:.0}%, ghost {ghost:.2} over {rn} px, pieces {pieces}, stuck {:.2}%",
+            g[0],
+            g[1],
+            100.0 * locked as f64 / n as f64,
+            100.0 * stuck
+        );
+        if let Some(dir) = dump.as_ref().filter(|_| pieces > worst) {
+            let pgm = |name: &str, v: &dyn Fn(usize) -> u8| {
+                let mut bytes = format!("P5 {w} {h} 255\n").into_bytes();
+                bytes.extend((0..w * h).map(v));
+                std::fs::write(dir.join(format!("{name}-{camflow}.pgm")), bytes).unwrap();
+            };
+            pgm("a", &|k| a[k] as u8);
+            pgm("b", &|k| b[k] as u8);
+            pgm("mid", &|k| m[k] as u8);
+            pgm("stroke", &|k| lock(k % w, k / w));
+            if let Some((t, mw)) = meta.as_ref() {
+                pgm("occ", &|k| t[(k / w) * *mw as usize + k % w][0]);
+                pgm("rigid", &|k| t[(k / w) * *mw as usize + k % w][1]);
+                let (z, zw) = motion.debug_cam_meta(&pair, true).unwrap();
+                for (c, name) in ["zheld", "zgate", "zband"].iter().enumerate() {
+                    pgm(name, &|k| z[(k / w / 2) * zw as usize + k % w / 2][c]);
+                }
+                for (m, name) in mids.iter().zip(["mid50", "mid25", "mid75"]) {
+                    pgm(name, &|k| m[k] as u8);
+                }
+            }
+        }
+        worst = worst.max(pieces);
+        out.push((i, err, ghost, pieces, stuck));
+    }
+    out
+}
+
 /// Mean |got - want| in 8-bit levels over the pixels `pick` selects, and how many it selected.
 fn mean_error(
     got: &[f32],

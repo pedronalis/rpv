@@ -1,11 +1,7 @@
 //! VP9 native picture chains; one coincident DPB survives resolution changes.
 use crate::{
-    CodecCaps, DeviceContext,
-    resource::Buffer,
-    session::MAX_BITSTREAM,
-    validate::Limits,
-    video_session::{VideoSession, profile},
-    vp9_validate,
+    CodecCaps, DeviceContext, session::MAX_BITSTREAM, validate::Limits,
+    video_session::VideoSession, vp9_validate,
 };
 use ash::{vk, vk::TaggedStructure};
 use rpv_core::{Codec, ColorInfo, Error, Result};
@@ -93,71 +89,72 @@ impl Session {
         }
         Ok(())
     }
-    pub fn picture(&mut self, p: &Picture) -> Result<bool> {
-        crate::validate::reference_sizes(
-            p.header.width,
-            p.header.height,
-            p.references.iter().copied(),
-            &self
-                .slots
-                .iter()
-                .map(|f| f.as_ref().map(|f| (f.width, f.height)))
-                .collect::<Vec<_>>(),
-        )?;
-        vp9_validate::picture(
-            p,
-            &Limits {
-                bytes: MAX_BITSTREAM,
-                slots: self.caps.max_dpb_slots,
-                refs: self.caps.max_active_refs,
-            },
-            &self.slots.iter().map(Option::is_some).collect::<Vec<_>>(),
-            &self.params,
-        )?;
-        within_reservation(self.reserved, p.header.width, p.header.height)?;
+    pub fn picture(&mut self, p: &Picture, validated: bool) -> Result<bool> {
+        const MAX_REFS: usize = 4;
+        if !validated {
+            let mut dimensions = [None; 64];
+            let mut live = [false; 64];
+            let live_len = self.slots.len().min(live.len());
+            for i in 0..live_len {
+                if let Some(f) = &self.slots[i] {
+                    dimensions[i] = Some((f.width, f.height));
+                    live[i] = true;
+                }
+            }
+            crate::validate::reference_sizes(
+                p.header.width,
+                p.header.height,
+                p.references.iter().copied(),
+                &dimensions[..live_len],
+            )?;
+            vp9_validate::picture(
+                p,
+                &Limits {
+                    bytes: MAX_BITSTREAM,
+                    slots: self.caps.max_dpb_slots,
+                    refs: self.caps.max_active_refs,
+                },
+                &live[..live_len],
+                &self.params,
+            )?;
+            within_reservation(self.reserved, p.header.width, p.header.height)?;
+        }
+        let n = p.references.len();
+        if n > MAX_REFS {
+            return Err(Error::Invalid(
+                "VP9 reference count exceeds session limit".into(),
+            ));
+        }
         let image = self.gpu.acquire()?;
         let dst = image.resource().coded_extent(vk::Extent2D {
             width: p.header.width,
             height: p.header.height,
         });
-        let size =
-            (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
-        let buffer = profile(&self.caps, |pr| {
-            Buffer::new(
-                &self.ctx,
-                size,
-                vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
-                Some(pr),
-            )
-        })?;
-        buffer.write(&p.bitstream)?;
-        let resources: Vec<_> = p
-            .references
-            .iter()
-            .map(|i| {
-                let f = self.slots[*i as usize].as_ref().unwrap();
-                f.lease.image.resource().coded_extent(vk::Extent2D {
-                    width: f.width,
-                    height: f.height,
-                })
-            })
-            .collect();
-        let references: Vec<_> = p
-            .references
-            .iter()
-            .zip(&resources)
-            .map(|(i, r)| {
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(*i as i32)
-                    .picture_resource(r)
-            })
-            .collect();
-        let mut bound = references.clone();
-        bound.push(
-            vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(-1)
-                .picture_resource(&dst),
-        );
+        let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
+        let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
+        for (idx, i) in p.references.iter().enumerate() {
+            let f = self
+                .slots
+                .get(*i as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Invalid("inactive VP9 reference slot".into()))?;
+            resources[idx] = f.lease.image.resource().coded_extent(vk::Extent2D {
+                width: f.width,
+                height: f.height,
+            });
+        }
+        let mut references = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS];
+        let mut bound = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS + 1];
+        for (idx, (i, res)) in p.references.iter().zip(&resources[..n]).enumerate() {
+            let slot_ref = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(*i as i32)
+                .picture_resource(res);
+            references[idx] = slot_ref;
+            bound[idx] = slot_ref;
+        }
+        bound[n] = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(-1)
+            .picture_resource(&dst);
         let setup = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(p.slot as i32)
             .picture_resource(&dst);
@@ -174,9 +171,9 @@ impl Session {
                     .src_buffer_range(size)
                     .dst_picture_resource(dst)
                     .setup_reference_slot(&setup)
-                    .reference_slots(&references)
+                    .reference_slots(&references[..n])
                     .push(&mut codec),
-                &bound,
+                &bound[..=n],
                 &image,
                 buffer,
             )

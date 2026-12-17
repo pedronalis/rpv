@@ -435,14 +435,29 @@ impl SubtitleReader {
         cues: &mut Vec<Cue>,
         cancel: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
     ) -> Result<SubtitleRecovery> {
+        let mut source = rpv_mkv::MkvDemuxer::open_subtitle_only(path)?;
+        Self::recover_before_with_demux(&mut source, index, time, end_byte, cues, cancel)
+    }
+
+    /// Runs subtitle lookback using an already open subtitle-only MKV demuxer so seeks and track
+    /// switches avoid re-opening and re-parsing EBML headers and Cues from disk.
+    pub fn recover_before_with_demux(
+        source: &mut rpv_mkv::MkvDemuxer,
+        index: u32,
+        time: f64,
+        end_byte: u64,
+        cues: &mut Vec<Cue>,
+        cancel: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    ) -> Result<SubtitleRecovery> {
         let is_cancelled = || {
             cancel
                 .as_ref()
                 .is_some_and(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) != *epoch)
         };
-        let mut source = rpv_mkv::MkvDemuxer::open_subtitle_only(path)?;
         if let Some((c, epoch)) = cancel.as_ref() {
             source.set_cancel(c.clone(), *epoch);
+        } else {
+            source.clear_cancel();
         }
         let info = source
             .streams()

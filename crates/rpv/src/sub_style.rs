@@ -158,9 +158,14 @@ pub fn all(saved: &[SubStyle], size: SubSize) -> Vec<SubStyle> {
 
 /// The look called `name`, or "Default" when there is none.
 pub fn find(saved: &[SubStyle], size: SubSize, name: &str) -> SubStyle {
-    let mut styles = all(saved, size);
-    let at = styles.iter().position(|s| s.name == name).unwrap_or(0);
-    styles.swap_remove(at)
+    let mut styles = factory(size);
+    if let Some(at) = styles.iter().position(|s| s.name == name) {
+        return styles.swap_remove(at);
+    }
+    if let Some(found) = saved.iter().find(|s| !s.is_factory() && s.name == name) {
+        return found.clone();
+    }
+    styles.swap_remove(0)
 }
 
 // ---- The file ------------------------------------------------------------------------------

@@ -1,11 +1,7 @@
 //! AV1 native chains; the reconstructed DPB always remains free of film grain.
 use crate::{
-    CodecCaps, DeviceContext, av1_validate,
-    resource::Buffer,
-    session::MAX_BITSTREAM,
-    validate::Limits,
-    video_session::{VideoSession, profile},
-    vk_error,
+    CodecCaps, DeviceContext, av1_validate, session::MAX_BITSTREAM, validate::Limits,
+    video_session::VideoSession, vk_error,
 };
 use ash::{vk, vk::TaggedStructure};
 use rpv_av1::{Params, Picture};
@@ -137,87 +133,90 @@ impl Session {
         self.params = params;
         Ok(())
     }
-    pub fn picture(&mut self, p: &Picture) -> Result<bool> {
-        crate::validate::reference_sizes(
-            p.header.width,
-            p.header.height,
-            p.references.iter().map(|(slot, _)| *slot),
-            &self
-                .slots
-                .iter()
-                .map(|f| f.as_ref().map(|f| (f.width, f.height)))
-                .collect::<Vec<_>>(),
-        )?;
-        av1_validate::picture(
-            p,
-            &Limits {
-                bytes: MAX_BITSTREAM,
-                slots: self.caps.max_dpb_slots,
-                refs: self.caps.max_active_refs,
-            },
-            &self.slots.iter().map(Option::is_some).collect::<Vec<_>>(),
-            &self.params,
-        )?;
-        frame_extent(&self.caps, &p.header)?;
-        if p.header.data.flags.apply_grain() != 0 {
-            crate::grain::validate(
-                &self.ctx,
-                p.header.upscaled,
+    pub fn picture(&mut self, p: &Picture, validated: bool) -> Result<bool> {
+        const MAX_REFS: usize = 8;
+        if !validated {
+            let mut dimensions = [None; 64];
+            let mut live = [false; 64];
+            let live_len = self.slots.len().min(live.len());
+            for i in 0..live_len {
+                if let Some(f) = &self.slots[i] {
+                    dimensions[i] = Some((f.width, f.height));
+                    live[i] = true;
+                }
+            }
+            crate::validate::reference_sizes(
+                p.header.width,
                 p.header.height,
-                self.caps.bit_depth,
-                &p.header.grain,
+                p.references.iter().map(|(slot, _)| *slot),
+                &dimensions[..live_len],
             )?;
+            av1_validate::picture(
+                p,
+                &Limits {
+                    bytes: MAX_BITSTREAM,
+                    slots: self.caps.max_dpb_slots,
+                    refs: self.caps.max_active_refs,
+                },
+                &live[..live_len],
+                &self.params,
+            )?;
+            frame_extent(&self.caps, &p.header)?;
+            if p.header.data.flags.apply_grain() != 0 {
+                crate::grain::validate(
+                    &self.ctx,
+                    p.header.upscaled,
+                    p.header.height,
+                    self.caps.bit_depth,
+                    &p.header.grain,
+                )?;
+            }
+        }
+        let n = p.references.len();
+        if n > MAX_REFS {
+            return Err(Error::Invalid(
+                "AV1 reference count exceeds session limit".into(),
+            ));
         }
         let image = self.gpu.acquire()?;
         let dst = image.resource().coded_extent(vk::Extent2D {
             width: p.header.upscaled,
             height: p.header.height,
         });
-        let size =
-            (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
-        let buffer = profile(&self.caps, |pr| {
-            Buffer::new(
-                &self.ctx,
-                size,
-                vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
-                Some(pr),
-            )
-        })?;
-        buffer.write(&p.bitstream)?;
-        let resources: Vec<_> = p
+        let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
+        let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
+        let mut infos = [vk::VideoDecodeAV1DpbSlotInfoKHR::default(); MAX_REFS];
+        for (idx, (i, r)) in p.references.iter().enumerate() {
+            let f = self
+                .slots
+                .get(*i as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Invalid("inactive AV1 reference slot".into()))?;
+            resources[idx] = f.lease.image.resource().coded_extent(vk::Extent2D {
+                width: f.width,
+                height: f.height,
+            });
+            infos[idx] = vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(r);
+        }
+        let mut references = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS];
+        let mut bound = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS + 1];
+        for (idx, (((i, _), res), info)) in p
             .references
             .iter()
-            .map(|(i, _)| {
-                let f = self.slots[*i as usize].as_ref().unwrap();
-                f.lease.image.resource().coded_extent(vk::Extent2D {
-                    width: f.width,
-                    height: f.height,
-                })
-            })
-            .collect();
-        let mut infos: Vec<_> = p
-            .references
-            .iter()
-            .map(|(_, r)| vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(r))
-            .collect();
-        let references: Vec<_> = p
-            .references
-            .iter()
-            .zip(&resources)
-            .zip(&mut infos)
-            .map(|(((i, _), r), info)| {
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(*i as i32)
-                    .picture_resource(r)
-                    .push(info)
-            })
-            .collect();
-        let mut bound = references.clone();
-        bound.push(
-            vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(-1)
-                .picture_resource(&dst),
-        );
+            .zip(&resources[..n])
+            .zip(&mut infos[..n])
+            .enumerate()
+        {
+            let slot_ref = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(*i as i32)
+                .picture_resource(res)
+                .push(info);
+            references[idx] = slot_ref;
+            bound[idx] = slot_ref;
+        }
+        bound[n] = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(-1)
+            .picture_resource(&dst);
         let reference = reference_info(&p.header, self.params.order_bits);
         let mut dpb = vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&reference);
         let setup = vk::VideoReferenceSlotInfoKHR::default()
@@ -236,9 +235,9 @@ impl Session {
                 .src_buffer_range(size)
                 .dst_picture_resource(dst)
                 .setup_reference_slot(&setup)
-                .reference_slots(&references)
+                .reference_slots(&references[..n])
                 .push(&mut codec);
-            self.gpu.submit(&info, &bound, &image, buffer)
+            self.gpu.submit(&info, &bound[..=n], &image, buffer)
         })?;
         let depth = if self.gpu.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
             8

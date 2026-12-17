@@ -54,7 +54,31 @@ pub struct Uploads {
 /// and pictures.
 pub(super) const SUBTITLE_KINDS: u32 = 0b0011;
 pub(super) const INTERFACE_KINDS: u32 = 0b11100;
-const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
+pub(super) const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
+
+// The shader uses words[1] as the item count and the low byte of each item's final word as its kind.
+pub(super) fn has_subtitle_items(words: &[u32]) -> bool {
+    has_any_kind(words, SUBTITLE_KINDS)
+}
+
+pub(super) fn has_interface_items(words: &[u32]) -> bool {
+    has_any_kind(words, INTERFACE_KINDS)
+}
+
+fn has_any_kind(words: &[u32], kinds: u32) -> bool {
+    words
+        .get(1)
+        .and_then(|&count| {
+            words.get(2..2usize.saturating_add(8usize.saturating_mul(count as usize)))
+        })
+        .is_none_or(|items| {
+            items
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|item| kinds & (1 << (item[7] & 255).min(31)) != 0)
+        })
+}
 
 /// The other float canvas the image path can switch to: a separable 2D scale (the 2x
 /// network's plan) keeps its linear picture in fp32 where the others use fp16.
@@ -162,6 +186,8 @@ impl OsdGpu {
         buffers: [Buffer; FRAMES_IN_FLIGHT],
         format: vk::Format,
         quality_enabled: bool,
+        sc_format: vk::Format,
+        interface_after_encode: bool,
     ) -> Res<Self> {
         let mut owned = Self {
             device: device.clone(),
@@ -245,6 +271,12 @@ impl OsdGpu {
                     pipeline(device, cache, layout, quality_enabled, other)?,
                 )];
             }
+            if quality_enabled && interface_after_encode {
+                owned.interface = Some((
+                    sc_format,
+                    pipeline(device, cache, layout, false, sc_format)?,
+                ));
+            }
             Ok(owned)
         }
     }
@@ -289,8 +321,18 @@ impl Gpu {
         };
         let format = self.overlay_format();
         let linear = self.quality_enabled;
+        let sc_format = self.sc.format;
+        let interface_after_encode = self.interface_after_encode();
         self.with_pipeline_cache(|cache| {
-            OsdGpu::new(&self.device, cache, [buf0, buf1], format, linear)
+            OsdGpu::new(
+                &self.device,
+                cache,
+                [buf0, buf1],
+                format,
+                linear,
+                sc_format,
+                interface_after_encode,
+            )
         })
     }
     /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
@@ -341,18 +383,25 @@ impl Gpu {
                 .interface
                 .is_none_or(|(f, _)| f != format)
             {
-                if let Some((_, old)) = self.osd.as_mut().unwrap().interface.take() {
-                    // The previous pipeline may still be recording in flight: wait first, under
-                    // the submit lock (the motion engine builds and submits on another thread).
-                    self.wait_idle()?;
-                    unsafe { self.device.destroy_pipeline(old, None) };
-                }
-                let layout = self.osd.as_ref().unwrap().layout;
-                let built = self.with_pipeline_cache(|cache| {
-                    pipeline(&self.device, cache, layout, false, format)
-                })?;
+                let spare_idx = self
+                    .osd
+                    .as_ref()
+                    .unwrap()
+                    .spare
+                    .iter()
+                    .position(|(k, _)| *k == (format, false));
+                let next = if let Some(idx) = spare_idx {
+                    self.osd.as_mut().unwrap().spare.swap_remove(idx).1
+                } else {
+                    let layout = self.osd.as_ref().unwrap().layout;
+                    self.with_pipeline_cache(|cache| {
+                        pipeline(&self.device, cache, layout, false, format)
+                    })?
+                };
                 let osd = self.osd.as_mut().unwrap();
-                osd.interface = Some((format, built));
+                if let Some((old_format, old_pipe)) = osd.interface.replace((format, next)) {
+                    osd.spare.push(((old_format, false), old_pipe));
+                }
             }
         }
         // Only new words are copied: a subtitle or HDR change recomposes the picture
@@ -485,6 +534,11 @@ impl Gpu {
     pub(super) fn interface_after_encode(&self) -> bool {
         self.quality_enabled && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
     }
+    pub(super) fn has_linear_overlay(&self, overlay: Option<&[u32]>) -> bool {
+        !self.subtitle_frame.images.is_empty()
+            || overlay
+                .is_some_and(|words| !self.interface_after_encode() || has_subtitle_items(words))
+    }
     fn osd_params(&self, kinds: u32) -> [f32; 6] {
         let e = self.sc.extent;
         let video_height = if let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) {
@@ -506,31 +560,99 @@ impl Gpu {
             f32::from_bits(kinds),
         ]
     }
-    /// Draws the interface items over the encoded swapchain `image` (in TRANSFER_DST_OPTIMAL,
-    /// where it is left), after the quality path has blitted the picture into it.
+    pub(super) fn draw_black_osd(&self, cb: vk::CommandBuffer) {
+        let Some(osd) = self.osd.as_ref() else {
+            return;
+        };
+        let pipeline = if let Some((_, p)) = osd.interface.filter(|(f, _)| *f == self.sc.format) {
+            p
+        } else if !osd.linear && osd.format == self.sc.format {
+            osd.pipeline
+        } else {
+            return;
+        };
+        self.draw_osd_raw(cb, pipeline, ALL_KINDS, 0);
+    }
+    pub(super) fn draw_osd_raw(
+        &self,
+        cb: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
+        kinds: u32,
+        primaries: u32,
+    ) {
+        let Some(osd) = self.osd.as_ref() else {
+            return;
+        };
+        let e = self.sc.extent;
+        unsafe {
+            self.device.cmd_set_viewport(
+                cb,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: e.width as f32,
+                    height: e.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.cmd_set_scissor(
+                cb,
+                0,
+                &[vk::Rect2D {
+                    offset: Default::default(),
+                    extent: e,
+                }],
+            );
+            self.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                osd.layout,
+                0,
+                &[osd.sets[self.frame]],
+                &[],
+            );
+            let mut params = self.osd_params(kinds);
+            params[4] = f32::from_bits(primaries);
+            self.device.cmd_push_constants(
+                cb,
+                osd.layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+            );
+            self.device.cmd_draw(cb, 6, osd.count, 0, 0);
+        }
+    }
+    /// Draws the interface items over the encoded swapchain `image` (in TRANSFER_DST_OPTIMAL)
+    /// and transitions it directly to PRESENT_SRC_KHR when drawn; returns `false` if skipped
+    /// (leaving `image` in TRANSFER_DST_OPTIMAL).
     pub(super) fn draw_interface(
         &self,
         cb: vk::CommandBuffer,
         image: vk::Image,
         view: vk::ImageView,
-    ) -> Res<()> {
+    ) -> Res<bool> {
         let Some((osd, pipeline)) = self.osd.as_ref().and_then(|o| {
             o.interface
                 .filter(|(format, _)| *format == self.sc.format)
                 .map(|(_, p)| (o, p))
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         let e = self.sc.extent;
-        let transfer = (
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        );
         let attachment = (
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+        let transfer = (
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
         );
         unsafe {
             barrier(&self.device, cb, image, transfer, attachment);
@@ -589,9 +711,19 @@ impl Gpu {
             );
             self.device.cmd_draw(cb, 6, osd.count, 0, 0);
             self.device.cmd_end_rendering(cb);
-            barrier(&self.device, cb, image, attachment, transfer);
+            barrier(
+                &self.device,
+                cb,
+                image,
+                attachment,
+                (
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+            );
         }
-        Ok(())
+        Ok(true)
     }
     pub(super) fn draw_osd(
         &self,
@@ -929,6 +1061,8 @@ mod tests {
                 ],
                 vk::Format::R32G32B32A32_SFLOAT,
                 true,
+                vk::Format::B8G8R8A8_SRGB,
+                true,
             );
             if fail == 0 {
                 assert!(result.is_ok());
@@ -944,6 +1078,33 @@ mod tests {
                 )
             });
         }
+    }
+
+    #[test]
+    fn subtitle_detection_reads_item_kinds_and_never_atlas_pixels() {
+        let mut words = [0; 2 + 8 * 3 + 1];
+        words[1] = 3;
+        words[2 + 7] = 2;
+        words[2 + 8 + 7] = 0x1203;
+        words[2 + 16 + 7] = 4;
+        assert!(!has_subtitle_items(&words));
+        words[2 + 8 + 7] = 0x1200;
+        assert!(has_subtitle_items(&words));
+        words[2 + 8 + 7] = 1;
+        assert!(has_subtitle_items(&words));
+        assert!(has_subtitle_items(&words[..9]));
+        assert!(has_subtitle_items(&[]));
+
+        words[2 + 7] = 0;
+        words[2 + 8 + 7] = 1;
+        words[2 + 16 + 7] = 0;
+        assert!(!has_interface_items(&words));
+        words[2 + 16 + 7] = 3;
+        assert!(has_interface_items(&words));
+        words[2 + 16 + 7] = 2;
+        assert!(has_interface_items(&words));
+        words[2 + 16 + 7] = 4;
+        assert!(has_interface_items(&words));
     }
 
     #[test]

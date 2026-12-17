@@ -238,16 +238,20 @@ enum Choice {
 
 /// The invented pictures of "rife2x", from the GPU side (`neural_slices::PairedScheduler`).
 pub trait Invented {
-    /// Drives the scheduler for this refresh: the file frame on screen, the two decoded after it
-    /// (`Frame::identity()`), whether the picture rule wants the invented picture, and whether the
-    /// refresh is held. Returns the invented frame of the pair (`on_screen`, `ahead[0]`) when the
-    /// scheduler adopts it.
+    /// The pair after a drawing held on twos or threes gets its three instants ([`want_2x`]);
+    /// otherwise every pair gets only its middle one ([`Want2x::middle_only`]).
+    fn phased(&self) -> bool;
+    /// Drives the scheduler for this refresh: the file frame on screen, the three decoded after it
+    /// (`Frame::identity()`) with their pair classifications, the instant of the pair beside
+    /// the frame on screen (`neural_slices::shown_pair`) the picture rule wants, in eighths, and
+    /// whether the refresh is held. Returns the invented frame of that pair, at the latest ready
+    /// instant up to the wanted one, when the scheduler adopts it.
     fn pick(
         &mut self,
         on_screen: u64,
-        ahead: [Option<u64>; 2],
-        ahead_kind: [Option<crate::neural_slices::PairKind>; 2],
-        invented: bool,
+        ahead: [Option<u64>; 3],
+        ahead_kind: [Option<crate::neural_slices::PairKind>; 3],
+        want: Option<u32>,
         paused: bool,
     ) -> Option<GpuFrame>;
 }
@@ -609,10 +613,10 @@ impl Interp {
         self.last_instant_ns = None;
         let on_screen = media.current.as_ref().map(Frame::identity);
         let mut next = media.upcoming().map(Frame::identity);
-        let ahead = [next.next(), next.next()];
+        let ahead = [next.next(), next.next(), next.next()];
         if held {
             if let (Some(source), Some(on)) = (invented, on_screen) {
-                source.pick(on, ahead, [None; 2], false, true);
+                source.pick(on, ahead, [None; 3], None, true);
             }
             return (self.own(media).map(Frame::Gpu), Kind::HoldOff);
         }
@@ -622,22 +626,23 @@ impl Interp {
             self.links.pop_front();
         }
         let want = self.want_2x(t_ns, false);
+        let want = if invented.as_ref().is_some_and(|s| s.phased()) {
+            want
+        } else {
+            want.middle_only()
+        };
         // The pair the rule names is (the file frame shown right before the next drawing, that
-        // drawing): a held drawing's repeats are not in `pics`, so the frame after the one on
-        // screen must be `pics[1]` itself.
+        // drawing): a held drawing's repeats are not in `pics`, so `pics[1]` must be the first
+        // frame ahead past the repeats of the one on screen.
         let b = self.pics.get(1).map(|p| p.frame.identity());
-        let want = pair_2x(want, ahead[0], b);
-        let ahead_kind = [
-            ahead[0].and_then(|id| self.pair_kind_2x(id)),
-            ahead[1].and_then(|id| self.pair_kind_2x(id)),
-        ];
+        let ahead_kind = ahead.map(|id| id.and_then(|id| self.pair_kind_2x(id)));
+        let rule_pair = on_screen.is_some_and(|on| rule_pair_2x(on, ahead, ahead_kind, b));
+        let want = pair_2x(want, rule_pair);
         let frame = match (invented, on_screen) {
-            (Some(source), Some(on)) => {
-                source.pick(on, ahead, ahead_kind, want == Want2x::Invented, false)
-            }
+            (Some(source), Some(on)) => source.pick(on, ahead, ahead_kind, want.instant(), false),
             _ => None,
         };
-        let (show, kind) = shown_2x(want, frame.is_some(), ahead[0].is_some() && ahead[0] == b);
+        let (show, kind) = shown_2x(want, frame.is_some(), rule_pair);
         match frame.filter(|_| show) {
             Some(f) => (Some(Frame::Gpu(f)), kind),
             None => (self.own(media).map(Frame::Gpu), kind),
@@ -1665,14 +1670,25 @@ fn copy_of<T: Clone, E>(
     Ok(frame)
 }
 
+/// "rife2x": whether the pair the rule names (the file frame right before `b`, `b`) is the
+/// scheduler's: `b` is the first frame ahead of `on_screen` past the repeats of its drawing.
+pub fn rule_pair_2x(
+    on_screen: u64,
+    ahead: [Option<u64>; 3],
+    ahead_kind: [Option<crate::neural_slices::PairKind>; 3],
+    b: Option<u64>,
+) -> bool {
+    b.is_some() && crate::neural_slices::shown_pair(on_screen, ahead, ahead_kind).map(|p| p.1) == b
+}
+
 /// "rife2x": the rule's want for the scheduler's pair. The player picks the file frame half a
 /// refresh ahead of the instant the rule reads, so at a frame boundary the file frame on screen
-/// can already be `b` (`pics[1]`) while the instant is still before it: the frame after it
-/// (`next`) is then not `b`, the pair the rule names is not the scheduler's, and that refresh
-/// shows the file frame on screen, asking for no invented picture.
-pub fn pair_2x(want: Want2x, next: Option<u64>, b: Option<u64>) -> Want2x {
+/// can already be `b` (`pics[1]`) while the instant is still before it: the pair the rule names
+/// is then not the scheduler's ([`rule_pair_2x`]), and that refresh shows the file frame on
+/// screen, asking for no invented picture.
+pub fn pair_2x(want: Want2x, rule_pair: bool) -> Want2x {
     match want {
-        Want2x::Invented if next.is_none() || next != b => Want2x::Stored(Kind::Source),
+        Want2x::Invented(_) if !rule_pair => Want2x::Stored(Kind::Source),
         w => w,
     }
 }
@@ -1700,8 +1716,9 @@ pub struct Span2x {
 pub enum Want2x {
     /// The stored picture (`a`, or the player's own while held), told as this kind.
     Stored(Kind),
-    /// The picture the network invented between the file frame before `b` and `b`.
-    Invented,
+    /// The picture the network invented between the file frame before `b` and `b`, at this many
+    /// eighths of the way.
+    Invented(u32),
 }
 
 /// "rife2x" at one refresh: whether the invented picture is shown, and the kind, from the rule's
@@ -1725,14 +1742,32 @@ impl Want2x {
     pub fn settle(self, invented_ready: bool) -> (Pick2x, Kind) {
         match self {
             Want2x::Stored(kind) => (Pick2x::Stored, kind),
-            Want2x::Invented if invented_ready => (Pick2x::Invented, Kind::Interp),
-            Want2x::Invented => (Pick2x::Stored, Kind::LatePair),
+            Want2x::Invented(_) if invented_ready => (Pick2x::Invented, Kind::Interp),
+            Want2x::Invented(_) => (Pick2x::Stored, Kind::LatePair),
+        }
+    }
+    /// The wanted instant, in eighths, when the invented picture is wanted.
+    pub fn instant(self) -> Option<u32> {
+        match self {
+            Want2x::Invented(k) => Some(k),
+            Want2x::Stored(_) => None,
+        }
+    }
+    /// The want when every pair invents only its middle instant: a held drawing's pair shows it
+    /// over the last half of the pose, its first quarter of the pose before it stays stored.
+    pub fn middle_only(self) -> Want2x {
+        match self {
+            Want2x::Invented(k) if k < 4 => Want2x::Stored(Kind::Source),
+            Want2x::Invented(_) => Want2x::Invented(4),
+            w => w,
         }
     }
 }
 
-/// The "rife2x" rule: the refresh at `t_ns` shows the invented picture when
-/// `b - d/2 <= t < b`, `d` the time from the file frame before `b` to `b`, else `a` as stored. A
+/// The "rife2x" rule: the refresh at `t_ns` shows the invented picture at the middle when
+/// `b - d/2 <= t < b`, `d` the time from the file frame before `b` to `b`, else `a` as stored.
+/// When `a` is held on twos or threes the motion spreads over the whole pose `P = b - a`: from
+/// `a + P/4` the picture `2 floor(4 (t - a) / P)` eighths of the way from `a` to `b`. A
 /// cut, a repeated pair or a change of scene ([`SCENE_CHANGE_DIFF`]) gets none. No gap limit, no
 /// camera shift, no blend. `held`: paused or starting, the player's own picture. `repeats` as in
 /// [`decide`] when there is no span.
@@ -1761,10 +1796,30 @@ pub fn want_2x(span: Option<Span2x>, repeats: bool, t_ns: i64, held: bool) -> Wa
     if stats.diff_mean > SCENE_CHANGE_DIFF {
         return Want2x::Stored(Kind::HoldCut);
     }
-    let d = s.b_ns - s.before_b_ns;
-    // b - d/2 <= t, in whole nanoseconds
-    if t_ns < s.b_ns && d > 0 && 2 * (s.b_ns - t_ns) <= d {
-        Want2x::Invented
+    // A drawing held on twos or threes: the invented pictures cover the last three quarters of
+    // the pose, so the motion spreads over it instead of landing in the last half frame. Held
+    // longer, it is a pause, not a cadence: the last half frame, as for a pair without repeats.
+    let step = s.b_ns - s.before_b_ns;
+    let pose = s.b_ns - s.a_ns;
+    let held_on = if step > 0 {
+        (pose + step / 2) / step
+    } else {
+        0
+    };
+    if t_ns >= s.b_ns {
+        return Want2x::Stored(Kind::Source);
+    }
+    if (2..=3).contains(&held_on) {
+        let quarter = 4 * (t_ns - s.a_ns) / pose;
+        return if quarter >= 1 {
+            Want2x::Invented(2 * quarter.min(3) as u32)
+        } else {
+            Want2x::Stored(Kind::Source)
+        };
+    }
+    // b - step/2 <= t, in whole nanoseconds
+    if step > 0 && 2 * (s.b_ns - t_ns) <= step {
+        Want2x::Invented(4)
     } else {
         Want2x::Stored(Kind::Source)
     }
@@ -2445,19 +2500,21 @@ mod rife2x_tests {
         for (t, want) in &got {
             let second_half = 2 * t >= STEP;
             let expect = if second_half {
-                Want2x::Invented
+                Want2x::Invented(4)
             } else {
                 Want2x::Stored(Kind::Source)
             };
             assert_eq!(*want, expect, "t = {t}");
         }
         assert_eq!(
-            got.iter().filter(|(_, w)| *w == Want2x::Invented).count(),
+            got.iter()
+                .filter(|(_, w)| *w == Want2x::Invented(4))
+                .count(),
             3
         );
         // the boundary: exactly half a frame before b is invented, a nanosecond earlier is not
         let half = STEP - STEP / 2;
-        assert_eq!(want_2x(s, false, half, false), Want2x::Invented);
+        assert_eq!(want_2x(s, false, half, false), Want2x::Invented(4));
         assert_eq!(
             want_2x(s, false, half - 1, false),
             Want2x::Stored(Kind::Source)
@@ -2502,25 +2559,77 @@ mod rife2x_tests {
         }
     }
 
-    #[test]
-    fn a_drawing_held_for_three_frames_gets_the_invented_picture_only_in_the_last_half_frame() {
-        // a at 0, its repeats at 1 and 2 file frames, b at 3: d is one file frame, not three
-        let s = span(0, 3 * STEP, 2 * STEP, Some(motion(6.0)));
-        let got = refreshes(s, 0, 3 * STEP);
-        assert_eq!(got.len(), 21);
-        for (t, want) in &got {
-            let last_half = *t >= 3 * STEP - STEP / 2;
-            assert_eq!(*want == Want2x::Invented, last_half, "t = {t}");
+    /// The instant a held drawing's pose `[0, pose)` wants at `t`: from a quarter of the pose the
+    /// picture `2 floor(4 t / pose)` eighths of the way.
+    fn held_instant(t: i64, pose: i64) -> Want2x {
+        match 4 * t / pose {
+            0 => Want2x::Stored(Kind::Source),
+            q => Want2x::Invented(2 * q.min(3) as u32),
         }
+    }
+
+    #[test]
+    fn a_drawing_held_on_twos_or_threes_spreads_three_instants_over_its_pose() {
+        // on threes: a at 0, its repeats at 1 and 2 file frames, b at 3; the whole pose counts
+        for (pose, before_b, refreshes_in) in [(3 * STEP, 2 * STEP, 21), (2 * STEP, STEP, 14)] {
+            let s = span(0, pose, before_b, Some(motion(6.0)));
+            let got = refreshes(s, 0, pose);
+            assert_eq!(got.len(), refreshes_in);
+            for (t, want) in &got {
+                assert_eq!(*want, held_instant(*t, pose), "t = {t}");
+            }
+            // in order, each instant shown, the first from a quarter of the pose
+            let instants: Vec<u32> = got.iter().filter_map(|(_, w)| w.instant()).collect();
+            assert!(instants.is_sorted(), "{instants:?}");
+            for k in [2, 4, 6] {
+                assert!(instants.contains(&k), "{k}: {instants:?}");
+            }
+            let quarter = (pose + 3) / 4;
+            assert_eq!(want_2x(s, false, quarter, false), Want2x::Invented(2));
+            assert_eq!(
+                want_2x(s, false, quarter - 1, false),
+                Want2x::Stored(Kind::Source)
+            );
+            assert_eq!(want_2x(s, false, pose - 1, false), Want2x::Invented(6));
+            assert_eq!(want_2x(s, false, pose, false), Want2x::Stored(Kind::Source));
+            // only the middle instant: the last half of the pose, as before
+            for (t, want) in &got {
+                assert_eq!(
+                    want.middle_only() == Want2x::Invented(4),
+                    2 * (pose - t) <= pose,
+                    "t = {t}"
+                );
+            }
+        }
+        let middle = |pose: i64| {
+            let s = span(0, pose, pose - STEP, Some(motion(6.0)));
+            refreshes(s, 0, pose)
+                .iter()
+                .filter(|(_, w)| w.middle_only() == Want2x::Invented(4))
+                .count()
+        };
+        assert_eq!((middle(3 * STEP), middle(2 * STEP)), (10, 7));
+        // a pose 1 ms longer (1001/1000 timestamps) is still on threes
+        let s = span(0, 3 * STEP + 1_000_000, 2 * STEP, Some(motion(6.0)));
+        assert_eq!(want_2x(s, false, 2 * STEP, false), Want2x::Invented(4));
+        assert_eq!(want_2x(s, false, STEP, false), Want2x::Invented(2));
+        // held for four frames or longer (a pause, not a cadence): the last half frame, as before
+        for b in [4 * STEP, 1_000_000_000] {
+            let s = span(0, b, b - STEP, Some(motion(6.0)));
+            assert_eq!(want_2x(s, false, b - STEP / 2, false), Want2x::Invented(4));
+            assert_eq!(
+                want_2x(s, false, b - STEP / 2 - 1, false),
+                Want2x::Stored(Kind::Source)
+            );
+        }
+        // the stored picture and the other wants pass through
+        for w in [Want2x::Stored(Kind::HoldCut), Want2x::Stored(Kind::Source)] {
+            assert_eq!(w.middle_only(), w);
+            assert_eq!(w.instant(), None);
+        }
+        assert_eq!(Want2x::Invented(6).middle_only(), Want2x::Invented(4));
         assert_eq!(
-            got.iter().filter(|(_, w)| *w == Want2x::Invented).count(),
-            3
-        );
-        // no 125 ms limit: a drawing held for four frames (167 ms) is the same
-        let s = span(0, 4 * STEP, 3 * STEP, Some(motion(6.0)));
-        assert_eq!(want_2x(s, false, 4 * STEP - 1, false), Want2x::Invented);
-        assert_eq!(
-            want_2x(s, false, 3 * STEP, false),
+            Want2x::Invented(2).middle_only(),
             Want2x::Stored(Kind::Source)
         );
     }
@@ -2535,14 +2644,14 @@ mod rife2x_tests {
             Want2x::Stored(Kind::HoldCut)
         );
         let at_limit = span(0, STEP, 0, Some(motion(SCENE_CHANGE_DIFF)));
-        assert_eq!(want_2x(at_limit, false, at, false), Want2x::Invented);
+        assert_eq!(want_2x(at_limit, false, at, false), Want2x::Invented(4));
     }
 
     #[test]
     fn a_late_pair_shows_the_stored_picture_and_never_waits() {
         let s = span(0, STEP, 0, Some(motion(6.0)));
         let want = want_2x(s, false, STEP - 1, false);
-        assert_eq!(want, Want2x::Invented);
+        assert_eq!(want, Want2x::Invented(4));
         assert_eq!(want.settle(false), (Pick2x::Stored, Kind::LatePair));
         // the stored half is the same whatever the network says
         let early = want_2x(s, false, 0, false);
@@ -2582,33 +2691,30 @@ mod rife2x_tests {
             assert!((d - STEP).abs() < 1_000, "{d}");
             let s = span(a, b, a, Some(motion(6.0)));
             for (t, want) in refreshes(s, a, b) {
-                assert_eq!(want == Want2x::Invented, 2 * (b - t) <= d, "t = {t}");
-                invented += usize::from(want == Want2x::Invented);
+                assert_eq!(want == Want2x::Invented(4), 2 * (b - t) <= d, "t = {t}");
+                invented += usize::from(want == Want2x::Invented(4));
             }
         }
         // 39 pairs, 3 or 4 refreshes in each last half (20.85 ms at 6.06 ms)
         assert!((39 * 3..=39 * 4).contains(&invented), "{invented}");
-        // a drawing held over two kept pictures: invented only before the next drawing
+        // a drawing held over two kept pictures: its instants over its pose
         let s = span(kept[0], kept[2], kept[1], Some(motion(6.0)));
         for (t, want) in refreshes(s, kept[0], kept[2]) {
-            assert_eq!(
-                want == Want2x::Invented,
-                2 * (kept[2] - t) <= kept[2] - kept[1]
-            );
+            assert_eq!(want, held_instant(t - kept[0], kept[2] - kept[0]));
         }
     }
 
     #[test]
     fn rife2x_shows_the_invented_picture_only_when_wanted_adopted_and_the_rules_pair() {
         let (late, ready) = (
-            Want2x::Invented.settle(false).1,
-            Want2x::Invented.settle(true).1,
+            Want2x::Invented(4).settle(false).1,
+            Want2x::Invented(4).settle(true).1,
         );
         assert!(late != ready);
         assert!(shown_2x(Want2x::Stored(Kind::HoldCut), true, true) == (false, Kind::HoldCut));
-        assert!(shown_2x(Want2x::Invented, true, true) == (true, ready));
-        assert!(shown_2x(Want2x::Invented, false, true) == (false, late));
-        assert!(shown_2x(Want2x::Invented, true, false) == (false, late));
+        assert!(shown_2x(Want2x::Invented(4), true, true) == (true, ready));
+        assert!(shown_2x(Want2x::Invented(4), false, true) == (false, late));
+        assert!(shown_2x(Want2x::Invented(4), true, false) == (false, late));
     }
 
     #[test]
@@ -2639,19 +2745,55 @@ mod rife2x_tests {
 
     #[test]
     fn at_a_frame_boundary_the_file_frame_on_screen_never_shows_another_pairs_picture() {
+        use crate::neural_slices::PairKind::{Duplicate as D, Motion as M};
         let (b, next_of_b) = (Some(2), Some(3));
         // The frame before `b` on screen: the rule's pair is the scheduler's.
-        assert_eq!(pair_2x(Want2x::Invented, b, b), Want2x::Invented);
+        assert!(rule_pair_2x(
+            1,
+            [b, next_of_b, None],
+            [Some(M), Some(M), None],
+            b
+        ));
+        assert_eq!(pair_2x(Want2x::Invented(4), true), Want2x::Invented(4));
+        // Repeats of the drawing on screen come first, then `b`: still the rule's pair.
+        assert!(rule_pair_2x(
+            0,
+            [Some(1), b, None],
+            [Some(D), Some(M), None],
+            b
+        ));
+        assert!(rule_pair_2x(
+            9,
+            [Some(0), Some(1), b],
+            [Some(D), Some(D), Some(M)],
+            b
+        ));
+        assert!(!rule_pair_2x(
+            0,
+            [Some(1), b, None],
+            [Some(M), Some(M), None],
+            b
+        ));
+        // A frame ahead whose classification has not arrived: no ask.
+        assert!(!rule_pair_2x(
+            0,
+            [Some(1), b, None],
+            [None, Some(M), None],
+            b
+        ));
         // `b` itself on screen while the instant is still before it: no ask, the file frame.
-        let early = pair_2x(Want2x::Invented, next_of_b, b);
+        assert!(!rule_pair_2x(
+            2,
+            [next_of_b, Some(4), None],
+            [Some(D), Some(M), None],
+            b
+        ));
+        let early = pair_2x(Want2x::Invented(2), false);
         assert_eq!(early, Want2x::Stored(Kind::Source));
         assert_eq!(shown_2x(early, true, false), (false, Kind::Source));
-        assert_eq!(
-            pair_2x(Want2x::Invented, None, None),
-            Want2x::Stored(Kind::Source)
-        );
+        assert!(!rule_pair_2x(0, [None; 3], [None; 3], None));
         let stored = Want2x::Stored(Kind::HoldCut);
-        assert_eq!(pair_2x(stored, next_of_b, b), stored);
+        assert_eq!(pair_2x(stored, false), stored);
     }
 
     #[test]

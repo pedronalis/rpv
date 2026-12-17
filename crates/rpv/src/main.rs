@@ -410,7 +410,7 @@ struct App {
     interp_profile: Option<std::io::BufWriter<std::fs::File>>,
     /// What the stats overlay reads, and its state line last said in the log.
     stats: rpv::stats::Stats,
-    stats_said: String,
+    stats_said: Option<rpv::stats::StateKey>,
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
@@ -423,7 +423,7 @@ struct App {
     /// The dialogue style of the subtitle track, for a look forced over ASS.
     main_style: rpv::sub_style::MainStyle,
     subtitle_revision: Option<SubtitleRevision>,
-    subtitle_attachments: std::sync::Arc<Vec<rpv_core::Attachment>>,
+    subtitle_attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]>,
     subtitle_ready: bool,
     overlay: Option<std::sync::Arc<rpv::overlay::Overlay>>,
     overlay_key: rpv::overlay::OverlayKey,
@@ -548,6 +548,24 @@ struct App {
     keep_awake: rpv::keep_awake::KeepAwake,
     startup_frames: u8,
     startup_crash_escalation: Option<u8>,
+    thumbnail_save: ThumbnailWorker,
+}
+
+#[derive(Default)]
+struct ThumbnailWorker(Option<std::thread::JoinHandle<()>>);
+
+impl ThumbnailWorker {
+    fn join(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ThumbnailWorker {
+    fn drop(&mut self) {
+        self.join();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -856,20 +874,25 @@ fn open_in_background(
     prefs: rpv::tracks::Preferences,
     cadence_dedup: bool,
     resume: bool,
+    hwdec: bool,
+    video_ctx: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
 ) -> Result<OpenedMedia, String> {
     let path = path.canonicalize().map_err(|e| e.to_string())?;
     let e = |e: rpv_core::Error| e.to_string();
-    let mut p = rpv::playback::Playback::open_with(&path, &prefs).map_err(e)?;
     let cache = cadence_dedup.then(rpv::grain_scan::cache_dir).flatten();
     let cadence = cache
         .clone()
         .and_then(|cache| rpv::cadence::open(&path, cache));
+    let mut removal = cadence.is_some();
+    let defer_video = !removal && hwdec && video_ctx.is_none();
+    let device_ctx = (!removal && hwdec).then_some(video_ctx.as_ref()).flatten();
+    let mut p = rpv::playback::Playback::open_with_options(&path, &prefs, defer_video, device_ctx)
+        .map_err(e)?;
     let frame_step_ns = cadence
         .as_ref()
         .map(|c| (c.step * 1e9) as u64)
         .or_else(|| p.demux.default_frame_step_ns())
         .or_else(|| rpv::cadence::nominal_step(&path).map(|step| (step * 1e9) as u64));
-    let mut removal = cadence.is_some();
     if let Some(cadence) = cadence {
         p.set_cadence(cadence).map_err(e)?;
         p.audio.pause(true);
@@ -878,7 +901,14 @@ fn open_in_background(
             match cache {
                 Some(cache) if rpv::cadence::refuse(&path, &cache) => {
                     drop(p);
-                    p = rpv::playback::Playback::open_with(&path, &prefs).map_err(e)?;
+                    let device_ctx = hwdec.then_some(video_ctx.as_ref()).flatten();
+                    p = rpv::playback::Playback::open_with_options(
+                        &path,
+                        &prefs,
+                        hwdec && device_ctx.is_none(),
+                        device_ctx,
+                    )
+                    .map_err(e)?;
                     removal = false;
                 }
                 _ => return Err(e(error)),
@@ -1329,10 +1359,11 @@ fn window_is_maximized(w: &Window) -> bool {
     }
 }
 
-/// Whether a paused frame may skip presentation: under VRR a focused panel still needs
-/// refreshes so it does not drop to its floor and blink black; unfocused, it holds at once.
-fn paused_hold_still(paused: bool, vrr: bool, focused: bool) -> bool {
-    paused && (!vrr || !focused)
+/// Whether a paused frame may skip presentation: a panel under VRR still needs refreshes so it
+/// does not drop to its floor and blink black, focused or not (with the mouse on the other
+/// monitor the fullscreen player is unfocused yet shown, and Hyprland keeps VRR on).
+fn paused_hold_still(paused: bool, vrr: bool) -> bool {
+    paused && !vrr
 }
 
 /// Whether `about_to_wait` can sleep indefinitely until the next window event without requesting
@@ -1383,7 +1414,7 @@ impl App {
             },
         ))
     }
-    fn save_position(&self) {
+    fn save_position(&mut self) {
         let (Some(position), Some(p)) = (self.position(), &self.playback) else {
             return;
         };
@@ -1401,16 +1432,30 @@ impl App {
     }
     /// Keeps the picture on screen as the last frame seen of `video`, for its card on the
     /// start screen. Only the image-quality path has the picture in host-readable RGBA8.
-    fn keep_picture(&self, video: &std::path::Path) {
-        let picture = match self.gpu.as_ref().map(|g| g.encoded_picture()) {
-            Some(Ok(Some(picture))) => picture,
+    fn keep_picture(&mut self, video: &std::path::Path) {
+        let rgb = match self.gpu.as_ref().map(|g| g.encoded_thumbnail()) {
+            Some(Ok(Some(rgb))) => rgb,
+            Some(Ok(None)) => match self.gpu.as_ref().map(|g| g.encoded_picture()) {
+                Some(Ok(Some((rgba, [width, height])))) => {
+                    rpv::controls::picture_of(&rgba, width, height)
+                }
+                Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
+                _ => return,
+            },
             Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
-            _ => return,
+            None => return,
         };
-        let (rgba, [width, height]) = picture;
-        let rgb = rpv::controls::picture_of(&rgba, width, height);
-        if let Err(e) = rpv::controls::save_picture(video, &rgb) {
-            eprintln!("rpv: quadro para a tela inicial: {e}");
+        self.thumbnail_save.join();
+        let path = video.to_path_buf();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("rpv-thumb".into())
+            .spawn(move || {
+                if let Err(e) = rpv::controls::save_picture(&path, &rgb) {
+                    eprintln!("rpv: quadro para a tela inicial: {e}");
+                }
+            })
+        {
+            self.thumbnail_save.0 = Some(handle);
         }
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
@@ -1619,12 +1664,9 @@ impl App {
                         .name("rpv-font-scan".into())
                         .spawn(move || {
                             let started = Instant::now();
-                            let attached: Vec<_> = attachments
-                                .iter()
-                                .map(|a| (a.name.clone(), a.data.clone()))
-                                .collect();
                             let families =
-                                rpv_text::catalog::Catalog::discover(&attached, None).families();
+                                rpv_text::catalog::Catalog::discover_shared(&attachments, None)
+                                    .families();
                             eprintln!(
                                 "rpv: {} fontes lidas em {:.0} ms",
                                 families.len(),
@@ -2215,12 +2257,24 @@ impl App {
         let prefs = self.settings.preferences();
         let cadence_dedup = self.settings.cadence_dedup;
         let resume = self.settings.resume;
+        let hwdec = self.settings.hwdec;
+        let video_ctx = hwdec
+            .then(|| self.gpu.as_ref().and_then(|g| g.video_context().cloned()))
+            .flatten();
         let worker_path = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("rpv-open".into())
             .spawn(move || {
-                let res = open_in_background(worker_path, start, prefs, cadence_dedup, resume);
+                let res = open_in_background(
+                    worker_path,
+                    start,
+                    prefs,
+                    cadence_dedup,
+                    resume,
+                    hwdec,
+                    video_ctx,
+                );
                 let _ = tx.send(res);
             });
         if let Err(e) = spawned {
@@ -2317,6 +2371,7 @@ impl App {
         self.prefetched_file_meta = Some((file_size, container));
         if !removal
             && self.settings.hwdec
+            && !playback.has_device()
             && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
         {
             playback.use_device(ctx).map_err(e)?;
@@ -2356,20 +2411,18 @@ impl App {
         if sidecar == Some(false) && playback.sidecar_shown {
             playback.sidecar_shown = false;
         }
-        self.text_renderer = rpv::overlay::OverlayThread::new(
-            playback.demux.attachments(),
-            self.opts.text_font.as_deref(),
-        );
-        self.subtitle_worker = Default::default();
+        let attachments = playback.demux.shared_attachments();
+        self.text_renderer
+            .set_attachments(attachments.clone(), self.opts.text_font.as_deref());
+        self.subtitle_worker.reset();
         self.subtitle_scene = None;
-        self.subtitle_scene_id = 0;
         self.subtitle_source = None;
-        self.subtitle_source_gen = 0;
+        self.subtitle_source_gen = self.subtitle_source_gen.wrapping_add(1).max(1);
         self.main_style = Default::default();
         self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
-        self.subtitle_attachments = std::sync::Arc::new(playback.demux.attachments().to_vec());
+        self.subtitle_attachments = attachments;
         self.font_families = None;
         self.font_scan = None;
         self.overlay_key = rpv::overlay::OverlayKey::Empty;
@@ -2530,18 +2583,18 @@ impl App {
             // The viewer had left the file beside the video for a track or for none.
             p.sidecar_shown = false;
         }
-        self.text_renderer =
-            rpv::overlay::OverlayThread::new(p.demux.attachments(), self.opts.text_font.as_deref());
-        self.subtitle_worker = Default::default();
+        let attachments = p.demux.shared_attachments();
+        self.text_renderer
+            .set_attachments(attachments.clone(), self.opts.text_font.as_deref());
+        self.subtitle_worker.reset();
         self.subtitle_scene = None;
-        self.subtitle_scene_id = 0;
         self.subtitle_source = None;
-        self.subtitle_source_gen = 0;
+        self.subtitle_source_gen = self.subtitle_source_gen.wrapping_add(1).max(1);
         self.main_style = Default::default();
         self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
-        self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
+        self.subtitle_attachments = attachments;
         self.font_families = None;
         self.font_scan = None;
         self.overlay_key = rpv::overlay::OverlayKey::Empty;
@@ -3759,22 +3812,23 @@ impl App {
                 });
                 // Plain text in any look but "Default", and styled subtitles when the look is
                 // forced on them, go through the subtitle renderer.
-                let look = rpv::sub_style::find(
-                    &self.sub_styles,
-                    self.settings.sub_size,
-                    &self.settings.sub_style,
-                );
                 let synthetic = self.opts.text_test.is_none() && media.plain_subtitles();
                 // The measuring screen covers the video: no subtitles under it.
                 let rich = (media.rich_subtitles() || synthetic) && self.fit_screen.is_none();
-                let forced_look = (synthetic
+                let need_look = synthetic
                     || (self.settings.sub_style_ass
                         && rich
                         && matches!(
                             media.subtitle_codec(),
                             Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
-                        )))
-                .then_some(look);
+                        ));
+                let forced_look = need_look.then(|| {
+                    rpv::sub_style::find(
+                        &self.sub_styles,
+                        self.settings.sub_size,
+                        &self.settings.sub_style,
+                    )
+                });
                 let proof_text = self.proof_dump.as_ref().map(|p| match (p.stage, p.mode) {
                     (0 | 1, _) => "Prova 2.1 antes".to_string(),
                     (_, ProofOsdMode::Flip) => "Prova 2.1 depois".to_string(),
@@ -4288,9 +4342,9 @@ impl App {
                 );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
-                // A VRR monitor left without presents drops to its floor and blinks black, unless
-                // the window is unfocused (e.g. on another workspace).
-                gpu.hold_still = paused_hold_still(self.paused, caps.vrr, self.focused)
+                // A VRR monitor left without presents drops to its floor and blinks black; VRR
+                // reads off while the player's workspace is not shown, which then holds.
+                gpu.hold_still = paused_hold_still(self.paused, caps.vrr)
                     && !self.preroll
                     && self.subtitle_ready
                     && overlay_matches
@@ -4506,7 +4560,7 @@ impl App {
                 }
             }
             // As a paused picture: nothing to present again until the screen asked for changes.
-            gpu.hold_still = (!caps.vrr || !self.focused)
+            gpu.hold_still = !caps.vrr
                 && current
                 && self.opts.ui_test.is_none()
                 && self.opts.dump_frame.is_none()
@@ -4514,16 +4568,19 @@ impl App {
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
-            let black = self.black.get_or_insert_with(black_frame);
-            gpu.lock_shift = None;
-            gpu.draw_video(
-                black,
-                self.overlay
-                    .as_deref()
-                    .filter(|o| o.size == (screen.width, screen.height))
-                    .map(|o| o.words.as_slice()),
-                false,
-            )
+            let overlay_words = self
+                .overlay
+                .as_deref()
+                .filter(|o| o.size == (screen.width, screen.height))
+                .map(|o| o.words.as_slice());
+            if !gpu.output_hdr() && self.opts.dump_frame.is_none() && self.proof_dump.is_none() {
+                gpu.lock_shift = None;
+                gpu.draw_black_with_overlay(overlay_words)
+            } else {
+                let black = self.black.get_or_insert_with(black_frame);
+                gpu.lock_shift = None;
+                gpu.draw_video(black, overlay_words, false)
+            }
         } else if self.playback.is_some() || self.pending_open.is_some() {
             // File opening or first frame/resume decoding asynchronously: keep the window alive
             // on a clean black canvas (never test-pattern color bars).
@@ -4534,16 +4591,21 @@ impl App {
             {
                 self.subtitle_ready = true;
             }
-            gpu.hold_still = (!caps.vrr || !self.focused)
+            gpu.hold_still = !caps.vrr
                 && self.opts.ui_test.is_none()
                 && self.opts.dump_frame.is_none()
                 && self.proof_dump.is_none();
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
-            let black = self.black.get_or_insert_with(black_frame);
-            gpu.lock_shift = None;
-            gpu.draw_video(black, None, false)
+            if !gpu.output_hdr() && self.opts.dump_frame.is_none() && self.proof_dump.is_none() {
+                gpu.lock_shift = None;
+                gpu.draw_black_with_overlay(None)
+            } else {
+                let black = self.black.get_or_insert_with(black_frame);
+                gpu.lock_shift = None;
+                gpu.draw_video(black, None, false)
+            }
         } else {
             if let Some(min) = exact {
                 // A 23,976 frames/s source on the monotonic clock: only the driver's target times.
@@ -4580,7 +4642,9 @@ impl App {
         let now_after = Instant::now();
         let loading_media = self.pending_open.is_some()
             || self.playback.as_ref().is_some_and(|p| {
-                p.seeking().is_some() || (p.current.is_none() && p.video_index != u32::MAX)
+                p.seeking().is_some()
+                    || p.subtitle_switching()
+                    || (p.current.is_none() && p.video_index != u32::MAX)
             });
         let poll_interval = if loading_media {
             Duration::from_millis(16)
@@ -5151,7 +5215,7 @@ fn bar_progress(position: f64, duration: Option<f64>, width: u32) -> f64 {
 /// `setting`, then the GPU side. Its state line goes to the log when it changes.
 fn fill_stats(
     stats: &mut rpv::stats::Stats,
-    said: &mut String,
+    said: &mut Option<rpv::stats::StateKey>,
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
@@ -5172,10 +5236,13 @@ fn fill_stats(
     stats.interp_off = off;
     stats.interp_preparing = interp.preparing();
     gpu.fill_stats(stats);
-    let state = stats.state();
-    if *said != state {
+    if !said
+        .as_ref()
+        .is_some_and(|prev| stats.matches_state_key(prev))
+    {
+        let state = stats.state();
         eprintln!("rpv: stats {state}");
-        *said = state;
+        *said = Some(stats.state_key());
     }
 }
 
@@ -5343,7 +5410,9 @@ impl ApplicationHandler for App {
                         self.playback = None;
                         self.opts.file = None;
                     }
-                } else if let Some(path) = self.opts.file.clone() {
+                } else if self.pending_open.is_none()
+                    && let Some(path) = self.opts.file.clone()
+                {
                     // Interactive startup: the window is already mapped and responsive while the
                     // file opens and seeks off the UI thread.
                     let start = match self
@@ -5867,7 +5936,9 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         let loading_media = self.pending_open.is_some()
             || self.playback.as_ref().is_some_and(|p| {
-                p.seeking().is_some() || (p.current.is_none() && p.video_index != u32::MAX)
+                p.seeking().is_some()
+                    || p.subtitle_switching()
+                    || (p.current.is_none() && p.video_index != u32::MAX)
             });
         let pending_work = loading_media
             || self.ui.notice_at(now).is_some()
@@ -5916,6 +5987,7 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.thumbnail_save.join();
         if self.startup_frames >= 1 && self.error.is_none() && !self.opts.automated() {
             rpv::crash_win32::clear_startup_sentinel();
         }
@@ -6178,9 +6250,12 @@ fn main() -> ExitCode {
     };
     let interp_mode = settings.interp;
     rpv::motion_path::set_lock(settings.still_lock);
+    let initial_attachments = playback
+        .as_ref()
+        .map_or_else(std::sync::Arc::default, |p| p.demux.shared_attachments());
     let mut app = App {
-        text_renderer: rpv::overlay::OverlayThread::new(
-            playback.as_ref().map_or(&[], |p| p.demux.attachments()),
+        text_renderer: rpv::overlay::OverlayThread::new_shared(
+            initial_attachments.clone(),
             opts.text_font.as_deref(),
         ),
         subtitle_worker: Default::default(),
@@ -6190,11 +6265,7 @@ fn main() -> ExitCode {
         subtitle_source_gen: 0,
         main_style: Default::default(),
         subtitle_revision: None,
-        subtitle_attachments: std::sync::Arc::new(
-            playback
-                .as_ref()
-                .map_or(vec![], |p| p.demux.attachments().to_vec()),
-        ),
+        subtitle_attachments: initial_attachments,
         subtitle_ready: false,
         overlay: None,
         overlay_key: rpv::overlay::OverlayKey::Empty,
@@ -6259,7 +6330,7 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
         stats: Default::default(),
-        stats_said: String::new(),
+        stats_said: None,
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
             use std::io::Write;
             let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
@@ -6295,6 +6366,7 @@ fn main() -> ExitCode {
         keep_awake: Default::default(),
         startup_frames: 0,
         startup_crash_escalation: None,
+        thumbnail_save: ThumbnailWorker::default(),
     };
     rpv::crash_win32::set_sentinel_tracking(!app.opts.automated());
     if !app.opts.automated() {
@@ -6306,6 +6378,22 @@ fn main() -> ExitCode {
     {
         eprintln!("rpv: gravando o log de tempo: {e}");
         return ExitCode::from(2);
+    }
+    if !app.opts.automated()
+        && app.playback.is_none()
+        && let Some(path) = app.opts.file.clone()
+    {
+        let start = match app.home.as_ref().and_then(|h| h.positions.first().cloned()) {
+            Some(position) => Start::At {
+                position,
+                paused: true,
+                subtitles: false,
+                sidecar: None,
+            },
+            None => Start::Saved,
+        };
+        let exit_on_error = app.home.is_none();
+        app.spawn_open(path, start, None, exit_on_error);
     }
     let result = EventLoop::new()
         .map_err(|e| e.to_string())
@@ -7036,10 +7124,10 @@ mod subtitle_clock_tests {
     fn unfocused_or_occluded_paused_window_holds_still_and_sleeps_idle() {
         use super::{paused_hold_still, should_sleep_idle};
         // Focused under VRR keeps presenting to hold panel refresh; unfocused holds immediately.
-        assert!(!paused_hold_still(true, true, true));
-        assert!(paused_hold_still(true, true, false));
-        assert!(paused_hold_still(true, false, true));
-        assert!(!paused_hold_still(false, false, false));
+        // Under VRR a shown player keeps presenting even unfocused (mouse on the other monitor).
+        assert!(!paused_hold_still(true, true));
+        assert!(paused_hold_still(true, false));
+        assert!(!paused_hold_still(false, false));
 
         // Occluded + paused sleeps regardless of woken/focus.
         assert!(should_sleep_idle(

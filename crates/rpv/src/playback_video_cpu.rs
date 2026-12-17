@@ -13,6 +13,9 @@ trait Native: VideoDecoder {
     }
     /// A seek is decoding toward its target, whose pictures nobody watches being made.
     fn set_seeking(&mut self, _seeking: bool) {}
+    /// The presentation time (stream time base) the seek lands on: frames before it that a
+    /// later frame at or before it replaces need not be output.
+    fn set_seek_target(&mut self, _target: Option<i64>) {}
 }
 impl Native for rpv_vp8::Decoder {}
 impl Native for rpv_theora::Decoder {}
@@ -50,6 +53,9 @@ impl Native for rpv_h264sw::Decoder {
         // Both counts are in range, the only failure `set_threads` has.
         let _ = self.set_threads(threads);
         rpv_h264sw::Decoder::set_seeking(self, seeking);
+    }
+    fn set_seek_target(&mut self, target: Option<i64>) {
+        rpv_h264sw::Decoder::set_seek_target(self, target);
     }
 }
 impl Native for rpv_vc1::Decoder {
@@ -226,6 +232,30 @@ pub(super) struct Software {
     needs_initialization: bool,
 }
 impl Software {
+    /// Checks whether a heavy native codec can initialize without allocating worker thread pools
+    /// yet. Returns `Ok(false)` when native initialization refused `info` and needs `Software::new`.
+    pub fn supports_deferred(info: &StreamInfo) -> Result<bool> {
+        let supported = match &info.codec {
+            Codec::Vp9 => true,
+            Codec::H264 => match rpv_h264sw::Decoder::new(info) {
+                Ok(_) => true,
+                Err(Error::Unsupported(_)) => false,
+                Err(e) => return Err(e),
+            },
+            Codec::Hevc => match rpv_hevcsw::Decoder::with_threads(info, 1) {
+                Ok(_) => true,
+                Err(Error::Unsupported(_)) => false,
+                Err(e) => return Err(e),
+            },
+            Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
+                Ok(_) => true,
+                Err(Error::Unsupported(_)) => false,
+                Err(e) => return Err(e),
+            },
+            _ => false,
+        };
+        Ok(supported)
+    }
     pub fn new(info: &StreamInfo) -> Result<Self> {
         let decoder: Box<dyn Native> = match &info.codec {
             Codec::Vp8 => Box::new(rpv_vp8::Decoder::new()),
@@ -375,6 +405,12 @@ impl Software {
     pub fn set_seeking(&mut self, seeking: bool) {
         if let Inner::Native(d) = &mut self.inner {
             d.set_seeking(seeking);
+        }
+    }
+    /// See `Native::set_seek_target`.
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        if let Inner::Native(d) = &mut self.inner {
+            d.set_seek_target(target);
         }
     }
     pub fn flush(&mut self) {

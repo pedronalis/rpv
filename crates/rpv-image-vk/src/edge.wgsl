@@ -209,14 +209,16 @@ fn edge_convert(at:vec2<u32>) {
    samples[plane]=wide_add(samples[plane],wide(edge_grain(plane,at,original)));
   }
  }
- parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
+ parameter_base=128u;let sig=wide_matrix(samples);
  var destination_at=at;
  if params[4u]==params[6u]&&params[5u]==params[7u] {
   destination_at+=vec2<u32>(params[45u],params[46u]);
+  let rgb=wide_color_decode(sig);
   textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));
  } else if params[16u]!=0u {
-  textureStore(destination,vec2<i32>(destination_at),vec4<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x,1.0));
+  textureStore(destination,vec2<i32>(destination_at),polar_source_store(sig));
  } else {
+  let rgb=wide_color_decode(sig);
   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
  }
 }

@@ -127,6 +127,7 @@ pub struct Gpu {
     hdr_support: rpv::hdr_output::SurfaceSupport,
     hdr_support_cache: rpv::hdr_output::SupportCache,
     quality_overlay_epoch: u64,
+    quality_had_osd_linear: bool,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
@@ -151,6 +152,8 @@ pub struct Gpu {
     pub still: bool,
     /// The swapchain's images may not show the current picture (a new swapchain, an expose).
     must_present: bool,
+    black_drawn: bool,
+    black_had_overlay: bool,
     /// The overlay words changed since the last upload (see [`Gpu::overlay_changed`]).
     osd_changed: bool,
     /// Overlay uploads, for `--log-timing`.
@@ -314,6 +317,7 @@ impl Gpu {
         }
         unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
         let has_storage16 = feats.features.shader_storage_image_extended_formats != 0;
+        let has_cache_control = q13.pipeline_creation_cache_control != 0;
         if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 {
             return Err(
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
@@ -526,6 +530,7 @@ impl Gpu {
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
+            .pipeline_creation_cache_control(has_cache_control)
             .shader_integer_dot_product(quality_int8)
             .subgroup_size_control(quality_coop_subgroup);
         let mut f_coop =
@@ -758,6 +763,7 @@ impl Gpu {
             hdr_support: Default::default(),
             hdr_support_cache: Default::default(),
             quality_overlay_epoch: 0,
+            quality_had_osd_linear: false,
             profile,
             video: None,
             decode_context,
@@ -776,6 +782,8 @@ impl Gpu {
             lock_shift: None,
             still: false,
             must_present: true,
+            black_drawn: false,
+            black_had_overlay: false,
             osd_changed: true,
             osd_uploads: Default::default(),
             video_pts: None,
@@ -999,7 +1007,15 @@ impl Gpu {
     }
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
         self.must_present = true;
-        self.wait_idle()?;
+        self.black_drawn = false;
+        self.wait_all_fences()?;
+        {
+            let _lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.lock_queue(self.queue));
+            unsafe { self.device.queue_wait_idle(self.queue)? };
+        }
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
         let mut c_wait2 = vk::SurfaceCapabilitiesPresentWait2KHR::default();
@@ -1276,18 +1292,45 @@ impl Gpu {
     /// Draws one test-pattern frame (a white bar at `bar_x`), presents it and returns the timing rows
     /// that became available (they refer to earlier presents).
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
-        self.draw_fill(0.08, Some(bar_x))
+        self.black_drawn = false;
+        self.draw_fill_with(0.08, Some(bar_x), None)
+            .map(|(rows, _)| rows)
     }
     /// Presents one black frame at the swapchain's size. Used at Hyprland startup bootstrap before
     /// the first video frame exists (until a window gets a buffer of its new size the compositor
     /// edge-clamps the old one into streaks).
     pub fn present_black(&mut self) -> Res<()> {
         let aim = self.aim.take();
-        self.draw_fill(0.0, None)?;
+        self.draw_fill_with(0.0, None, None)?;
         // Black is not the picture: the next one is presented even if unchanged.
         self.must_present = true;
+        self.black_drawn = false;
         self.aim = aim;
         Ok(())
+    }
+    /// Presents a black SDR frame and optional OSD overlay directly on the swapchain without
+    /// instantiating the float image-quality graph.
+    pub fn draw_black_with_overlay(&mut self, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+        let hold = std::mem::take(&mut self.hold_still);
+        self.still = false;
+        if hold
+            && self.black_drawn
+            && !self.must_present
+            && !self.overlay_dirty
+            && self.black_had_overlay == overlay.is_some()
+        {
+            self.still = true;
+            self.missed.hold(self.present_id + 1);
+            return Ok(vec![]);
+        }
+        let (rows, presented) = self.draw_fill_with(0.0, None, overlay)?;
+        if presented {
+            self.overlay_dirty = false;
+            self.osd_changed = false;
+            self.black_drawn = true;
+            self.black_had_overlay = overlay.is_some();
+        }
+        Ok(rows)
     }
     /// Re-presents the last rendered video canvas scaled into the new swapchain extent so live
     /// window resizing never flashes black while the next native-resolution frame renders.
@@ -1491,11 +1534,20 @@ impl Gpu {
         }
     }
 
-    fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
+    fn draw_fill_with(
+        &mut self,
+        background: f32,
+        bar_x: Option<u32>,
+        overlay: Option<&[u32]>,
+    ) -> Res<(Vec<Row>, bool)> {
         let f = self.frame;
         self.wait_slot_fence(f)?;
+        if let Some(words) = overlay {
+            self.ensure_osd_format()?;
+            self.upload_osd(Some(words))?;
+        }
         let Some(index) = self.acquire_image(f)? else {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         };
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];
@@ -1564,6 +1616,9 @@ impl Gpu {
                         }],
                     );
                 }
+                if overlay.is_some() {
+                    self.draw_black_osd(cb);
+                }
                 self.device.cmd_end_rendering(cb);
                 barrier(
                     &self.device,
@@ -1603,7 +1658,7 @@ impl Gpu {
             return Err(err);
         }
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
-        self.present(index)
+        self.present(index).map(|rows| (rows, true))
     }
 
     pub fn presentation_target_ns(&self) -> u64 {

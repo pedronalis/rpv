@@ -1062,44 +1062,6 @@ impl CamFlow {
         let mut flow_pack_stage = StagePipe::empty();
         let mut meta_pack_stage = StagePipe::empty();
 
-        let compile = |code: &[u8], layout: vk::PipelineLayout| -> Result<vk::Pipeline> {
-            let cache_guard = owner
-                .pipeline_cache()
-                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
-            let cache = cache_guard
-                .as_deref()
-                .copied()
-                .unwrap_or(vk::PipelineCache::null());
-            let words = crate::decode_spv(code)?;
-            let module = unsafe {
-                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-            }?;
-            let made = unsafe {
-                d.create_compute_pipelines(
-                    cache,
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .layout(layout)
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(module)
-                                .name(c"main"),
-                        )],
-                    None,
-                )
-            };
-            unsafe { d.destroy_shader_module(module, None) };
-            match made {
-                Ok(v) => Ok(v[0]),
-                Err((partial, e)) => {
-                    for p in partial {
-                        unsafe { d.destroy_pipeline(p, None) };
-                    }
-                    Err(e.into())
-                }
-            }
-        };
-
         let make_layouts_push = |spec: &[(u32, vk::DescriptorType)],
                                  push_bytes: usize|
          -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout)> {
@@ -1160,8 +1122,6 @@ impl CamFlow {
             // 1. Standard storage stage (`pack_half`, `prev_flow_down`: 3 sets)
             let std_spec: Vec<_> = (0..BINDINGS).map(|i| (i, st_ty)).collect();
             (std_stage.set_layout, std_stage.layout) = make_layouts(&std_spec)?;
-            std_stage.pipeline = compile(PASSES[9], std_stage.layout)?;
-            p_prev_down = compile(PASSES[10], std_stage.layout)?;
             std_stage.pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1245,16 +1205,6 @@ impl CamFlow {
                 (10, st_ty),
             ];
             (in_stage.set_layout, in_stage.layout) = make_layouts(&in_spec)?;
-            for i in 0..4 {
-                let pass_idx = if fp32 {
-                    5 + i
-                } else if block_pad32[i] {
-                    17 + i
-                } else {
-                    1 + i
-                };
-                p_inputs[i] = compile(PASSES[pass_idx], in_stage.layout)?;
-            }
             in_stage.pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1356,7 +1306,6 @@ impl CamFlow {
             // 3. Colour buffer stage (`colour`: 2 sets)
             (colour_stage.set_layout, colour_stage.layout) =
                 make_layouts(&[(0, st_ty), (1, st_ty), (2, si_ty)])?;
-            colour_stage.pipeline = compile(PASSES[0], colour_stage.layout)?;
             colour_stage.pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1389,7 +1338,6 @@ impl CamFlow {
             // 4. colour_yuv stage (2 SAMPLED_IMAGE + 1 STORAGE_BUFFER + 1 STORAGE_IMAGE)
             (yuv_stage.set_layout, yuv_stage.layout) =
                 make_layouts(&[(0, tex_ty), (1, tex_ty), (2, st_ty), (3, si_ty)])?;
-            yuv_stage.pipeline = compile(PASSES[13], yuv_stage.layout)?;
             let yuv_total = (2 * FRAME_IN_SETS) as u32;
             yuv_stage.pool = unsafe {
                 d.create_descriptor_pool(
@@ -1435,7 +1383,6 @@ impl CamFlow {
                     &[(0, tex_ty), (1, tex_ty), (2, st_ty), (3, st_ty), (4, si_ty)],
                     PUSH_BYTES + 16,
                 )?;
-                yuv_head0_stage.pipeline = compile(PASSES[15], yuv_head0_stage.layout)?;
                 yuv_head0_stage.pool = unsafe {
                     d.create_descriptor_pool(
                         &vk::DescriptorPoolCreateInfo::default()
@@ -1479,7 +1426,6 @@ impl CamFlow {
 
             // 5. pack_feat stage (`pack_feat`: 2 sets)
             (feat_stage.set_layout, feat_stage.layout) = make_layouts(&[(0, st_ty), (1, si_ty)])?;
-            feat_stage.pipeline = compile(PASSES[14], feat_stage.layout)?;
             feat_stage.pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1514,7 +1460,6 @@ impl CamFlow {
             if let Some(src_buf) = head_cnn3_src_buf {
                 (feat_cnn3_stage.set_layout, feat_cnn3_stage.layout) =
                     make_layouts(&[(0, st_ty), (1, st_ty), (2, si_ty)])?;
-                feat_cnn3_stage.pipeline = compile(PASSES[16], feat_cnn3_stage.layout)?;
                 feat_cnn3_stage.pool = unsafe {
                     d.create_descriptor_pool(
                         &vk::DescriptorPoolCreateInfo::default()
@@ -1558,7 +1503,6 @@ impl CamFlow {
                 (9, st_ty),
                 (10, smp_ty),
             ])?;
-            flow_pack_stage.pipeline = compile(PASSES[11], flow_pack_stage.layout)?;
             let img_total = (2 * IMG_SETS) as u32;
             flow_pack_stage.pool = unsafe {
                 d.create_descriptor_pool(
@@ -1622,7 +1566,6 @@ impl CamFlow {
                 (9, si_ty),
                 (10, smp_ty),
             ])?;
-            meta_pack_stage.pipeline = compile(PASSES[12], meta_pack_stage.layout)?;
             meta_pack_stage.pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1666,6 +1609,76 @@ impl CamFlow {
                 }
                 meta_pack_sets.push(pair);
             }
+
+            let mut pipe_jobs: Vec<(Vec<u32>, vk::PipelineLayout)> = vec![
+                (crate::decode_spv(PASSES[9])?, std_stage.layout),
+                (crate::decode_spv(PASSES[10])?, std_stage.layout),
+            ];
+            for flag in block_pad32.iter().enumerate() {
+                let (i, &pad32) = flag;
+                let pass_idx = if fp32 {
+                    5 + i
+                } else if pad32 {
+                    17 + i
+                } else {
+                    1 + i
+                };
+                pipe_jobs.push((crate::decode_spv(PASSES[pass_idx])?, in_stage.layout));
+            }
+            pipe_jobs.push((crate::decode_spv(PASSES[0])?, colour_stage.layout));
+            pipe_jobs.push((crate::decode_spv(PASSES[13])?, yuv_stage.layout));
+            let yuv_head0_slot = if yuv_head0_stage.layout != vk::PipelineLayout::null() {
+                let s = pipe_jobs.len();
+                pipe_jobs.push((crate::decode_spv(PASSES[15])?, yuv_head0_stage.layout));
+                Some(s)
+            } else {
+                None
+            };
+            pipe_jobs.push((crate::decode_spv(PASSES[14])?, feat_stage.layout));
+            let feat_cnn3_slot = if feat_cnn3_stage.layout != vk::PipelineLayout::null() {
+                let s = pipe_jobs.len();
+                pipe_jobs.push((crate::decode_spv(PASSES[16])?, feat_cnn3_stage.layout));
+                Some(s)
+            } else {
+                None
+            };
+            pipe_jobs.push((crate::decode_spv(PASSES[11])?, flow_pack_stage.layout));
+            pipe_jobs.push((crate::decode_spv(PASSES[12])?, meta_pack_stage.layout));
+            let pipe_specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = pipe_jobs
+                .iter()
+                .map(
+                    |(words, layout)| rpv_image_vk::production::ComputePipelineSpec {
+                        layout: *layout,
+                        words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    },
+                )
+                .collect();
+            let built_pipes = unsafe {
+                rpv_image_vk::production::compile_compute_pipelines_cached(
+                    &*owner,
+                    &pipe_specs,
+                    false,
+                )
+            }?;
+            std_stage.pipeline = built_pipes[0];
+            p_prev_down = built_pipes[1];
+            p_inputs.copy_from_slice(&built_pipes[2..6]);
+            colour_stage.pipeline = built_pipes[6];
+            yuv_stage.pipeline = built_pipes[7];
+            if let Some(s) = yuv_head0_slot {
+                yuv_head0_stage.pipeline = built_pipes[s];
+            }
+            let next_after_head0 = if yuv_head0_slot.is_some() { 9 } else { 8 };
+            feat_stage.pipeline = built_pipes[next_after_head0];
+            if let Some(s) = feat_cnn3_slot {
+                feat_cnn3_stage.pipeline = built_pipes[s];
+            }
+            let next_after_cnn3 = next_after_head0 + 1 + usize::from(feat_cnn3_slot.is_some());
+            flow_pack_stage.pipeline = built_pipes[next_after_cnn3];
+            meta_pack_stage.pipeline = built_pipes[next_after_cnn3 + 1];
 
             Ok((
                 [cs[0], cs[1]],

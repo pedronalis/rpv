@@ -692,6 +692,28 @@ fn network_plans_fit_the_budget() {
 
 // ---- GPU executor, parts that need no GPU ----
 
+#[path = "conv_source.rs"]
+mod conv_source;
+
+const CONV_SOURCE: &str = include_str!("shaders/conv.wgsl");
+
+#[test]
+fn same3_composition_handles_lf_and_crlf() {
+    let lf = CONV_SOURCE.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    let lf_shader = conv_source::same3(&lf);
+    let crlf_shader = conv_source::same3(&crlf);
+    assert_eq!(
+        crlf_shader.replace("\r\n", "\n"),
+        lf_shader.replace("\r\n", "\n")
+    );
+    assert!(lf_shader.contains("if write_same3_interior(id) { return; }"));
+    let lf_group1 = conv_source::group1(&lf);
+    let crlf_group1 = conv_source::group1(&crlf);
+    assert_eq!(crlf_group1.replace("\r\n", "\n"), lf_group1);
+    assert!(lf_group1.contains("let v = vec4<f32>(load(pix, ci));"));
+}
+
 const SHADER_SOURCES: [(&str, &str, &[u8]); 10] = [
     (
         "conv",
@@ -747,7 +769,21 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 10] = [
 
 #[test]
 fn every_shader_compiles_and_its_spirv_validates() {
-    for (name, source, compressed) in SHADER_SOURCES {
+    let source = conv_source::same3(CONV_SOURCE);
+    let single_group = conv_source::group1(CONV_SOURCE);
+    let variants = [
+        (
+            "conv_same3",
+            source.as_str(),
+            &include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-same3.spv.z"))[..],
+        ),
+        (
+            "conv_group1",
+            single_group.as_str(),
+            &include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-group1.spv.z"))[..],
+        ),
+    ];
+    for (name, source, compressed) in SHADER_SOURCES.into_iter().chain(variants) {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -1900,15 +1936,15 @@ fn rife_steps_and_picture_cache() {
         steps[..push],
         [Step::Pass(0), Step::Head(0), Step::Head(1), Step::Head(2)]
     );
-    assert_eq!(steps.len(), push + 5 + 9 + 3);
+    assert_eq!(steps.len(), push + 5 + 9 + 4);
     assert_eq!(
         steps[push..push + 3],
         [Step::Pass(1), Step::Block(0, 0), Step::Block(0, 1)]
     );
-    // The fit and hold passes feed the final pass.
+    // The fit, hold and close passes feed the final pass.
     assert_eq!(
-        steps[steps.len() - 3..],
-        [Step::Pass(7), Step::Pass(8), Step::Pass(6)]
+        steps[steps.len() - 4..],
+        [Step::Pass(7), Step::Pass(8), Step::Pass(9), Step::Pass(6)]
     );
     let mut c = Cache::default();
     // Every step the push handed out, recorded in order and submitted (what the player does).
@@ -2375,18 +2411,18 @@ fn rife_bundle_manifest_parses_with_the_vectors_sha() {
 }
 
 #[test]
-fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
+fn the_hold_switch_drops_the_hold_and_close_passes_and_nothing_else() {
     use super::rife::{RIFE_HOLD, Step, parse_hold, step_list};
     let (on, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let (off, push_off) = step_list(3, [2, 1, 1, 1, 4], false);
     assert_eq!(push, push_off);
     assert_eq!(
         on.iter()
-            .filter(|s| **s != Step::Pass(8))
+            .filter(|s| !matches!(s, Step::Pass(8 | 9)))
             .collect::<Vec<_>>(),
         off.iter().collect::<Vec<_>>()
     );
-    assert_eq!(on.len(), off.len() + 1);
+    assert_eq!(on.len(), off.len() + 2);
     assert_eq!(off[off.len() - 2..], [Step::Pass(7), Step::Pass(6)]);
     assert!(parse_hold(None) == RIFE_HOLD && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));
     for bad in ["", "x", "2", "off"] {

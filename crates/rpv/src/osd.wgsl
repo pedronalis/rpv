@@ -24,16 +24,20 @@ fn vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance:
     if ((screen.kinds >> min(words[q+7u] & 255u,31u)) & 1u) == 0u { out.position = vec4(-2.0,-2.0,0.0,1.0); }
     out.local = local; out.quad = q; return out;
 }
-// The item's atlas word at `at`, a pixel inside it.
-fn texel(q: u32, at: vec2<i32>) -> u32 {
+// The item's RGBA word at `at` (for pictures, where word 5 is the atlas strip offset).
+fn texel_rgba(q: u32, at: vec2<i32>) -> u32 {
     let atlas = 2u+words[1u]*8u;
-    let ax = words[q+4u]+u32(at.x); let ay = words[q+5u]+u32(at.y);
-    return words[atlas+ay*words[0u]+ax];
+    let strip = words[0u] >> 2u;
+    return words[atlas+words[q+5u]*strip+u32(at.y)*words[0u]+words[q+4u]+u32(at.x)];
 }
 fn coverage(q: u32, at: vec2<i32>) -> f32 {
     let w = i32(words[q+2u]); let h = i32(words[q+3u]);
     if at.x < 0 || at.y < 0 || at.x >= w || at.y >= h { return 0.0; }
-    return f32(texel(q,at))/255.0;
+    let atlas = 2u+words[1u]*8u;
+    let strip = words[0u] >> 2u;
+    let ax = words[q+4u]+u32(at.x); let ay = words[q+5u]+u32(at.y);
+    let word = words[atlas+ay*strip+(ax >> 2u)];
+    return f32((word >> ((ax & 3u) * 8u)) & 255u)/255.0;
 }
 fn unpack(color: u32) -> vec4<f32> {
     return vec4(f32(color & 255u),f32((color >> 8u) & 255u),f32((color >> 16u) & 255u),f32(color >> 24u))/255.0;
@@ -74,7 +78,7 @@ fn fragment(input: Vertex) -> @location(0) vec4<f32> {
     if kind == 2u { return shape(q,input.local); }
     if kind == 4u {
         let size = vec2(f32(words[q+2u]),f32(words[q+3u]));
-        let c = unpack(texel(q,vec2<i32>(input.local)));
+        let c = unpack(texel_rgba(q,vec2<i32>(input.local)));
         let a = c.a*opacity*rounded(input.local,size,f32((words[q+7u] >> 8u) & 255u));
         return vec4(overlay_rgb(c.rgb)*a,a);
     }

@@ -664,6 +664,7 @@ impl Gpu {
     ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
+        self.black_drawn = false;
         if self.quality_enabled && frame.rotation_degrees() == 0 {
             let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
             if drawn.is_err()
@@ -752,16 +753,13 @@ impl Gpu {
         }
         let cpu = if upload {
             match frame {
-                Frame::Cpu(f_cpu) => Some(rpv::planar::write_into(
-                    f_cpu,
-                    &mut self.cpu_upload_scratch,
-                )?),
+                Frame::Cpu(f_cpu) => Some(rpv::planar::layout_of(f_cpu)?),
                 _ => None,
             }
         } else {
             None
         };
-        if let Some(u) = &cpu {
+        if let (Frame::Cpu(f_cpu), Some((u, total))) = (frame, &cpu) {
             if self
                 .video
                 .as_ref()
@@ -769,14 +767,17 @@ impl Gpu {
                 .upload
                 .as_ref()
                 .is_none_or(|p| {
-                    p.widths != u.widths || p.heights != u.heights || p.depth != u.depth
+                    p.widths != u.widths
+                        || p.heights != u.heights
+                        || p.depth != u.depth
+                        || (p.staging[f].size as usize) < *total
                 })
             {
                 self.wait_all_fences()?;
                 if let Some(old) = self.video.as_mut().unwrap().upload.take() {
                     self.destroy_planes(old);
                 }
-                let p = self.create_planes(u, self.cpu_upload_scratch.len())?;
+                let p = self.create_planes(u, *total)?;
                 let v = self.video.as_mut().unwrap();
                 v.upload = Some(p);
                 v.bound_views = [None; FRAMES_IN_FLIGHT];
@@ -786,15 +787,11 @@ impl Gpu {
                 p.gbr = u.gbr;
             }
             let p = self.video.as_ref().unwrap().upload.as_ref().unwrap();
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.cpu_upload_scratch.as_ptr(),
-                    p.mapped[f],
-                    self.cpu_upload_scratch.len(),
-                );
-            }
-            self.uploaded_bytes += u.payload;
+            let dst = unsafe { std::slice::from_raw_parts_mut(p.mapped[f], *total) };
+            let (written_layout, _) = rpv::planar::write_into_slice(f_cpu, dst)?;
+            self.uploaded_bytes += written_layout.payload;
         }
+        let cpu = cpu.map(|(u, _)| u);
         let (cw, ch, depth, packed, crop, top, gbr) = match frame {
             Frame::Cpu(_) => {
                 let p = self
@@ -1400,6 +1397,178 @@ impl Gpu {
             self.read_back(size, None, Some((image, extent)))?,
             extent,
         )))
+    }
+    /// Hardware-scaled 16:9 center-cropped thumbnail (`384x216` tight RGB8) from the last
+    /// encoded frame on the image-quality path; `Ok(None)` falls back to `encoded_picture`.
+    pub fn encoded_thumbnail(&self) -> Res<Option<Vec<u8>>> {
+        let Some(q) = self.quality.as_ref().filter(|_| self.quality_enabled) else {
+            return Ok(None);
+        };
+        let (src_img, src_fmt, [src_w, src_h]) = q.pipeline.encoded();
+        if src_fmt != vk::Format::R8G8B8A8_UNORM || src_w == 0 || src_h == 0 {
+            return Ok(None);
+        }
+        let (pw, ph) = rpv::controls::PICTURE;
+        let dst_fmt = vk::Format::B8G8R8A8_UNORM;
+        unsafe {
+            let src_props = self
+                .instance
+                .get_physical_device_format_properties(self.pdev, src_fmt);
+            let dst_props = self
+                .instance
+                .get_physical_device_format_properties(self.pdev, dst_fmt);
+            let need_src = vk::FormatFeatureFlags::BLIT_SRC
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+            if !src_props.optimal_tiling_features.contains(need_src)
+                || !dst_props
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_DST)
+            {
+                return Ok(None);
+            }
+            let (cw, ch) = if u64::from(src_w) * u64::from(ph) > u64::from(src_h) * u64::from(pw) {
+                ((src_h * pw / ph).max(1), src_h)
+            } else {
+                (src_w, (src_w * ph / pw).max(1))
+            };
+            let left = (src_w - cw) / 2;
+            let top = (src_h - ch) / 2;
+            self.wait_all_fences()?;
+            let (dst_img, dst_mem) = self.transfer_image(pw, ph)?;
+            let byte_size = u64::from(pw) * u64::from(ph) * 4;
+            let readback = match self.buffer(byte_size, vk::BufferUsageFlags::TRANSFER_DST) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    self.device.destroy_image(dst_img, None);
+                    self.device.free_memory(dst_mem, None);
+                    return Err(e);
+                }
+            };
+            let cb = self.cmds[0];
+            let mut submitted = false;
+            let result = (|| -> Res<Vec<u8>> {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let to_dst = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(dst_img)
+                    .subresource_range(COLOR_RANGE);
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[to_dst]),
+                );
+                let layers = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1);
+                let blit = vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([
+                        vk::Offset3D {
+                            x: left as i32,
+                            y: top as i32,
+                            z: 0,
+                        },
+                        vk::Offset3D {
+                            x: (left + cw) as i32,
+                            y: (top + ch) as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(layers)
+                    .dst_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: pw as i32,
+                            y: ph as i32,
+                            z: 1,
+                        },
+                    ]);
+                self.device.cmd_blit_image(
+                    cb,
+                    src_img,
+                    vk::ImageLayout::GENERAL,
+                    dst_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::LINEAR,
+                );
+                let to_src = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(dst_img)
+                    .subresource_range(COLOR_RANGE);
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[to_src]),
+                );
+                self.device.cmd_copy_image_to_buffer(
+                    cb,
+                    dst_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(layers)
+                        .image_extent(vk::Extent3D {
+                            width: pw,
+                            height: ph,
+                            depth: 1,
+                        })],
+                );
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                );
+                self.device.end_command_buffer(cb)?;
+                self.reset_and_submit_slot(
+                    0,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                        vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                    ])],
+                )?;
+                submitted = true;
+                self.wait_slot_fence(0)?;
+                submitted = false;
+                let mapped = self.device.map_memory(
+                    readback.memory,
+                    0,
+                    readback.size,
+                    vk::MemoryMapFlags::empty(),
+                )?;
+                let bgra = std::slice::from_raw_parts(mapped.cast::<u8>(), byte_size as usize);
+                let mut rgb = Vec::with_capacity((pw * ph * 3) as usize);
+                for px in bgra.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+                self.device.unmap_memory(readback.memory);
+                Ok(rgb)
+            })();
+            if !submitted {
+                self.device.destroy_image(dst_img, None);
+                self.device.free_memory(dst_mem, None);
+                self.device.destroy_buffer(readback.handle, None);
+                self.device.free_memory(readback.memory, None);
+            }
+            result.map(Some)
+        }
     }
     /// Copies `size` bytes of the video output buffer or of an image in `GENERAL` layout to
     /// host memory, once every frame in flight is done.
