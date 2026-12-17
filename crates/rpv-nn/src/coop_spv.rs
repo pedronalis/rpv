@@ -168,7 +168,7 @@ fn fits_smem(tile_w: u32, tile_h: u32, key: Key, k_tile: u32) -> bool {
     wg_a_words.max(WG_C_WORDS) * 4 <= 32768
 }
 
-/// Workgroup tile shape `(tile_w, tile_h, tile_n)` for `key`, `k_tile` (`32` or `16`), and grid hint (`0`=default, `1`=compact `16x4x16`, `2`=mid `16x4x32`, `3`=tall `tile_h=8`).
+/// Workgroup tile shape `(tile_w, tile_h, tile_n)` for `key`, `k_tile` (`32` or `16`), and grid hint (`0`=default, `1`=compact `16x4x16`, `2`=mid `16x4x32`, `3`=tall `tile_h=8`, `4`=narrow `tile_w=16` on `stride=1`).
 pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
     assert!(k_tile == 32 || k_tile == 16);
     if grid_hint == 1 {
@@ -218,6 +218,35 @@ pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
                 return (16, 8, tn);
             }
         }
+    }
+    if grid_hint == 4 && key.stride == 1 {
+        let tn = if key.cout >= 64 {
+            if !key.cout.is_multiple_of(32) && key.cout.is_multiple_of(16) {
+                48
+            } else if !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32) {
+                32
+            } else {
+                64
+            }
+        } else if key.cout == 48 {
+            48
+        } else if key.cout > 16 {
+            32
+        } else {
+            16
+        };
+        if tn != 48 || key.cout == 48 {
+            if fits_smem(16, 8, key, k_tile) {
+                return (16, 8, tn);
+            }
+        } else if fits_smem(16, 4, key, k_tile) {
+            return (16, 4, tn);
+        }
+        return if fits_smem(16, 4, key, k_tile) {
+            (16, 4, tn)
+        } else {
+            (16, 4, tn.min(32))
+        };
     }
     let candidates: &[(u32, u32, u32)] = if key.stride == 1 {
         if key.cout >= 64 {
@@ -3165,6 +3194,32 @@ mod tests {
                 validate_spirv(&spv, &format!("{} tall k{kt}", key.name()));
             }
         }
+        // Validate narrow tile_w=16 (grid_hint=4) emission on stride=1.
+        for (cin, cout, k, epi) in [
+            (64, 64, 3, Epi::ResL),
+            (96, 96, 3, Epi::ResL),
+            (32, 48, 3, Epi::Lrelu),
+            (32, 80, 2, Epi::None),
+            (64, 208, 2, Epi::None),
+        ] {
+            let key = Key {
+                cin,
+                cout,
+                k,
+                fin: false,
+                epi,
+                fout: false,
+                pout: true,
+                stride: 1,
+                split: 0,
+                px: 1,
+                tile: false,
+            };
+            for kt in [32u32, 16] {
+                let spv = emit_conv(key, kt, false, 4, false);
+                validate_spirv(&spv, &format!("{} narrow16 k{kt}", key.name()));
+            }
+        }
     }
 
     #[test]
@@ -3189,6 +3244,7 @@ mod tests {
         assert_eq!(tile_shape(Key { cout: 96, ..k }, 32, 0), (32, 4, 32));
         assert_eq!(tile_shape(Key { cout: 48, ..k }, 32, 3), (16, 8, 48));
         assert_eq!(tile_shape(Key { cin: 64, cout: 208, k: 2, ..k }, 32, 3), (32, 4, 48));
+        assert_eq!(tile_shape(Key { cin: 64, cout: 64, ..k }, 32, 4), (16, 8, 64));
 
         k.cin = 32;
         k.cout = 12;
