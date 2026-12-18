@@ -4969,10 +4969,17 @@ fn camflow_keeps_moving_fingers_whole() {
                         false,
                         i as i64,
                         &|x, y| {
+                            if caption && diagonal && x >= w - 26 && (50..106).contains(&y) {
+                                if x == w - 4 && (70..87).contains(&y) {
+                                    return 218.0;
+                                }
+                                return (173 + 20 * (((x - 10 * i) / 10) & 1)) as f32;
+                            }
                             // A newly appearing caption and a persistent stem on the same pan.
                             if caption
                                 && ((i > 0 && y == 363 && (402..419).contains(&x))
-                                    || (x == 427 && (356..373).contains(&y)))
+                                    || (x == 427 && (356..373).contains(&y))
+                                    || (x == w - 4 && (70..87).contains(&y)))
                             {
                                 235.0
                             } else if caption && (487..587).contains(&x) && (309..409).contains(&y)
@@ -5040,6 +5047,7 @@ fn camflow_keeps_moving_fingers_whole() {
                         );
                     }
                     for k in 0..17 {
+                        assert!(out[(70 + k) * w + w - 4] > 210.0, "edge caption {k} at {t}");
                         assert!(
                             out[363 * w + 402 + k] > 210.0,
                             "horizontal stroke {k} at {t}"
@@ -5049,6 +5057,31 @@ fn camflow_keeps_moving_fingers_whole() {
                             "vertical stroke {k} at {t}"
                         );
                     }
+                }
+                // Where the nearer drawing ends, take the other drawing
+                // along the same camera path. The DVD edge is not a caption.
+                let expected_at = |x: usize, y: usize| {
+                    let (src, dt) = if x as f32 + dt * gx > (w - 1) as f32 {
+                        (&left, -t)
+                    } else {
+                        (pose, dt)
+                    };
+                    let u = x as f32 + dt * gx;
+                    let v = y as f32 + dt * gy;
+                    let j = v as usize * w + u as usize;
+                    let row = |i: usize| src[i] + (src[i + 1] - src[i]) * u.fract();
+                    row(j) + (row(j + w) - row(j)) * v.fract()
+                };
+                if !caption {
+                    let mut torn = 0;
+                    for y in 275..453 {
+                        for x in w - 64..w {
+                            if (out[y * w + x] - expected_at(x, y)).abs() > 40.0 {
+                                torn += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(torn, 0, "t={t} damaged edge pixels");
                 }
                 let mut broken = 0;
                 let mut ghosts = 0;
@@ -5063,13 +5096,8 @@ fn camflow_keeps_moving_fingers_whole() {
                                 ghosts += 1;
                             }
                         }
-                        let u = x as f32 + dt * gx;
-                        let v = y as f32 + dt * gy;
-                        let j = v as usize * w + u as usize;
-                        let row = |i: usize| pose[i] + (pose[i + 1] - pose[i]) * u.fract();
-                        let expected = row(j) + (row(j + w) - row(j)) * v.fract();
                         // Allow the difference between bilinear and Lanczos sampling.
-                        if (out[index] - expected).abs() > 40.0 {
+                        if (out[index] - expected_at(x, y)).abs() > 40.0 {
                             broken += 1;
                         }
                     }

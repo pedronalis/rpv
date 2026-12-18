@@ -720,6 +720,10 @@ fn camflow_zone(
   let lock = textureSampleLevel(cam_meta_tex, lin_sampler, q / meta_size, 0.0).w;
   zone_lock[k] = lock;
   if (pc.count != 0u && lock > 0.0) {
+   // A cropped picture can have a dark outer row or column in both
+   // drawings. A clamped 2x2 gather there cannot confirm a caption.
+   let margin = min(q, meta_size - q);
+   if (changing_pose && any(margin <= vec2<f32>(1.0))) { continue; }
    marks |= 1u;
    if (lock >= 0.125 && (lock < 0.5 || marks != 3u)) {
     // At half resolution a lock spans four 2x2 gathers in the source.
@@ -745,7 +749,9 @@ fn camflow_zone(
    var centred = false;
    for (var j = -1; j <= 1; j++) {
     for (var i = -1; i <= 1; i++) {
-     let prev = textureSampleLevel(cam_zone_tex, lin_sampler, (q + 2.0 * vec2<f32>(f32(i), f32(j))) / meta_size, 0.0).w;
+     let prev_q = q + 2.0 * vec2<f32>(f32(i), f32(j));
+     if (changing_pose && any(min(prev_q, meta_size - prev_q) <= vec2<f32>(1.0))) { continue; }
+     let prev = textureSampleLevel(cam_zone_tex, lin_sampler, prev_q / meta_size, 0.0).w;
      if (prev >= select(0.125, 0.25, changing_pose)) { marks |= 2u; }
      if (prev >= 0.0625) {
       support++;
