@@ -854,8 +854,8 @@ fn deblock_row_with<const SHORTCUT: bool>(
         let (cx, cy) = (mb_x * 8, mb_y * chroma_height);
         let bs_mid_v = bs_v[1];
         let bs_horizontal = bs_h;
-        if simd && chroma_height == 8 {
-            // 4:2:0: Cb and Cr side by side in the kernels, each with its own thresholds.
+        if simd && (chroma_height == 8 || chroma_height == 16) {
+            // Cb and Cr side by side in the kernels, each with its own thresholds.
             // Plain code on purpose: array `map` and `dyn` closures here were out-of-line calls.
             let qp_c = [
                 chroma_qp(qp, chroma_offsets[0], bd),
@@ -877,29 +877,85 @@ fn deblock_row_with<const SHORTCUT: bool>(
                 let off = crate::simd::Edge::OFF;
                 Some([cb.unwrap_or(off), cr.unwrap_or(off)])
             };
-            let vertical = [
-                edge(filter_left, &bs_left, Some(qp_left)),
-                edge(internal, &bs_mid_v, None),
-            ];
+            let v0 = edge(filter_left, &bs_left, Some(qp_left));
+            let v1 = edge(internal, &bs_mid_v, None);
             let top = edge(filter_top, &bs_top, Some(qp_top));
-            let middle = edge(internal, &bs_horizontal[1], None);
-            let planes = [&mut pic.cb[..], &mut pic.cr[..]];
-            if crate::simd::deblock_chroma420_vertical(planes, chroma_stride, cx, cy, &vertical) {
-                if let Some(t) = top {
-                    let planes = [&mut pic.cb[..], &mut pic.cr[..]];
-                    crate::simd::deblock_chroma420_horizontal(planes, chroma_stride, cy, cx, &t);
+            if chroma_height == 8 {
+                let vertical = [v0, v1];
+                let middle = edge(internal, &bs_horizontal[1], None);
+                let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                if crate::simd::deblock_chroma420_vertical(planes, chroma_stride, cx, cy, &vertical)
+                {
+                    if let Some(t) = top {
+                        let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                        crate::simd::deblock_chroma420_horizontal(
+                            planes,
+                            chroma_stride,
+                            cy,
+                            cx,
+                            &t,
+                        );
+                    }
+                    if let Some(t) = middle {
+                        let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                        crate::simd::deblock_chroma420_horizontal(
+                            planes,
+                            chroma_stride,
+                            cy + 4,
+                            cx,
+                            &t,
+                        );
+                    }
+                    continue;
                 }
-                if let Some(t) = middle {
+            } else {
+                // 4:2:2 has 16 rows per macroblock (4 rows per bs segment): split vertically
+                // into two 8-row halves so `tc8!` broadcasts each tc0 entry across 4 rows.
+                let half = |pair: [crate::simd::Edge; 2], at: usize| -> [crate::simd::Edge; 2] {
+                    pair.map(|mut e| {
+                        e.tc0 = [e.tc0[at], e.tc0[at], e.tc0[at + 1], e.tc0[at + 1]];
+                        e
+                    })
+                };
+                let vert_top = [v0.map(|p| half(p, 0)), v1.map(|p| half(p, 0))];
+                let vert_bot = [v0.map(|p| half(p, 2)), v1.map(|p| half(p, 2))];
+                let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                if crate::simd::deblock_chroma420_vertical(planes, chroma_stride, cx, cy, &vert_top)
+                {
                     let planes = [&mut pic.cb[..], &mut pic.cr[..]];
-                    crate::simd::deblock_chroma420_horizontal(
+                    crate::simd::deblock_chroma420_vertical(
                         planes,
                         chroma_stride,
-                        cy + 4,
                         cx,
-                        &t,
+                        cy + 8,
+                        &vert_bot,
                     );
+                    if let Some(t) = top {
+                        let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                        crate::simd::deblock_chroma420_horizontal(
+                            planes,
+                            chroma_stride,
+                            cy,
+                            cx,
+                            &t,
+                        );
+                    }
+                    if internal {
+                        for (idx, bs) in bs_horizontal.iter().enumerate() {
+                            if let Some(t) = edge(true, bs, None) {
+                                let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                                crate::simd::deblock_chroma420_horizontal(
+                                    planes,
+                                    chroma_stride,
+                                    cy + (idx + 1) * 4,
+                                    cx,
+                                    &t,
+                                );
+                            }
+                        }
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         for (comp, &offset) in chroma_offsets.iter().enumerate() {

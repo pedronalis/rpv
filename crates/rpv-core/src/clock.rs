@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Monotonic clock in nanoseconds.
 //!
 //! On Unix this reads `CLOCK_MONOTONIC`, and on Windows it reads `QueryPerformanceCounter`

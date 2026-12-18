@@ -240,34 +240,12 @@ pub fn sao_bo_row(
 
 /// Packs `u16` plane samples by truncating each sample to its low 8 bits (`v as u8`).
 pub fn pack_u16_to_u8(src: &[u16], dst: &mut Vec<u8>) {
-    let start = dst.len();
-    dst.resize(start + src.len(), 0);
-    let out = &mut dst[start..];
-    #[cfg(target_arch = "x86_64")]
-    if avx2_enabled() && src.len() >= 32 {
-        // SAFETY: `avx2_enabled()` verified AVX2 support and `out.len() == src.len() >= 32`.
-        unsafe { pack_u16_to_u8_avx2(src, out) };
-        return;
-    }
-    for (d, &s) in out.iter_mut().zip(src) {
-        *d = s as u8;
-    }
+    rpv_core::simd::append_packed_row_with_simd(src, dst, 1, avx2_enabled());
 }
 
 /// Packs `u16` plane samples as little-endian bytes.
 pub fn pack_u16_le(src: &[u16], dst: &mut Vec<u8>) {
-    let start = dst.len();
-    dst.resize(start + src.len() * 2, 0);
-    let out = &mut dst[start..];
-    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
-    if avx2_enabled() && src.len() >= 16 {
-        // SAFETY: `avx2_enabled()` verified AVX2 support and target is little-endian with `out.len() == src.len() * 2`.
-        unsafe { pack_u16_le_avx2(src, out) };
-        return;
-    }
-    for (d, &s) in out.chunks_exact_mut(2).zip(src) {
-        d.copy_from_slice(&s.to_le_bytes());
-    }
+    rpv_core::simd::append_packed_row_with_simd(src, dst, 2, avx2_enabled());
 }
 
 /// Adds a residual row in-place onto `dst`: `dst[i] = (dst[i] + res[i]).clamp(0, max) as u16`.
@@ -806,54 +784,6 @@ unsafe fn sao_bo_row_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn pack_u16_to_u8_avx2(src: &[u16], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let w = src.len();
-    let mut i = 0usize;
-    // SAFETY: `dst.len() == src.len() == w` and all loads/stores stay within `i + 32 <= w`.
-    unsafe {
-        let mask = _mm256_set1_epi16(0x00FF);
-        while i + 32 <= w {
-            let v0 = _mm256_and_si256(
-                _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i),
-                mask,
-            );
-            let v1 = _mm256_and_si256(
-                _mm256_loadu_si256(src.as_ptr().add(i + 16) as *const __m256i),
-                mask,
-            );
-            let packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), 0xD8);
-            _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, packed);
-            i += 32;
-        }
-    }
-    while i < w {
-        dst[i] = src[i] as u8;
-        i += 1;
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
-#[target_feature(enable = "avx2")]
-unsafe fn pack_u16_le_avx2(src: &[u16], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let w = src.len();
-    let mut i = 0usize;
-    // SAFETY: `dst.len() == w * 2`, so 16-element loads and 32-byte stores stay within `i + 16 <= w`.
-    unsafe {
-        while i + 16 <= w {
-            let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-            _mm256_storeu_si256(dst.as_mut_ptr().add(i * 2) as *mut __m256i, v);
-            i += 16;
-        }
-    }
-    for (d, &s) in dst[i * 2..].chunks_exact_mut(2).zip(&src[i..]) {
-        d.copy_from_slice(&s.to_le_bytes());
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
 unsafe fn add_res_inplace_row_avx2(dst: &mut [u16], res: &[i32], max: i32) {
     use std::arch::x86_64::*;
     let w = dst.len();
@@ -1235,13 +1165,13 @@ unsafe fn idct16_2d_avx2(c16_flat: &[i16], cols: usize, shift2: u32, add2: i32, 
         let blocks = cols.div_ceil(8).clamp(1, 2);
         let zero = _mm256_setzero_si256();
         let mut tblocks = [[zero; 16]; 2];
-        for bx in 0..blocks {
+        for (bx, tblock) in tblocks.iter_mut().enumerate().take(blocks) {
             let s: [__m256i; 16] = std::array::from_fn(|r| {
                 _mm256_cvtepi16_epi32(_mm_loadu_si128(ptr.add(r * 16 + bx * 8) as *const __m128i))
             });
             let p1 = idct16_vec8_avx2(s);
             for r in 0..16 {
-                tblocks[bx][r] = _mm256_min_epi32(
+                tblock[r] = _mm256_min_epi32(
                     _mm256_max_epi32(_mm256_srai_epi32::<7>(_mm256_add_epi32(p1[r], add1)), lo),
                     hi,
                 );
@@ -1288,13 +1218,13 @@ unsafe fn idct32_2d_avx2(c16_flat: &[i16], cols: usize, shift2: u32, add2: i32, 
         let blocks = cols.div_ceil(8).clamp(1, 4);
         let zero = _mm256_setzero_si256();
         let mut tblocks = [[zero; 32]; 4];
-        for bx in 0..blocks {
+        for (bx, tblock) in tblocks.iter_mut().enumerate().take(blocks) {
             let s: [__m256i; 32] = std::array::from_fn(|r| {
                 _mm256_cvtepi16_epi32(_mm_loadu_si128(ptr.add(r * 32 + bx * 8) as *const __m128i))
             });
             let p1 = idct32_vec8_avx2(s);
             for r in 0..32 {
-                tblocks[bx][r] = _mm256_min_epi32(
+                tblock[r] = _mm256_min_epi32(
                     _mm256_max_epi32(_mm256_srai_epi32::<7>(_mm256_add_epi32(p1[r], add1)), lo),
                     hi,
                 );

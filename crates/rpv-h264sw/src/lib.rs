@@ -124,17 +124,25 @@ fn prune_obsolete_missing(events: &mut Vec<Event>) {
 /// One published macroblock row of a decoded picture: its deblocked
 /// samples (16 luma rows, the chroma rows of one macroblock row), the
 /// per 4x4 block motion data and the slice index of its macroblocks.
+enum BandPlanes {
+    U8([Box<[u8]>; 3]),
+    U16([Box<[u16]>; 3]),
+}
+
 struct Band {
-    luma: Box<[u16]>,
-    cb: Box<[u16]>,
-    cr: Box<[u16]>,
+    planes: BandPlanes,
     motion: Box<[picture::Motion]>,
     mb_slice: Box<[u16]>,
 }
 
+enum WholePlanes {
+    U8([Vec<u8>; 3]),
+    U16(picture::Planes),
+}
+
 /// A whole reconstructed picture, moved in without a copy.
 struct Whole {
-    planes: picture::Planes,
+    planes: WholePlanes,
     motion: Vec<picture::Motion>,
     mb_slice: Vec<u16>,
 }
@@ -157,6 +165,8 @@ pub(crate) struct Decoded {
     height_mbs: usize,
     /// Chroma sample rows per macroblock row: 8, or 16 for 4:2:2/4:4:4.
     chroma_mb_height: usize,
+    /// True when both luma and chroma are 8-bit and stored as packed `u8` in the DPB.
+    is_u8: bool,
     /// Per slice of the picture: the identity (DPB slot, `u16::MAX` for
     /// none) of its list 0 entries.
     lists: Vec<[u16; 32]>,
@@ -190,6 +200,7 @@ impl Decoded {
             width_mbs,
             height_mbs,
             chroma_mb_height: if sps.chroma == 1 { 8 } else { 16 },
+            is_u8: sps.depth_luma == 8 && sps.depth_chroma == 8,
             lists,
             bands: (0..height_mbs).map(|_| OnceLock::new()).collect(),
             whole: OnceLock::new(),
@@ -209,18 +220,38 @@ impl Decoded {
     /// reference index zero).
     fn gray(sps: &Sps, metadata: rpv_core::VideoMetadata, slices: usize) -> Self {
         let decoded = Self::new(sps, metadata, vec![[u16::MAX; 32]; slices]);
-        let gray = 1u16 << (sps.depth_luma - 1);
-        for row in 0..decoded.height_mbs {
-            decoded.publish(
-                row,
-                Band {
-                    luma: vec![gray; decoded.stride * 16].into(),
-                    cb: vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
-                    cr: vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
-                    motion: vec![picture::Motion::default(); decoded.width_mbs * 16].into(),
-                    mb_slice: vec![0; decoded.width_mbs].into(),
-                },
-            );
+        if decoded.is_u8 {
+            let gray = 1u8 << (sps.depth_luma - 1);
+            for row in 0..decoded.height_mbs {
+                decoded.publish(
+                    row,
+                    Band {
+                        planes: BandPlanes::U8([
+                            vec![gray; decoded.stride * 16].into(),
+                            vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
+                            vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
+                        ]),
+                        motion: vec![picture::Motion::default(); decoded.width_mbs * 16].into(),
+                        mb_slice: vec![0; decoded.width_mbs].into(),
+                    },
+                );
+            }
+        } else {
+            let gray = 1u16 << (sps.depth_luma - 1);
+            for row in 0..decoded.height_mbs {
+                decoded.publish(
+                    row,
+                    Band {
+                        planes: BandPlanes::U16([
+                            vec![gray; decoded.stride * 16].into(),
+                            vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
+                            vec![gray; decoded.chroma_stride * decoded.chroma_mb_height].into(),
+                        ]),
+                        motion: vec![picture::Motion::default(); decoded.width_mbs * 16].into(),
+                        mb_slice: vec![0; decoded.width_mbs].into(),
+                    },
+                );
+            }
         }
         decoded
     }
@@ -228,7 +259,8 @@ impl Decoded {
     /// A complete picture from contiguous planes (tests).
     #[cfg(test)]
     fn from_planes(sps: &Sps, luma: &[u16], cb: &[u16], cr: &[u16]) -> Self {
-        let decoded = Self::new(sps, metadata_of(sps, Default::default()), Vec::new());
+        let mut decoded = Self::new(sps, metadata_of(sps, Default::default()), Vec::new());
+        decoded.is_u8 = decoded.is_u8 && luma.iter().chain(cb).chain(cr).all(|&v| v <= 255);
         let (s, cs, ch, w) = (
             decoded.stride,
             decoded.chroma_stride,
@@ -236,12 +268,23 @@ impl Decoded {
             decoded.width_mbs,
         );
         for r in 0..decoded.height_mbs {
+            let planes = if decoded.is_u8 {
+                BandPlanes::U8([
+                    pack_u8_box(&luma[r * 16 * s..(r + 1) * 16 * s]),
+                    pack_u8_box(&cb[r * ch * cs..(r + 1) * ch * cs]),
+                    pack_u8_box(&cr[r * ch * cs..(r + 1) * ch * cs]),
+                ])
+            } else {
+                BandPlanes::U16([
+                    luma[r * 16 * s..(r + 1) * 16 * s].into(),
+                    cb[r * ch * cs..(r + 1) * ch * cs].into(),
+                    cr[r * ch * cs..(r + 1) * ch * cs].into(),
+                ])
+            };
             decoded.publish(
                 r,
                 Band {
-                    luma: luma[r * 16 * s..(r + 1) * 16 * s].into(),
-                    cb: cb[r * ch * cs..(r + 1) * ch * cs].into(),
-                    cr: cr[r * ch * cs..(r + 1) * ch * cs].into(),
+                    planes,
                     motion: vec![picture::Motion::default(); w * 16].into(),
                     mb_slice: vec![0; w].into(),
                 },
@@ -252,10 +295,18 @@ impl Decoded {
 
     fn storage_bytes(&self) -> usize {
         let mbs = self.width_mbs * self.height_mbs;
-        (self.stride * 16 + 2 * self.chroma_stride * self.chroma_mb_height) * self.height_mbs * 2
+        let sample_bytes = if self.is_u8 { 1 } else { 2 };
+        (self.stride * 16 + 2 * self.chroma_stride * self.chroma_mb_height)
+            * self.height_mbs
+            * sample_bytes
             + mbs * 16 * std::mem::size_of::<picture::Motion>()
             + mbs * 2
             + self.lists.capacity() * 64
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_u8(&self) -> bool {
+        self.is_u8
     }
 
     #[cold]
@@ -268,38 +319,49 @@ impl Decoded {
     /// Sample row `y` of plane `p` (0 luma, 1 Cb, 2 Cr), from column 0 to
     /// the coded width. The caller has waited for the row.
     #[inline]
-    pub(crate) fn row(&self, p: usize, y: usize) -> &[u16] {
+    pub(crate) fn row(&self, p: usize, y: usize) -> mc::SampleSlice<'_> {
         let (shift, stride) = self.band_geometry(p);
         let at = (y & ((1 << shift) - 1)) * stride;
-        &self.band_plane(p, y >> shift)[at..at + stride]
+        match self.band_plane(p, y >> shift) {
+            mc::SampleSlice::U8(b) => mc::SampleSlice::U8(&b[at..at + stride]),
+            mc::SampleSlice::U16(b) => mc::SampleSlice::U16(&b[at..at + stride]),
+        }
     }
 
     /// The published band `band` of plane `p`: `1 << shift` rows of `stride` samples each, with
     /// `(shift, stride)` from [`Self::band_geometry`]. The caller has waited for the row.
     #[inline]
-    pub(crate) fn band_plane(&self, p: usize, band: usize) -> &[u16] {
+    pub(crate) fn band_plane(&self, p: usize, band: usize) -> mc::SampleSlice<'_> {
         match self.bands[band].get() {
-            Some(b) => match p {
-                0 => &b.luma,
-                1 => &b.cb,
-                _ => &b.cr,
+            Some(b) => match &b.planes {
+                BandPlanes::U8(planes) => mc::SampleSlice::U8(&planes[p]),
+                BandPlanes::U16(planes) => mc::SampleSlice::U16(&planes[p]),
             },
             None => {
                 let (shift, stride) = self.band_geometry(p);
                 let len = stride << shift;
-                &self.whole().planes[p][band * len..(band + 1) * len]
+                let start = band * len;
+                match &self.whole().planes {
+                    WholePlanes::U8(planes) => mc::SampleSlice::U8(&planes[p][start..start + len]),
+                    WholePlanes::U16(planes) => {
+                        mc::SampleSlice::U16(&planes[p][start..start + len])
+                    }
+                }
             }
         }
     }
 
     /// [`Self::band_plane`] without waiting: `None` while the band is not published.
     #[inline]
-    pub(crate) fn band_plane_if_published(&self, p: usize, band: usize) -> Option<&[u16]> {
+    pub(crate) fn band_plane_if_published(
+        &self,
+        p: usize,
+        band: usize,
+    ) -> Option<mc::SampleSlice<'_>> {
         let band = self.bands.get(band)?.get()?;
-        Some(match p {
-            0 => &band.luma,
-            1 => &band.cb,
-            _ => &band.cr,
+        Some(match &band.planes {
+            BandPlanes::U8(planes) => mc::SampleSlice::U8(&planes[p]),
+            BandPlanes::U16(planes) => mc::SampleSlice::U16(&planes[p]),
         })
     }
 
@@ -409,23 +471,55 @@ impl Decoded {
 impl Drop for Decoded {
     fn drop(&mut self) {
         if let (Some(whole), Some(pool)) = (self.whole.take(), &self.pool) {
-            pool.put(whole.planes);
+            match whole.planes {
+                WholePlanes::U8(planes) => pool.put_u8(planes),
+                WholePlanes::U16(planes) => pool.put(planes),
+            }
+            pool.put_motion(whole.motion);
         }
     }
 }
 
+fn pack_u8_box(src: &[u16]) -> Box<[u8]> {
+    let mut dst = Vec::with_capacity(src.len());
+    rpv_core::simd::append_packed_row(src, &mut dst, 1);
+    dst.into_boxed_slice()
+}
+
+fn pack_u8_planes(src: [&[u16]; 3], pool: &picture::PlanePool) -> [Vec<u8>; 3] {
+    let mut dst = pool
+        .take_u8()
+        .unwrap_or_else(|| [Vec::new(), Vec::new(), Vec::new()]);
+    for p in 0..3 {
+        dst[p].clear();
+        rpv_core::simd::append_packed_row(src[p], &mut dst[p], 1);
+    }
+    dst
+}
+
 /// Copies the final row `r` of a constructed, deblocked picture.
-fn band_of(pic: &picture::Picture, r: usize) -> Band {
+fn band_of(pic: &picture::Picture, r: usize, is_u8: bool) -> Band {
     let (s, cs, ch, w) = (
         pic.stride,
         pic.chroma_stride,
         pic.chroma_mb_height,
         pic.width_mbs,
     );
+    let planes = if is_u8 {
+        BandPlanes::U8([
+            pack_u8_box(&pic.luma[r * 16 * s..(r + 1) * 16 * s]),
+            pack_u8_box(&pic.cb[r * ch * cs..(r + 1) * ch * cs]),
+            pack_u8_box(&pic.cr[r * ch * cs..(r + 1) * ch * cs]),
+        ])
+    } else {
+        BandPlanes::U16([
+            pic.luma[r * 16 * s..(r + 1) * 16 * s].into(),
+            pic.cb[r * ch * cs..(r + 1) * ch * cs].into(),
+            pic.cr[r * ch * cs..(r + 1) * ch * cs].into(),
+        ])
+    };
     Band {
-        luma: pic.luma[r * 16 * s..(r + 1) * 16 * s].into(),
-        cb: pic.cb[r * ch * cs..(r + 1) * ch * cs].into(),
-        cr: pic.cr[r * ch * cs..(r + 1) * ch * cs].into(),
+        planes,
         motion: pic.motion[r * w * 16..(r + 1) * w * 16].into(),
         mb_slice: pic.mb[r * w..(r + 1) * w]
             .iter()
@@ -528,7 +622,7 @@ impl Drop for Completion {
 struct Job {
     sps: Arc<Sps>,
     pps: Arc<Pps>,
-    pic: ParserPicture,
+    pic: Arc<ParserPicture>,
     /// Reference pictures, in the order the parser reports them.
     refs: Vec<Arc<Decoded>>,
     meta: Vec<refs::RefMeta>,
@@ -559,7 +653,7 @@ fn prepare(
     slots: &HashMap<u8, (Arc<Sps>, Arc<Decoded>)>,
     sps: &Arc<Sps>,
     pps: &Arc<Pps>,
-    pic: ParserPicture,
+    pic: Arc<ParserPicture>,
     cancel: &Arc<AtomicBool>,
     x264_build: Option<u32>,
     planes: &Arc<picture::PlanePool>,
@@ -720,7 +814,8 @@ impl Job {
             split,
             ..
         } = self;
-        let (sps, pps, out) = (&*sps, &*pps, &*out.0);
+        let (sps_arc, pps_arc) = (sps, pps);
+        let (sps, pps, out) = (&*sps_arc, &*pps_arc, &*out.0);
         let chroma_rows = out.height_mbs * out.chroma_mb_height;
         let ref_pics: Vec<mc::RefPic> = refs
             .iter()
@@ -793,22 +888,20 @@ impl Job {
             if row >= 2 && out.wants_rows() {
                 // Catches up on the rows skipped while nothing waited.
                 for r in out.published.load(Ordering::Relaxed)..=row - 2 {
-                    out.publish(r, band_of(frame, r));
+                    out.publish(r, band_of(frame, r, out.is_u8));
                 }
             }
             Ok(())
         };
         let mut progress = picture::RowProgress::new(&mut sink);
         let mut frame = picture::decode_picture(
-            sps,
-            pps,
-            &pic.slices,
-            &pic.bitstream,
-            &pic.offsets,
+            &sps_arc,
+            &pps_arc,
+            &pic,
             &ctx_refs,
             &mut progress,
             x264_build,
-            planes.take(),
+            &planes,
             split,
         )?;
         let rows = frame.height_mbs;
@@ -825,16 +918,28 @@ impl Job {
         deblock::deblock_row(&mut frame, rows - 1, offsets);
         if out.published.load(Ordering::Relaxed) == 0 {
             let mb_slice = frame.mb.iter().map(|m| m.slice as u16).collect();
+            planes.put_mb(frame.mb);
+            planes.put_mvd(frame.mvd);
+            let whole_planes = if out.is_u8 {
+                let packed = pack_u8_planes([&frame.luma, &frame.cb, &frame.cr], &planes);
+                planes.put([frame.luma, frame.cb, frame.cr]);
+                WholePlanes::U8(packed)
+            } else {
+                WholePlanes::U16([frame.luma, frame.cb, frame.cr])
+            };
             out.publish_whole(Whole {
-                planes: [frame.luma, frame.cb, frame.cr],
+                planes: whole_planes,
                 motion: frame.motion,
                 mb_slice,
             });
         } else {
             for row in out.published.load(Ordering::Relaxed)..rows {
-                out.publish(row, band_of(&frame, row));
+                out.publish(row, band_of(&frame, row, out.is_u8));
             }
             planes.put([frame.luma, frame.cb, frame.cr]);
+            planes.put_motion(frame.motion);
+            planes.put_mb(frame.mb);
+            planes.put_mvd(frame.mvd);
         }
         Ok(())
     }
@@ -852,7 +957,7 @@ fn decode_one(
         slots,
         &Arc::new(sps.clone()),
         &Arc::new(pps.clone()),
-        pic.clone(),
+        Arc::new(pic.clone()),
         &Arc::new(AtomicBool::new(false)),
         None,
         &Arc::default(),
@@ -920,11 +1025,21 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
         // Filled by extension: zeroing first would write every byte twice.
         let mut data = Vec::with_capacity(width * height * bytes);
         for row in 0..height {
-            let src = &decoded.row(p, off_y + row)[off_x..off_x + width];
-            if bytes == 1 {
-                data.extend(src.iter().map(|&s| s as u8));
-            } else {
-                data.extend(src.iter().flat_map(|&s| s.to_le_bytes()));
+            match decoded.row(p, off_y + row) {
+                mc::SampleSlice::U8(src) => {
+                    let src = &src[off_x..off_x + width];
+                    if bytes == 1 {
+                        data.extend_from_slice(src);
+                    } else {
+                        for &s in src {
+                            data.extend_from_slice(&u16::from(s).to_le_bytes());
+                        }
+                    }
+                }
+                mc::SampleSlice::U16(src) => {
+                    let src = &src[off_x..off_x + width];
+                    rpv_core::simd::append_packed_row(src, &mut data, bytes);
+                }
             }
         }
         planes.push(Plane {
@@ -1626,7 +1741,7 @@ impl Decoder {
                         &self.slots,
                         &sps,
                         &pps,
-                        pic,
+                        Arc::new(pic),
                         &self.cancel,
                         x264_build,
                         &self.planes,
@@ -2067,7 +2182,7 @@ impl VideoDecoder for Decoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rpv_h264::syntax::Slice;
 
@@ -3220,7 +3335,7 @@ mod tests {
             std::thread::yield_now();
         }
         whole.publish_whole(Whole {
-            planes: [luma.clone(), chroma.clone(), cr.clone()],
+            planes: WholePlanes::U16([luma.clone(), chroma.clone(), cr.clone()]),
             motion: vec![picture::Motion::default(); mbs * 16],
             mb_slice: vec![0; mbs],
         });
@@ -3435,7 +3550,7 @@ mod tests {
             &HashMap::new(),
             sps,
             pps,
-            pic,
+            Arc::new(pic),
             &Arc::new(AtomicBool::new(false)),
             None,
             &Arc::default(),
@@ -3448,7 +3563,7 @@ mod tests {
         let mut out = Vec::new();
         for p in 0..3 {
             for y in 0..if p == 0 { rows } else { chroma_rows } {
-                out.push(decoded.row(p, y).to_vec());
+                out.push(decoded.row(p, y).to_u16_vec());
             }
         }
         Ok(out)
@@ -3571,9 +3686,137 @@ mod tests {
         for p in 0..3 {
             let rows = if p == 0 { 32 } else { 16 };
             for y in 0..rows {
-                let row = decoded.row(p, y);
+                let row = decoded.row(p, y).to_u16_vec();
                 assert_eq!(row.len(), if p == 0 { 32 } else { 16 });
                 assert!(row.iter().all(|&v| v == 128));
+            }
+        }
+    }
+
+    #[test]
+    fn recycled_u8_motion_mb_mvd_and_batches_never_leak() {
+        let decode_all = |info: &rpv_core::StreamInfo,
+                          packets: &[rpv_core::Packet],
+                          threads: usize,
+                          pool: Option<Arc<picture::PlanePool>>| {
+            let mut dec = Decoder::new(info).unwrap();
+            dec.set_threads(threads).unwrap();
+            if let Some(p) = pool {
+                dec.planes = p;
+            }
+            let mut out = Vec::new();
+            for pkt in packets {
+                dec.send(pkt).unwrap();
+                while let Some(f) = dec.receive().unwrap() {
+                    out.push((
+                        f.pts,
+                        f.planes.iter().map(|p| p.data.clone()).collect::<Vec<_>>(),
+                    ));
+                }
+            }
+            dec.finish().unwrap();
+            while let Some(f) = dec.receive().unwrap() {
+                out.push((
+                    f.pts,
+                    f.planes.iter().map(|p| p.data.clone()).collect::<Vec<_>>(),
+                ));
+            }
+            dec.wait_workers();
+            let pool = dec.planes.clone();
+            drop(dec);
+            (out, pool)
+        };
+
+        // (a) 8-bit & (b) 10-bit across 1T and 4T, plus (c) resolution/depth changes sharing one poisoned pool.
+        let mut shared_pool = None;
+        for (name, expect_u8) in [
+            ("high8-inter-cavlc.h264", true),
+            ("yuv444p-cabac-odd.h264", true),
+            ("synth-high10-cabac.h264", false),
+        ] {
+            let (info, packets) = fixture(name);
+            for threads in [1, 4] {
+                let (clean, warm_pool) = decode_all(&info, &packets, threads, None);
+                assert!(!clean.is_empty(), "{name}");
+                let (u16_sets, u8_sets) = warm_pool.corrupt_recycled_for_test(0xDEAD, 0xAD);
+                assert!(
+                    u16_sets > 0,
+                    "{name} {threads}T: expected recycled u16 scratch"
+                );
+                if expect_u8 {
+                    assert!(
+                        u8_sets > 0,
+                        "{name} {threads}T: expected recycled u8 DPB sets"
+                    );
+                }
+                let (dirty, reused_pool) = decode_all(&info, &packets, threads, Some(warm_pool));
+                assert!(dirty == clean, "{name} {threads}T: poisoned pool leaked");
+
+                let cross_pool = shared_pool.take().unwrap_or(reused_pool);
+                let _ = cross_pool.corrupt_recycled_for_test(0xDEAD, 0xAD);
+                let (cross, next_pool) = decode_all(&info, &packets, threads, Some(cross_pool));
+                assert!(
+                    cross == clean,
+                    "{name} {threads}T: cross-resolution pool leaked"
+                );
+                shared_pool = Some(next_pool);
+            }
+        }
+
+        // (d) Partial-slice error rollback and split-parse batch reuse.
+        for name in ["high8-intra8-cavlc.h264", "synth-high10-cabac.h264"] {
+            let (info, packets) = fixture(name);
+            let pool = Arc::new(picture::PlanePool::default());
+            for (sps, pps, pic) in intra_pictures(&info, &packets).into_iter().take(2) {
+                let clean = run_job(&sps, &pps, pic.clone(), true).unwrap();
+                let mut bad = pic.clone();
+                let first = *bad.offsets.first().unwrap() as usize;
+                let cut = first + (bad.bitstream.len() - first) / 2;
+                bad.bitstream.truncate(cut);
+                let mut nop = |_: &mut picture::Picture, _: usize| Ok(());
+                let mut prog = picture::RowProgress::new(&mut nop);
+                let err = picture::decode_picture(
+                    &sps,
+                    &pps,
+                    &Arc::new(bad),
+                    &[],
+                    &mut prog,
+                    None,
+                    &pool,
+                    true,
+                );
+                assert!(
+                    err.is_err(),
+                    "{name}: truncated slice unexpectedly succeeded"
+                );
+                let _ = pool.corrupt_recycled_for_test(0xDEAD, 0xAD);
+
+                let mut prog2 = picture::RowProgress::new(&mut nop);
+                let mut frame = picture::decode_picture(
+                    &sps,
+                    &pps,
+                    &Arc::new(pic),
+                    &[],
+                    &mut prog2,
+                    None,
+                    &pool,
+                    true,
+                )
+                .unwrap();
+                let offsets = [pps.chroma_qp as i32, pps.second_chroma_qp as i32];
+                for r in 0..frame.height_mbs {
+                    deblock::deblock_row(&mut frame, r, offsets);
+                }
+                let recovered = Decoded::from_planes(&sps, &frame.luma, &frame.cb, &frame.cr);
+                let rows = recovered.height_mbs * 16;
+                let chroma_rows = recovered.height_mbs * recovered.chroma_mb_height;
+                let mut got = Vec::new();
+                for p in 0..3 {
+                    for y in 0..if p == 0 { rows } else { chroma_rows } {
+                        got.push(recovered.row(p, y).to_u16_vec());
+                    }
+                }
+                assert!(got == clean, "{name}: split batch rollback leaked");
             }
         }
     }

@@ -48,6 +48,9 @@ pub struct Decoder {
     budget: usize,
     pool: Arc<Mutex<Option<rpv_core::pool::WorkerPool>>>,
     frame_pool: Arc<Mutex<decode::FramePool>>,
+    seek_target: Option<i64>,
+    shown: bool,
+    held: Option<Pending>,
 }
 
 impl Decoder {
@@ -81,7 +84,52 @@ impl Decoder {
             budget: BUDGET,
             pool: Arc::new(Mutex::new(None)),
             frame_pool: Arc::new(Mutex::new(decode::FramePool::default())),
+            seek_target: None,
+            shown: false,
+            held: None,
         })
+    }
+
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        self.seek_target = target;
+        if target.is_none()
+            && let Some(held) = self.held.take()
+        {
+            let _ = self.queue_frame(held.convert());
+        }
+    }
+
+    fn filter_pending<I>(&mut self, items: I) -> Vec<Pending>
+    where
+        I: IntoIterator<Item = Pending>,
+    {
+        let mut out = Vec::new();
+        for item in items {
+            let Some(target) = self.seek_target else {
+                if let Some(held) = self.held.take() {
+                    out.push(held);
+                }
+                self.shown = true;
+                out.push(item);
+                continue;
+            };
+            if !self.shown {
+                self.shown = true;
+                out.push(item);
+            } else if item.pts < target {
+                self.held = Some(item);
+            } else {
+                if item.pts > target
+                    && let Some(held) = self.held.take()
+                {
+                    out.push(held);
+                } else {
+                    self.held = None;
+                }
+                out.push(item);
+            }
+        }
+        out
     }
 
     /// Updates the worker count (1..=8), resizing the persistent pool when already created.
@@ -109,6 +157,9 @@ impl Decoder {
         let mut next = self.clone();
         let events = next.parser.flush();
         next.handle(events)?;
+        if let Some(held) = next.held.take() {
+            next.queue_frame(held.convert())?;
+        }
         let mut old = std::mem::replace(self, next);
         old.recycle_store();
         Ok(())
@@ -313,6 +364,7 @@ impl Decoder {
         drop(completed);
         // Output conversion is independent per picture: spread it over the
         // persistent workers instead of spawning new threads after each batch.
+        let outputs = self.filter_pending(outputs);
         for out in convert_outputs(outputs, self.threads, &self.pool)? {
             self.queue_frame(out)?;
         }
@@ -367,13 +419,16 @@ impl Decoder {
                         continue;
                     };
                     let sps = self.params.as_ref().unwrap().sps.clone();
-                    let mut out = frame_from(&stored.frame, &sps, stored.crop);
-                    out.pts = pts;
-                    if let Some(color) = self.colors.get(&slot) {
-                        out.color = color.0;
-                        out = out.with_metadata(color.1);
+                    let pending = Pending {
+                        frame: stored.frame.clone(),
+                        sps,
+                        crop: stored.crop,
+                        pts,
+                        color: self.colors.get(&slot).copied(),
+                    };
+                    for item in self.filter_pending(std::iter::once(pending)) {
+                        self.queue_frame(item.convert())?;
                     }
-                    self.queue_frame(out)?;
                 }
                 Event::Free { slot } => {
                     if let Some(stored) = self.store.remove(&slot)
@@ -562,6 +617,7 @@ impl Decoder {
 }
 
 /// A picture whose output conversion was deferred until its batch finished.
+#[derive(Clone)]
 struct Pending {
     frame: Arc<decode::Frame>,
     sps: Arc<Sps>,
@@ -982,6 +1038,8 @@ impl VideoDecoder for Decoder {
         self.ready.clear();
         self.recycle_store();
         self.colors.clear();
+        self.shown = false;
+        self.held = None;
     }
 }
 
@@ -1463,5 +1521,124 @@ mod contracts {
                     .iter()
                     .any(|f| f.y.data.as_ptr() == poisoned_ptr)
         );
+    }
+
+    #[test]
+    fn seek_target_keeps_preview_and_matches_exact_frames() {
+        use rpv_core::Demuxer;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.hevc");
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let mut packets = Vec::new();
+        while let Some(mut pkt) = demux.read_packet().unwrap() {
+            if pkt.stream == 0 {
+                pkt.pts = Some(packets.len() as i64);
+                packets.push(pkt);
+            }
+        }
+        let mut order = Decoder::with_threads(&info(), 1).unwrap();
+        for pkt in &packets {
+            order.send(pkt).unwrap();
+        }
+        order.drain().unwrap();
+        let mut decode_rank = vec![0i64; packets.len()];
+        let mut rank = 0i64;
+        while let Some(f) = order.receive().unwrap() {
+            decode_rank[f.pts as usize] = rank * 10;
+            rank += 1;
+        }
+        assert_eq!(rank, 4);
+        for (idx, pkt) in packets.iter_mut().enumerate() {
+            pkt.pts = Some(decode_rank[idx]);
+        }
+
+        let mut baseline = Decoder::with_threads(&info(), 1).unwrap();
+        for pkt in &packets {
+            baseline.send(pkt).unwrap();
+        }
+        baseline.drain().unwrap();
+        let mut all = Vec::new();
+        while let Some(f) = baseline.receive().unwrap() {
+            all.push((
+                f.pts,
+                f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(all.len(), 4);
+        let target = all[2].0;
+
+        for threads in [1usize, 4] {
+            let mut dec = Decoder::with_threads(&info(), threads).unwrap();
+            dec.set_seek_target(Some(target));
+            if threads == 1 {
+                for pkt in &packets {
+                    dec.send(pkt).unwrap();
+                }
+            } else {
+                dec.send_batch(&packets).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut got = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                got.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            // Preview frame (idx 0) + target frame (idx 2) + post-target frame (idx 3); idx 1 skipped.
+            assert_eq!(
+                got,
+                vec![all[0].clone(), all[2].clone(), all[3].clone()],
+                "threads={threads}"
+            );
+
+            // Target past all frames holds last frame until drain().
+            dec.flush();
+            dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+            if threads == 1 {
+                for pkt in &packets {
+                    dec.send(pkt).unwrap();
+                }
+            } else {
+                dec.send_batch(&packets).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut held_out = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                held_out.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(
+                held_out,
+                vec![all[0].clone(), all[3].clone()],
+                "threads={threads}"
+            );
+        }
+
+        // Without drain(), set_seek_target(None) releases a currently held frame.
+        let mut dec = Decoder::with_threads(&info(), 1).unwrap();
+        dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+        for pkt in packets.iter().chain(std::iter::once(&packets[0])) {
+            dec.send(pkt).unwrap();
+            if dec.held.is_some() {
+                break;
+            }
+        }
+        assert!(
+            dec.held.is_some(),
+            "expected a held pre-target frame before drain"
+        );
+        let mut pre_release = Vec::new();
+        while let Some(f) = dec.receive().unwrap() {
+            pre_release.push(f.pts);
+        }
+        assert_eq!(pre_release, vec![all[0].0]);
+        dec.set_seek_target(None);
+        let released = dec
+            .receive()
+            .unwrap()
+            .expect("set_seek_target(None) must release held frame");
+        assert_eq!(released.pts, all[1].0);
     }
 }

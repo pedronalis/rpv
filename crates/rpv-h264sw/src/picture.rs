@@ -9,7 +9,9 @@ use crate::intra::{self, LUMA_BLOCK_POS, luma_block_idx};
 use crate::transform::{self, LevelScale, LevelScale8, Res};
 use rpv_core::Error;
 use rpv_core::Result;
+use rpv_h264::Picture as ParserPicture;
 use rpv_h264::syntax::{Pps, Slice, Sps};
+use std::sync::{Arc, OnceLock};
 
 fn invalid(s: &str) -> Error {
     Error::Invalid(format!("H.264 decode: {s}"))
@@ -62,6 +64,25 @@ pub struct MbState {
     /// transforms with CAVLC the per-8x8 "any coefficient" bits the
     /// oracle recomputes, with CABAC the parsed bits.
     pub cbp8: u8,
+}
+
+impl MbState {
+    const INITIAL: Self = Self {
+        qp: 0,
+        slice: u32::MAX,
+        intra: false,
+        intra4x4: false,
+        pred4x4: [2; 16],
+        nnz: [0; 48],
+        skip: false,
+        cbp: 0,
+        cbf_dc: 0,
+        chroma_mode: 0,
+        direct16: false,
+        transform8: false,
+        pcm: false,
+        cbp8: 0,
+    };
 }
 
 /// Motion data of one 4x4 luma block (clauses 8.4.1 and 8.7.2.1): the
@@ -175,6 +196,7 @@ impl Picture {
 }
 
 /// Macroblock availability per clause 6.4.8 for prediction contexts.
+#[derive(Clone, Copy)]
 pub struct MbAvailability {
     pub left: bool,
     pub top: bool,
@@ -192,11 +214,18 @@ pub type Planes = [Vec<u16>; 3];
 #[derive(Default)]
 pub struct PlanePool {
     free: std::sync::Mutex<Vec<Planes>>,
+    free_u8: std::sync::Mutex<Vec<[Vec<u8>; 3]>>,
+    free_motion: std::sync::Mutex<Vec<Vec<Motion>>>,
+    free_mb: std::sync::Mutex<Vec<Vec<MbState>>>,
+    free_mvd: std::sync::Mutex<Vec<Vec<[[u8; 2]; 2]>>>,
+    free_batches: std::sync::Mutex<Vec<Batch>>,
+    parse_pool: OnceLock<Option<rpv_core::pool::WorkerPool>>,
 }
 
 impl PlanePool {
-    /// At most this many idle plane sets are kept.
-    const KEEP: usize = 4;
+    /// At most this many idle buffer sets are kept per pool.
+    const KEEP: usize = 8;
+    const KEEP_BATCHES: usize = 16;
 
     /// An idle plane set, if any.
     pub fn take(&self) -> Option<Planes> {
@@ -210,6 +239,179 @@ impl PlanePool {
             free.push(planes);
         }
     }
+
+    pub(crate) fn take_u8(&self) -> Option<[Vec<u8>; 3]> {
+        self.free_u8.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    pub(crate) fn put_u8(&self, planes: [Vec<u8>; 3]) {
+        let mut free = self.free_u8.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < Self::KEEP {
+            free.push(planes);
+        }
+    }
+
+    pub(crate) fn take_motion(&self) -> Option<Vec<Motion>> {
+        self.free_motion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+    }
+
+    pub(crate) fn put_motion(&self, motion: Vec<Motion>) {
+        if motion.capacity() == 0 {
+            return;
+        }
+        let mut free = self.free_motion.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < Self::KEEP {
+            free.push(motion);
+        }
+    }
+
+    pub(crate) fn take_mb(&self) -> Option<Vec<MbState>> {
+        self.free_mb.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    pub(crate) fn put_mb(&self, mb: Vec<MbState>) {
+        if mb.capacity() == 0 {
+            return;
+        }
+        let mut free = self.free_mb.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < Self::KEEP {
+            free.push(mb);
+        }
+    }
+
+    pub(crate) fn take_mvd(&self) -> Option<Vec<[[u8; 2]; 2]>> {
+        self.free_mvd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+    }
+
+    pub(crate) fn put_mvd(&self, mvd: Vec<[[u8; 2]; 2]>) {
+        if mvd.capacity() == 0 {
+            return;
+        }
+        let mut free = self.free_mvd.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < Self::KEEP {
+            free.push(mvd);
+        }
+    }
+
+    pub(crate) fn take_batch(&self) -> Batch {
+        self.free_batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn put_batch(&self, mut batch: Batch) {
+        if batch.mbs.capacity() == 0 {
+            return;
+        }
+        batch.len = 0;
+        let mut free = self.free_batches.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < Self::KEEP_BATCHES {
+            free.push(batch);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_recycled_for_test(&self, u16_fill: u16, u8_fill: u8) -> (usize, usize) {
+        let dirty_mb = MbState {
+            qp: 99,
+            slice: u32::from(u16_fill),
+            intra: true,
+            intra4x4: true,
+            pred4x4: [9; 16],
+            nnz: [31; 48],
+            skip: true,
+            cbp: 0x3F,
+            cbf_dc: 7,
+            chroma_mode: 3,
+            direct16: true,
+            transform8: true,
+            pcm: true,
+            cbp8: 0x0F,
+        };
+        let dirty_motion = Motion {
+            written: true,
+            intra: true,
+            pred: [true, true],
+            refidx: [12, 13],
+            refid: [u16_fill, u16_fill],
+            mv: [[0x5A5A, -0x5A5A]; 2],
+            u_not_avail: [true; 2],
+            direct: true,
+        };
+        let u16_sets = {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            for set in free.iter_mut() {
+                for p in set.iter_mut() {
+                    p.fill(u16_fill);
+                }
+            }
+            free.len()
+        };
+        let u8_sets = {
+            let mut free = self.free_u8.lock().unwrap_or_else(|e| e.into_inner());
+            for set in free.iter_mut() {
+                for p in set.iter_mut() {
+                    p.fill(u8_fill);
+                }
+            }
+            free.len()
+        };
+        for m in self
+            .free_motion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            m.fill(dirty_motion);
+        }
+        for mb in self
+            .free_mb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            mb.fill(dirty_mb);
+        }
+        for mvd in self
+            .free_mvd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            mvd.fill([[77, 88], [99, 66]]);
+        }
+        for b in self
+            .free_batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            b.len = b.mbs.len();
+            for slot in &mut b.mbs {
+                slot.addr = usize::MAX;
+                slot.state = dirty_mb;
+                if let Some(p) = &mut slot.pcm {
+                    p.fill(u16_fill);
+                }
+                slot.residual.chroma_dc[0].total = 99;
+            }
+        }
+        (u16_sets, u8_sets)
+    }
+
+    fn parse_pool(&self) -> Option<&rpv_core::pool::WorkerPool> {
+        self.parse_pool
+            .get_or_init(|| rpv_core::pool::WorkerPool::new("h264sw-parse", 2).ok())
+            .as_ref()
+    }
 }
 
 impl Picture {
@@ -220,43 +422,50 @@ impl Picture {
 
     /// A picture whose sample planes reuse `recycled` when their sizes
     /// match; their old samples are not cleared (see [`PlanePool`]).
+    #[cfg(test)]
     pub fn with_planes(sps: &Sps, recycled: Option<Planes>) -> Self {
         Self::shaped(sps, Some(recycled))
     }
 
-    /// The macroblock state of a picture without sample planes or motion:
-    /// all the parsing of I slices reads.
-    pub fn syntax_only(sps: &Sps) -> Self {
-        Self::shaped(sps, None)
+    pub(crate) fn shaped_with_pool(
+        sps: &Sps,
+        samples: Option<Option<Planes>>,
+        pool: Option<&PlanePool>,
+    ) -> Self {
+        Self::shaped_inner(sps, samples, pool)
+    }
+
+    pub(crate) fn syntax_only_with_pool(sps: &Sps, pool: Option<&PlanePool>) -> Self {
+        Self::shaped_inner(sps, None, pool)
     }
 
     /// With `samples`, a full picture as `with_planes` builds it; without,
     /// empty sample, motion and mvd arrays.
+    #[cfg(test)]
     fn shaped(sps: &Sps, samples: Option<Option<Planes>>) -> Self {
+        Self::shaped_inner(sps, samples, None)
+    }
+
+    fn shaped_inner(sps: &Sps, samples: Option<Option<Planes>>, pool: Option<&PlanePool>) -> Self {
         let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
         let stride = width_mbs * 16;
         let chroma444 = sps.chroma == 3;
         let chroma_mb_width = if chroma444 { 16 } else { 8 };
         let chroma_stride = width_mbs * chroma_mb_width;
         let chroma_mb_height = if sps.chroma == 1 { 8 } else { 16 };
-        let mb = (0..width_mbs * height_mbs)
-            .map(|_| MbState {
-                qp: 0,
-                slice: u32::MAX,
-                intra: false,
-                intra4x4: false,
-                pred4x4: [2; 16],
-                nnz: [0; 48],
-                skip: false,
-                cbp: 0,
-                cbf_dc: 0,
-                chroma_mode: 0,
-                direct16: false,
-                transform8: false,
-                pcm: false,
-                cbp8: 0,
-            })
-            .collect();
+        let mb_count = width_mbs * height_mbs;
+        let mb = match pool.and_then(PlanePool::take_mb) {
+            Some(mut recycled) => {
+                if recycled.len() == mb_count {
+                    recycled.fill(MbState::INITIAL);
+                } else {
+                    recycled.clear();
+                    recycled.resize(mb_count, MbState::INITIAL);
+                }
+                recycled
+            }
+            None => vec![MbState::INITIAL; mb_count],
+        };
         let sizes = [
             stride * height_mbs * 16,
             chroma_stride * height_mbs * chroma_mb_height,
@@ -268,7 +477,39 @@ impl Picture {
             Some(Some(planes)) if planes.iter().zip(sizes).all(|(p, n)| p.len() == n) => planes,
             Some(_) => sizes.map(|n| vec![0u16; n]),
         };
-        let blocks = if full { width_mbs * height_mbs * 16 } else { 0 };
+        let blocks = if full { mb_count * 16 } else { 0 };
+        let motion = if full {
+            match pool.and_then(PlanePool::take_motion) {
+                Some(mut recycled) => {
+                    if recycled.len() == blocks {
+                        recycled.fill(Motion::default());
+                    } else {
+                        recycled.clear();
+                        recycled.resize(blocks, Motion::default());
+                    }
+                    recycled
+                }
+                None => vec![Motion::default(); blocks],
+            }
+        } else {
+            Vec::new()
+        };
+        let mvd = if full {
+            match pool.and_then(PlanePool::take_mvd) {
+                Some(mut recycled) => {
+                    if recycled.len() == blocks {
+                        recycled.fill([[0; 2]; 2]);
+                    } else {
+                        recycled.clear();
+                        recycled.resize(blocks, [[0; 2]; 2]);
+                    }
+                    recycled
+                }
+                None => vec![[[0; 2]; 2]; blocks],
+            }
+        } else {
+            Vec::new()
+        };
         Self {
             width_mbs,
             height_mbs,
@@ -284,8 +525,8 @@ impl Picture {
             cr,
             mb,
             slices: Vec::new(),
-            motion: vec![Motion::default(); blocks],
-            mvd: vec![[[0; 2]; 2]; blocks],
+            motion,
+            mvd,
             constrained: false,
             bypass: sps.qp_bypass,
             x264_old: false,
@@ -721,36 +962,32 @@ fn check_covered(pic: &Picture, slices: &[Slice]) -> Result<()> {
 /// and the calls to `progress` are those of one thread.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_picture(
-    sps: &Sps,
-    pps: &Pps,
-    slices: &[Slice],
-    bitstream: &[u8],
-    offsets: &[u32],
+    sps: &Arc<Sps>,
+    pps: &Arc<Pps>,
+    parsed: &Arc<ParserPicture>,
     inter: &[Option<&crate::inter::InterCtx<'_>>],
     progress: &mut RowProgress,
     x264_build: Option<u32>,
-    recycled: Option<Planes>,
+    pool: &Arc<PlanePool>,
     split: bool,
 ) -> Result<Picture> {
     let bounds = slice_bounds(
-        slices,
+        &parsed.slices,
         sps.width_mbs as usize * sps.height_map_units as usize,
     )?;
-    let mut pic = Picture::with_planes(sps, recycled);
+    let mut pic = Picture::shaped_with_pool(sps, Some(pool.take()), Some(pool));
     pic.constrained = pps.constrained_intra;
     pic.x264_old = x264_build.is_some_and(|build| build < 151);
-    if split && pic.height_mbs > 1 && slices.iter().all(|s| s.kind % 5 == 2) {
-        return decode_split(
-            pic, sps, pps, slices, bitstream, offsets, &bounds, progress, x264_build,
-        );
+    if split && pic.height_mbs > 1 && parsed.slices.iter().all(|s| s.kind % 5 == 2) {
+        return decode_split(pic, sps, pps, parsed, &bounds, progress, x264_build, pool);
     }
     let mut sink = Sink::Inline(Inline {
         progress,
         residual: Box::new(Residual::zero()),
-        pcm: Box::new([0; PCM_SAMPLES]),
+        pcm: None,
     });
-    for (index, slice) in slices.iter().enumerate() {
-        let nal = slice_nal(bitstream, offsets, index)?;
+    for (index, slice) in parsed.slices.iter().enumerate() {
+        let nal = slice_nal(&parsed.bitstream, &parsed.offsets, index)?;
         pic.slices.push(slice_params(slice));
         // The oracle's `next_slice_idx`: a slice decodes up to the first
         // macroblock of the next slice starting at or after this one, or
@@ -767,7 +1004,7 @@ pub fn decode_picture(
             &mut sink,
         )?;
     }
-    check_covered(&pic, slices)?;
+    check_covered(&pic, &parsed.slices)?;
     Ok(pic)
 }
 
@@ -783,18 +1020,18 @@ struct Inline<'p, 'a> {
     progress: &'p mut RowProgress<'a>,
     /// Residual levels, reused by every macroblock of the picture.
     residual: Box<Residual>,
-    pcm: Box<[u16; PCM_SAMPLES]>,
+    /// Allocated lazily on the first I_PCM macroblock of the picture.
+    pcm: Option<Box<[u16; PCM_SAMPLES]>>,
 }
 
 impl Sink<'_, '_> {
-    /// The buffers the next macroblock parses into.
-    fn buffers(&mut self) -> (&mut Residual, &mut [u16; PCM_SAMPLES]) {
+    /// The residual buffer and lazy I_PCM slot the next macroblock parses into.
+    fn buffers(&mut self) -> (&mut Residual, &mut Option<Box<[u16; PCM_SAMPLES]>>) {
         match self {
-            Sink::Inline(inline) => (&mut inline.residual, &mut *inline.pcm),
+            Sink::Inline(inline) => (&mut inline.residual, &mut inline.pcm),
             Sink::Ahead(ahead) => {
                 let slot = ahead.slot();
-                let pcm = slot.pcm.get_or_insert_with(|| Box::new([0; PCM_SAMPLES]));
-                (&mut slot.residual, pcm)
+                (&mut slot.residual, &mut slot.pcm)
             }
         }
     }
@@ -810,7 +1047,8 @@ impl Sink<'_, '_> {
     ) -> Result<()> {
         match self {
             Sink::Inline(inline) => {
-                recon_intra(pic, pps, scaling, addr, kind, &inline.residual, &inline.pcm)?;
+                let pcm = inline.pcm.as_deref().unwrap_or(&[0; PCM_SAMPLES]);
+                recon_intra(pic, pps, scaling, addr, kind, &inline.residual, pcm)?;
                 inline.progress.mb_done(pic, addr)
             }
             Sink::Ahead(ahead) => ahead.parsed(pic, addr, kind),
@@ -819,7 +1057,7 @@ impl Sink<'_, '_> {
 }
 
 /// One macroblock parsed ahead of its reconstruction.
-struct ParsedMb {
+pub(crate) struct ParsedMb {
     addr: usize,
     state: MbState,
     kind: IntraKind,
@@ -831,7 +1069,7 @@ struct ParsedMb {
 /// Parsed macroblocks handed over together: `mbs[..len]` are valid, the
 /// rest are spare slots kept with their buffers for reuse.
 #[derive(Default)]
-struct Batch {
+pub(crate) struct Batch {
     mbs: Vec<ParsedMb>,
     len: usize,
 }
@@ -863,6 +1101,16 @@ struct Ahead {
     tx: std::sync::mpsc::SyncSender<Msg>,
     /// Batches the reconstruction thread is done with.
     spare: std::sync::mpsc::Receiver<Batch>,
+    pool: Arc<PlanePool>,
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.pool.put_batch(std::mem::take(&mut self.batch));
+        while let Ok(batch) = self.spare.try_recv() {
+            self.pool.put_batch(batch);
+        }
+    }
 }
 
 impl Ahead {
@@ -872,22 +1120,7 @@ impl Ahead {
         if batch.len == batch.mbs.len() {
             batch.mbs.push(ParsedMb {
                 addr: 0,
-                state: MbState {
-                    qp: 0,
-                    slice: u32::MAX,
-                    intra: false,
-                    intra4x4: false,
-                    pred4x4: [2; 16],
-                    nnz: [0; 48],
-                    skip: false,
-                    cbp: 0,
-                    cbf_dc: 0,
-                    chroma_mode: 0,
-                    direct16: false,
-                    transform8: false,
-                    pcm: false,
-                    cbp8: 0,
-                },
+                state: MbState::INITIAL,
                 kind: IntraKind::I4x4,
                 residual: Box::new(Residual::zero()),
                 pcm: None,
@@ -914,7 +1147,10 @@ impl Ahead {
         if self.batch.len == 0 {
             return Ok(());
         }
-        let mut next = self.spare.try_recv().unwrap_or_default();
+        let mut next = self
+            .spare
+            .try_recv()
+            .unwrap_or_else(|_| self.pool.take_batch());
         next.len = 0;
         let full = std::mem::replace(&mut self.batch, next);
         self.send(Msg::Mbs(full))
@@ -929,95 +1165,95 @@ impl Ahead {
     }
 }
 
-/// Decodes a picture of I slices in two threads: a scoped thread parses
-/// the slices a macroblock row ahead while this thread reconstructs, in
-/// macroblock order, and calls `progress` as one thread would. The first
-/// error in bitstream order wins: parsing stops at its first error after
-/// handing over everything before it, and an error of the reconstruction
-/// stops it there.
+struct SyntaxPoolGuard {
+    pic: Picture,
+    pool: Arc<PlanePool>,
+}
+
+impl Drop for SyntaxPoolGuard {
+    fn drop(&mut self) {
+        self.pool.put_mb(std::mem::take(&mut self.pic.mb));
+    }
+}
+
+/// Decodes a picture of I slices in two threads: a worker on the persistent
+/// parse pool parses the slices a macroblock row ahead while this thread
+/// reconstructs, in macroblock order, and calls `progress` as one thread would.
 #[allow(clippy::too_many_arguments)]
 fn decode_split(
     mut pic: Picture,
-    sps: &Sps,
-    pps: &Pps,
-    slices: &[Slice],
-    bitstream: &[u8],
-    offsets: &[u32],
+    sps: &Arc<Sps>,
+    pps: &Arc<Pps>,
+    parsed_pic: &Arc<ParserPicture>,
     bounds: &[usize],
     progress: &mut RowProgress,
     x264_build: Option<u32>,
+    pool: &Arc<PlanePool>,
 ) -> Result<Picture> {
+    let Some(parse_pool) = pool.parse_pool() else {
+        pool.put([pic.luma, pic.cb, pic.cr]);
+        pool.put_mb(pic.mb);
+        pool.put_motion(pic.motion);
+        pool.put_mvd(pic.mvd);
+        return decode_picture(sps, pps, parsed_pic, &[], progress, x264_build, pool, false);
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel(SPLIT_DEPTH);
     let (spare_tx, spare_rx) = std::sync::mpsc::channel();
     let (constrained, x264_old) = (pic.constrained, pic.x264_old);
     let scaling = Scaling::new(pps, pic.chroma444);
-    let result = std::thread::scope(|scope| {
-        let parse = move || {
-            let mut syntax = Picture::syntax_only(sps);
-            syntax.constrained = constrained;
-            syntax.x264_old = x264_old;
-            let mut ahead = Ahead {
-                batch_mbs: syntax.width_mbs * SPLIT_ROWS,
-                batch: Batch::default(),
-                tx,
-                spare: spare_rx,
-            };
-            let parsed = (|| -> Result<()> {
-                for (index, slice) in slices.iter().enumerate() {
-                    let nal = slice_nal(bitstream, offsets, index)?;
-                    ahead.send(Msg::Slice(slice_params(slice)))?;
-                    decode_slice(
-                        &mut syntax,
-                        pps,
-                        slice,
-                        nal,
-                        index as u32,
-                        bounds[index],
-                        None,
-                        &mut Sink::Ahead(&mut ahead),
-                    )?;
-                }
-                ahead.flush()
-            })();
-            if let Err(error) = parsed
-                && ahead.flush().is_ok()
-            {
-                let _ = ahead.send(Msg::Fail(error));
-            }
+    let sps_w = Arc::clone(sps);
+    let pps_w = Arc::clone(pps);
+    let parsed_w = Arc::clone(parsed_pic);
+    let pool_w = Arc::clone(pool);
+    let bounds_w: Vec<usize> = bounds.to_vec();
+    let handle = parse_pool.submit(move || {
+        let mut syntax = SyntaxPoolGuard {
+            pic: Picture::syntax_only_with_pool(&sps_w, Some(&pool_w)),
+            pool: Arc::clone(&pool_w),
         };
-        let spawned = std::thread::Builder::new()
-            .name("h264sw-parse".into())
-            .spawn_scoped(scope, parse);
-        // Without a second thread the picture decodes on this one.
-        spawned.ok()?;
-        #[cfg(test)]
-        SPLIT_PICTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(reconstruct_behind(
-            &mut pic, pps, &scaling, rx, spare_tx, progress,
-        ))
+        syntax.pic.constrained = constrained;
+        syntax.pic.x264_old = x264_old;
+        let mut ahead = Ahead {
+            batch_mbs: syntax.pic.width_mbs * SPLIT_ROWS,
+            batch: pool_w.take_batch(),
+            tx,
+            spare: spare_rx,
+            pool: pool_w,
+        };
+        ahead.batch.len = 0;
+        let parsed = (|| -> Result<()> {
+            for (index, slice) in parsed_w.slices.iter().enumerate() {
+                let nal = slice_nal(&parsed_w.bitstream, &parsed_w.offsets, index)?;
+                ahead.send(Msg::Slice(slice_params(slice)))?;
+                decode_slice(
+                    &mut syntax.pic,
+                    &pps_w,
+                    slice,
+                    nal,
+                    index as u32,
+                    bounds_w[index],
+                    None,
+                    &mut Sink::Ahead(&mut ahead),
+                )?;
+            }
+            ahead.flush()
+        })();
+        if let Err(error) = parsed
+            && ahead.flush().is_ok()
+        {
+            let _ = ahead.send(Msg::Fail(error));
+        }
     });
-    match result {
-        Some(result) => {
-            result?;
-            check_covered(&pic, slices)?;
-            Ok(pic)
-        }
-        None => {
-            let planes = [pic.luma, pic.cb, pic.cr];
-            decode_picture(
-                sps,
-                pps,
-                slices,
-                bitstream,
-                offsets,
-                &[],
-                progress,
-                x264_build,
-                Some(planes),
-                false,
-            )
-        }
+    #[cfg(test)]
+    SPLIT_PICTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let result = reconstruct_behind(&mut pic, pps, &scaling, rx, spare_tx, progress, pool);
+    let join_res = handle.join();
+    result?;
+    if join_res.is_err() {
+        return Err(invalid("split parse worker failed"));
     }
+    check_covered(&pic, &parsed_pic.slices)?;
+    Ok(pic)
 }
 
 /// The reconstruction side of `decode_split`; returns when the parsing
@@ -1029,6 +1265,7 @@ fn reconstruct_behind(
     rx: std::sync::mpsc::Receiver<Msg>,
     spare: std::sync::mpsc::Sender<Batch>,
     progress: &mut RowProgress,
+    pool: &PlanePool,
 ) -> Result<()> {
     // A closed channel without `Fail`: everything was parsed.
     while let Ok(msg) = rx.recv() {
@@ -1045,7 +1282,9 @@ fn reconstruct_behind(
                     recon_intra(pic, pps, scaling, mb.addr, mb.kind, &mb.residual, pcm)?;
                     progress.mb_done(pic, mb.addr)?;
                 }
-                let _ = spare.send(batch);
+                if let Err(std::sync::mpsc::SendError(batch)) = spare.send(batch) {
+                    pool.put_batch(batch);
+                }
             }
             Msg::Fail(error) => return Err(error),
         }
@@ -1278,12 +1517,13 @@ fn decode_intra_mb(
     qp: &mut u8,
     mb_type: u32,
     residual: &mut Residual,
-    pcm: &mut [u16; PCM_SAMPLES],
+    pcm: &mut Option<Box<[u16; PCM_SAMPLES]>>,
 ) -> Result<()> {
     let kind = parse_intra(
         pic, front, pps, mb_addr, slice_idx, cabac, qp, mb_type, residual, pcm,
     )?;
-    recon_intra(pic, pps, scaling, mb_addr, kind, residual, pcm)
+    let pcm_ref = pcm.as_deref().unwrap_or(&[0; PCM_SAMPLES]);
+    recon_intra(pic, pps, scaling, mb_addr, kind, residual, pcm_ref)
 }
 
 /// The macroblock type of a parsed intra macroblock, as reconstruction
@@ -1311,7 +1551,7 @@ fn parse_intra(
     qp: &mut u8,
     mb_type: u32,
     residual: &mut Residual,
-    pcm: &mut [u16; PCM_SAMPLES],
+    pcm: &mut Option<Box<[u16; PCM_SAMPLES]>>,
 ) -> Result<IntraKind> {
     // transform_size_8x8_flag of an I_NxN macroblock comes right after
     // mb_type, before the intra prediction modes (clause 7.3.5.3); CABAC
@@ -1324,7 +1564,8 @@ fn parse_intra(
     };
     Ok(match mb_type {
         25 => {
-            parse_pcm(pic, front, mb_addr, slice_idx, pcm)?;
+            let pcm_buf = pcm.get_or_insert_with(|| Box::new([0; PCM_SAMPLES]));
+            parse_pcm(pic, front, mb_addr, slice_idx, pcm_buf)?;
             IntraKind::Pcm
         }
         0 if transform8 => {
@@ -2184,6 +2425,7 @@ fn recon_intra4x4(
 ) -> Result<()> {
     let mb_x = mb_addr % pic.width_mbs;
     let mb_y = mb_addr / pic.width_mbs;
+    let avail = pic.availability(mb_x, mb_y);
     let max = pic.sample_max();
     let state = &pic.mb[mb_addr];
     let (modes, qp, chroma_mode) = (state.pred4x4, state.qp, state.chroma_mode);
@@ -2196,7 +2438,8 @@ fn recon_intra4x4(
         let qp_p = plane_qp(pic, pps, qp, plane);
         for blk in 0..16 {
             let (bx, by) = LUMA_BLOCK_POS[blk];
-            let pred = intra::predict_4x4(pic, plane, mb_x, mb_y, blk, modes[blk]);
+            let pred =
+                intra::predict_4x4_with_avail(pic, plane, mb_x, mb_y, blk, modes[blk], avail);
             // A block without levels has a zero residual (DPCM included).
             let r = if cbp_luma & (1 << (blk / 4)) != 0 && levels.luma[blk].total > 0 {
                 let r = residual4(
@@ -2232,7 +2475,7 @@ fn recon_intra4x4(
     if pic.chroma444 {
         return Ok(());
     }
-    reconstruct_chroma(
+    reconstruct_chroma_with_avail(
         pic,
         pps,
         mb_x,
@@ -2242,6 +2485,7 @@ fn recon_intra4x4(
         residual,
         scaling,
         qp,
+        avail,
     )?;
     Ok(())
 }
@@ -2329,6 +2573,7 @@ fn recon_intra8x8(
 ) -> Result<()> {
     let mb_x = mb_addr % pic.width_mbs;
     let mb_y = mb_addr / pic.width_mbs;
+    let avail = pic.availability(mb_x, mb_y);
     let state = &pic.mb[mb_addr];
     // The 8x8 mode of block `blk` sits in all four of its 4x4 slots.
     let (modes, qp, chroma_mode) = (state.pred4x4, state.qp, state.chroma_mode);
@@ -2344,9 +2589,9 @@ fn recon_intra8x8(
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
             let mode = modes[4 * blk];
             let pred = if bypass && mode <= 1 && pic.x264_old {
-                unfiltered_8x8(pic, plane, mb_x, mb_y, blk, mode)
+                unfiltered_8x8(pic, plane, mb_x, mb_y, blk, mode, avail)
             } else {
-                intra::predict_8x8(pic, plane, mb_x, mb_y, blk, mode)
+                intra::predict_8x8_with_avail(pic, plane, mb_x, mb_y, blk, mode, avail)
             };
             // The list is checked for every coded block, as before the
             // zero-level shortcut.
@@ -2382,7 +2627,7 @@ fn recon_intra8x8(
     if pic.chroma444 {
         return Ok(());
     }
-    reconstruct_chroma(
+    reconstruct_chroma_with_avail(
         pic,
         pps,
         mb_x,
@@ -2392,6 +2637,7 @@ fn recon_intra8x8(
         residual,
         scaling,
         qp,
+        avail,
     )?;
     Ok(())
 }
@@ -2467,6 +2713,7 @@ fn recon_intra16x16(
 ) -> Result<()> {
     let mb_x = mb_addr % pic.width_mbs;
     let mb_y = mb_addr / pic.width_mbs;
+    let avail = pic.availability(mb_x, mb_y);
     let max = pic.sample_max();
     let state = &pic.mb[mb_addr];
     let (qp, chroma_mode) = (state.qp, state.chroma_mode);
@@ -2476,7 +2723,7 @@ fn recon_intra16x16(
         let levels = residual.plane(plane);
         let qp_p = plane_qp(pic, pps, qp, plane);
         let scale = scaling.list4(plane, false);
-        let mut out = intra::predict_16x16(pic, plane, mb_x, mb_y, mode);
+        let mut out = intra::predict_16x16_with_avail(pic, plane, mb_x, mb_y, mode, avail);
         let dc = if bypass {
             transform::bypass_luma_dc(&levels.luma_dc.coeff, pic.depth)?
         } else {
@@ -2527,7 +2774,7 @@ fn recon_intra16x16(
     if pic.chroma444 {
         return Ok(());
     }
-    reconstruct_chroma(
+    reconstruct_chroma_with_avail(
         pic,
         pps,
         mb_x,
@@ -2537,10 +2784,12 @@ fn recon_intra16x16(
         residual,
         scaling,
         qp,
+        avail,
     )?;
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_chroma(
     pic: &mut Picture,
@@ -2552,6 +2801,34 @@ fn reconstruct_chroma(
     residual: &Residual,
     scaling: &Scaling,
     qp: u8,
+) -> Result<()> {
+    let avail = pic.availability(mb_x, mb_y);
+    reconstruct_chroma_with_avail(
+        pic,
+        pps,
+        mb_x,
+        mb_y,
+        chroma_mode,
+        cbp_chroma,
+        residual,
+        scaling,
+        qp,
+        avail,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_chroma_with_avail(
+    pic: &mut Picture,
+    pps: &Pps,
+    mb_x: usize,
+    mb_y: usize,
+    chroma_mode: u8,
+    cbp_chroma: u8,
+    residual: &Residual,
+    scaling: &Scaling,
+    qp: u8,
+    avail: MbAvailability,
 ) -> Result<()> {
     let max = pic.sample_max();
     let stride = pic.chroma_stride;
@@ -2573,7 +2850,7 @@ fn reconstruct_chroma(
             i32::from(qp) - pic.qp_bd_offset() + offset,
             pic.qp_bd_offset(),
         ) as u32;
-        let mut block = intra::predict_chroma(pic, mb_x, mb_y, comp, chroma_mode);
+        let mut block = intra::predict_chroma_with_avail(pic, mb_x, mb_y, comp, chroma_mode, avail);
         if cbp_chroma > 0 && bypass && matches!(chroma_mode, 1 | 2) {
             let mut r = chroma_residual(pic, residual, comp, cbp_chroma, qp_c, scale, bypass)?;
             // Clause 8.5.4 step 3: horPredFlag is 2 - intra_chroma_pred_mode.
@@ -2615,9 +2892,9 @@ fn unfiltered_8x8(
     mb_y: usize,
     blk: usize,
     mode: u8,
+    avail: MbAvailability,
 ) -> [[u16; 8]; 8] {
     let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
-    let avail = pic.availability(mb_x, mb_y);
     let (x0, y0) = (mb_x * 16 + bx, mb_y * 16 + by);
     let samples = pic.plane(plane);
     let mut out = [[0u16; 8]; 8];
@@ -2634,7 +2911,7 @@ fn unfiltered_8x8(
         }
         return out;
     }
-    intra::predict_8x8(pic, plane, mb_x, mb_y, blk, mode)
+    intra::predict_8x8_with_avail(pic, plane, mb_x, mb_y, blk, mode, avail)
 }
 
 #[cfg(test)]

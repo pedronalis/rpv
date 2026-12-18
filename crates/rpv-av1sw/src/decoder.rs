@@ -121,6 +121,9 @@ pub struct Decoder {
     pool: Option<rpv_core::pool::WorkerPool>,
     tile_pool: Option<rpv_core::pool::WorkerPool>,
     av1_pool: Arc<Mutex<Av1Pool>>,
+    seek_target: Option<i64>,
+    shown: bool,
+    held: Option<Pending>,
 }
 
 impl Decoder {
@@ -136,7 +139,56 @@ impl Decoder {
             pool: None,
             tile_pool: None,
             av1_pool: Arc::new(Mutex::new(Av1Pool::default())),
+            seek_target: None,
+            shown: false,
+            held: None,
         })
+    }
+
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        self.seek_target = target;
+        if target.is_none()
+            && let Some(held) = self.held.take()
+        {
+            self.emit_pending(held);
+        }
+    }
+
+    fn emit_pending(&mut self, p: Pending) {
+        // MC_IDENTITY is matrix_coefficients 0.
+        let grained = (p.frame.header.data.flags.apply_grain() != 0)
+            .then(|| crate::grain::apply(&p.frame, p.seq.color.matrix_coefficients as u32 == 0));
+        let video = match &grained {
+            Some(planes) => to_video(&p.frame, planes, p.pts, &p.seq, p.hdr),
+            None => to_video(&p.frame, &p.frame.planes, p.pts, &p.seq, p.hdr),
+        };
+        self.out.push_back(video);
+    }
+
+    fn filter_and_emit(&mut self, p: Pending) {
+        let Some(target) = self.seek_target else {
+            if let Some(held) = self.held.take() {
+                self.emit_pending(held);
+            }
+            self.shown = true;
+            self.emit_pending(p);
+            return;
+        };
+        if !self.shown {
+            self.shown = true;
+            self.emit_pending(p);
+        } else if p.pts < target {
+            self.held = Some(p);
+        } else {
+            if p.pts > target
+                && let Some(held) = self.held.take()
+            {
+                self.emit_pending(held);
+            } else {
+                self.held = None;
+            }
+            self.emit_pending(p);
+        }
     }
 
     /// Worker threads: 1 decodes each frame completely inside `send`; with
@@ -211,15 +263,7 @@ impl Decoder {
                 Some(_) => {}
             }
             let p = self.pending.pop_front().expect("pending frame");
-            // MC_IDENTITY is matrix_coefficients 0.
-            let grained = (p.frame.header.data.flags.apply_grain() != 0).then(|| {
-                crate::grain::apply(&p.frame, p.seq.color.matrix_coefficients as u32 == 0)
-            });
-            let video = match &grained {
-                Some(planes) => to_video(&p.frame, planes, p.pts, &p.seq, p.hdr),
-                None => to_video(&p.frame, &p.frame.planes, p.pts, &p.seq, p.hdr),
-            };
-            self.out.push_back(video);
+            self.filter_and_emit(p);
         }
         Ok(())
     }
@@ -506,7 +550,11 @@ impl Decoder {
                 self.output(slot, pts, hdr)?;
             }
         }
-        self.collect(true)
+        self.collect(true)?;
+        if let Some(held) = self.held.take() {
+            self.emit_pending(held);
+        }
+        Ok(())
     }
 
     fn send_packet(&mut self, pkt: &Packet) -> Result<()> {
@@ -536,6 +584,8 @@ impl Decoder {
             let _ = self.join_oldest();
         }
         self.pending.clear();
+        self.shown = false;
+        self.held = None;
         self.parser.reset();
         self.frames = std::array::from_fn(|_| None);
     }
@@ -829,5 +879,95 @@ mod tests {
             }
         }
         assert_eq!(decode_all(&mut pooled), expected);
+    }
+
+    #[test]
+    fn av1_seek_target_skips_superseded_and_matches_exact_frames() {
+        let raw = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.ivf"),
+        )
+        .unwrap();
+        let w = u16::from_le_bytes([raw[12], raw[13]]) as u32;
+        let h = u16::from_le_bytes([raw[14], raw[15]]) as u32;
+        let mut packets = Vec::new();
+        let mut pos = 32usize;
+        while pos + 12 <= raw.len() {
+            let sz = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            let pts = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap()) as i64;
+            pos += 12;
+            packets.push(Packet {
+                stream: 0,
+                pts: Some(pts),
+                dts: Some(pts),
+                duration: Some(1),
+                keyframe: packets.is_empty(),
+                data: raw[pos..pos + sz].to_vec(),
+            });
+            pos += sz;
+        }
+        let info = StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Video,
+            codec: rpv_core::Codec::Av1,
+            time_base: rpv_core::Rational { num: 1, den: 25 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: Vec::new(),
+            width: w,
+            height: h,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let mut base = Decoder::new(&info).unwrap();
+        for p in &packets {
+            base.send(p).unwrap();
+        }
+        base.drain().unwrap();
+        let mut all = Vec::new();
+        while let Some(f) = base.receive().unwrap() {
+            all.push((
+                f.pts,
+                f.planes.into_iter().map(|pl| pl.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert!(all.len() >= 3);
+        let target = all[2].0;
+
+        for threads in [1usize, 4] {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads);
+            dec.set_seek_target(Some(target));
+            for p in &packets {
+                dec.send(p).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut got = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                got.push((
+                    f.pts,
+                    f.planes.into_iter().map(|pl| pl.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(got[0], all[0], "preview threads={threads}");
+            assert_eq!(got[1], all[2], "target threads={threads}");
+            assert_eq!(got.len(), all.len() - 1);
+
+            dec.flush();
+            dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+            for p in &packets {
+                dec.send(p).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut tail = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                tail.push((
+                    f.pts,
+                    f.planes.into_iter().map(|pl| pl.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(tail, vec![all[0].clone(), all.last().unwrap().clone()]);
+        }
     }
 }

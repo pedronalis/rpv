@@ -54,34 +54,14 @@ pub fn update_cdf(cdf: &mut [u16], symbol: usize, rate: u32) {
 #[inline]
 pub fn pack_u16_to_u8(src: &[u16], dst: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
-    #[cfg(target_arch = "x86_64")]
-    if src.len() >= 16 && dst.len() >= src.len() && avx2_enabled() {
-        // SAFETY: AVX2 availability verified and `dst.len() >= src.len()`.
-        unsafe {
-            pack_u16_to_u8_avx2(src, dst);
-        }
-        return;
-    }
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = s as u8;
-    }
+    rpv_core::simd::pack_plane_row_with_simd(src, dst, 1, avx2_enabled());
 }
 
 /// Packs 16-bit samples into little-endian bytes (`dst.len() == src.len() * 2`).
 #[inline]
 pub fn pack_u16_le(src: &[u16], dst: &mut [u8]) {
     debug_assert_eq!(dst.len(), src.len() * 2);
-    #[cfg(target_arch = "x86_64")]
-    if src.len() >= 16 && dst.len() >= src.len() * 2 && avx2_enabled() {
-        // SAFETY: AVX2 availability verified and `dst.len() >= src.len() * 2`.
-        unsafe {
-            pack_u16_le_avx2(src, dst);
-        }
-        return;
-    }
-    for (d, &s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-        *d = s.to_le_bytes();
-    }
+    rpv_core::simd::pack_plane_row_with_simd(src, dst, 2, avx2_enabled());
 }
 
 /// Horizontal 8-tap AV1 inter filter over `win[..out.len() + 7]`, writing `i32` rounded by `r0`.
@@ -552,65 +532,6 @@ unsafe fn update_cdf_avx2(cdf: &mut [u16], symbol: usize, rate: u32) {
             cdf[i] += ((target - c) >> rate) as u16;
         }
         i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn pack_u16_to_u8_avx2(src: &[u16], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let n = dst.len();
-    let mut i = 0usize;
-    while i + 32 <= n {
-        // SAFETY: `i + 32 <= src.len() == dst.len()`, unaligned loads/stores are valid.
-        unsafe {
-            let a = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-            let b = _mm256_loadu_si256(src.as_ptr().add(i + 16) as *const __m256i);
-            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(a, b));
-            _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, p);
-        }
-        i += 32;
-    }
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= src.len() == dst.len()`, unaligned load/store is valid.
-        unsafe {
-            let a = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
-            let b = _mm_loadu_si128(src.as_ptr().add(i + 8) as *const __m128i);
-            let p = _mm_packus_epi16(a, b);
-            _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, p);
-        }
-        i += 16;
-    }
-    while i < n {
-        dst[i] = src[i] as u8;
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn pack_u16_le_avx2(src: &[u16], dst: &mut [u8]) {
-    let n = src.len();
-    let bytes = n * 2;
-    let mut i = 0usize;
-    while i + 32 <= bytes {
-        // SAFETY: `src` as bytes has length `bytes >= i + 32`, `dst` is non-overlapping.
-        unsafe {
-            let v = std::arch::x86_64::_mm256_loadu_si256(
-                (src.as_ptr() as *const u8).add(i) as *const std::arch::x86_64::__m256i
-            );
-            std::arch::x86_64::_mm256_storeu_si256(
-                dst.as_mut_ptr().add(i) as *mut std::arch::x86_64::__m256i,
-                v,
-            );
-        }
-        i += 32;
-    }
-    while i < bytes {
-        let s = src[i >> 1].to_le_bytes();
-        dst[i] = s[0];
-        dst[i + 1] = s[1];
-        i += 2;
     }
 }
 

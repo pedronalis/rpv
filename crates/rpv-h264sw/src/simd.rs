@@ -25,22 +25,22 @@ pub fn avx2() -> bool {
 /// Hints the processor to load the cache lines of the first and last sample of `s` (a row of a
 /// motion compensation window spans at most two lines). Nothing is read.
 #[inline(always)]
-pub fn prefetch(s: &[u16]) {
+pub fn prefetch<T>(s: &[T]) {
     #[cfg(target_arch = "x86_64")]
     if let (Some(first), Some(last)) = (s.first(), s.last()) {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         // SAFETY: SSE is part of x86_64; prefetch never faults and both addresses are samples
         // of `s`.
         unsafe {
-            _mm_prefetch::<_MM_HINT_T0>((first as *const u16).cast());
-            _mm_prefetch::<_MM_HINT_T0>((last as *const u16).cast());
+            _mm_prefetch::<_MM_HINT_T0>((first as *const T).cast());
+            _mm_prefetch::<_MM_HINT_T0>((last as *const T).cast());
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = s;
 }
 
-/// `crate::mc::luma_block_impl`, with the 16 and 8 sample wide partitions
+/// `crate::mc::luma_block_impl`, with the 16, 8, and 4 sample wide partitions
 /// through the AVX2 kernel of `luma`.
 #[allow(clippy::too_many_arguments)]
 pub fn luma_block(
@@ -54,14 +54,17 @@ pub fn luma_block(
     out: &mut [u16],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if avx2() && (w == 16 || w == 8) && h <= 16 && h.is_multiple_of(2) {
+    if avx2()
+        && h <= 16
+        && (((w == 16 || w == 8) && h.is_multiple_of(2)) || (w == 4 && h.is_multiple_of(4)))
+    {
         // SAFETY: avx2() confirmed that this processor executes AVX2.
         return unsafe { luma::block(pic, plane, x, y, mv, w, h, out) };
     }
     crate::mc::luma_block_impl(pic, plane, x, y, mv, w, h, out)
 }
 
-/// `crate::mc::chroma_block_impl`, with the 8 and 4 sample wide partitions through the AVX2
+/// `crate::mc::chroma_block_impl`, with the 8, 4, and 2 sample wide partitions through the AVX2
 /// kernel of `chroma`.
 #[allow(clippy::too_many_arguments)]
 pub fn chroma_block(
@@ -75,16 +78,15 @@ pub fn chroma_block(
     out: &mut [u16],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if avx2() && h <= 16 && ((w == 8 && h.is_multiple_of(2)) || (w == 4 && h.is_multiple_of(4))) {
+    if avx2() && h <= 16 && matches!(w, 8 | 4 | 2) && h >= 2 && h.is_multiple_of(2) {
         // SAFETY: avx2() confirmed that this processor executes AVX2.
         return unsafe { chroma::block(pic, comp, x, y, mv, w, h, out) };
     }
     crate::mc::chroma_block_impl(pic, comp, x, y, mv, w, h, out)
 }
 
-/// The chroma interpolation (equation 8-270) in sixteen 16-bit lanes: two output rows of an 8
-/// wide partition, or four of a 4 wide one, per vector. The weights sum to 64 and samples have
-/// at most 10 bits, so the weighted sum and its rounding fit 16 bits unsigned.
+/// The chroma interpolation (equation 8-270) in 16-bit lanes: two output rows of an 8 wide
+/// partition or four of a 4 wide one per 256-bit vector, plus 128-bit handling for `4x2` and `w == 2`.
 #[cfg(target_arch = "x86_64")]
 mod chroma {
     use crate::mc::{RefPic, TILE, TILE_W};
@@ -92,7 +94,7 @@ mod chroma {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn ld8(s: &[u16]) -> __m128i {
+    fn ld8_u16(s: &[u16]) -> __m128i {
         let s = &s[..8];
         // SAFETY: `s` holds the 8 samples (16 bytes) read.
         unsafe { _mm_loadu_si128(s.as_ptr().cast()) }
@@ -100,28 +102,189 @@ mod chroma {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn ld4(s: &[u16]) -> __m128i {
+    fn ld4_u16(s: &[u16]) -> __m128i {
         let s = &s[..4];
         // SAFETY: `s` holds the 4 samples (8 bytes) read.
         unsafe { _mm_loadl_epi64(s.as_ptr().cast()) }
     }
 
-    /// Output vector `v` of window row offset `r` from column `k`.
-    macro_rules! at {
-        ($w:expr, $rows:expr, $v:expr, $r:expr, $k:expr) => {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld2_u16(s: &[u16]) -> __m128i {
+        let v = (i32::from(s[1]) << 16) | i32::from(s[0]);
+        _mm_cvtsi32_si128(v)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld8_u8(s: &[u8]) -> __m128i {
+        let s = &s[..8];
+        // SAFETY: `s` holds the 8 bytes read and widened to 8 u16 lanes.
+        _mm_cvtepu8_epi16(unsafe { _mm_loadl_epi64(s.as_ptr().cast()) })
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld4_u8(s: &[u8]) -> __m128i {
+        let v = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        _mm_cvtepu8_epi16(_mm_cvtsi32_si128(v))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld2_u8(s: &[u8]) -> __m128i {
+        let v = i32::from(s[0]) | (i32::from(s[1]) << 8);
+        _mm_cvtepu8_epi16(_mm_cvtsi32_si128(v))
+    }
+
+    macro_rules! at256 {
+        ($w:expr, $rows:expr, $v:expr, $r:expr, $k:expr, $ld8:ident, $ld4:ident) => {
             if $w == 8 {
                 _mm256_set_m128i(
-                    ld8(&$rows[2 * $v + 1 + $r][$k..]),
-                    ld8(&$rows[2 * $v + $r][$k..]),
+                    $ld8(&$rows[2 * $v + 1 + $r][$k..]),
+                    $ld8(&$rows[2 * $v + $r][$k..]),
                 )
             } else {
-                let row = |i: usize| ld4(&$rows[4 * $v + i + $r][$k..]);
+                let row = |i: usize| $ld4(&$rows[4 * $v + i + $r][$k..]);
                 _mm256_set_m128i(
                     _mm_unpacklo_epi64(row(2), row(3)),
                     _mm_unpacklo_epi64(row(0), row(1)),
                 )
             }
         };
+    }
+
+    macro_rules! filter256_impl {
+        ($W:expr, $rows:expr, $h:expr, $weights:expr, $out:expr, $ld8:ident, $ld4:ident) => {{
+            let [wa, wb, wc, wd] = $weights.map(|w| _mm256_set1_epi16(w as i16));
+            let round = _mm256_set1_epi16(32);
+            for (v, d) in $out[..$W * $h]
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let s = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(at256!($W, $rows, v, 0, 0, $ld8, $ld4), wa),
+                        _mm256_mullo_epi16(at256!($W, $rows, v, 0, 1, $ld8, $ld4), wb),
+                    ),
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(at256!($W, $rows, v, 1, 0, $ld8, $ld4), wc),
+                        _mm256_mullo_epi16(at256!($W, $rows, v, 1, 1, $ld8, $ld4), wd),
+                    ),
+                );
+                // SAFETY: `d` holds the 16 samples (32 bytes) written.
+                unsafe {
+                    _mm256_storeu_si256(
+                        d.as_mut_ptr().cast(),
+                        _mm256_srli_epi16::<6>(_mm256_add_epi16(s, round)),
+                    )
+                };
+            }
+        }};
+    }
+
+    macro_rules! filter_small_impl {
+        ($w:expr, $rows:expr, $h:expr, $weights:expr, $out:expr, $ld4:ident, $ld2:ident) => {{
+            let [wa, wb, wc, wd] = $weights.map(|w| _mm_set1_epi16(w as i16));
+            let round = _mm_set1_epi16(32);
+            if $w == 4 {
+                // `h == 2`: 8 output samples fit in a single 128-bit vector.
+                let row = |r: usize, k: usize| {
+                    _mm_unpacklo_epi64($ld4(&$rows[r][k..]), $ld4(&$rows[r + 1][k..]))
+                };
+                let s = _mm_add_epi16(
+                    _mm_add_epi16(
+                        _mm_mullo_epi16(row(0, 0), wa),
+                        _mm_mullo_epi16(row(0, 1), wb),
+                    ),
+                    _mm_add_epi16(
+                        _mm_mullo_epi16(row(1, 0), wc),
+                        _mm_mullo_epi16(row(1, 1), wd),
+                    ),
+                );
+                let out = &mut $out[..8];
+                // SAFETY: `out` holds 8 u16 samples (16 bytes).
+                unsafe {
+                    _mm_storeu_si128(
+                        out.as_mut_ptr().cast(),
+                        _mm_srli_epi16::<6>(_mm_add_epi16(s, round)),
+                    );
+                }
+            } else {
+                // `w == 2`, `h` even: 2 rows (4 samples) or 4 rows (8 samples) per pass.
+                let mut y = 0usize;
+                while y + 4 <= $h {
+                    let g4 = |r: usize, k: usize| {
+                        let lo = _mm_unpacklo_epi32($ld2(&$rows[r][k..]), $ld2(&$rows[r + 1][k..]));
+                        let hi =
+                            _mm_unpacklo_epi32($ld2(&$rows[r + 2][k..]), $ld2(&$rows[r + 3][k..]));
+                        _mm_unpacklo_epi64(lo, hi)
+                    };
+                    let s = _mm_add_epi16(
+                        _mm_add_epi16(_mm_mullo_epi16(g4(y, 0), wa), _mm_mullo_epi16(g4(y, 1), wb)),
+                        _mm_add_epi16(
+                            _mm_mullo_epi16(g4(y + 1, 0), wc),
+                            _mm_mullo_epi16(g4(y + 1, 1), wd),
+                        ),
+                    );
+                    let dst = &mut $out[y * 2..][..8];
+                    // SAFETY: `dst` holds 8 u16 samples (16 bytes).
+                    unsafe {
+                        _mm_storeu_si128(
+                            dst.as_mut_ptr().cast(),
+                            _mm_srli_epi16::<6>(_mm_add_epi16(s, round)),
+                        );
+                    }
+                    y += 4;
+                }
+                if y < $h {
+                    let g2 = |r: usize, k: usize| {
+                        _mm_unpacklo_epi32($ld2(&$rows[r][k..]), $ld2(&$rows[r + 1][k..]))
+                    };
+                    let s = _mm_add_epi16(
+                        _mm_add_epi16(_mm_mullo_epi16(g2(y, 0), wa), _mm_mullo_epi16(g2(y, 1), wb)),
+                        _mm_add_epi16(
+                            _mm_mullo_epi16(g2(y + 1, 0), wc),
+                            _mm_mullo_epi16(g2(y + 1, 1), wd),
+                        ),
+                    );
+                    let dst = &mut $out[y * 2..][..4];
+                    // SAFETY: `dst` holds 4 u16 samples (8 bytes).
+                    unsafe {
+                        _mm_storel_epi64(
+                            dst.as_mut_ptr().cast(),
+                            _mm_srli_epi16::<6>(_mm_add_epi16(s, round)),
+                        );
+                    }
+                }
+            }
+        }};
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn dispatch_u16(w: usize, rows: &[&[u16]; TILE], h: usize, weights: [i32; 4], out: &mut [u16]) {
+        match (w, h) {
+            (8, _) => filter256_impl!(8, rows, h, weights, out, ld8_u16, ld4_u16),
+            (4, h) if h.is_multiple_of(4) => {
+                filter256_impl!(4, rows, h, weights, out, ld8_u16, ld4_u16)
+            }
+            (4 | 2, _) => filter_small_impl!(w, rows, h, weights, out, ld4_u16, ld2_u16),
+            _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn dispatch_u8(w: usize, rows: &[&[u8]; TILE], h: usize, weights: [i32; 4], out: &mut [u16]) {
+        match (w, h) {
+            (8, _) => filter256_impl!(8, rows, h, weights, out, ld8_u8, ld4_u8),
+            (4, h) if h.is_multiple_of(4) => {
+                filter256_impl!(4, rows, h, weights, out, ld8_u8, ld4_u8)
+            }
+            (4 | 2, _) => filter_small_impl!(w, rows, h, weights, out, ld4_u8, ld2_u8),
+            _ => unreachable!(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -139,56 +302,30 @@ mod chroma {
         let (cw, ch) = (pic.chroma_width, pic.chroma_height);
         let (x0, y0, weights) = pic.chroma_source(x, y, mv);
         let p = 1 + comp;
-        // Rows of w + 1 samples from column x0: the picture's own rows when it has them,
-        // otherwise the edge-replicated window.
-        let scratch;
-        let mut rows: [&[u16]; TILE] = [&[]; TILE];
         if x0 >= 0 && x0 as usize + w < cw {
-            pic.rows(p, ch, (x0 as usize, w + 1), y0, h + 1, &mut rows);
+            if pic.is_u8() {
+                let mut rows: [&[u8]; TILE] = [&[]; TILE];
+                pic.rows_u8(p, ch, (x0 as usize, w + 1), y0, h + 1, &mut rows);
+                dispatch_u8(w, &rows, h, weights, out);
+                return;
+            }
+            let mut rows: [&[u16]; TILE] = [&[]; TILE];
+            pic.rows_u16(p, ch, (x0 as usize, w + 1), y0, h + 1, &mut rows);
+            dispatch_u16(w, &rows, h, weights, out);
         } else {
             let mut tile = [[0u16; TILE_W]; TILE];
             pic.window(p, (cw, ch), x0, y0, w + 1, h + 1, &mut tile);
-            scratch = tile;
-            for (r, s) in rows.iter_mut().zip(&scratch) {
+            let mut rows: [&[u16]; TILE] = [&[]; TILE];
+            for (r, s) in rows.iter_mut().zip(&tile) {
                 *r = s;
             }
-        }
-        if w == 8 {
-            filter::<8>(&rows, h, weights, out);
-        } else {
-            filter::<4>(&rows, h, weights, out);
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    fn filter<const W: usize>(rows: &[&[u16]; TILE], h: usize, weights: [i32; 4], out: &mut [u16]) {
-        let [wa, wb, wc, wd] = weights.map(|w| _mm256_set1_epi16(w as i16));
-        let round = _mm256_set1_epi16(32);
-        for (v, d) in out[..W * h].as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let s = _mm256_add_epi16(
-                _mm256_add_epi16(
-                    _mm256_mullo_epi16(at!(W, rows, v, 0, 0), wa),
-                    _mm256_mullo_epi16(at!(W, rows, v, 0, 1), wb),
-                ),
-                _mm256_add_epi16(
-                    _mm256_mullo_epi16(at!(W, rows, v, 1, 0), wc),
-                    _mm256_mullo_epi16(at!(W, rows, v, 1, 1), wd),
-                ),
-            );
-            // SAFETY: `d` holds the 16 samples (32 bytes) written.
-            unsafe {
-                _mm256_storeu_si256(
-                    d.as_mut_ptr().cast(),
-                    _mm256_srli_epi16::<6>(_mm256_add_epi16(s, round)),
-                )
-            }
+            dispatch_u16(w, &rows, h, weights, out);
         }
     }
 }
 
 /// The luma interpolation of Table 8-12 in sixteen 16-bit lanes: one output row of a 16 wide
-/// partition, or two rows of an 8 wide one, per vector. The six-tap sums wrap in 16 bits, which
-/// is exact once offset: for samples of at most 10 bits a sum lies in [-10230, 42966].
+/// partition, two rows of an 8 wide one, or four rows of a 4 wide one per vector.
 #[cfg(target_arch = "x86_64")]
 mod luma {
     use crate::mc::{RefPic, TILE, TILE_W};
@@ -196,7 +333,7 @@ mod luma {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn ld16(s: &[u16]) -> __m256i {
+    fn ld16_u16(s: &[u16]) -> __m256i {
         let s = &s[..16];
         // SAFETY: `s` holds the 16 samples (32 bytes) read.
         unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
@@ -204,10 +341,82 @@ mod luma {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn ld8x2(lo: &[u16], hi: &[u16]) -> __m256i {
+    fn ld8_u16_128(s: &[u16]) -> __m128i {
+        let s = &s[..8];
+        // SAFETY: `s` holds the 8 samples (16 bytes) read.
+        unsafe { _mm_loadu_si128(s.as_ptr().cast()) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld4_u16_128(s: &[u16]) -> __m128i {
+        let s = &s[..4];
+        // SAFETY: `s` holds the 4 samples (8 bytes) read.
+        unsafe { _mm_loadl_epi64(s.as_ptr().cast()) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld8x2_u16(lo: &[u16], hi: &[u16]) -> __m256i {
         let (lo, hi) = (&lo[..8], &hi[..8]);
         // SAFETY: each slice holds the 8 samples (16 bytes) read from it.
         unsafe { _mm256_loadu2_m128i(hi.as_ptr().cast(), lo.as_ptr().cast()) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld4x4_u16(r0: &[u16], r1: &[u16], r2: &[u16], r3: &[u16]) -> __m256i {
+        _mm256_set_m128i(
+            _mm_unpacklo_epi64(ld4_u16_128(r2), ld4_u16_128(r3)),
+            _mm_unpacklo_epi64(ld4_u16_128(r0), ld4_u16_128(r1)),
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld16_u8(s: &[u8]) -> __m256i {
+        let s = &s[..16];
+        // SAFETY: `s` holds 16 bytes read and widened to 16 u16 lanes.
+        _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(s.as_ptr().cast()) })
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld8_u8_128(s: &[u8]) -> __m128i {
+        let s = &s[..8];
+        // SAFETY: `s` holds 8 bytes read and widened to 8 u16 lanes.
+        _mm_cvtepu8_epi16(unsafe { _mm_loadl_epi64(s.as_ptr().cast()) })
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld4_u8_128(s: &[u8]) -> __m128i {
+        let v = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        _mm_cvtepu8_epi16(_mm_cvtsi32_si128(v))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld8x2_u8(lo: &[u8], hi: &[u8]) -> __m256i {
+        let (lo, hi) = (&lo[..8], &hi[..8]);
+        // SAFETY: each slice holds 8 bytes read and packed for zero-extension to 16 u16 lanes.
+        let packed = unsafe {
+            _mm_unpacklo_epi64(
+                _mm_loadl_epi64(lo.as_ptr().cast()),
+                _mm_loadl_epi64(hi.as_ptr().cast()),
+            )
+        };
+        _mm256_cvtepu8_epi16(packed)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld4x4_u8(r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8]) -> __m256i {
+        let b0 = i32::from_le_bytes([r0[0], r0[1], r0[2], r0[3]]);
+        let b1 = i32::from_le_bytes([r1[0], r1[1], r1[2], r1[3]]);
+        let b2 = i32::from_le_bytes([r2[0], r2[1], r2[2], r2[3]]);
+        let b3 = i32::from_le_bytes([r3[0], r3[1], r3[2], r3[3]]);
+        _mm256_cvtepu8_epi16(_mm_setr_epi32(b0, b1, b2, b3))
     }
 
     #[target_feature(enable = "avx2")]
@@ -218,14 +427,19 @@ mod luma {
         unsafe { _mm256_storeu_si256(d.as_mut_ptr().cast(), v) }
     }
 
-    /// Output vector `v` of window row offset `r` from column `k`; a macro so that it always
-    /// inlines (`#[inline(always)]` does not combine with `#[target_feature]`).
-    macro_rules! at {
-        ($w:expr, $rows:expr, $v:expr, $r:expr, $k:expr) => {
+    macro_rules! at_src {
+        ($w:expr, $rows:expr, $v:expr, $r:expr, $k:expr, $ld16:ident, $ld8x2:ident, $ld4x4:ident) => {
             if $w == 16 {
-                ld16(&$rows[$v + $r][$k..])
+                $ld16(&$rows[$v + $r][$k..])
+            } else if $w == 8 {
+                $ld8x2(&$rows[2 * $v + $r][$k..], &$rows[2 * $v + 1 + $r][$k..])
             } else {
-                ld8x2(&$rows[2 * $v + $r][$k..], &$rows[2 * $v + 1 + $r][$k..])
+                $ld4x4(
+                    &$rows[4 * $v + $r][$k..],
+                    &$rows[4 * $v + 1 + $r][$k..],
+                    &$rows[4 * $v + 2 + $r][$k..],
+                    &$rows[4 * $v + 3 + $r][$k..],
+                )
             }
         };
     }
@@ -239,30 +453,36 @@ mod luma {
         _mm256_sub_epi16(_mm256_add_epi16(_mm256_add_epi16(a, f), cd), be)
     }
 
-    /// The six-tap along window row offset `r`, from column 0.
-    macro_rules! hpass {
-        ($w:expr, $rows:expr, $v:expr, $r:expr) => {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn tap128(a: __m128i, b: __m128i, c: __m128i, d: __m128i, e: __m128i, f: __m128i) -> __m128i {
+        let cd = _mm_mullo_epi16(_mm_add_epi16(c, d), _mm_set1_epi16(20));
+        let be = _mm_mullo_epi16(_mm_add_epi16(b, e), _mm_set1_epi16(5));
+        _mm_sub_epi16(_mm_add_epi16(_mm_add_epi16(a, f), cd), be)
+    }
+
+    macro_rules! hpass_src {
+        ($w:expr, $rows:expr, $v:expr, $r:expr, $ld16:ident, $ld8x2:ident, $ld4x4:ident) => {
             tap(
-                at!($w, $rows, $v, $r, 0),
-                at!($w, $rows, $v, $r, 1),
-                at!($w, $rows, $v, $r, 2),
-                at!($w, $rows, $v, $r, 3),
-                at!($w, $rows, $v, $r, 4),
-                at!($w, $rows, $v, $r, 5),
+                at_src!($w, $rows, $v, $r, 0, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, $r, 1, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, $r, 2, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, $r, 3, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, $r, 4, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, $r, 5, $ld16, $ld8x2, $ld4x4),
             )
         };
     }
 
-    /// The six-tap down column `k`, from window row offset 0.
-    macro_rules! vpass {
-        ($w:expr, $rows:expr, $v:expr, $k:expr) => {
+    macro_rules! vpass_src {
+        ($w:expr, $rows:expr, $v:expr, $k:expr, $ld16:ident, $ld8x2:ident, $ld4x4:ident) => {
             tap(
-                at!($w, $rows, $v, 0, $k),
-                at!($w, $rows, $v, 1, $k),
-                at!($w, $rows, $v, 2, $k),
-                at!($w, $rows, $v, 3, $k),
-                at!($w, $rows, $v, 4, $k),
-                at!($w, $rows, $v, 5, $k),
+                at_src!($w, $rows, $v, 0, $k, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, 1, $k, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, 2, $k, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, 3, $k, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, 4, $k, $ld16, $ld8x2, $ld4x4),
+                at_src!($w, $rows, $v, 5, $k, $ld16, $ld8x2, $ld4x4),
             )
         };
     }
@@ -292,20 +512,18 @@ mod luma {
     #[inline]
     fn jpass<const W: usize>(sums: &[&[u16]], v: usize, max: __m256i) -> __m256i {
         let (s0, s1, s2) = (
-            at!(W, sums, v, 0, 0),
-            at!(W, sums, v, 1, 0),
-            at!(W, sums, v, 2, 0),
+            at_src!(W, sums, v, 0, 0, ld16_u16, ld8x2_u16, ld4x4_u16),
+            at_src!(W, sums, v, 1, 0, ld16_u16, ld8x2_u16, ld4x4_u16),
+            at_src!(W, sums, v, 2, 0, ld16_u16, ld8x2_u16, ld4x4_u16),
         );
         let (s3, s4, s5) = (
-            at!(W, sums, v, 3, 0),
-            at!(W, sums, v, 4, 0),
-            at!(W, sums, v, 5, 0),
+            at_src!(W, sums, v, 3, 0, ld16_u16, ld8x2_u16, ld4x4_u16),
+            at_src!(W, sums, v, 4, 0, ld16_u16, ld8x2_u16, ld4x4_u16),
+            at_src!(W, sums, v, 5, 0, ld16_u16, ld8x2_u16, ld4x4_u16),
         );
-        // Pairs of i16 coefficients, the first in the low half.
         let c01 = _mm256_set1_epi32((-5i32 << 16) | 1);
         let c23 = _mm256_set1_epi32((20 << 16) | 20);
         let c45 = _mm256_set1_epi32((1 << 16) | (-5i32 & 0xffff));
-        // The taps sum to 32: the bias adds 32 * BIAS, and the rounding 512.
         let round = _mm256_set1_epi32(32 * i32::from(BIAS) + 512);
         macro_rules! sum {
             ($unpack:ident) => {{
@@ -320,9 +538,143 @@ mod luma {
             }};
         }
         let (lo, hi) = (sum!(_mm256_unpacklo_epi16), sum!(_mm256_unpackhi_epi16));
-        // Both unpack and pack work within 128-bit lanes, so the sample order comes back.
         let j = _mm256_packs_epi32(lo, hi);
         _mm256_min_epi16(_mm256_max_epi16(j, _mm256_setzero_si256()), max)
+    }
+
+    macro_rules! luma_filter_kernel {
+        ($W:expr, $rows:expr, $h:expr, $fx:expr, $fy:expr, $max:expr, $out:expr,
+         $ld16:ident, $ld8x2:ident, $ld4x4:ident, $ld8_128:ident, $ld4_128:ident) => {{
+            let n = $W * $h / 16;
+            let max = _mm256_set1_epi16($max as i16);
+            let (qx, qy) = (2 + usize::from($fx == 3), 2 + usize::from($fy == 3));
+            let out = &mut $out[..16 * n];
+            let fx2 = $fx == 2;
+            if (fx2 || $fy == 2) && $fx != 0 && $fy != 0 {
+                // Horizontal sums of only the partition's W columns per row, keeping window width at tw.
+                let mut sums = [[0u16; 16]; TILE];
+                let bias256 = _mm256_set1_epi16(BIAS);
+                let bias128 = _mm_set1_epi16(BIAS);
+                for (i, s) in sums.iter_mut().enumerate().take($h + 5) {
+                    if $W == 16 {
+                        let raw = hpass_src!(16, $rows, i, 0, $ld16, $ld8x2, $ld4x4);
+                        st16(s, _mm256_sub_epi16(raw, bias256));
+                    } else if $W == 8 {
+                        let raw = tap128(
+                            $ld8_128(&$rows[i][0..]),
+                            $ld8_128(&$rows[i][1..]),
+                            $ld8_128(&$rows[i][2..]),
+                            $ld8_128(&$rows[i][3..]),
+                            $ld8_128(&$rows[i][4..]),
+                            $ld8_128(&$rows[i][5..]),
+                        );
+                        let biased = _mm_sub_epi16(raw, bias128);
+                        // SAFETY: `s` holds 16 u16 samples; storing 8 u16 at the front is in-bounds.
+                        unsafe { _mm_storeu_si128(s.as_mut_ptr().cast(), biased) };
+                    } else {
+                        let raw = tap128(
+                            $ld4_128(&$rows[i][0..]),
+                            $ld4_128(&$rows[i][1..]),
+                            $ld4_128(&$rows[i][2..]),
+                            $ld4_128(&$rows[i][3..]),
+                            $ld4_128(&$rows[i][4..]),
+                            $ld4_128(&$rows[i][5..]),
+                        );
+                        let biased = _mm_sub_epi16(raw, bias128);
+                        // SAFETY: `s` holds 16 u16 samples; storing 4 u16 at the front is in-bounds.
+                        unsafe { _mm_storel_epi64(s.as_mut_ptr().cast(), biased) };
+                    }
+                }
+                let mut srows: [&[u16]; TILE] = [&[]; TILE];
+                for (r, s) in srows.iter_mut().zip(&sums) {
+                    *r = s;
+                }
+                for v in 0..n {
+                    let j = jpass::<$W>(&srows, v, max);
+                    let d = if fx2 && $fy == 2 {
+                        j
+                    } else if fx2 {
+                        let b = _mm256_add_epi16(
+                            at_src!($W, &srows, v, qy, 0, ld16_u16, ld8x2_u16, ld4x4_u16),
+                            bias256,
+                        );
+                        avg(half(b, max), j)
+                    } else {
+                        avg(
+                            half(vpass_src!($W, $rows, v, qx, $ld16, $ld8x2, $ld4x4), max),
+                            j,
+                        )
+                    };
+                    st16(&mut out[16 * v..], d);
+                }
+                return;
+            }
+            for v in 0..n {
+                let d = match ($fx, $fy) {
+                    (0, 0) => at_src!($W, $rows, v, 0, 0, $ld16, $ld8x2, $ld4x4),
+                    (_, 0) => {
+                        let b = half(hpass_src!($W, $rows, v, 0, $ld16, $ld8x2, $ld4x4), max);
+                        if fx2 {
+                            b
+                        } else {
+                            avg(b, at_src!($W, $rows, v, 0, qx, $ld16, $ld8x2, $ld4x4))
+                        }
+                    }
+                    (0, _) => {
+                        let b = half(vpass_src!($W, $rows, v, 0, $ld16, $ld8x2, $ld4x4), max);
+                        if $fy == 2 {
+                            b
+                        } else {
+                            avg(b, at_src!($W, $rows, v, qy, 0, $ld16, $ld8x2, $ld4x4))
+                        }
+                    }
+                    _ => avg(
+                        half(hpass_src!($W, $rows, v, qy, $ld16, $ld8x2, $ld4x4), max),
+                        half(vpass_src!($W, $rows, v, qx, $ld16, $ld8x2, $ld4x4), max),
+                    ),
+                };
+                st16(&mut out[16 * v..], d);
+            }
+        }};
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn filter_u16<const W: usize>(
+        rows: &[&[u16]; TILE],
+        h: usize,
+        fx: i32,
+        fy: i32,
+        max: i32,
+        out: &mut [u16],
+    ) {
+        luma_filter_kernel!(
+            W,
+            rows,
+            h,
+            fx,
+            fy,
+            max,
+            out,
+            ld16_u16,
+            ld8x2_u16,
+            ld4x4_u16,
+            ld8_u16_128,
+            ld4_u16_128
+        );
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn filter_u8<const W: usize>(
+        rows: &[&[u8]; TILE],
+        h: usize,
+        fx: i32,
+        fy: i32,
+        max: i32,
+        out: &mut [u16],
+    ) {
+        luma_filter_kernel!(
+            W, rows, h, fx, fy, max, out, ld16_u8, ld8x2_u8, ld4x4_u8, ld8_u8_128, ld4_u8_128
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,91 +697,36 @@ mod luma {
             h + if fy == 0 { 0 } else { 5 },
         );
         let (xs, ys) = (x0 - left, y0 - top);
-        // Rows of TILE_W samples from column xs: the picture's own rows when it has them,
-        // otherwise the edge-replicated window.
-        let scratch;
-        let mut rows: [&[u16]; TILE] = [&[]; TILE];
-        if xs >= 0 && xs as usize + TILE_W <= pic.width {
-            pic.rows(plane, pic.height, (xs as usize, TILE_W), ys, th, &mut rows);
+        if xs >= 0 && xs as usize + tw <= pic.width {
+            if pic.is_u8() {
+                let mut rows: [&[u8]; TILE] = [&[]; TILE];
+                pic.rows_u8(plane, pic.height, (xs as usize, tw), ys, th, &mut rows);
+                match w {
+                    16 => filter_u8::<16>(&rows, h, fx, fy, pic.sample_max(), out),
+                    8 => filter_u8::<8>(&rows, h, fx, fy, pic.sample_max(), out),
+                    _ => filter_u8::<4>(&rows, h, fx, fy, pic.sample_max(), out),
+                }
+                return;
+            }
+            let mut rows: [&[u16]; TILE] = [&[]; TILE];
+            pic.rows_u16(plane, pic.height, (xs as usize, tw), ys, th, &mut rows);
+            match w {
+                16 => filter_u16::<16>(&rows, h, fx, fy, pic.sample_max(), out),
+                8 => filter_u16::<8>(&rows, h, fx, fy, pic.sample_max(), out),
+                _ => filter_u16::<4>(&rows, h, fx, fy, pic.sample_max(), out),
+            }
         } else {
             let mut tile = [[0u16; TILE_W]; TILE];
             pic.window(plane, (pic.width, pic.height), xs, ys, tw, th, &mut tile);
-            scratch = tile;
-            for (r, s) in rows.iter_mut().zip(&scratch) {
+            let mut rows: [&[u16]; TILE] = [&[]; TILE];
+            for (r, s) in rows.iter_mut().zip(&tile) {
                 *r = s;
             }
-        }
-        if w == 16 {
-            filter::<16>(&rows, h, fx, fy, pic.sample_max(), out);
-        } else {
-            filter::<8>(&rows, h, fx, fy, pic.sample_max(), out);
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    fn filter<const W: usize>(
-        rows: &[&[u16]; TILE],
-        h: usize,
-        fx: i32,
-        fy: i32,
-        max: i32,
-        out: &mut [u16],
-    ) {
-        let n = W * h / 16;
-        let max = _mm256_set1_epi16(max as i16);
-        let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
-        let out = &mut out[..16 * n];
-        let fx2 = fx == 2;
-        if (fx2 || fy == 2) && fx != 0 && fy != 0 {
-            // Horizontal sums of every window row, biased into i16, for the centre sample j.
-            let mut sums = [[0u16; 16]; TILE];
-            for (i, s) in sums.iter_mut().enumerate().take(h + 5) {
-                let raw = hpass!(16, rows, i, 0);
-                st16(s, _mm256_sub_epi16(raw, _mm256_set1_epi16(BIAS)));
+            match w {
+                16 => filter_u16::<16>(&rows, h, fx, fy, pic.sample_max(), out),
+                8 => filter_u16::<8>(&rows, h, fx, fy, pic.sample_max(), out),
+                _ => filter_u16::<4>(&rows, h, fx, fy, pic.sample_max(), out),
             }
-            let mut srows: [&[u16]; TILE] = [&[]; TILE];
-            for (r, s) in srows.iter_mut().zip(&sums) {
-                *r = s;
-            }
-            for v in 0..n {
-                let j = jpass::<W>(&srows, v, max);
-                let d = if fx2 && fy == 2 {
-                    j
-                } else if fx2 {
-                    let b = _mm256_add_epi16(at!(W, &srows, v, qy, 0), _mm256_set1_epi16(BIAS));
-                    avg(half(b, max), j)
-                } else {
-                    avg(half(vpass!(W, rows, v, qx), max), j)
-                };
-                st16(&mut out[16 * v..], d);
-            }
-            return;
-        }
-        for v in 0..n {
-            let d = match (fx, fy) {
-                (0, 0) => at!(W, rows, v, 0, 0),
-                (_, 0) => {
-                    let b = half(hpass!(W, rows, v, 0), max);
-                    if fx2 {
-                        b
-                    } else {
-                        avg(b, at!(W, rows, v, 0, qx))
-                    }
-                }
-                (0, _) => {
-                    let b = half(vpass!(W, rows, v, 0), max);
-                    if fy == 2 {
-                        b
-                    } else {
-                        avg(b, at!(W, rows, v, qy, 0))
-                    }
-                }
-                _ => avg(
-                    half(hpass!(W, rows, v, qy), max),
-                    half(vpass!(W, rows, v, qx), max),
-                ),
-            };
-            st16(&mut out[16 * v..], d);
         }
     }
 }
@@ -455,7 +752,11 @@ pub fn put_idct<const W: usize>(
         // SAFETY: avx2() confirmed that this processor executes AVX2.
         unsafe {
             if W == 4 {
-                residual::put4(d, pred, dst, stride, max);
+                if max == 255 && d.iter().all(|&c| (-2600..=2600).contains(&c)) {
+                    residual::put4_i16(d, pred, dst, stride);
+                } else {
+                    residual::put4(d, pred, dst, stride, max);
+                }
             } else {
                 residual::put8(d, pred, dst, stride, max);
             }
@@ -524,6 +825,79 @@ mod residual {
             // SAFETY: `out` holds the 4 samples (8 bytes) written.
             unsafe { _mm_storel_epi64(out.as_mut_ptr().cast(), _mm_packus_epi32(s, s)) };
         }};
+    }
+
+    /// Transposes four rows of four i16 (in low 64 bits) in place.
+    macro_rules! transpose4_i16 {
+        ($a:ident, $b:ident, $c:ident, $d:ident) => {{
+            let t0 = _mm_unpacklo_epi16($a, $b);
+            let t1 = _mm_unpacklo_epi16($c, $d);
+            let u0 = _mm_unpacklo_epi32(t0, t1);
+            let u1 = _mm_unpackhi_epi32(t0, t1);
+            $a = u0;
+            $b = _mm_srli_si128::<8>(u0);
+            $c = u1;
+            $d = _mm_srli_si128::<8>(u1);
+        }};
+    }
+
+    /// The 4-point butterfly of `transform::idct_4x4` in i16 lanes in place.
+    macro_rules! butterfly4_i16 {
+        ($a:ident, $b:ident, $c:ident, $d:ident) => {{
+            let e0 = _mm_add_epi16($a, $c);
+            let e1 = _mm_sub_epi16($a, $c);
+            let e2 = _mm_sub_epi16(_mm_srai_epi16::<1>($b), $d);
+            let e3 = _mm_add_epi16($b, _mm_srai_epi16::<1>($d));
+            $a = _mm_add_epi16(e0, e3);
+            $b = _mm_add_epi16(e1, e2);
+            $c = _mm_sub_epi16(e1, e2);
+            $d = _mm_sub_epi16(e0, e3);
+        }};
+    }
+
+    /// Adds 16-bit residual row `r` (four i16 in low 64 bits) to 8-bit prediction row `y`, clips to `[0, 255]` and stores it.
+    macro_rules! put_row4_i16 {
+        ($pred:expr, $dst:expr, $stride:expr, $y:expr, $r:expr, $round:expr, $zero:expr, $max:expr) => {{
+            let r = _mm_srai_epi16::<6>(_mm_add_epi16($r, $round));
+            let at = $y * $stride;
+            let p = match $pred {
+                Some(p) => &p[4 * $y..][..4],
+                None => &$dst[at..][..4],
+            };
+            // SAFETY: `p` holds the 4 samples (8 bytes) read.
+            let p = unsafe { _mm_loadl_epi64(p.as_ptr().cast()) };
+            let s = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(p, r), $zero), $max);
+            let out = &mut $dst[at..][..4];
+            // SAFETY: `out` holds the 4 samples (8 bytes) written.
+            unsafe { _mm_storel_epi64(out.as_mut_ptr().cast(), s) };
+        }};
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn put4_i16(d: &[i32], pred: Option<&[u16]>, dst: &mut [u16], stride: usize) {
+        let d = &d[..16];
+        // SAFETY: `d` holds the 16 coefficients (64 bytes) in `[-2600, 2600]`, fitting exact i16 passes.
+        let (mut a, mut b, mut c, mut e) = unsafe {
+            let r0 = _mm_loadu_si128(d.as_ptr().cast());
+            let r1 = _mm_loadu_si128(d[4..].as_ptr().cast());
+            let r2 = _mm_loadu_si128(d[8..].as_ptr().cast());
+            let r3 = _mm_loadu_si128(d[12..].as_ptr().cast());
+            (
+                _mm_packs_epi32(r0, r0),
+                _mm_packs_epi32(r1, r1),
+                _mm_packs_epi32(r2, r2),
+                _mm_packs_epi32(r3, r3),
+            )
+        };
+        transpose4_i16!(a, b, c, e);
+        butterfly4_i16!(a, b, c, e);
+        transpose4_i16!(a, b, c, e);
+        butterfly4_i16!(a, b, c, e);
+        let (round, zero, max) = (_mm_set1_epi16(32), _mm_setzero_si128(), _mm_set1_epi16(255));
+        put_row4_i16!(pred, dst, stride, 0, a, round, zero, max);
+        put_row4_i16!(pred, dst, stride, 1, b, round, zero, max);
+        put_row4_i16!(pred, dst, stride, 2, c, round, zero, max);
+        put_row4_i16!(pred, dst, stride, 3, e, round, zero, max);
     }
 
     #[target_feature(enable = "avx2")]
@@ -909,6 +1283,157 @@ mod tests {
         }
         assert_eq!(cases, 12_000);
     }
+
+    #[test]
+    fn put4_i16_boundary_matches_scalar() {
+        let mut rand = rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..400 {
+            let mut d = [[0i32; 4]; 4];
+            for r in &mut d {
+                for c in r.iter_mut() {
+                    *c = match case % 5 {
+                        0 => -2600,
+                        1 => 2600,
+                        2 => -2601,
+                        3 => 2601,
+                        _ => (rand() % 5203) as i32 - 2601,
+                    };
+                }
+            }
+            if case % 5 <= 3 {
+                d[case % 4][(case / 4) % 4] = if case % 2 == 0 { 2600 } else { -2600 };
+                if case % 5 == 2 {
+                    d[3][3] = -2601;
+                } else if case % 5 == 3 {
+                    d[0][0] = 2601;
+                }
+            }
+            let pred: [[u16; 4]; 4] =
+                std::array::from_fn(|_| std::array::from_fn(|_| (rand() % 256) as u16));
+            let want = reference(&d, &pred, 255);
+            let mut dst = vec![0x5555u16; 16 * 4];
+            put_idct(&d, Some(&pred), &mut dst, 16, 255);
+            for y in 0..4 {
+                assert_eq!(&dst[y * 16..][..4], &want[y], "case {case} row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn intra_kernels_match_scalar_reference() {
+        let mut rand = rng(0x517c_c1b7_2722_0a95);
+        for depth in [8u32, 10] {
+            let max = (1i32 << depth) - 1;
+            for _ in 0..64 {
+                let top16: [u16; 16] = std::array::from_fn(|_| (rand() % (max as u64 + 1)) as u16);
+                let left16: [u16; 16] = std::array::from_fn(|_| (rand() % (max as u64 + 1)) as u16);
+                let tl = (rand() % (max as u64 + 1)) as u16;
+                assert_eq!(
+                    intra_16x16_sum(&top16),
+                    top16.iter().map(|&v| u32::from(v)).sum::<u32>()
+                );
+                let mut got16 = [[0u16; 16]; 16];
+                let mut want16 = [[0u16; 16]; 16];
+                intra_16x16_plane(&top16, &left16, tl, max, &mut got16);
+                intra_16x16_plane_scalar(&top16, &left16, tl, max, &mut want16);
+                assert_eq!(got16, want16);
+
+                let top8: [u16; 8] = std::array::from_fn(|_| (rand() % (max as u64 + 1)) as u16);
+                for height in [8usize, 16] {
+                    let mut gotc = [[0u16; 8]; 16];
+                    let mut wantc = [[0u16; 8]; 16];
+                    intra_chroma_plane(&top8, &left16, tl, height, max, &mut gotc);
+                    intra_chroma_plane_scalar(&top8, &left16, tl, height, max, &mut wantc);
+                    assert_eq!(&gotc[..height], &wantc[..height]);
+                }
+
+                let tr8: [u16; 8] = std::array::from_fn(|_| (rand() % (max as u64 + 1)) as u16);
+                let lf8: [u16; 8] = std::array::from_fn(|_| (rand() % (max as u64 + 1)) as u16);
+                for mode in 3..=8u8 {
+                    let mut got8 = [[0u16; 8]; 8];
+                    let mut want8 = [[0u16; 8]; 8];
+                    intra_8x8_predict(mode, &top8, &tr8, &lf8, tl, max, &mut got8);
+                    intra_8x8_scalar(mode, &top8, &tr8, &lf8, tl, max, &mut want8);
+                    assert_eq!(got8, want8, "mode {mode} depth {depth}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mc_small_blocks_match_scalar_u8_and_u16() {
+        let mut rand = rng(0xa076_1d64_78bd_642f);
+        let (w_pic, h_pic, stride) = (64usize, 48usize, 64usize);
+        let c_stride = stride / 2;
+        for depth in [8u32, 10] {
+            let luma_u16: Vec<u16> = (0..stride * h_pic)
+                .map(|_| (rand() % (1u64 << depth)) as u16)
+                .collect();
+            let cb_u16: Vec<u16> = (0..c_stride * (h_pic / 2))
+                .map(|_| (rand() % (1u64 << depth)) as u16)
+                .collect();
+            let cr_u16: Vec<u16> = (0..c_stride * (h_pic / 2))
+                .map(|_| (rand() % (1u64 << depth)) as u16)
+                .collect();
+            let pic_u16 = crate::mc::RefPic {
+                planes: crate::mc::Planes::Flat {
+                    luma: &luma_u16,
+                    cb: &cb_u16,
+                    cr: &cr_u16,
+                },
+                stride,
+                chroma_stride: c_stride,
+                width: w_pic,
+                height: h_pic,
+                chroma_width: w_pic / 2,
+                chroma_height: h_pic / 2,
+                depth,
+            };
+            let mut sps = crate::tests::test_sps();
+            sps.depth_luma = depth as u8;
+            sps.depth_chroma = depth as u8;
+            sps.width_mbs = 4;
+            sps.height_map_units = 3;
+            sps.width = w_pic as u32;
+            sps.height = h_pic as u32;
+            let decoded_u8 = (depth == 8)
+                .then(|| crate::Decoded::from_planes(&sps, &luma_u16, &cb_u16, &cr_u16));
+            let pic_u8 = decoded_u8.as_ref().map(|d| crate::mc::RefPic {
+                planes: crate::mc::Planes::Banded(d),
+                stride,
+                chroma_stride: c_stride,
+                width: w_pic,
+                height: h_pic,
+                chroma_width: w_pic / 2,
+                chroma_height: h_pic / 2,
+                depth,
+            });
+            for pic in std::iter::once(&pic_u16).chain(pic_u8.as_ref()) {
+                for fy in 0..4i32 {
+                    for fx in 0..4i32 {
+                        let mv = [fx, fy];
+                        let mut simd_luma = [0u16; 4 * 4];
+                        let mut scalar_luma = [0u16; 4 * 4];
+                        luma_block(pic, 0, 16, 16, mv, 4, 4, &mut simd_luma);
+                        crate::mc::luma_block_impl(pic, 0, 16, 16, mv, 4, 4, &mut scalar_luma);
+                        assert_eq!(simd_luma, scalar_luma, "luma 4x4 mv {mv:?}");
+                    }
+                }
+                for my in 0..8i32 {
+                    for mx in 0..8i32 {
+                        let mv = [mx, my];
+                        for (w, h) in [(4usize, 2usize), (2, 4), (2, 2)] {
+                            let mut simd_c = vec![0u16; w * h];
+                            let mut scalar_c = vec![0u16; w * h];
+                            chroma_block(pic, 0, 16, 16, mv, w, h, &mut simd_c);
+                            crate::mc::chroma_block_impl(pic, 0, 16, 16, mv, w, h, &mut scalar_c);
+                            assert_eq!(simd_c, scalar_c, "chroma {w}x{h} mv {mv:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// One edge of the deblocking filter as the kernels take it: alpha, beta and the largest sample,
@@ -1020,37 +1545,32 @@ mod deblock {
     use super::Edge;
     use std::arch::x86_64::*;
 
-    /// Unsigned 8 sample load.
-    macro_rules! ld8 {
-        ($s:expr) => {{
-            let s: &[u16] = &$s[..8];
-            // SAFETY: `s` holds the 8 samples (16 bytes) read.
-            unsafe { _mm_loadu_si128(s.as_ptr().cast()) }
-        }};
+    /// Loads 8 samples via a pre-validated base pointer.
+    macro_rules! ld8_ptr {
+        ($p:expr) => {
+            _mm_loadu_si128(($p).cast())
+        };
     }
 
-    macro_rules! st8 {
-        ($d:expr, $v:expr) => {{
-            let d: &mut [u16] = &mut $d[..8];
-            // SAFETY: `d` holds the 8 samples (16 bytes) written.
-            unsafe { _mm_storeu_si128(d.as_mut_ptr().cast(), $v) }
-        }};
+    /// Stores 8 samples via a pre-validated base pointer.
+    macro_rules! st8_ptr {
+        ($p:expr, $v:expr) => {
+            _mm_storeu_si128(($p).cast(), $v)
+        };
     }
 
-    macro_rules! ld16 {
-        ($s:expr) => {{
-            let s: &[u16] = &$s[..16];
-            // SAFETY: `s` holds the 16 samples (32 bytes) read.
-            unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
-        }};
+    /// Loads 16 samples via a pre-validated base pointer.
+    macro_rules! ld16_ptr {
+        ($p:expr) => {
+            _mm256_loadu_si256(($p).cast())
+        };
     }
 
-    macro_rules! st16 {
-        ($d:expr, $v:expr) => {{
-            let d: &mut [u16] = &mut $d[..16];
-            // SAFETY: `d` holds the 16 samples (32 bytes) written.
-            unsafe { _mm256_storeu_si256(d.as_mut_ptr().cast(), $v) }
-        }};
+    /// Stores 16 samples via a pre-validated base pointer.
+    macro_rules! st16_ptr {
+        ($p:expr, $v:expr) => {
+            _mm256_storeu_si256(($p).cast(), $v)
+        };
     }
 
     /// 8x8 transposition of 16-bit samples within each 128-bit lane: vector k of the result holds
@@ -1300,14 +1820,18 @@ mod deblock {
         // Only blocks lo..=hi are written and read; a zeroed array costs a memset call.
         let mut blocks = [const { std::mem::MaybeUninit::<__m256i>::uninit() }; 24];
         let window = &mut plane[y0 * stride + base..][..15 * stride + 8 * (hi - lo + 1)];
+        let wptr = window.as_ptr();
         for b in lo..=hi {
             let at = 8 * (b - lo);
             let mut rows = [_mm256_setzero_si256(); 8];
             for (k, v) in rows.iter_mut().enumerate() {
-                *v = _mm256_set_m128i(
-                    ld8!(window[(k + 8) * stride + at..]),
-                    ld8!(window[k * stride + at..]),
-                );
+                // SAFETY: `(k + 8) * stride + at + 8 <= window.len()` for `k < 8` and `b <= hi`.
+                *v = unsafe {
+                    _mm256_set_m128i(
+                        ld8_ptr!(wptr.add((k + 8) * stride + at)),
+                        ld8_ptr!(wptr.add(k * stride + at)),
+                    )
+                };
             }
             let t = transpose!(rows);
             for (slot, v) in blocks[8 * b..][..8].iter_mut().zip(t.iter()) {
@@ -1338,15 +1862,21 @@ mod deblock {
         if !changed {
             return;
         }
+        let wptr = window.as_mut_ptr();
         for b in lo..=hi {
             let at = 8 * (b - lo);
-            let t = transpose!(*<&[__m256i; 8]>::try_from(&c[at..][..8]).unwrap());
+            // SAFETY: `c.len() == 8 * (hi - lo + 1)` and `at = 8 * (b - lo)`, so `at + 8 <= c.len()`.
+            let block = unsafe { &*c.as_ptr().add(at).cast::<[__m256i; 8]>() };
+            let t = transpose!(*block);
             for (k, v) in t.iter().enumerate() {
-                st8!(window[k * stride + at..], _mm256_castsi256_si128(*v));
-                st8!(
-                    window[(k + 8) * stride + at..],
-                    _mm256_extracti128_si256::<1>(*v)
-                );
+                // SAFETY: `window` covers all 16 rows and `8 * (hi - lo + 1)` columns.
+                unsafe {
+                    st8_ptr!(wptr.add(k * stride + at), _mm256_castsi256_si128(*v));
+                    st8_ptr!(
+                        wptr.add((k + 8) * stride + at),
+                        _mm256_extracti128_si256::<1>(*v)
+                    );
+                }
             }
         }
     }
@@ -1354,9 +1884,11 @@ mod deblock {
     #[target_feature(enable = "avx2")]
     pub(super) fn luma_horizontal(plane: &mut [u16], stride: usize, y: usize, x0: usize, e: &Edge) {
         let window = &mut plane[(y - 4) * stride + x0..][..7 * stride + 16];
+        let wptr = window.as_ptr();
         let mut r = [_mm256_setzero_si256(); 8];
         for (i, v) in r.iter_mut().enumerate() {
-            *v = ld16!(window[i * stride..]);
+            // SAFETY: `window.len() == 7 * stride + 16` covers 8 rows of 16 samples.
+            *v = unsafe { ld16_ptr!(wptr.add(i * stride)) };
         }
         let any = filter!(
             r,
@@ -1368,8 +1900,10 @@ mod deblock {
             false
         );
         if any {
+            let wptr = window.as_mut_ptr();
             for (i, v) in r[1..7].iter().enumerate() {
-                st16!(window[(i + 1) * stride..], *v);
+                // SAFETY: `i + 1 < 7` stays inside `window` (`7 * stride + 16`).
+                unsafe { st16_ptr!(wptr.add((i + 1) * stride), *v) };
             }
         }
     }
@@ -1391,12 +1925,19 @@ mod deblock {
         let [cb, cr] = planes;
         let cb = &mut cb[cy * stride + base..][..7 * stride + 8 * (2 - lo)];
         let cr = &mut cr[cy * stride + base..][..7 * stride + 8 * (2 - lo)];
+        let (cb_ptr, cr_ptr) = (cb.as_ptr(), cr.as_ptr());
         let mut c = [_mm256_setzero_si256(); 16];
         for b in lo..2 {
             let at = 8 * (b - lo);
             let mut rows = [_mm256_setzero_si256(); 8];
             for (k, v) in rows.iter_mut().enumerate() {
-                *v = _mm256_set_m128i(ld8!(cr[k * stride + at..]), ld8!(cb[k * stride + at..]));
+                // SAFETY: `cb`/`cr` slices cover 8 rows (`0..=7`) by `8 * (2 - lo)` columns.
+                *v = unsafe {
+                    _mm256_set_m128i(
+                        ld8_ptr!(cr_ptr.add(k * stride + at)),
+                        ld8_ptr!(cb_ptr.add(k * stride + at)),
+                    )
+                };
             }
             let t = transpose!(rows);
             c[8 * b..][..8].copy_from_slice(&t);
@@ -1417,12 +1958,21 @@ mod deblock {
         if !changed {
             return;
         }
+        let (cb_ptr, cr_ptr) = (cb.as_mut_ptr(), cr.as_mut_ptr());
         for b in lo..2 {
             let at = 8 * (b - lo);
-            let t = transpose!(*<&[__m256i; 8]>::try_from(&c[8 * b..][..8]).unwrap());
+            // SAFETY: `c.len() == 16` and `b < 2`, so `8 * b + 8 <= 16`.
+            let block = unsafe { &*c.as_ptr().add(8 * b).cast::<[__m256i; 8]>() };
+            let t = transpose!(*block);
             for (k, v) in t.iter().enumerate() {
-                st8!(cb[k * stride + at..], _mm256_castsi256_si128(*v));
-                st8!(cr[k * stride + at..], _mm256_extracti128_si256::<1>(*v));
+                // SAFETY: `cb`/`cr` slices cover all 8 rows and `8 * (2 - lo)` columns.
+                unsafe {
+                    st8_ptr!(cb_ptr.add(k * stride + at), _mm256_castsi256_si128(*v));
+                    st8_ptr!(
+                        cr_ptr.add(k * stride + at),
+                        _mm256_extracti128_si256::<1>(*v)
+                    );
+                }
             }
         }
     }
@@ -1438,9 +1988,16 @@ mod deblock {
         let [cb, cr] = planes;
         let cb = &mut cb[(y - 4) * stride + cx..][..7 * stride + 8];
         let cr = &mut cr[(y - 4) * stride + cx..][..7 * stride + 8];
+        let (cb_ptr, cr_ptr) = (cb.as_ptr(), cr.as_ptr());
         let mut r = [_mm256_setzero_si256(); 8];
         for (i, v) in r.iter_mut().enumerate() {
-            *v = _mm256_set_m128i(ld8!(cr[i * stride..]), ld8!(cb[i * stride..]));
+            // SAFETY: `cb`/`cr` slices have length `7 * stride + 8`, covering 8 rows of 8 samples.
+            *v = unsafe {
+                _mm256_set_m128i(
+                    ld8_ptr!(cr_ptr.add(i * stride)),
+                    ld8_ptr!(cb_ptr.add(i * stride)),
+                )
+            };
         }
         let [b, rr] = edge;
         let any = filter!(
@@ -1453,9 +2010,594 @@ mod deblock {
             true
         );
         if any {
+            let (cb_ptr, cr_ptr) = (cb.as_mut_ptr(), cr.as_mut_ptr());
             for (i, v) in r[3..5].iter().enumerate() {
-                st8!(cb[(i + 3) * stride..], _mm256_castsi256_si128(*v));
-                st8!(cr[(i + 3) * stride..], _mm256_extracti128_si256::<1>(*v));
+                // SAFETY: `i + 3 < 5` stays well inside `7 * stride + 8`.
+                unsafe {
+                    st8_ptr!(cb_ptr.add((i + 3) * stride), _mm256_castsi256_si128(*v));
+                    st8_ptr!(
+                        cr_ptr.add((i + 3) * stride),
+                        _mm256_extracti128_si256::<1>(*v)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Sums 16 reference samples for Intra_16x16 DC prediction.
+pub fn intra_16x16_sum(slice: &[u16]) -> u32 {
+    let slice = &slice[..16];
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2 and `slice` has 16 elements.
+        return unsafe { intra::sum16(slice) };
+    }
+    slice.iter().map(|&v| u32::from(v)).sum()
+}
+
+/// Intra_16x16 Plane prediction (clause 8.3.3.4).
+pub fn intra_16x16_plane(
+    top: &[u16; 16],
+    left: &[u16; 16],
+    topleft: u16,
+    max: i32,
+    out: &mut [[u16; 16]; 16],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { intra::plane_16x16(top, left, topleft, max, out) };
+        return;
+    }
+    intra_16x16_plane_scalar(top, left, topleft, max, out);
+}
+
+fn intra_16x16_plane_scalar(
+    top: &[u16; 16],
+    left: &[u16; 16],
+    topleft: u16,
+    max: i32,
+    out: &mut [[u16; 16]; 16],
+) {
+    let a = 16 * (i32::from(left[15]) + i32::from(top[15]));
+    let mut h = 8 * (i32::from(top[15]) - i32::from(topleft));
+    let mut v = 8 * (i32::from(left[15]) - i32::from(topleft));
+    for i in 0..7 {
+        let w = i as i32 + 1;
+        h += w * (i32::from(top[8 + i]) - i32::from(top[6 - i]));
+        v += w * (i32::from(left[8 + i]) - i32::from(left[6 - i]));
+    }
+    let b = (5 * h + 32) >> 6;
+    let c = (5 * v + 32) >> 6;
+    for (y, row) in out.iter_mut().enumerate() {
+        let base = a + c * (y as i32 - 7) + 16;
+        for (x, slot) in row.iter_mut().enumerate() {
+            *slot = ((base + b * (x as i32 - 7)) >> 5).clamp(0, max) as u16;
+        }
+    }
+}
+
+/// Intra Chroma Plane prediction (clause 8.3.4.4, `height` is 8 or 16).
+pub fn intra_chroma_plane(
+    top: &[u16; 8],
+    left: &[u16; 16],
+    topleft: u16,
+    height: usize,
+    max: i32,
+    out: &mut [[u16; 8]; 16],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { intra::plane_chroma(top, left, topleft, height, max, out) };
+        return;
+    }
+    intra_chroma_plane_scalar(top, left, topleft, height, max, out);
+}
+
+fn intra_chroma_plane_scalar(
+    top: &[u16; 8],
+    left: &[u16; 16],
+    topleft: u16,
+    height: usize,
+    max: i32,
+    out: &mut [[u16; 8]; 16],
+) {
+    let half = (height / 2) as i32;
+    let a = 16 * (i32::from(left[height - 1]) + i32::from(top[7]));
+    let mut h = 4 * (i32::from(top[7]) - i32::from(topleft));
+    for i in 0..3 {
+        h += (i as i32 + 1) * (i32::from(top[4 + i]) - i32::from(top[2 - i]));
+    }
+    let mut v = half * (i32::from(left[height - 1]) - i32::from(topleft));
+    for i in 0..(half as usize - 1) {
+        v += (i as i32 + 1)
+            * (i32::from(left[half as usize + i]) - i32::from(left[half as usize - 2 - i]));
+    }
+    let b = (34 * h + 32) >> 6;
+    let c = ((if height == 16 { 5 } else { 34 }) * v + 32) >> 6;
+    for (y, row) in out.iter_mut().take(height).enumerate() {
+        let base = a + c * (y as i32 - half + 1) + 16;
+        for (x, slot) in row.iter_mut().enumerate() {
+            *slot = ((base + b * (x as i32 - 3)) >> 5).clamp(0, max) as u16;
+        }
+    }
+}
+
+/// Intra_8x8 directional prediction for modes `3..=8` from pre-filtered neighbours.
+pub fn intra_8x8_predict(
+    mode: u8,
+    tf: &[u16; 8],
+    tr: &[u16; 8],
+    lf: &[u16; 8],
+    tl: u16,
+    max: i32,
+    out: &mut [[u16; 8]; 8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { intra::predict_8x8(mode, tf, tr, lf, tl, max, out) };
+        return;
+    }
+    intra_8x8_scalar(mode, tf, tr, lf, tl, max, out);
+}
+
+fn intra_8x8_scalar(
+    mode: u8,
+    tf: &[u16; 8],
+    tr: &[u16; 8],
+    lf: &[u16; 8],
+    tl: u16,
+    max: i32,
+    out: &mut [[u16; 8]; 8],
+) {
+    let t = |k: isize| -> u32 {
+        if k < 0 {
+            u32::from(tl)
+        } else if k < 8 {
+            u32::from(tf[k as usize])
+        } else {
+            u32::from(tr[(k - 8) as usize])
+        }
+    };
+    let l = |k: isize| -> u32 {
+        if k < 0 {
+            u32::from(tl)
+        } else {
+            u32::from(lf[k as usize])
+        }
+    };
+    for (y, row) in out.iter_mut().enumerate() {
+        for (x, slot) in row.iter_mut().enumerate() {
+            let value = match mode {
+                3 => {
+                    if x == 7 && y == 7 {
+                        (t(14) + 3 * t(15) + 2) >> 2
+                    } else {
+                        let k = (x + y) as isize;
+                        (t(k) + 2 * t(k + 1) + t(k + 2) + 2) >> 2
+                    }
+                }
+                4 => {
+                    if x > y {
+                        let k = (x - y) as isize;
+                        (t(k - 2) + 2 * t(k - 1) + t(k) + 2) >> 2
+                    } else if x < y {
+                        let k = (y - x) as isize;
+                        (l(k) + 2 * l(k - 1) + l(k - 2) + 2) >> 2
+                    } else {
+                        (t(0) + 2 * u32::from(tl) + l(0) + 2) >> 2
+                    }
+                }
+                5 => {
+                    let z = 2 * x as isize - y as isize;
+                    let k = x as isize - (y >> 1) as isize;
+                    if z % 2 == 0 && z >= 0 {
+                        (t(k - 1) + t(k) + 1) >> 1
+                    } else if z % 2 != 0 && z > 0 {
+                        (t(k - 2) + 2 * t(k - 1) + t(k) + 2) >> 2
+                    } else if z == -1 {
+                        (l(0) + 2 * u32::from(tl) + t(0) + 2) >> 2
+                    } else {
+                        let ly = y as isize - 2 * x as isize;
+                        (l(ly - 1) + 2 * l(ly - 2) + l(ly - 3) + 2) >> 2
+                    }
+                }
+                6 => {
+                    let z = 2 * y as isize - x as isize;
+                    let k = y as isize - (x >> 1) as isize;
+                    if z % 2 == 0 && z >= 0 {
+                        (l(k - 1) + l(k) + 1) >> 1
+                    } else if z % 2 != 0 && z > 0 {
+                        (l(k - 2) + 2 * l(k - 1) + l(k) + 2) >> 2
+                    } else if z == -1 {
+                        (l(0) + 2 * u32::from(tl) + t(0) + 2) >> 2
+                    } else {
+                        let tx = x as isize - 2 * y as isize;
+                        (t(tx - 1) + 2 * t(tx - 2) + t(tx - 3) + 2) >> 2
+                    }
+                }
+                7 => {
+                    let k = (x + (y >> 1)) as isize;
+                    if y % 2 == 0 {
+                        (t(k) + t(k + 1) + 1) >> 1
+                    } else {
+                        (t(k) + 2 * t(k + 1) + t(k + 2) + 2) >> 2
+                    }
+                }
+                _ => {
+                    let z = x + 2 * y;
+                    let k = (y + (x >> 1)) as isize;
+                    if z % 2 == 0 && z <= 12 {
+                        (l(k) + l(k + 1) + 1) >> 1
+                    } else if z % 2 == 1 && z <= 11 {
+                        (l(k) + 2 * l(k + 1) + l(k + 2) + 2) >> 2
+                    } else if z == 13 {
+                        (l(6) + 3 * l(7) + 2) >> 2
+                    } else {
+                        l(7)
+                    }
+                }
+            };
+            *slot = value.clamp(0, max as u32) as u16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod intra {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn sum16(slice: &[u16]) -> u32 {
+        let slice = &slice[..16];
+        // SAFETY: `slice` holds 16 `u16` elements (32 bytes).
+        let v = unsafe { _mm256_loadu_si256(slice.as_ptr().cast()) };
+        let pairs = _mm256_madd_epi16(v, _mm256_set1_epi16(1));
+        let sum128 = _mm_add_epi32(
+            _mm256_castsi256_si128(pairs),
+            _mm256_extracti128_si256::<1>(pairs),
+        );
+        let sum64 = _mm_hadd_epi32(sum128, sum128);
+        let sum32 = _mm_hadd_epi32(sum64, sum64);
+        _mm_cvtsi128_si32(sum32) as u32
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn plane_16x16(
+        top: &[u16; 16],
+        left: &[u16; 16],
+        topleft: u16,
+        max: i32,
+        out: &mut [[u16; 16]; 16],
+    ) {
+        let a = 16 * (i32::from(left[15]) + i32::from(top[15]));
+        let mut h = 8 * (i32::from(top[15]) - i32::from(topleft));
+        let mut v = 8 * (i32::from(left[15]) - i32::from(topleft));
+        for i in 0..7 {
+            let w = i as i32 + 1;
+            h += w * (i32::from(top[8 + i]) - i32::from(top[6 - i]));
+            v += w * (i32::from(left[8 + i]) - i32::from(left[6 - i]));
+        }
+        let b = (5 * h + 32) >> 6;
+        let c = (5 * v + 32) >> 6;
+        let zero = _mm256_setzero_si256();
+        let vmax = _mm256_set1_epi32(max);
+        let vc = _mm256_set1_epi32(c);
+        let base = _mm256_set1_epi32(a + 16 - 7 * c);
+        let vb = _mm256_set1_epi32(b);
+        let mut v_lo = _mm256_add_epi32(
+            base,
+            _mm256_mullo_epi32(vb, _mm256_setr_epi32(-7, -6, -5, -4, -3, -2, -1, 0)),
+        );
+        let mut v_hi = _mm256_add_epi32(v_lo, _mm256_set1_epi32(8 * b));
+        for row in out.iter_mut() {
+            let lo = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<5>(v_lo), zero), vmax);
+            let hi = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<5>(v_hi), zero), vmax);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(lo, hi));
+            // SAFETY: `row` is a 16-element `[u16; 16]` (32 bytes).
+            unsafe { _mm256_storeu_si256(row.as_mut_ptr().cast(), packed) };
+            v_lo = _mm256_add_epi32(v_lo, vc);
+            v_hi = _mm256_add_epi32(v_hi, vc);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn plane_chroma(
+        top: &[u16; 8],
+        left: &[u16; 16],
+        topleft: u16,
+        height: usize,
+        max: i32,
+        out: &mut [[u16; 8]; 16],
+    ) {
+        let half = (height / 2) as i32;
+        let a = 16 * (i32::from(left[height - 1]) + i32::from(top[7]));
+        let mut h = 4 * (i32::from(top[7]) - i32::from(topleft));
+        for i in 0..3 {
+            h += (i as i32 + 1) * (i32::from(top[4 + i]) - i32::from(top[2 - i]));
+        }
+        let mut v = half * (i32::from(left[height - 1]) - i32::from(topleft));
+        for i in 0..(half as usize - 1) {
+            v += (i as i32 + 1)
+                * (i32::from(left[half as usize + i]) - i32::from(left[half as usize - 2 - i]));
+        }
+        let b = (34 * h + 32) >> 6;
+        let c = ((if height == 16 { 5 } else { 34 }) * v + 32) >> 6;
+        let zero = _mm256_setzero_si256();
+        let vmax = _mm256_set1_epi32(max);
+        let vc = _mm256_set1_epi32(c);
+        let base = _mm256_set1_epi32(a + 16 + (1 - half) * c);
+        let mut v_row = _mm256_add_epi32(
+            base,
+            _mm256_mullo_epi32(
+                _mm256_set1_epi32(b),
+                _mm256_setr_epi32(-3, -2, -1, 0, 1, 2, 3, 4),
+            ),
+        );
+        for row in out.iter_mut().take(height) {
+            let p = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<5>(v_row), zero), vmax);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(p, p));
+            // SAFETY: `row` is an 8-element `[u16; 8]` (16 bytes).
+            unsafe { _mm_storeu_si128(row.as_mut_ptr().cast(), _mm256_castsi256_si128(packed)) };
+            v_row = _mm256_add_epi32(v_row, vc);
+        }
+    }
+
+    /// `(a + b + 1) >> 1` for `u16` values `<= 16383`.
+    macro_rules! avg2 {
+        ($a:expr, $b:expr, $vmax:expr) => {{
+            let s = _mm_add_epi16(_mm_add_epi16($a, $b), _mm_set1_epi16(1));
+            _mm_min_epu16(_mm_srli_epi16::<1>(s), $vmax)
+        }};
+    }
+
+    /// `(a + 2*b + c + 2) >> 2` for `u16` values `<= 16383`.
+    macro_rules! tap3 {
+        ($a:expr, $b:expr, $c:expr, $vmax:expr) => {{
+            let b2 = _mm_slli_epi16::<1>($b);
+            let s = _mm_add_epi16(_mm_add_epi16($a, $c), _mm_add_epi16(b2, _mm_set1_epi16(2)));
+            _mm_min_epu16(_mm_srli_epi16::<2>(s), $vmax)
+        }};
+    }
+
+    /// Computes Intra_8x8 Vertical-Right (mode 5) into 8 128-bit row vectors.
+    #[target_feature(enable = "avx2")]
+    fn vr_rows(tf: &[u16; 8], lf: &[u16; 8], tl: u16, vmax: __m128i) -> [__m128i; 8] {
+        // st = [tl, tf[0..8]] (9 elements), st_p = [lf[0], tl, tf[0..8]] (10 elements).
+        let st = [tl, tf[0], tf[1], tf[2], tf[3], tf[4], tf[5], tf[6], tf[7]];
+        let st_p = [
+            lf[0], tl, tf[0], tf[1], tf[2], tf[3], tf[4], tf[5], tf[6], tf[7],
+        ];
+        let sl = [
+            tl, lf[0], lf[1], lf[2], lf[3], lf[4], lf[5], lf[6], lf[7], 0,
+        ];
+        // SAFETY: local stack arrays have exact lengths >= index + 8 for each 16-byte load.
+        unsafe {
+            let te = avg2!(
+                _mm_loadu_si128(st.as_ptr().cast()),
+                _mm_loadu_si128(st[1..].as_ptr().cast()),
+                vmax
+            );
+            let to = tap3!(
+                _mm_loadu_si128(st_p.as_ptr().cast()),
+                _mm_loadu_si128(st_p[1..].as_ptr().cast()),
+                _mm_loadu_si128(st_p[2..].as_ptr().cast()),
+                vmax
+            );
+            // Left vertical-right taps [f(tl,l0,l1), f(l0,l1,l2), ..., f(l4,l5,l6)] (6 values used).
+            let lf_vec = tap3!(
+                _mm_loadu_si128(sl.as_ptr().cast()),
+                _mm_loadu_si128(sl[1..].as_ptr().cast()),
+                _mm_loadu_si128(sl[2..].as_ptr().cast()),
+                vmax
+            );
+            let mut l6 = [0u16; 8];
+            _mm_storeu_si128(l6.as_mut_ptr().cast(), lf_vec);
+            let mut even_buf = [0u16; 11];
+            let mut odd_buf = [0u16; 11];
+            even_buf[0] = l6[4];
+            even_buf[1] = l6[2];
+            even_buf[2] = l6[0];
+            _mm_storeu_si128(even_buf[3..].as_mut_ptr().cast(), te);
+            odd_buf[0] = l6[5];
+            odd_buf[1] = l6[3];
+            odd_buf[2] = l6[1];
+            _mm_storeu_si128(odd_buf[3..].as_mut_ptr().cast(), to);
+            [
+                _mm_loadu_si128(even_buf[3..].as_ptr().cast()),
+                _mm_loadu_si128(odd_buf[3..].as_ptr().cast()),
+                _mm_loadu_si128(even_buf[2..].as_ptr().cast()),
+                _mm_loadu_si128(odd_buf[2..].as_ptr().cast()),
+                _mm_loadu_si128(even_buf[1..].as_ptr().cast()),
+                _mm_loadu_si128(odd_buf[1..].as_ptr().cast()),
+                _mm_loadu_si128(even_buf.as_ptr().cast()),
+                _mm_loadu_si128(odd_buf.as_ptr().cast()),
+            ]
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn predict_8x8(
+        mode: u8,
+        tf: &[u16; 8],
+        tr: &[u16; 8],
+        lf: &[u16; 8],
+        tl: u16,
+        max: i32,
+        out: &mut [[u16; 8]; 8],
+    ) {
+        let vmax = _mm_set1_epi16(max as i16);
+        match mode {
+            3 => {
+                // t = [tf[0..8], tr[0..8], tr[7]] (17 elements).
+                let t = [
+                    tf[0], tf[1], tf[2], tf[3], tf[4], tf[5], tf[6], tf[7], tr[0], tr[1], tr[2],
+                    tr[3], tr[4], tr[5], tr[6], tr[7], tr[7],
+                ];
+                let mut f = [0u16; 16];
+                // SAFETY: `t` has 17 elements and `f` has 16 elements.
+                unsafe {
+                    let lo = tap3!(
+                        _mm_loadu_si128(t.as_ptr().cast()),
+                        _mm_loadu_si128(t[1..].as_ptr().cast()),
+                        _mm_loadu_si128(t[2..].as_ptr().cast()),
+                        vmax
+                    );
+                    let hi = tap3!(
+                        _mm_loadu_si128(t[7..].as_ptr().cast()),
+                        _mm_loadu_si128(t[8..].as_ptr().cast()),
+                        _mm_loadu_si128(t[9..].as_ptr().cast()),
+                        vmax
+                    );
+                    _mm_storeu_si128(f.as_mut_ptr().cast(), lo);
+                    _mm_storeu_si128(f[7..].as_mut_ptr().cast(), hi);
+                    for (y, row) in out.iter_mut().enumerate() {
+                        let v = _mm_loadu_si128(f[y..].as_ptr().cast());
+                        _mm_storeu_si128(row.as_mut_ptr().cast(), v);
+                    }
+                }
+            }
+            4 => {
+                // s = [lf[7..=0], tl, tf[0..8]] (17 elements).
+                let s = [
+                    lf[7], lf[6], lf[5], lf[4], lf[3], lf[2], lf[1], lf[0], tl, tf[0], tf[1],
+                    tf[2], tf[3], tf[4], tf[5], tf[6], tf[7],
+                ];
+                let mut d = [0u16; 16];
+                // SAFETY: `s` has 17 elements and `d` has 16 elements.
+                unsafe {
+                    let lo = tap3!(
+                        _mm_loadu_si128(s.as_ptr().cast()),
+                        _mm_loadu_si128(s[1..].as_ptr().cast()),
+                        _mm_loadu_si128(s[2..].as_ptr().cast()),
+                        vmax
+                    );
+                    let hi = tap3!(
+                        _mm_loadu_si128(s[7..].as_ptr().cast()),
+                        _mm_loadu_si128(s[8..].as_ptr().cast()),
+                        _mm_loadu_si128(s[9..].as_ptr().cast()),
+                        vmax
+                    );
+                    _mm_storeu_si128(d.as_mut_ptr().cast(), lo);
+                    _mm_storeu_si128(d[7..].as_mut_ptr().cast(), hi);
+                    for (y, row) in out.iter_mut().enumerate() {
+                        let v = _mm_loadu_si128(d[7 - y..].as_ptr().cast());
+                        _mm_storeu_si128(row.as_mut_ptr().cast(), v);
+                    }
+                }
+            }
+            5 => {
+                let rows = vr_rows(tf, lf, tl, vmax);
+                for (row, v) in out.iter_mut().zip(rows) {
+                    // SAFETY: `row` is `[u16; 8]` (16 bytes).
+                    unsafe { _mm_storeu_si128(row.as_mut_ptr().cast(), v) };
+                }
+            }
+            6 => {
+                let r = vr_rows(lf, tf, tl, vmax);
+                // SAFETY: HD is exact transpose of VR with `tf` and `lf` swapped.
+                unsafe {
+                    let t0 = _mm_unpacklo_epi16(r[0], r[1]);
+                    let t1 = _mm_unpackhi_epi16(r[0], r[1]);
+                    let t2 = _mm_unpacklo_epi16(r[2], r[3]);
+                    let t3 = _mm_unpackhi_epi16(r[2], r[3]);
+                    let t4 = _mm_unpacklo_epi16(r[4], r[5]);
+                    let t5 = _mm_unpackhi_epi16(r[4], r[5]);
+                    let t6 = _mm_unpacklo_epi16(r[6], r[7]);
+                    let t7 = _mm_unpackhi_epi16(r[6], r[7]);
+                    let u0 = _mm_unpacklo_epi32(t0, t2);
+                    let u1 = _mm_unpackhi_epi32(t0, t2);
+                    let u2 = _mm_unpacklo_epi32(t1, t3);
+                    let u3 = _mm_unpackhi_epi32(t1, t3);
+                    let u4 = _mm_unpacklo_epi32(t4, t6);
+                    let u5 = _mm_unpackhi_epi32(t4, t6);
+                    let u6 = _mm_unpacklo_epi32(t5, t7);
+                    let u7 = _mm_unpackhi_epi32(t5, t7);
+                    let tr_rows = [
+                        _mm_unpacklo_epi64(u0, u4),
+                        _mm_unpackhi_epi64(u0, u4),
+                        _mm_unpacklo_epi64(u1, u5),
+                        _mm_unpackhi_epi64(u1, u5),
+                        _mm_unpacklo_epi64(u2, u6),
+                        _mm_unpackhi_epi64(u2, u6),
+                        _mm_unpacklo_epi64(u3, u7),
+                        _mm_unpackhi_epi64(u3, u7),
+                    ];
+                    for (row, v) in out.iter_mut().zip(tr_rows) {
+                        _mm_storeu_si128(row.as_mut_ptr().cast(), v);
+                    }
+                }
+            }
+            7 => {
+                let t = [
+                    tf[0], tf[1], tf[2], tf[3], tf[4], tf[5], tf[6], tf[7], tr[0], tr[1], tr[2],
+                    tr[3], tr[4], tr[5], tr[6], tr[7],
+                ];
+                let mut evens = [0u16; 12];
+                let mut odds = [0u16; 12];
+                // SAFETY: `t` has 16 elements and `evens`/`odds` have 12 elements.
+                unsafe {
+                    let e_lo = avg2!(
+                        _mm_loadu_si128(t.as_ptr().cast()),
+                        _mm_loadu_si128(t[1..].as_ptr().cast()),
+                        vmax
+                    );
+                    let e_hi = avg2!(
+                        _mm_loadu_si128(t[3..].as_ptr().cast()),
+                        _mm_loadu_si128(t[4..].as_ptr().cast()),
+                        vmax
+                    );
+                    let o_lo = tap3!(
+                        _mm_loadu_si128(t.as_ptr().cast()),
+                        _mm_loadu_si128(t[1..].as_ptr().cast()),
+                        _mm_loadu_si128(t[2..].as_ptr().cast()),
+                        vmax
+                    );
+                    let o_hi = tap3!(
+                        _mm_loadu_si128(t[3..].as_ptr().cast()),
+                        _mm_loadu_si128(t[4..].as_ptr().cast()),
+                        _mm_loadu_si128(t[5..].as_ptr().cast()),
+                        vmax
+                    );
+                    _mm_storeu_si128(evens.as_mut_ptr().cast(), e_lo);
+                    _mm_storeu_si128(evens[3..].as_mut_ptr().cast(), e_hi);
+                    _mm_storeu_si128(odds.as_mut_ptr().cast(), o_lo);
+                    _mm_storeu_si128(odds[3..].as_mut_ptr().cast(), o_hi);
+                    for (y, row) in out.iter_mut().enumerate() {
+                        let src = if y % 2 == 0 {
+                            evens[y / 2..].as_ptr()
+                        } else {
+                            odds[y / 2..].as_ptr()
+                        };
+                        _mm_storeu_si128(row.as_mut_ptr().cast(), _mm_loadu_si128(src.cast()));
+                    }
+                }
+            }
+            _ => {
+                let l7 = lf[7];
+                let lp = [lf[0], lf[1], lf[2], lf[3], lf[4], lf[5], lf[6], l7, l7, l7];
+                let mut hu = [0u16; 24];
+                // SAFETY: `lp` has 10 elements (sufficient for `lp[2..10]`) and `hu` has 24 elements.
+                unsafe {
+                    let a = _mm_loadu_si128(lp.as_ptr().cast());
+                    let b = _mm_loadu_si128(lp[1..].as_ptr().cast());
+                    let c = _mm_loadu_si128(lp[2..].as_ptr().cast());
+                    let evens = avg2!(a, b, vmax);
+                    let odds = tap3!(a, b, c, vmax);
+                    let lo = _mm_unpacklo_epi16(evens, odds);
+                    let hi = _mm_unpackhi_epi16(evens, odds);
+                    let tail = _mm_min_epu16(_mm_set1_epi16(l7 as i16), vmax);
+                    _mm_storeu_si128(hu.as_mut_ptr().cast(), lo);
+                    _mm_storeu_si128(hu[8..].as_mut_ptr().cast(), hi);
+                    _mm_storeu_si128(hu[16..].as_mut_ptr().cast(), tail);
+                    for (y, row) in out.iter_mut().enumerate() {
+                        let v = _mm_loadu_si128(hu[2 * y..].as_ptr().cast());
+                        _mm_storeu_si128(row.as_mut_ptr().cast(), v);
+                    }
+                }
             }
         }
     }

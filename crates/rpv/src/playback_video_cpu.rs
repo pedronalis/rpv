@@ -26,7 +26,17 @@ impl Native for rpv_vp9sw::Decoder {
         self.drain()
     }
     fn error_delay(&self) -> usize {
-        self.threads() + 1
+        VP9_SEEK_THREADS + 2
+    }
+    fn set_seeking(&mut self, seeking: bool) {
+        self.set_threads(if seeking {
+            VP9_SEEK_THREADS
+        } else {
+            VP9_THREADS
+        });
+    }
+    fn set_seek_target(&mut self, target: Option<i64>) {
+        rpv_vp9sw::Decoder::set_seek_target(self, target);
     }
 }
 impl Native for rpv_av1sw::Decoder {
@@ -36,7 +46,17 @@ impl Native for rpv_av1sw::Decoder {
     /// Up to `threads` reconstruction jobs run concurrently before the oldest is joined;
     /// surfacing a worker error can lag by at most `threads + 1` packets.
     fn error_delay(&self) -> usize {
-        self.threads() + 1
+        AV1_SEEK_THREADS + 2
+    }
+    fn set_seeking(&mut self, seeking: bool) {
+        self.set_threads(if seeking {
+            AV1_SEEK_THREADS
+        } else {
+            AV1_THREADS
+        });
+    }
+    fn set_seek_target(&mut self, target: Option<i64>) {
+        rpv_av1sw::Decoder::set_seek_target(self, target);
     }
 }
 impl Native for rpv_h264sw::Decoder {
@@ -213,12 +233,19 @@ impl Native for HevcBatch {
         };
         let _ = self.inner.set_threads(threads);
     }
+    fn set_seek_target(&mut self, target: Option<i64>) {
+        self.inner.set_seek_target(target);
+    }
 }
 
 /// Fixed like VP9: the player must not depend on `RPV_THREADS`.
 const HEVC_THREADS: usize = 4;
 /// Extra threads while seeking toward a target in software HEVC; playback keeps 4.
 const HEVC_SEEK_THREADS: usize = 8;
+const VP9_THREADS: usize = 4;
+const VP9_SEEK_THREADS: usize = 8;
+const AV1_THREADS: usize = 4;
+const AV1_SEEK_THREADS: usize = 8;
 /// Frame threads of `rpv-h264sw`: the Hi10p real-time acceptance (77 fps on
 /// a 1440x1080 episode) was measured with 4; the output equals one thread.
 const H264_THREADS: usize = 4;
@@ -286,7 +313,7 @@ impl Software {
             Codec::ProRes => Box::new(rpv_prores::Decoder::new()),
             Codec::Vp9 => {
                 let mut decoder = rpv_vp9sw::Decoder::new();
-                decoder.set_threads(4);
+                decoder.set_threads(VP9_THREADS);
                 Box::new(decoder)
             }
             // Progressive 4:2:0/4:2:2/4:4:4 8/10 bit; interlaced or other
@@ -309,7 +336,7 @@ impl Software {
             },
             Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
                 Ok(mut d) => {
-                    d.set_threads(4);
+                    d.set_threads(AV1_THREADS);
                     Box::new(d)
                 }
                 Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),

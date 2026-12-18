@@ -2324,11 +2324,11 @@ impl PictureDecoder {
                     }
                 }
 
-                if early_end.is_some() || cancelled || err.is_some() {
-                    if let Ok(mut st) = row_states[yy].0.lock() {
-                        st.early_stop = true;
-                        row_states[yy].1.notify_all();
-                    }
+                if (early_end.is_some() || cancelled || err.is_some())
+                    && let Ok(mut st) = row_states[yy].0.lock()
+                {
+                    st.early_stop = true;
+                    row_states[yy].1.notify_all();
                 }
 
                 let res = if let Some(e) = err {
@@ -2630,7 +2630,7 @@ impl PictureDecoder {
         let mut handles = Vec::with_capacity(nworkers.saturating_sub(1));
         for _ in 1..nworkers {
             let run = run_worker.clone();
-            handles.push(pool.submit(move || run()));
+            handles.push(pool.submit(run));
         }
         let local_res = run_worker();
         let mut ordered: Vec<Option<Result<Option<BandOutput>>>> =
@@ -3852,9 +3852,7 @@ impl PictureDecoder {
         if self.tile_at(nx, ny) != self.tile_at(x, y) || !self.same_slice_at(nx, ny) {
             return None;
         }
-        let Some(c) = self.try_cell(nx, ny) else {
-            return None;
-        };
+        let c = self.try_cell(nx, ny)?;
         if c.decoded && !c.intra {
             Some(c.mv)
         } else {
@@ -4250,9 +4248,7 @@ impl PictureDecoder {
         if self.tile_at(nx, ny) != self.tile_at(x, y) || !self.same_slice_at(nx, ny) {
             return None;
         }
-        let Some(c) = self.try_cell(nx, ny) else {
-            return None;
-        };
+        let c = self.try_cell(nx, ny)?;
         if c.decoded && !c.intra {
             Some(c.mv)
         } else {
@@ -5216,7 +5212,7 @@ impl PictureDecoder {
                         let c = if single_sig {
                             if is_chroma { 15 } else { 27 }
                         } else {
-                            sig_ctx(pattern, &scan, scan_pos_sig as usize, log2, is_chroma, ty)
+                            sig_ctx(pattern, scan, scan_pos_sig as usize, log2, is_chroma, ty)
                         };
                         sig = cabac.decode(&mut ctx.state[cabac::SIG + base_sig + c]) != 0;
                     } else {
@@ -6105,7 +6101,7 @@ impl PictureDecoder {
         let poc = self.current_poc;
         let tu = &mut *self.tu;
         let pred = &mut tu.pred[..total];
-        intra::predict_into(&refs, size, size, mode, true, strong, max, pred);
+        intra::predict_into(&refs, size, size, mode, true, max, pred);
         if debug_flag!("RPV_HMPRED") {
             eprint!("HMPRED comp=0 x={} y={} w={} mode={}:", x, y, size, mode);
             for v in &*pred {
@@ -6269,8 +6265,8 @@ impl PictureDecoder {
         let tu = &mut *self.tu;
         let pred_u = &mut tu.pred_u[..len];
         let pred_v = &mut tu.pred_v[..len];
-        intra::predict_into(&refs_u, cw, ch, mode, false, false, max, pred_u);
-        intra::predict_into(&refs_v, cw, ch, mode, false, false, max, pred_v);
+        intra::predict_into(&refs_u, cw, ch, mode, false, max, pred_u);
+        intra::predict_into(&refs_v, cw, ch, mode, false, max, pred_v);
         let ccp_here = cw == ch && self.luma_res.len() == len && (cross[0] != 0 || cross[1] != 0);
         let mut use_u = has_u;
         let mut use_v = has_v;

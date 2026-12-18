@@ -246,34 +246,7 @@ pub(crate) fn col_inv_shift(buf: &mut [i32], n: u32, kind: u8, shift: Option<u32
 /// Packs 16-bit plane samples (8-bit `0..=255` or LE 16-bit) into packed output plane bytes.
 #[inline]
 pub(crate) fn pack_plane_row(src: &[u16], dst: &mut [u8], bytes: usize) {
-    if bytes == 1 {
-        assert!(dst.len() >= src.len());
-        #[cfg(target_arch = "x86_64")]
-        if src.len() >= 32 && avx2_enabled() {
-            // SAFETY: AVX2 availability verified and `dst.len() >= src.len()`.
-            unsafe {
-                pack_u16_to_u8_avx2(src, dst);
-            }
-            return;
-        }
-        for (d, &s) in dst[..src.len()].iter_mut().zip(src) {
-            *d = s as u8;
-        }
-    } else {
-        assert!(dst.len() >= src.len() * 2);
-        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
-        if src.len() >= 16 && avx2_enabled() {
-            // SAFETY: little-endian x86_64 guarantees identical byte layout for `u16::to_le_bytes`,
-            // AVX2 availability is verified, and `dst.len() >= src.len() * 2`.
-            unsafe {
-                copy_u16_le_avx2(src, dst);
-            }
-            return;
-        }
-        for (d, &s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-            *d = s.to_le_bytes();
-        }
-    }
+    rpv_core::simd::pack_plane_row_with_simd(src, dst, bytes, avx2_enabled());
 }
 
 /// Returns `true` if AVX2 handled the horizontal loop-filter batch.
@@ -549,46 +522,6 @@ mod x86 {
                 _mm_storeu_si128(row_dst.add(col) as *mut __m128i, _mm_packus_epi32(lo, hi));
                 col += 8;
             }
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn pack_u16_to_u8_avx2(src: &[u16], dst: &mut [u8]) {
-        let len = src.len();
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
-        let mut i = 0usize;
-        while i + 32 <= len {
-            let a = _mm256_loadu_si256(sp.add(i) as *const __m256i);
-            let b = _mm256_loadu_si256(sp.add(i + 16) as *const __m256i);
-            let packed = _mm256_packus_epi16(a, b);
-            let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
-            _mm256_storeu_si256(dp.add(i) as *mut __m256i, ordered);
-            i += 32;
-        }
-        while i < len {
-            dst[i] = src[i] as u8;
-            i += 1;
-        }
-    }
-
-    #[cfg(target_endian = "little")]
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn copy_u16_le_avx2(src: &[u16], dst: &mut [u8]) {
-        let len = src.len();
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
-        let mut i = 0usize;
-        while i + 16 <= len {
-            let v = _mm256_loadu_si256(sp.add(i) as *const __m256i);
-            _mm256_storeu_si256(dp.add(i * 2) as *mut __m256i, v);
-            i += 16;
-        }
-        while i < len {
-            let b = src[i].to_le_bytes();
-            dst[i * 2] = b[0];
-            dst[i * 2 + 1] = b[1];
-            i += 1;
         }
     }
 

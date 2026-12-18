@@ -100,7 +100,6 @@ pub fn predict_into(
     h: usize,
     mode: u8,
     is_luma: bool,
-    _strong: bool,
     max: i32,
     out: &mut [i32],
 ) {

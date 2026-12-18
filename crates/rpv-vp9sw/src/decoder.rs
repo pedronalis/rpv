@@ -58,6 +58,9 @@ pub struct Decoder {
     tile_state_pool: Vec<TileState>,
     /// Reusable `RowBuf` staging buffers for single-tile row pipelining.
     rowbuf_pool: Vec<RowBuf>,
+    seek_target: Option<i64>,
+    shown: bool,
+    held: Option<PendingOutput>,
 }
 
 impl Default for Decoder {
@@ -87,7 +90,64 @@ impl Decoder {
             part_pool: Vec::new(),
             tile_state_pool: Vec::new(),
             rowbuf_pool: Vec::new(),
+            seek_target: None,
+            shown: false,
+            held: None,
         }
+    }
+
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        self.seek_target = target;
+        if target.is_none()
+            && let Some(held) = self.held.take()
+            && let Ok(output) = held.frame.to_video(held.pts, held.color)
+        {
+            self.out.push_back(output);
+        }
+    }
+
+    fn emit_video(&mut self, p: PendingOutput) -> Result<()> {
+        let Ok(output) = p.frame.to_video(p.pts, p.color) else {
+            return Ok(());
+        };
+        let queued_bytes: usize = self
+            .out
+            .iter()
+            .flat_map(|frame| &frame.planes)
+            .map(|plane| plane.data.len())
+            .sum();
+        let bytes: usize = output.planes.iter().map(|plane| plane.data.len()).sum();
+        if self.out.len() >= 16 || queued_bytes.saturating_add(bytes) > 128 * 1024 * 1024 {
+            return Err(Error::Invalid("VP9 output queue limit".into()));
+        }
+        self.out.push_back(output);
+        Ok(())
+    }
+
+    fn filter_and_emit(&mut self, p: PendingOutput) -> Result<()> {
+        let Some(target) = self.seek_target else {
+            if let Some(held) = self.held.take() {
+                self.emit_video(held)?;
+            }
+            self.shown = true;
+            return self.emit_video(p);
+        };
+        if !self.shown {
+            self.shown = true;
+            return self.emit_video(p);
+        }
+        if p.pts < target {
+            self.held = Some(p);
+            return Ok(());
+        }
+        if p.pts > target
+            && let Some(held) = self.held.take()
+        {
+            self.emit_video(held)?;
+        } else {
+            self.held = None;
+        }
+        self.emit_video(p)
     }
 
     fn take_frame(&mut self, width: usize, height: usize, depth: u8, ss_x: u8, ss_y: u8) -> Frame {
@@ -882,27 +942,18 @@ impl Decoder {
                 break;
             }
             let pending = self.pending_outputs.pop_front().expect("VP9 pending");
-            let Ok(output) = pending.frame.to_video(pending.pts, pending.color) else {
-                continue;
-            };
-            let queued_bytes: usize = self
-                .out
-                .iter()
-                .flat_map(|frame| &frame.planes)
-                .map(|plane| plane.data.len())
-                .sum();
-            let bytes: usize = output.planes.iter().map(|plane| plane.data.len()).sum();
-            if self.out.len() >= 16 || queued_bytes.saturating_add(bytes) > 128 * 1024 * 1024 {
-                return Err(Error::Invalid("VP9 output queue limit".into()));
-            }
-            self.out.push_back(output);
+            self.filter_and_emit(pending)?;
         }
         Ok(())
     }
 
     /// Drains all in-flight asynchronous frame jobs into the output queue.
     pub fn drain(&mut self) -> Result<()> {
-        self.collect(true)
+        self.collect(true)?;
+        if let Some(held) = self.held.take() {
+            self.emit_video(held)?;
+        }
+        Ok(())
     }
 
     fn output(&mut self, slot: u8, pts: i64) -> Result<()> {
@@ -934,9 +985,11 @@ impl Decoder {
                 return Err(Error::Invalid("VP9 output queue limit".into()));
             }
             if self.pending_outputs.is_empty() && frame.is_done() {
-                if let Ok(output) = frame.to_video(pts, color) {
-                    self.out.push_back(output);
-                }
+                self.filter_and_emit(PendingOutput {
+                    frame: Arc::clone(frame),
+                    pts,
+                    color,
+                })?;
             } else {
                 self.pending_outputs.push_back(PendingOutput {
                     frame: Arc::clone(frame),
@@ -1672,6 +1725,7 @@ impl VideoDecoder for Decoder {
         let part_pool = std::mem::take(&mut self.part_pool);
         let tile_state_pool = std::mem::take(&mut self.tile_state_pool);
         let rowbuf_pool = std::mem::take(&mut self.rowbuf_pool);
+        let seek_target = self.seek_target;
         *self = Self::new();
         self.threads = threads;
         self.frame_pool_workers = frame_pool_workers;
@@ -1681,6 +1735,7 @@ impl VideoDecoder for Decoder {
         self.part_pool = part_pool;
         self.tile_state_pool = tile_state_pool;
         self.rowbuf_pool = rowbuf_pool;
+        self.seek_target = seek_target;
     }
 }
 
@@ -1828,5 +1883,91 @@ mod queue_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vp9_seek_target_skips_superseded_and_matches_exact_frames() {
+        use rpv_core::Demuxer;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.webm");
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let mut packets = Vec::new();
+        while let Some(pkt) = demux.read_packet().unwrap() {
+            if pkt.stream == 0 {
+                packets.push(pkt);
+            }
+        }
+        let mut base = Decoder::new();
+        for pkt in &packets {
+            base.send(pkt).unwrap();
+        }
+        base.drain().unwrap();
+        let mut all = Vec::new();
+        while let Some(f) = base.receive().unwrap() {
+            all.push((
+                f.pts,
+                f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert!(all.len() >= 3);
+        let target = all[2].0;
+
+        for threads in [1usize, 4] {
+            let mut dec = Decoder::new();
+            dec.set_threads(threads);
+            dec.set_seek_target(Some(target));
+            for pkt in &packets {
+                dec.send(pkt).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut got = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                got.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(got[0], all[0], "preview threads={threads}");
+            assert_eq!(got[1], all[2], "target threads={threads}");
+            assert_eq!(got.len(), all.len() - 1);
+
+            dec.flush();
+            dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+            for pkt in &packets {
+                dec.send(pkt).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut held_out = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                held_out.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(held_out, vec![all[0].clone(), all.last().unwrap().clone()]);
+        }
+
+        // Under 1 thread, set_seek_target(None) without drain() releases a held frame.
+        let mut dec = Decoder::new();
+        dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+        for pkt in &packets {
+            dec.send(pkt).unwrap();
+        }
+        assert!(dec.held.is_some());
+        let mut pre_release = Vec::new();
+        while let Some(f) = dec.receive().unwrap() {
+            pre_release.push((
+                f.pts,
+                f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(pre_release, vec![all[0].clone()]);
+        dec.set_seek_target(None);
+        let released = dec.receive().unwrap().unwrap();
+        let released_planes = released
+            .planes
+            .into_iter()
+            .map(|p| p.data)
+            .collect::<Vec<_>>();
+        assert_eq!((released.pts, released_planes), all.last().unwrap().clone());
     }
 }
