@@ -99,12 +99,8 @@ unsafe fn compile_pipeline(
     bytes: &[u8],
     name: &std::ffi::CStr,
 ) -> Result<vk::Pipeline> {
-    let words: Vec<u32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|x| u32::from_le_bytes(*x))
-        .collect();
+    let words = rpv_image_vk::decompress_spv(bytes)
+        .map_err(|e| Error::Invalid(format!("grain shader decompress: {e}")))?;
     let module = unsafe {
         ctx.device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
@@ -392,7 +388,7 @@ impl Engine {
                     compile_pipeline(
                         &self.ctx,
                         self.pipeline_layout_ssbo,
-                        include_bytes!(concat!(env!("OUT_DIR"), "/grain-main.spv")),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/grain-main.spv.z")),
                         c"main",
                     )
                 }?;
@@ -406,7 +402,7 @@ impl Engine {
                         self.pipeline_layout_storage,
                         include_bytes!(concat!(
                             env!("OUT_DIR"),
-                            "/grain-storage8-main_storage.spv"
+                            "/grain-storage8-main_storage.spv.z"
                         )),
                         c"main_storage",
                     )
@@ -421,7 +417,7 @@ impl Engine {
                         self.pipeline_layout_storage,
                         include_bytes!(concat!(
                             env!("OUT_DIR"),
-                            "/grain-storage10-main_storage.spv"
+                            "/grain-storage10-main_storage.spv.z"
                         )),
                         c"main_storage",
                     )

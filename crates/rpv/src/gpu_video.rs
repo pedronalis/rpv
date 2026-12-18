@@ -428,12 +428,11 @@ fn create_video_on(
                 .push_constant_ranges(&ranges),
             None,
         )?;
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(concat!(
+        let words =
+            rpv_image_vk::decompress_spv(include_bytes!(concat!(env!("OUT_DIR"), "/video.spv.z")))?;
+        let scaled_words = rpv_image_vk::decompress_spv(include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/video.spv"
-        ))))?;
-        let scaled_words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(
-            concat!(env!("OUT_DIR"), "/video-scaled.spv")
+            "/video-scaled.spv.z"
         )))?;
         guard.shader = device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;

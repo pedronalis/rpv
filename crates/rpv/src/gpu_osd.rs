@@ -99,18 +99,19 @@ fn pipeline(
     format: vk::Format,
 ) -> Res<vk::Pipeline> {
     unsafe {
-        let shaders = resources::Shaders::new(
+        let shaders = resources::Shaders::new_compressed(
             device,
             &[
                 if linear {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex-linear.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex-linear.spv.z")).as_slice()
                 } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv.z")).as_slice()
                 },
                 if linear {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment-linear.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment-linear.spv.z"))
+                        .as_slice()
                 } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/osd-fragment.spv.z")).as_slice()
                 },
             ],
         )?;

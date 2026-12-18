@@ -205,20 +205,20 @@ fn pipeline(
     format: vk::Format,
 ) -> Res<vk::Pipeline> {
     unsafe {
-        let shaders = super::resources::Shaders::new(
+        let shaders = super::resources::Shaders::new_compressed(
             device,
             &[
                 if linear {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex-linear.spv"))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex-linear.spv.z"))
                         .as_slice()
                 } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv.z")).as_slice()
                 },
                 if linear {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment-linear.spv"))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment-linear.spv.z"))
                         .as_slice()
                 } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv.z")).as_slice()
                 },
             ],
         )?;

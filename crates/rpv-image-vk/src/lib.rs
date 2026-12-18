@@ -53,7 +53,7 @@ impl From<vk::Result> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub(crate) fn decompress_spv_bytes(compressed: &[u8]) -> Result<Vec<u8>> {
+pub fn decompress_spv_bytes(compressed: &[u8]) -> Result<Vec<u8>> {
     let bytes = miniz_oxide::inflate::decompress_to_vec(compressed)
         .map_err(|_| Error::Invalid("invalid shader stream"))?;
     if bytes.len() < 20 || bytes.len() % 4 != 0 || bytes[..4] != 0x0723_0203u32.to_le_bytes() {
@@ -62,7 +62,7 @@ pub(crate) fn decompress_spv_bytes(compressed: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn decompress_spv(compressed: &[u8]) -> Result<Vec<u32>> {
+pub fn decompress_spv(compressed: &[u8]) -> Result<Vec<u32>> {
     let bytes = decompress_spv_bytes(compressed)?;
     Ok(bytes
         .as_chunks::<4>()

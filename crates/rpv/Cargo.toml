@@ -74,6 +74,7 @@ rpv-webvtt = { path = "../rpv-webvtt" }
 cpal = { version = "0.18", features = ["realtime"] }
 
 [build-dependencies]
+miniz_oxide = "0.8"
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
 
 [target.'cfg(unix)'.dependencies]

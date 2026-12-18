@@ -46,13 +46,16 @@ pub(super) struct Shaders<'a> {
     pub handles: Vec<vk::ShaderModule>,
 }
 impl<'a> Shaders<'a> {
-    pub fn new(device: &'a ash::Device, sources: &[&[u8]]) -> Res<Self> {
+    fn from_words(
+        device: &'a ash::Device,
+        modules: impl IntoIterator<Item = Res<Vec<u32>>>,
+    ) -> Res<Self> {
         let mut out = Self {
             device,
             handles: vec![],
         };
-        for source in sources {
-            let words = ash::util::read_spv(&mut std::io::Cursor::new(source))?;
+        for words in modules {
+            let words = words?;
             out.handles.push(unsafe {
                 device.create_shader_module(
                     &vk::ShaderModuleCreateInfo::default().code(&words),
@@ -61,6 +64,23 @@ impl<'a> Shaders<'a> {
             });
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn new(device: &'a ash::Device, sources: &[&[u8]]) -> Res<Self> {
+        Self::from_words(
+            device,
+            sources
+                .iter()
+                .map(|s| Ok(ash::util::read_spv(&mut std::io::Cursor::new(s))?)),
+        )
+    }
+
+    pub fn new_compressed(device: &'a ash::Device, sources: &[&[u8]]) -> Res<Self> {
+        Self::from_words(
+            device,
+            sources.iter().map(|s| Ok(rpv_image_vk::decompress_spv(s)?)),
+        )
     }
 }
 impl Drop for Shaders<'_> {
@@ -240,6 +260,13 @@ mod tests {
         STATE.with_borrow_mut(|s| *s = State::default());
         let source = 0x07230203u32.to_le_bytes();
         assert!(Shaders::new(&device(), &[&source, &source]).is_err());
+        STATE.with_borrow(|s| assert!(s.live.is_empty(), "shader failure leaked {:?}", s.live));
+    }
+    #[test]
+    fn compressed_shader_rejects_corrupt_stream_and_releases_first_module() {
+        STATE.with_borrow_mut(|s| *s = State::default());
+        let valid_z = include_bytes!(concat!(env!("OUT_DIR"), "/osd-vertex.spv.z"));
+        assert!(Shaders::new_compressed(&device(), &[valid_z, b"not-deflate"]).is_err());
         STATE.with_borrow(|s| assert!(s.live.is_empty(), "shader failure leaked {:?}", s.live));
     }
 }

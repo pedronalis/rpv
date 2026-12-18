@@ -71,9 +71,9 @@ Objetivo: Acelerar os 8 demuxers de contêiner, I/O comum e todos os decodificad
 
 ### Onda 6 — Perfil `[profile.dist]` com LTO e Redução de ~4,1 MB no Executável/Pacotes
 
-- [ ] 6.1 **Comprimir os 47 shaders `.spv` sem compressão (`rpv-vkvideo` 37 + `rpv` 10) com `miniz_oxide`.**
+- [x] 6.1 **Comprimir os 47 shaders `.spv` sem compressão (`rpv-vkvideo` 37 + `rpv` 10) com `miniz_oxide`.**
   - **Escopo:** Reusar `miniz_oxide = "0.8"` já presente no `Cargo.lock`; expor `pub fn decompress_spv` em `crates/rpv-image-vk` (ou helper em `rpv`), emitir `.spv.z` deflate nível 7 em `crates/rpv-vkvideo/build.rs` e `crates/rpv/build.rs`, desduplicar o include repetido de `motion-synth_canvas.spv` em `motion.rs` e descomprimir uma única vez na criação em `motion.rs`, `grain.rs` e `gpu_resources.rs`.
-  - **Prova:** `cargo test -j 4 -p rpv-vkvideo -p rpv --bin rpv`, validação Vulkan offscreen (`RPV_NN_VALIDATE=1` `instanced_subtitle` e `rpv-motion-bench --quick` com `0` achados) e queda de ~959 KB no binário stripado.
+  - **Prova:** `Cargo.lock` com apenas as 2 arestas internas `"miniz_oxide"` em `rpv` e `rpv-vkvideo` (`0` novos pacotes); `fmt`, `clippy -D warnings`, `rpv-image-vk` `90/90`, `rpv-vkvideo` `53/53`, `rpv --lib` `731/731`, `rpv --bin rpv` `80/80`; validação Vulkan offscreen (`instanced_subtitle_shader_and_descriptor_pass_vulkan_validation` `1/1` e `RPV_NN_VALIDATE=1 rpv-motion-bench --quick` com `0` achados); binário `release/rpv` stripado caiu de `32.163.888` B para `31.206.864` B (`-957.024` B / `-934,6 KiB`).
   - **Custo estimado:** ~20 min.
   - **Riscos:** Falha em pipeline cache/shader loading se algum `.spv` falhar na descompressão (coberto por validação offscreen).
 

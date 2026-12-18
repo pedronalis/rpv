@@ -1389,46 +1389,47 @@ impl Motion {
                     None,
                 )
                 .map_err(vk_error)?;
+            const SYNTH_CANVAS_Z: &[u8] =
+                include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv.z"));
             let pipelines_src = [
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma.spv.z")).as_slice(),
                     c"luma",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair.spv.z")).as_slice(),
                     c"pair",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth.spv.z")).as_slice(),
                     c"synth",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify.spv.z")).as_slice(),
                     c"classify",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_align.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_align.spv.z"))
+                        .as_slice(),
                     c"blend_align",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max.spv"))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max.spv.z"))
                         .as_slice(),
                     c"blend_mean_max",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_luma.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_luma.spv.z")).as_slice(),
                     c"blend_luma",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_chroma.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_chroma.spv.z"))
+                        .as_slice(),
                     c"blend_chroma",
                 ),
+                (SYNTH_CANVAS_Z, c"synth_canvas"),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice(),
-                    c"synth_canvas",
-                ),
-                (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_diff.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_diff.spv.z")).as_slice(),
                     c"pair_diff",
                 ),
             ];
@@ -1436,101 +1437,98 @@ impl Motion {
                 .iter()
                 .map(|(b, n)| (*b, *n, false))
                 .chain([
+                    (SYNTH_CANVAS_Z, c"synth_canvas", true),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv"))
-                            .as_slice(),
-                        c"synth_canvas",
-                        true,
-                    ),
-                    (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv.z"))
                             .as_slice(),
                         c"warp_seed",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv.z"))
                             .as_slice(),
                         c"warp_rows",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv.z"))
                             .as_slice(),
                         c"warp_cols",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_down.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_down.spv.z"))
+                            .as_slice(),
                         c"est_down",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search.spv.z"))
                             .as_slice(),
                         c"est_search",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_global.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_global.spv.z"))
                             .as_slice(),
                         c"est_global",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_pick.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_pick.spv.z"))
+                            .as_slice(),
                         c"est_pick",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle.spv.z"))
                             .as_slice(),
                         c"est_settle",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle_finish.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle_finish.spv.z"))
                             .as_slice(),
                         c"est_settle_finish",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_upsample_l2.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_upsample_l2.spv.z"))
                             .as_slice(),
                         c"est_upsample_l2",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv.z")).as_slice(),
                         c"blend",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_coarse.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_coarse.spv.z"))
                             .as_slice(),
                         c"est_search_coarse",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_l0.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_l0.spv.z"))
                             .as_slice(),
                         c"est_search_l0",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_luma.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_luma.spv.z"))
                             .as_slice(),
                         c"synth_luma",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_chroma.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_chroma.spv.z"))
                             .as_slice(),
                         c"synth_chroma",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv.z"))
                             .as_slice(),
                         c"synth_canvas_cam",
                         false,
@@ -1538,49 +1536,53 @@ impl Motion {
                     (
                         include_bytes!(concat!(
                             env!("OUT_DIR"),
-                            "/motion-synth_canvas_cam_f16.spv"
+                            "/motion-synth_canvas_cam_f16.spv.z"
                         ))
                         .as_slice(),
                         c"synth_canvas_cam_f16",
                         true,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma_exact_diff.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma_exact_diff.spv.z"))
                             .as_slice(),
                         c"luma_exact_diff",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate.spv.z"))
+                            .as_slice(),
                         c"dup_gate",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate_l2.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate_l2.spv.z"))
                             .as_slice(),
                         c"dup_gate_l2",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_peak.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_peak.spv.z"))
                             .as_slice(),
                         c"pair_peak",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify_gate.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify_gate.spv.z"))
                             .as_slice(),
                         c"classify_gate",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max_luma.spv"))
-                            .as_slice(),
+                        include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/motion-blend_mean_max_luma.spv.z"
+                        ))
+                        .as_slice(),
                         c"blend_mean_max_luma",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-camflow_zone.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-camflow_zone.spv.z"))
                             .as_slice(),
                         c"camflow_zone",
                         false,
@@ -1589,12 +1591,8 @@ impl Motion {
                 .collect();
             let mut decoded_words = Vec::with_capacity(jobs.len());
             for &(bytes, _, patch_fp16) in &jobs {
-                let mut words: Vec<u32> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|x| u32::from_le_bytes(*x))
-                    .collect();
+                let mut words = rpv_image_vk::decompress_spv(bytes)
+                    .map_err(|e| Error::Invalid(format!("motion shader decompress: {e}")))?;
                 if patch_fp16 {
                     rpv_image_vk::patch_storage_format_rgba16f(&mut words);
                 }
