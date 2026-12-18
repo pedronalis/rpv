@@ -87,8 +87,8 @@ git -C "$root" archive "$commit" | tar -x -C "$cache/src"
         [ -x /cargo/bin/rustup ] || /tmp/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain 1.98.0
         export PATH=/cargo/bin:$PATH
         rustup -q toolchain install --profile minimal 1.98.0
-        cargo +1.98.0 build -q --release --locked -p rpv --bin rpv
-        strip -o /out/rpv /target/release/rpv
+        cargo +1.98.0 build -q --profile dist --locked -p rpv --bin rpv
+        strip -o /out/rpv /target/dist/rpv
         mkdir -p /out/lib
         for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1 libXcursor.so.1; do
             cp -L "/usr/lib/x86_64-linux-gnu/$lib" "/out/lib/$lib"

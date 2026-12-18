@@ -135,12 +135,12 @@ jobs:
           RPV_SETUP_VERSION: "2026.12.5"
           RPV_SETUP_ALLOW_EMPTY: "1"
         run: |
-          cargo build --release --locked --target x86_64-pc-windows-gnu -p rpv --bin rpv
-          cargo build --release --locked --target x86_64-pc-windows-gnu -p rpv-setup
+          cargo build --profile dist --locked --target x86_64-pc-windows-gnu -p rpv --bin rpv
+          cargo build --profile dist --locked --target x86_64-pc-windows-gnu -p rpv-setup
 
       - name: Verify Windows binaries link zero FFmpeg DLLs
         run: |
-          for exe in target/x86_64-pc-windows-gnu/release/rpv.exe target/x86_64-pc-windows-gnu/release/rpv-setup.exe; do
+          for exe in target/x86_64-pc-windows-gnu/dist/rpv.exe target/x86_64-pc-windows-gnu/dist/rpv-setup.exe; do
             test -s "$exe"
             if x86_64-w64-mingw32-objdump -p "$exe" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)'; then
               echo "error: $exe links an FFmpeg DLL" >&2

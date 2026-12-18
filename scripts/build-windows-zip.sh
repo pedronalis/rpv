@@ -29,11 +29,11 @@ fi
 
 (
     cd "$root"
-    RPV_VERSION="$version" cargo build --release --locked --target x86_64-pc-windows-gnu -p rpv --bin rpv
+    RPV_VERSION="$version" cargo build --profile dist --locked --target x86_64-pc-windows-gnu -p rpv --bin rpv
 )
 
 target_dir=${CARGO_TARGET_DIR:-$root/target}
-built_exe=$target_dir/x86_64-pc-windows-gnu/release/rpv.exe
+built_exe=$target_dir/x86_64-pc-windows-gnu/dist/rpv.exe
 test -s "$built_exe"
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/rpv-win-zip.XXXXXX")

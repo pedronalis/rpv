@@ -30,3 +30,10 @@ debug = "line-tables-only"
 
 [profile.release.package."*"]
 debug = 0
+
+[profile.dist]
+inherits = "release"
+debug = 0
+strip = "symbols"
+codegen-units = 1
+lto = "fat"

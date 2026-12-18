@@ -6,7 +6,7 @@ prefix=${PREFIX:-"$HOME/.local"}
 stage=${DESTDIR:-}
 [[ $prefix = /* ]] || { echo 'PREFIX must be absolute' >&2; exit 2; }
 target_dir=${CARGO_TARGET_DIR:-target}
-profile=${RPV_INSTALL_PROFILE:-release}
+profile=${RPV_INSTALL_PROFILE:-dist}
 bin_dir="$target_dir/$profile"
 models_src=${RPV_MODELS_DIR:-packaging/models}
 # rpv-pktcmp is FFmpeg's packet oracle (cargo build --release --features ffmpeg); opt-in.

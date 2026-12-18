@@ -83,9 +83,13 @@ Objetivo: Acelerar os 8 demuxers de contêiner, I/O comum e todos os decodificad
   - **Custo estimado:** ~25 min.
   - **Riscos:** Ferramentas/testes em checkout limpo sem `~/.local/share/rpv/models` falharem se `RPV_MODELS_DIR` não estiver definido (mitigado pelo passo de busca no checkout).
 
-- [ ] 6.3 **Perfil `[profile.dist]` com A/B de LTO (`thin` vs `fat`) e scripts de empacotamento.**
+- [x] 6.3 **Perfil `[profile.dist]` com A/B de LTO (`thin` vs `fat`) e scripts de empacotamento.**
   - **Escopo:** Criar `[profile.dist]` em `Cargo.toml` herdando `release` (`debug = 0`, `strip = "symbols"`, `codegen-units = 1`, preservando `panic = "unwind"` e `[profile.release]` ágil para dev), medir A/B entre `release`, `dist` (`lto = "thin"`) e `dist` (`lto = "fat"`) sob `cpu-proof-guard.py --heavy` quanto a tempo de build, RAM de pico (precisa caber com folga nos `4 CPUs / 12 GiB` do container de AppImage), tamanho stripado + `.text`, e desempenho em `bench-sw-video.py`, `RPV_RASTER_QUICK=1 raster_libass` e `rpv-dsp`. Fixar o vencedor e atualizar `scripts/build-windows-zip.sh`, `packaging/windows/build.sh`, `packaging/linux/build-appimage.sh`, `.github/workflows/{ci,windows-release}.yml` e `scripts/install.sh` para `--profile dist`. PGO explicitamente excluído.
-  - **Prova:** `bash -n` nos scripts shell alterados, `check-release-metadata.py`, build completo `RPV_VERSION=0.3.0 --profile dist -p rpv --bin rpv`, confirmação `ELF stripped` sem 61 MB de DWARF e tabela comparativa registrada.
+  - **Prova:** Vencedor fixado: **`lto = "fat"`** (RSS de pico `1,54 GiB` < `12 GiB`, `-1,02 MB` abaixo de `thin` e `-2,81 MB` abaixo de `release`). Comparativo A/B medido:
+    - `release` (stripado): build `0:22.09`, RSS `0,93 GiB`, `28.065.200` B (`.text` `14.413.321` B); HEVC `87,97 fps` (mediana 3×; 1× `89,44`), AV1 `60,04`, VP9 `89,81`, H.264 8b `207,52`, H.264 Hi10 `199,03`, `raster_libass` (`1,87s` padrão / `1,20s` ep0), `rpv-dsp` `0,14s`.
+    - `dist (thin)`: build `2:10.30`, RSS `1,15 GiB`, `26.276.488` B (`.text` `13.621.305` B); HEVC `88,11`, AV1 `56,94`, VP9 `86,79`, H.264 8b `199,27`, H.264 Hi10 `191,94`, `raster_libass` (`0,63s` / `1,25s`), `rpv-dsp` `0,13s`.
+    - `dist (fat)`: build `3:18.40`, RSS `1,54 GiB`, `25.252.840` B (`.text` `13.045.865` B; `-6.911.048` B / `-21,5%` acumulado vs `32.163.888` B da Onda 5); HEVC `86,88 fps` (mediana 3×: `88,47`/`86,88`/`86,83`), AV1 `61,38`, VP9 `90,27`, H.264 8b `209,81`, H.264 Hi10 `203,14`, `raster_libass` (`0,64s` / `1,19s`), `rpv-dsp` `0,13s`.
+    - `Cargo.lock` intacto, `fmt`, `bash -n`, `check-release-metadata.py`, `RPV_VERSION=0.3.0 --profile dist` ELF `stripped`, `0` seções `.debug_*`, `0` libs FFmpeg, `0` vazamentos de path de checkout e staging `DESTDIR=/tmp/rpv-install-dist` instalando `rpv`, `rpv-timing-check` e os `15` modelos verdes.
   - **Custo estimado:** ~40 min.
   - **Riscos:** `lto = "fat"` exceder memória do container de 12 GiB (se ocorrer ou não ganhar de `thin`, fixar `lto = "thin"`).
 
