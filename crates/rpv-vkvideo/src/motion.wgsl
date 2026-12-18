@@ -32,8 +32,8 @@ var<immediate> pc: Params;
 
 // The pair's mean luma difference that neither the camera nor a fixed drawing explains, in 8-bit
 // levels: [0] the sum of each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255),
-// [1] cells counted, [2] nonzero while held (CamFlow recovery countdown), [3] the camera moves
-// (a hold shows); [4..8] the same four words of the pair before it in the shot, else zero.
+// [1] cells counted, [2] nonzero while held (CamFlow recovery countdown), [3] warp, camera motion
+// and local mismatch bits; [4..8] the same four words of the pair before it in the shot, else zero.
 @group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 8>;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(22) var target_flow0: texture_storage_2d<rg16sint, write>;
@@ -1261,26 +1261,36 @@ fn classify(
    let hcn = atomicLoad(&hold_cnt_wg);
    if (hs > 0u) { atomicAdd(&hold[0], hs); }
    if (hcn > 0u) { atomicAdd(&hold[1], hcn); }
+   // A drawing animated on twos can disappear in a low frame mean. Veto
+   // recovery on a strong local mismatch, ignoring mostly clipped tiles.
+   if ((pc.flags & 64u) != 0u && hcn >= 32u && camera_moves() &&
+       f32(hs) > 5.0 * pc.hold_above * HOLD_UNIT * f32(hcn)) {
+    atomicOr(&hold[3], 4u);
+    // The first workgroup can finish before this tile. Keep the veto
+    // on the release pair itself, without starting a hold on a free pan.
+    if (atomicLoad(&hold[6]) != 0u) { atomicOr(&hold[2], 3u); }
+   }
   }
  }
  if (all(id.xy == vec2<u32>(0u))) {
   let warp_on = (pc.flags & 65u) == 0u && camera_moves();
   let hold_on = (pc.flags & 1u) == 0u && camera_moves();
-  atomicStore(&hold[3], select(0u, 1u, warp_on) | select(0u, 2u, hold_on));
+  atomicOr(&hold[3], select(0u, 1u, warp_on) | select(0u, 2u, hold_on));
   let n = atomicLoad(&hold[5]);
   let limit = pc.hold_above * HOLD_UNIT * f32(n);
   let residual = f32(atomicLoad(&hold[4]));
-  let moving = atomicLoad(&hold[7]) != 0u;
+  let previous = atomicLoad(&hold[7]);
+  let moving = (previous & 3u) != 0u;
   let over = n > 0u && residual > limit && moving;
   let carry = atomicLoad(&hold[6]);
   var pending = select(0u, 1u, carry != 0u || over);
   // CamFlow can restart from a cold pair. Require three consecutive, clearly
   // reliable pans first. A single dip below the cutoff would alternate cadence.
   if ((pc.flags & 64u) != 0u && pending != 0u) {
-   let clean = moving && n > 0u && residual < 0.85 * limit;
+   let clean = moving && (previous & 4u) == 0u && n > 0u && residual < 0.85 * limit;
    pending = select(3u, carry - 1u, clean);
   }
-  atomicStore(&hold[2], pending);
+  atomicOr(&hold[2], pending);
  }
 }
 // The cell's seeds. Not-camera evidence is a unit with no match within a unit of it (the

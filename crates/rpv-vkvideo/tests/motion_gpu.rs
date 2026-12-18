@@ -5340,6 +5340,11 @@ fn camflow_skips_held_shot_pairs() {
             idx as i64,
             &|x, y| {
                 let bg = camflow_bg(x as f64 - STEP * idx as f64, y as f64);
+                // A small foreground drawing changes on twos. Its local error is
+                // large but the whole-picture mean alone would allow recovery.
+                if (6..=9).contains(&idx) && (576..640).contains(&x) && (320..384).contains(&y) {
+                    return if idx <= 7 { 16.0 } else { 235.0 };
+                }
                 if noisy {
                     // Uncorrelated heavy grain (~5.8 luma MAE) exceeds hold_above = 1.8 while preserving Motion pan tracking.
                     let g = ((grain(x as i64, y as i64, 17 + idx as u32) - 127.5) / 255.0) * 24.0;
@@ -5395,20 +5400,22 @@ fn camflow_skips_held_shot_pairs() {
         "CamFlow must skip carried held-shot pair"
     );
     let mut prev = c;
-    for i in 3..=10 {
+    for i in 3..=15 {
         let next = motion.upload(&make_bad(i, false)).unwrap();
         let pair = motion
             .analyze_with_detail(&prev, &next, rpv_vkvideo::AnalysisDetail::CameraOnly)
             .unwrap();
         assert_eq!(pair.stats.verdict(), PairVerdict::Motion);
+        let hold = motion.debug_hold(&pair).unwrap();
+        assert!((hold[0] as f32) < 0.85 * 1.8 * 64.0 * hold[1] as f32);
         let mid = motion
             .synth(
                 &pair, &prev, &next, &prev, &next, 0.5, [0.0; 2], [0.0; 2], false,
             )
             .unwrap();
         wait(&ctx, &mid);
-        assert_eq!(motion.camflow_ran(&pair), i >= 6, "clean pan at {i}");
-        assert_eq!(luma(&mid).1 != luma(&prev).1, i >= 6, "synthesis at {i}");
+        assert_eq!(motion.camflow_ran(&pair), i >= 14, "recovery at {i}");
+        assert_eq!(luma(&mid).1 != luma(&prev).1, i >= 14, "synthesis at {i}");
         prev = next;
     }
 }
