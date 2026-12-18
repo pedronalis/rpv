@@ -112,7 +112,8 @@ jobs:
             --skip playback_audio:: --skip playback::video::cpu:: \
             playback::native_audio_tests::unsupported_preferred_audio playback_source::tests::mixed_ogg \
             playback::native_audio_tests::theora_holds playback::resume_eof_tests::sidecars_follow \
-            playback::sample_tests::late_audio_survives fit:: audio:: controls:: ed25519:: hdr_output:: hdr_win32:: image_quality:: \
+            playback::sample_tests::late_audio_survives playback::sample_tests::missing_mpeg_timestamps \
+            fit:: audio:: controls:: ed25519:: hdr_output:: hdr_win32:: image_quality:: \
             motion_path:: neural:: neural_slices:: overlay:: pacing:: pipeline_cache:: \
             plan_cost:: selection:: settings:: stats:: sub_style:: subtitle:: \
             subtitle_decode:: subtitle_vtt:: tracks:: ui:: update::
