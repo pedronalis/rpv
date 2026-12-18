@@ -4816,6 +4816,7 @@ fn camflow_rolling_credits_keep_their_strokes() {
                 (600, 40, 0, -6, true),
                 (-9, 43, 0, -6, true),
                 (690, 43, 0, 4, false),
+                (690, 43, 0, -6, true),
                 (315, 43, 12, 0, false),
                 (310, 43, 0, -18, true),
             ][..],
@@ -4868,7 +4869,7 @@ fn camflow_rolling_credits_keep_their_strokes() {
                 pair.stats
             );
             assert!(motion.camflow_ran(&pair), "line at {top}: {:?}", pair.stats);
-            for t in [0.25, 0.5, 0.75] {
+            for t in [0.125, 0.25, 0.5, 0.75, 0.875] {
                 let mid = motion
                     .synth(&pair, &a, &b, &a, &b, t, [0.0; 2], [0.0; 2], false)
                     .unwrap();
@@ -5058,10 +5059,10 @@ fn camflow_keeps_moving_fingers_whole() {
                         );
                     }
                 }
-                // Where the nearer drawing ends, take the other drawing
-                // along the same camera path. The DVD edge is not a caption.
+                // The DVD's last column is dark padding. When interpolation
+                // would touch it, the same point is intact in the first drawing.
                 let expected_at = |x: usize, y: usize| {
-                    let (src, dt) = if x as f32 + dt * gx > (w - 1) as f32 {
+                    let (src, dt) = if x as f32 + dt * gx > (w - 2) as f32 {
                         (&left, -t)
                     } else {
                         (pose, dt)
@@ -5082,6 +5083,16 @@ fn camflow_keeps_moving_fingers_whole() {
                         }
                     }
                     assert_eq!(torn, 0, "t={t} damaged edge pixels");
+                    // A cropped DVD column must not become a line inside the frame.
+                    for x in w - 12..w - 1 {
+                        let dark = (280..412)
+                            .filter(|y| {
+                                let j = y * w + x;
+                                out[j] + 15.0 < out[j - 1].min(out[j + 1])
+                            })
+                            .count();
+                        assert!(dark < 66, "t={t} dark seam at x={x} in {dark} rows");
+                    }
                 }
                 let mut broken = 0;
                 let mut ghosts = 0;

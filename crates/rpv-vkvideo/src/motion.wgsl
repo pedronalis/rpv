@@ -912,9 +912,14 @@ fn rigid_frame(p: vec2<f32>, t: f32, shift: vec2<f32>, has_b: bool, scale: vec2<
  if (!has_b) { return 0u; }
  let near = select(1u, 0u, t < 0.5);
  let q = p + (f32(near) - t) * camera_step() - shift;
- let inset = vec2<f32>(0.5) / scale;
- let visible = all(q >= inset) && all(q <= vec2<f32>(f32(pc.w), f32(pc.h)) - inset);
- return select(1u - near, near, visible);
+ let size = vec2<f32>(f32(pc.w), f32(pc.h));
+ let margin = min(q, size - q);
+ let visible = all(margin >= vec2<f32>(0.5) / scale);
+ // Do not carry a cropped outer texel into the picture if the other
+ // drawing covers the whole filter footprint, including at corners.
+ let other = q + (1.0 - 2.0 * f32(near)) * camera_step();
+ let handoff = any(margin < vec2<f32>(1.5)) && all(min(other, size - other) >= vec2<f32>(1.5));
+ return select(1u - near, near, visible && !handoff);
 }
 
 fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
