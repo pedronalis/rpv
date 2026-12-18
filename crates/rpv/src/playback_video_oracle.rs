@@ -138,11 +138,13 @@ fn reference<D: VideoDecoder>(
 pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
     match &info.codec {
         Codec::Vp8 => reference(rpv_vp8::Decoder::new(), info, packets, false, |_| Ok(())),
-        Codec::Mpeg1 | Codec::Mpeg2 => {
-            reference(rpv_mpeg2v::Decoder::new(), info, packets, true, |d| {
-                d.drain()
-            })
-        }
+        Codec::Mpeg1 | Codec::Mpeg2 => reference(
+            rpv_mpeg2v::Decoder::with_time_base(info.time_base),
+            info,
+            packets,
+            true,
+            |d| d.drain(),
+        ),
         Codec::Mpeg4Asp => reference(rpv_mpeg4v::Decoder::new(), info, packets, true, |d| {
             d.drain()
         }),
