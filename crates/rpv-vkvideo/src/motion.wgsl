@@ -3482,13 +3482,15 @@ fn est_sad(s: u32, origin: vec2<i32>, v: vec2<i32>) -> f32 {
  }
  return select(1e9, sum * 64.0 / n, n >= 16.0);
 }
-fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec3<f32> {
+fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec4<f32> {
  let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
  var sum_m = 0.0;
  var n_m = 0.0;
  var sum_s = 0.0;
  var n_s = 0.0;
  var peak = 0.0;
+ var low = vec2<f32>(1.0);
+ var high = vec2<f32>(0.0);
  for (var j = -2; j < 6; j++) {
   for (var i = -2; i < 6; i++) {
    let p = origin + vec2<i32>(i, j);
@@ -3498,7 +3500,10 @@ fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec3<f32> {
     sum_s += fixed_error;
     n_s += 1.0;
     if (est_inside(p + v, size)) {
-     let d = abs(va - est_at(1u, 0u, p + v, size, 0u));
+     let vb = est_at(1u, 0u, p + v, size, 0u);
+     let d = abs(va - vb);
+     low = min(low, vec2<f32>(va, vb));
+     high = max(high, vec2<f32>(va, vb));
      sum_m += d;
      // Even one stationary mark can share its block with a strong pan.
      let fixed_mark = d > 7.0 / 255.0 && fixed_error <= 7.0 / 255.0;
@@ -3510,7 +3515,21 @@ fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec3<f32> {
  }
  let moved = select(1e9, sum_m * 64.0 / n_m, n_m >= 16.0);
  let stays = select(1e9, sum_s * 64.0 / n_s, n_s >= 16.0);
- return vec3<f32>(moved, stays, peak);
+ // Include the top and left seams in the contrast check only. Otherwise
+ // a glyph aligned with the 8x8 grid is a collection of flat blocks.
+ if (pc.nb[2].z > 0.5 && n_m > 0.0) {
+  let corner = max(origin - 2, -v);
+  for (var k = 0; k < 2; k++) {
+   let q = corner - vec2<i32>(k, 1 - k);
+   if (est_inside(q, size) && est_inside(q + v, size)) {
+    let pair = vec2<f32>(est_at(0u, 0u, q, size, 0u), est_at(1u, 0u, q + v, size, 0u));
+    low = min(low, pair);
+    high = max(high, pair);
+   }
+  }
+ }
+ let contrast = high - low;
+ return vec4<f32>(moved, stays, peak, min(contrast.x, contrast.y));
 }
 fn est_inside(p: vec2<i32>, size: vec2<i32>) -> bool {
  return all(p >= vec2<i32>(0)) && all(p < size);
@@ -4580,6 +4599,9 @@ fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   // CamFlow: a bright moving subject can outvote a dim wall. Count the
   // same matches down to half a luma level as a separate coverage check.
   if (pc.nb[2].z > 0.5) {
+   // Displacing a fading title out of view can match black perfectly.
+   // Require detail in at least one common block of the two pictures.
+   if (pair_sad.w > 2.0 / 255.0) { residual |= 4u; }
    // Check every overlapping pixel at the integer shift. Compression at a
    // keyframe can change a handful of edge samples. Allow that only where
    // the same block matches the camera at least four times better than still.
@@ -4598,7 +4620,7 @@ fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
  atomicAdd(&settle_votes[1], still);
  if (dim_follow > 0u) { atomicAdd(&settle_votes[2], dim_follow); }
  if (dim_still > 0u) { atomicAdd(&settle_votes[3], dim_still); }
- // Bit 0: a small residual. Bit 1: the integer shift cannot explain this tile.
+ // Bit 0: small residual. Bit 1: unexplained tile. Bit 2: shared detail.
  if (residual != 0u) { atomicOr(&settle_votes[4], residual); }
  workgroupBarrier();
  if (li < 5u) {
@@ -4621,11 +4643,13 @@ fn est_settle_finish() {
   let grid = settle_grid();
   let fitted = vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0;
   let near_integer = all(abs(fitted - vec2<f32>(camera)) <= vec2<f32>(0.125));
-  let residual = atomicLoad(&out[sums + 4u]);
+  let evidence = atomicLoad(&out[sums + 4u]);
+  let residual = evidence & 3u;
+  let no_overlap_detail = pc.nb[2].z > 0.5 && (evidence & 4u) == 0u;
   // A fixed caption alone cannot veto a pan. Both votes must favor stillness
   // and the lower-contrast matches must cover at least a fifth of the frame.
   let fixed_scenery = still > follow && dim_still > dim_follow && dim_still * 5u >= grid.x * grid.y;
-  if (still > 2u * follow || fixed_scenery) {
+  if (no_overlap_detail || still > 2u * follow || fixed_scenery) {
    atomicStore(&out[at], 0u);
    atomicStore(&out[at + 1u], 0u);
   } else if (pc.nb[2].z > 0.5 && follow >= 3u && still == 0u && (residual == 0u || (near_integer && residual == 1u))) {

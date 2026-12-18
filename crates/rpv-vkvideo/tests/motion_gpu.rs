@@ -4813,6 +4813,7 @@ fn camflow_rolling_credits_keep_their_strokes() {
             &[
                 (104, 20, 0, -6, true),
                 (606, 43, 0, -6, true),
+                (600, 40, 0, -6, true),
                 (-9, 43, 0, -6, true),
                 (690, 43, 0, 4, false),
                 (315, 43, 12, 0, false),
@@ -4826,6 +4827,11 @@ fn camflow_rolling_credits_keep_their_strokes() {
         // Include strokes crossing the image boundary and others wider than a step.
         for &(top, height, dx, dy, white) in lines {
             let ink = |x: i32, y: i32| {
+                // A block-aligned glyph can have perfectly flat 8x8 interiors.
+                if height == 40 {
+                    return (top..top + height).contains(&y)
+                        && ((400..456).contains(&x) || (480..512).contains(&x));
+                }
                 let u = x - 411;
                 let v = y - top;
                 (0..457).contains(&u)
@@ -4921,6 +4927,44 @@ fn camflow_rolling_credits_survive_compression_at_keyframes() {
             );
         }
         prev = next;
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_does_not_pan_from_black_into_a_credit_card() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let frame = |t| {
+        picture(
+            w,
+            h,
+            false,
+            t,
+            &|x, y| {
+                if t == 1 && (390..890).contains(&x) && (666..685).contains(&y) && x % 13 < 5 {
+                    34.0
+                } else if t == 0 && y < 2 && (570..620).contains(&x) {
+                    // The last few dim pixels of the previous line at the opposite edge.
+                    25.0
+                } else {
+                    16.0
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let a = motion.upload(&frame(0)).unwrap();
+    let b = motion.upload(&frame(1)).unwrap();
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let p = motion
+            .analyze_with_detail(from, to, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert_eq!(p.stats.global, [0.0, 0.0]);
+        assert!(!motion.camflow_ran(&p));
     }
 }
 
