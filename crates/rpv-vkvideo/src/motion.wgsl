@@ -664,7 +664,23 @@ fn new_stroke(q: vec2<f32>, step: vec2<f32>) -> bool {
  let dy = min(abs(a - a.yxwz), abs(b - b.yxwz));
  let sharp = max(dx, dy) > vec4<f32>(64.0 / 255.0);
  let edge = sharp & (max(abs(f), abs(r)) > vec4<f32>(32.0 / 255.0));
- return any((abs(a - b) < vec4<f32>(12.0 / 255.0)) & (edge | (both > vec4<f32>(40.0 / 255.0))));
+ let same = abs(a - b) < vec4<f32>(12.0 / 255.0);
+ if (any(same & edge)) { return true; }
+ let stationary = same & (both > vec4<f32>(40.0 / 255.0));
+ if (!any(stationary)) { return false; }
+ if ((pc.flags & 64u) == 0u || any(stationary & (stationary.wzyx | stationary.yxwz))) { return true; }
+ // Two poses can briefly share a flat patch. An isolated match needs
+ // an edge of the same polarity in both drawings. Look past a soft rim
+ // so a one-pixel diagonal survives changes in antialiasing.
+ let right = q + vec2<f32>(3, 0);
+ let down = q + vec2<f32>(0, 3);
+ let ax = a - textureGather(0, n1_y, lin_sampler, right / da);
+ let bx = b - textureGather(0, n2_y, lin_sampler, right / db);
+ let ay = a - textureGather(0, n1_y, lin_sampler, down / da);
+ let by = b - textureGather(0, n2_y, lin_sampler, down / db);
+ let across = max(min(ax, bx), min(-ax, -bx));
+ let along = max(min(ay, by), min(-ay, -by));
+ return any(stationary & (max(across, along) > vec4<f32>(12.0 / 255.0)));
 }
 
 // A moving outline can match itself for one pair. Binding 27 in this pass
@@ -696,6 +712,7 @@ fn camflow_zone(
   for (var j = 0; j < 3; j++) { atomicStore(&zone_error[j], 0u); }
  }
  workgroupBarrier();
+ let changing_pose = (pc.flags & 64u) != 0u;
  var marks = 0u;
  // The lock at each tile texel's centre, then its max along x over 2r + 1 texels, then along y.
  for (var k = li; k < t * t; k += 64) {
@@ -719,13 +736,26 @@ fn camflow_zone(
       }
      }
     }
-    if (marks == 3u) { continue; }
-    for (var j = -1; j <= 1; j++) {
-     for (var i = -1; i <= 1; i++) {
-      let prev = textureSampleLevel(cam_zone_tex, lin_sampler, (q + 2.0 * vec2<f32>(f32(i), f32(j))) / meta_size, 0.0).w;
-      if (prev >= 0.125) { marks |= 2u; }
+   }
+   // A single weak lock on the old outline can be incidental. During
+   // a redraw, accept a full texel in the previous 2x2 mean, or a row
+   // of weaker locks that persists in place (a thin, low-contrast line).
+   if (marks == 3u || lock < select(0.125, 0.0625, changing_pose)) { continue; }
+   var support = 0u;
+   var centred = false;
+   for (var j = -1; j <= 1; j++) {
+    for (var i = -1; i <= 1; i++) {
+     let prev = textureSampleLevel(cam_zone_tex, lin_sampler, (q + 2.0 * vec2<f32>(f32(i), f32(j))) / meta_size, 0.0).w;
+     if (prev >= select(0.125, 0.25, changing_pose)) { marks |= 2u; }
+     if (prev >= 0.0625) {
+      support++;
+      if (i == 0 && j == 0) { centred = true; }
      }
     }
+   }
+   if (changing_pose && centred && support >= 2u) {
+    marks |= 2u;
+    zone_lock[k] = max(lock, 0.5);
    }
   }
  }
@@ -733,7 +763,9 @@ fn camflow_zone(
  workgroupBarrier();
  // Compare stationary and camera-aligned luma in both directions. Sample
  // the tile and its halo once per pair, never extrapolate across a border.
- let check_motion = atomicLoad(&zone_marks) == 1u;
+ let evidence = atomicLoad(&zone_marks);
+ let redraw = changing_pose && (evidence & 2u) == 0u;
+ let check_motion = evidence == 1u && !redraw;
  if (check_motion) {
   let dims = vec2<f32>(f32(pc.w), f32(pc.h));
   let q = (vec2<f32>(origin) + (vec2<f32>(lid.xy) + 0.5) * (f32(t) / 8.0)) * (2.0 / inv_s);
@@ -764,7 +796,7 @@ fn camflow_zone(
   let release = gate > 0.0 && still > 64u * 6u && 5u * moved < 4u * still;
   // Beyond the protected radius a redraw can land outside the patch.
   // Keep the local occlusion choice there unless the camera fit is strong.
-  let rigid = release && (length(step) <= 28.0 * px || 6u * moved < still);
+  let rigid = redraw || (release && (length(step) <= 28.0 * px || 6u * moved < still));
   textureStore(cam_zone_img, vec2<i32>(id.xy), vec4<f32>(stroke_halo(centre / inv_s), clamp(2.0 * gate, 0.0, 1.0), f32(release), f32(rigid)));
  }
 }

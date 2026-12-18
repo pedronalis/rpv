@@ -4952,53 +4952,136 @@ fn camflow_keeps_moving_fingers_whole() {
         .unwrap();
     assert!(raw.status.success());
     assert_eq!(raw.stdout.len(), 3 * w * h * 3 / 2);
-    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
-    motion.prepare(false, None).unwrap();
-    let frames: Vec<_> = raw
-        .stdout
-        .chunks_exact(w * h * 3 / 2)
-        .enumerate()
-        .map(|(i, data)| {
-            motion
-                .upload(&picture(
-                    w,
-                    h,
-                    false,
-                    i as i64,
-                    &|x, y| data[y * w + x] as f32,
-                    &|p, x, y| data[w * h + (p - 1) * w * h / 4 + y * w / 2 + x] as f32,
-                ))
-                .unwrap()
-        })
-        .collect();
-    for (i, f) in frames.windows(2).enumerate() {
-        let (a, b) = (&f[0], &f[1]);
-        let p = motion
-            .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
-            .unwrap();
-        assert!(motion.camflow_ran(&p));
-        if i == 0 {
-            continue;
-        }
-        assert!((p.stats.global[0] - 10.0).abs() < 0.5);
-        let mid = motion
-            .synth(&p, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
-            .unwrap();
-        wait(&ctx, &mid);
-        let (left, right, out) = (luma(a).1, luma(b).1, luma(&mid).1);
-        // Count ghosts only where the originals agree after compensating the pan.
-        let mut ghosts = 0;
-        for y in 293..463 {
-            for x in 70..395 {
-                let j = y * w + x;
-                let (u, v) = (left[j - 5], right[j + 5]);
-                if (u - v).abs() < 12.0 && (out[j] - u).abs().min((out[j] - v).abs()) > 40.0 {
-                    ghosts += 1;
+    let check = |caption: bool, diagonal: bool| {
+        let stroke = if diagonal { 505..569 } else { 534..540 };
+        let soft_row = |x: usize| if diagonal { 356 + x - 534 } else { 359 };
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.prepare(false, None).unwrap();
+        let frames: Vec<_> = raw
+            .stdout
+            .chunks_exact(w * h * 3 / 2)
+            .enumerate()
+            .map(|(i, data)| {
+                motion
+                    .upload(&picture(
+                        w,
+                        h,
+                        false,
+                        i as i64,
+                        &|x, y| {
+                            // A newly appearing caption and a persistent stem on the same pan.
+                            if caption
+                                && ((i > 0 && y == 363 && (402..419).contains(&x))
+                                    || (x == 427 && (356..373).contains(&y)))
+                            {
+                                235.0
+                            } else if caption && (487..587).contains(&x) && (309..409).contains(&y)
+                            {
+                                // A faint, persistent dash has only weak support in each 2x2 mean.
+                                if y == 321 && (534..540).contains(&x) {
+                                    return 218.0;
+                                }
+                                // The long diagonal must survive away from both end caps.
+                                if i > 0 {
+                                    let distance = stroke
+                                        .clone()
+                                        .map(|u| x.abs_diff(u).max(y.abs_diff(soft_row(u))))
+                                        .min()
+                                        .unwrap();
+                                    let rim = if diagonal && i == 2 { 231.0 } else { 224.0 };
+                                    if let Some(&v) = [235.0, rim, 202.0].get(distance) {
+                                        return v;
+                                    }
+                                }
+                                (173 + 20 * (((x - 10 * i) / 10) & 1)) as f32
+                            } else {
+                                data[y * w + x] as f32
+                            }
+                        },
+                        &|p, x, y| data[w * h + (p - 1) * w * h / 4 + y * w / 2 + x] as f32,
+                    ))
+                    .unwrap()
+            })
+            .collect();
+        for (i, f) in frames.windows(2).enumerate() {
+            let (a, b) = (&f[0], &f[1]);
+            let p = motion
+                .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+                .unwrap();
+            assert!(motion.camflow_ran(&p));
+            if i == 0 {
+                continue;
+            }
+            assert!((p.stats.global[0] - 10.0).abs() < 0.5);
+            let (left, right) = (luma(a).1, luma(b).1);
+            // The hand changes pose here. The outline in each in-between belongs
+            // to the nearer drawing, translated by the camera, even at the nail.
+            let [gx, gy] = p.stats.global;
+            for t in [0.25, 0.5, 0.75] {
+                let mid = motion
+                    .synth(&p, a, b, a, b, t, [0.0; 2], [0.0; 2], false)
+                    .unwrap();
+                wait(&ctx, &mid);
+                let out = luma(&mid).1;
+                let (pose, dt) = if t < 0.5 {
+                    (&left, -t)
+                } else {
+                    (&right, 1.0 - t)
+                };
+                if caption {
+                    for x in 534..540 {
+                        assert!(out[321 * w + x] > 210.0, "dash at {x} at {t}");
+                    }
+                    for x in stroke.clone() {
+                        let v = out[soft_row(x) * w + x];
+                        assert!(
+                            v > 230.0,
+                            "faint stroke at {x} at {t}, diagonal={diagonal}: {v}"
+                        );
+                    }
+                    for k in 0..17 {
+                        assert!(
+                            out[363 * w + 402 + k] > 210.0,
+                            "horizontal stroke {k} at {t}"
+                        );
+                        assert!(
+                            out[(356 + k) * w + 427] > 210.0,
+                            "vertical stroke {k} at {t}"
+                        );
+                    }
                 }
+                let mut broken = 0;
+                let mut ghosts = 0;
+                for y in 293..463 {
+                    for x in 70..395 {
+                        let index = y * w + x;
+                        if t == 0.5 {
+                            let (a, b) = (left[index - 5], right[index + 5]);
+                            if (a - b).abs() < 12.0
+                                && (out[index] - a).abs().min((out[index] - b).abs()) > 40.0
+                            {
+                                ghosts += 1;
+                            }
+                        }
+                        let u = x as f32 + dt * gx;
+                        let v = y as f32 + dt * gy;
+                        let j = v as usize * w + u as usize;
+                        let row = |i: usize| pose[i] + (pose[i + 1] - pose[i]) * u.fract();
+                        let expected = row(j) + (row(j + w) - row(j)) * v.fract();
+                        // Allow the difference between bilinear and Lanczos sampling.
+                        if (out[index] - expected).abs() > 40.0 {
+                            broken += 1;
+                        }
+                    }
+                }
+                assert!(ghosts < 40, "{ghosts} stray pixels on the fingers");
+                assert_eq!(broken, 0, "t={t} caption={caption} damaged contour pixels");
             }
         }
-        assert!(ghosts < 40, "{ghosts} stray pixels on the fingers");
-    }
+    };
+    check(false, false);
+    check(true, false);
+    check(true, true);
 }
 
 #[test]

@@ -79,6 +79,25 @@ impl PairStats {
             PairVerdict::Motion
         }
     }
+
+    fn redraw_on_pan(&self, prev: Self, height: u32) -> bool {
+        let [x, y] = self.global;
+        let step = x.hypot(y);
+        let drift = (x - prev.global[0]).hypot(y - prev.global[1]);
+        // Stay inside the stroke gate's reach and require a steady, dominant pan.
+        let steady = step >= 1.0
+            && step <= 28.0 * height as f32 / 1080.0
+            && drift < (0.1 * step).min(1.0)
+            && self.camera > 0.5;
+        // A pose change adds local motion and breaks matches at the outlines.
+        // In parallax the secondary motion still agrees in both directions.
+        let local = self.consistent - self.camera;
+        let prev_local = prev.consistent - prev.camera;
+        steady
+            && local > prev_local + 0.1
+            && self.consistent < prev.consistent
+            && 4.0 * (1.0 - self.consistent) > 1.0 - self.camera
+    }
 }
 
 /// A single-plane image the flow accelerator and the shaders share.
@@ -742,8 +761,8 @@ pub struct Motion {
     camflow_cmds: [vk::CommandBuffer; 2],
     camflow_slot: usize,
     camflow_in_flight: [Option<ClassifyInFlight>; 2],
-    /// Shot, last picture and analysis timeline value of the last successful CamFlow pair.
-    camflow_history: Option<(u64, u64, u64)>,
+    /// Shot, last picture, analysis timeline value and motion of the last CamFlow pair.
+    camflow_history: Option<(u64, u64, u64, PairStats)>,
     dummy_cam_flow: Option<Plane>,
     dummy_cam_meta: Option<Plane>,
     camflow_stats: CamFlowStats,
@@ -3458,11 +3477,13 @@ impl Motion {
             let prev_cam_val = earlier
                 .as_ref()
                 .map(|e| e.camflow_ready.load(Ordering::Acquire));
-            let prev_meta = earlier.as_ref().and_then(|e| {
+            let previous = earlier.as_ref().and_then(|e| {
                 let ready = prev_cam_val?;
-                (ready != 0 && self.camflow_history == Some((pair.shot, pair.a, ready)))
-                    .then_some(e.cam_meta.as_ref()?.shader)
+                let (shot, b, value, stats) = self.camflow_history?;
+                (ready != 0 && (shot, b, value) == (pair.shot, pair.a, ready))
+                    .then_some((e.cam_meta.as_ref()?.shader, stats))
             });
+            let prev_meta = previous.map(|(meta, _)| meta);
             self.bind(
                 self.zone_sets[cslot],
                 &[
@@ -3477,6 +3498,9 @@ impl Motion {
             let mut p_zone = self.params(&a);
             p_zone.flags = 16;
             p_zone.count = u32::from(prev_meta.is_some());
+            if previous.is_some_and(|(_, prev)| stats.redraw_on_pan(prev, self.height)) {
+                p_zone.flags |= 64;
+            }
             // The gate grows with the camera step.
             p_zone.glob_x = stats.global[0] / self.scale as f32;
             p_zone.glob_y = stats.global[1] / self.scale as f32;
@@ -3504,7 +3528,7 @@ impl Motion {
             );
             let reset_prev = self
                 .camflow_history
-                .is_none_or(|(shot, _, _)| shot != pair.shot);
+                .is_none_or(|(shot, _, _, _)| shot != pair.shot);
             let to_cam_in = |f: &GpuFrame| rpv_nn::CamFrameIn {
                 id: f.identity(),
                 luma: f.luma,
@@ -3610,7 +3634,7 @@ impl Motion {
                 waits.push((self.analysis_timeline.handle, val));
             }
             let cam_done = self.submit_analysis(cam_cmd, &waits)?;
-            self.camflow_history = Some((pair.shot, pair.b, cam_done));
+            self.camflow_history = Some((pair.shot, pair.b, cam_done, stats));
             flow.camflow_ready.store(cam_done, Ordering::Release);
             flow.has_camflow.store(true, Ordering::Release);
             self.camflow_in_flight[cslot] = Some(ClassifyInFlight {
@@ -5728,6 +5752,25 @@ fn pack_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redraw_requires_a_steady_pan_and_broken_matches() {
+        let stats = |x, consistent, camera| super::PairStats {
+            global: [x, 0.0],
+            consistent,
+            camera,
+            diff_mean: 8.0,
+            diff_max: 60.0,
+        };
+        let prev = stats(10.56, 0.929, 0.854);
+        let pose = stats(10.16, 0.907, 0.688);
+        assert!(pose.redraw_on_pan(prev, 480));
+        assert!(!pose.redraw_on_pan(pose, 480));
+        assert!(!pose.redraw_on_pan(stats(-10.56, 0.929, 0.854), 480));
+        assert!(!stats(20.0, 0.907, 0.688).redraw_on_pan(stats(20.0, 0.929, 0.854), 480));
+        // A band slows from 8 to 4 px while the rest of the frame keeps moving at 8.
+        assert!(!stats(7.91, 0.986, 0.826).redraw_on_pan(stats(8.0, 1.0, 1.0), 720));
+    }
+
     #[test]
     fn camera_hold_reads_a_level_or_keeps_the_default() {
         use super::{CAMERA_HOLD, parse_hold};
