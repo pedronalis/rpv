@@ -16,6 +16,7 @@ use ash::vk;
 use rpv_image_vk::production::DeviceOwner;
 use serde_json::Value;
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -48,16 +49,7 @@ static PASSES: [&[u8]; 21] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input3_p32.spv.z")),
 ];
 
-static EMBEDDED_MANIFEST_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/camflow-v1.json.z"));
-static EMBEDDED_HEAD_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cam_head.rpvnn.z"));
-static EMBEDDED_BLOCKS_Z: [&[u8]; 4] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/cam_block0.rpvnn.z")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/cam_block1.rpvnn.z")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/cam_block2.rpvnn.z")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/cam_block3.rpvnn.z")),
-];
-
-const EMBEDDED_NAMES: [&str; 5] = [
+const BUNDLE_PART_NAMES: [&str; 5] = [
     "cam_head.rpvnn",
     "cam_block0.rpvnn",
     "cam_block1.rpvnn",
@@ -216,7 +208,7 @@ fn parse_manifest(bytes: &[u8], expected: Option<&[u8; 32]>) -> Result<[Part; 5]
     check_out_order(m["block_output_order_13"].as_array(), 13)?;
     check_out_order(m["block_output_order_6"].as_array(), 6)?;
     let out: [Part; 5] = parts.try_into().unwrap();
-    for (p, expected_name) in out.iter().zip(EMBEDDED_NAMES) {
+    for (p, expected_name) in out.iter().zip(BUNDLE_PART_NAMES) {
         if p.file != expected_name {
             return Err(inv("camflow manifest: unexpected part file name"));
         }
@@ -364,80 +356,75 @@ pub struct CamDebugOutputs {
     pub precision: Precision,
 }
 
-enum BundleSource {
-    Embedded,
-    Dir(PathBuf),
-}
-
-fn find_bundle_dir() -> BundleSource {
-    if let Some(p) = std::env::var_os("RPV_CAMFLOW_MODEL").filter(|v| !v.is_empty()) {
+fn find_bundle_dir_for(
+    camflow_env: Option<&OsStr>,
+    models_env: Option<&OsStr>,
+    exe: Option<&Path>,
+    home: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(p) = camflow_env.filter(|v| !v.is_empty()) {
         let p = PathBuf::from(p);
         if p.is_dir() {
-            return BundleSource::Dir(p);
+            return Ok(p);
         }
         if let Some(dir) = p.parent()
             && p.is_file()
         {
-            return BundleSource::Dir(dir.to_path_buf());
+            return Ok(dir.to_path_buf());
         }
+        return Err(inv("RPV_CAMFLOW_MODEL does not point to a valid path"));
     }
-    if let Some(dir) = std::env::var_os("RPV_MODELS_DIR").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        if dir.join("camflow-v1.json").is_file() {
-            return BundleSource::Dir(dir);
-        }
+    if let Some(dir) = models_env.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe
-            .parent()
+    let candidates = [
+        exe.and_then(|e| e.parent())
             .and_then(|b| b.parent())
-            .map(|p| p.join("share/rpv/models"))
-        && dir.join("camflow-v1.json").is_file()
-    {
-        return BundleSource::Dir(dir);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let dir = PathBuf::from(home).join(".local/share/rpv/models");
+            .map(|p| p.join("share/rpv/models")),
+        local_app_data
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("rpv/models")),
+        home.filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".local/share/rpv/models")),
+        cwd.map(|c| c.join("lab/nn/camflow/bundle")),
+    ];
+    for dir in candidates.into_iter().flatten() {
         if dir.join("camflow-v1.json").is_file() {
-            return BundleSource::Dir(dir);
+            return Ok(dir);
         }
     }
-    BundleSource::Embedded
+    Err(inv(
+        "camflow-v1.json not found; set RPV_MODELS_DIR or install models in share/rpv/models",
+    ))
 }
 
-fn load_bundle_bytes(src: &BundleSource) -> Result<(Vec<u8>, [Vec<u8>; 5])> {
-    match src {
-        BundleSource::Embedded => {
-            let man = miniz_oxide::inflate::decompress_to_vec(EMBEDDED_MANIFEST_Z)
-                .map_err(|_| inv("camflow embedded manifest corrupt"))?;
-            let head = miniz_oxide::inflate::decompress_to_vec(EMBEDDED_HEAD_Z)
-                .map_err(|_| inv("camflow embedded head corrupt"))?;
-            let b0 = miniz_oxide::inflate::decompress_to_vec(EMBEDDED_BLOCKS_Z[0])
-                .map_err(|_| inv("camflow embedded block0 corrupt"))?;
-            let b1 = miniz_oxide::inflate::decompress_to_vec(EMBEDDED_BLOCKS_Z[1])
-                .map_err(|_| inv("camflow embedded block1 corrupt"))?;
-            let b2 = miniz_oxide::inflate::decompress_to_vec(EMBEDDED_BLOCKS_Z[2])
-                .map_err(|_| inv("camflow embedded block2 corrupt"))?;
-            let b3 = miniz_oxide::inflate::decompress_to_vec(EMBEDDED_BLOCKS_Z[3])
-                .map_err(|_| inv("camflow embedded block3 corrupt"))?;
-            Ok((man, [head, b0, b1, b2, b3]))
+fn find_bundle_dir() -> Result<PathBuf> {
+    find_bundle_dir_for(
+        std::env::var_os("RPV_CAMFLOW_MODEL").as_deref(),
+        std::env::var_os("RPV_MODELS_DIR").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
+fn load_bundle_bytes(dir: &Path) -> Result<(Vec<u8>, [Vec<u8>; 5])> {
+    let read_regular = |p: &Path| -> Result<Vec<u8>> {
+        let m = std::fs::metadata(p).map_err(|e| inv(format!("{}: {e}", p.display())))?;
+        if !m.is_file() || m.len() > MAX_FILE {
+            return Err(inv(format!("{}: invalid model file", p.display())));
         }
-        BundleSource::Dir(dir) => {
-            let read_regular = |p: &Path| -> Result<Vec<u8>> {
-                let m = std::fs::metadata(p).map_err(|e| inv(format!("{}: {e}", p.display())))?;
-                if !m.is_file() || m.len() > MAX_FILE {
-                    return Err(inv(format!("{}: invalid model file", p.display())));
-                }
-                std::fs::read(p).map_err(|e| inv(format!("{}: {e}", p.display())))
-            };
-            let man = read_regular(&dir.join("camflow-v1.json"))?;
-            let mut blobs = Vec::with_capacity(5);
-            for name in EMBEDDED_NAMES {
-                blobs.push(read_regular(&dir.join(name))?);
-            }
-            Ok((man, blobs.try_into().unwrap()))
-        }
+        std::fs::read(p).map_err(|e| inv(format!("{}: {e}", p.display())))
+    };
+    let man = read_regular(&dir.join("camflow-v1.json"))?;
+    let mut blobs = Vec::with_capacity(5);
+    for name in BUNDLE_PART_NAMES {
+        blobs.push(read_regular(&dir.join(name))?);
     }
+    Ok((man, blobs.try_into().unwrap()))
 }
 
 struct LazyDebugCtx {
@@ -514,12 +501,9 @@ impl CamFlow {
         budget: u64,
         bank: Option<Arc<PipelineBank>>,
     ) -> Result<Self> {
-        let src = find_bundle_dir();
-        let expected_sha = match &src {
-            BundleSource::Embedded => listed_manifest_hash(),
-            BundleSource::Dir(_) => listed_manifest_hash(),
-        };
-        Self::build(owner, &src, expected_sha.as_ref(), size, budget, None, bank)
+        let dir = find_bundle_dir()?;
+        let expected_sha = listed_manifest_hash();
+        Self::build(owner, &dir, expected_sha.as_ref(), size, budget, None, bank)
     }
 
     /// Load `CamFlow v1` from an explicit directory (and optional precision override) for testing/tools.
@@ -530,20 +514,12 @@ impl CamFlow {
         budget: u64,
         precision: Option<Precision>,
     ) -> Result<Self> {
-        Self::build(
-            owner,
-            &BundleSource::Dir(dir.to_path_buf()),
-            None,
-            size,
-            budget,
-            precision,
-            None,
-        )
+        Self::build(owner, dir, None, size, budget, precision, None)
     }
 
     fn build(
         owner: Arc<dyn DeviceOwner>,
-        src: &BundleSource,
+        dir: &Path,
         expected_manifest_sha: Option<&[u8; 32]>,
         size: [u32; 2],
         budget: u64,
@@ -569,7 +545,7 @@ impl CamFlow {
         });
         let fp32 = precision == Precision::Fp32;
 
-        let (man_bytes, blobs) = load_bundle_bytes(src)?;
+        let (man_bytes, blobs) = load_bundle_bytes(dir)?;
         let parts = parse_manifest(&man_bytes, expected_manifest_sha)?;
         let head_model = Model::parse(&blobs[0], &parts[0].sha256)?;
         let block_models = [
@@ -3025,5 +3001,148 @@ impl Drop for CamFlow {
         self.feat_cnn3_stage.destroy(d);
         self.flow_pack_stage.destroy(d);
         self.meta_pack_stage.destroy(d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push(format!("rpv-camflow-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(path: &Path) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(path, b"{}").unwrap();
+    }
+
+    #[test]
+    fn find_bundle_dir_for_respects_precedence_and_authoritative_env() {
+        let root = TempRoot::new("precedence");
+        let cam_dir = root.0.join("cam_dir");
+        let cam_file = root.0.join("cam_file/camflow-v1.json");
+        let models_empty = root.0.join("empty_models");
+        let exe_path = root.0.join("prefix/bin/rpv");
+        let exe_models = root.0.join("prefix/share/rpv/models");
+        let local_app = root.0.join("localappdata");
+        let home = root.0.join("home");
+        let cwd = root.0.join("checkout");
+
+        std::fs::create_dir_all(&cam_dir).unwrap();
+        std::fs::create_dir_all(&models_empty).unwrap();
+        touch(&cam_file);
+        touch(&exe_models.join("camflow-v1.json"));
+        touch(&local_app.join("rpv/models/camflow-v1.json"));
+        touch(&home.join(".local/share/rpv/models/camflow-v1.json"));
+        touch(&cwd.join("lab/nn/camflow/bundle/camflow-v1.json"));
+
+        // 1. RPV_CAMFLOW_MODEL (dir, file, and invalid path without fallthrough)
+        assert_eq!(
+            find_bundle_dir_for(
+                Some(cam_dir.as_os_str()),
+                Some(models_empty.as_os_str()),
+                Some(&exe_path),
+                Some(home.as_os_str()),
+                Some(local_app.as_os_str()),
+                Some(&cwd),
+            )
+            .unwrap(),
+            cam_dir
+        );
+        assert_eq!(
+            find_bundle_dir_for(Some(cam_file.as_os_str()), None, None, None, None, None,).unwrap(),
+            cam_file.parent().unwrap()
+        );
+        let missing_cam = root.0.join("does-not-exist");
+        assert!(
+            find_bundle_dir_for(
+                Some(missing_cam.as_os_str()),
+                None,
+                Some(&exe_path),
+                Some(home.as_os_str()),
+                Some(local_app.as_os_str()),
+                Some(&cwd),
+            )
+            .is_err()
+        );
+
+        // 2. RPV_MODELS_DIR is authoritative even when empty (no silent fallthrough)
+        assert_eq!(
+            find_bundle_dir_for(
+                None,
+                Some(models_empty.as_os_str()),
+                Some(&exe_path),
+                Some(home.as_os_str()),
+                Some(local_app.as_os_str()),
+                Some(&cwd),
+            )
+            .unwrap(),
+            models_empty
+        );
+
+        // 3. <exe>/../../share/rpv/models > LOCALAPPDATA > HOME > cwd
+        assert_eq!(
+            find_bundle_dir_for(
+                None,
+                None,
+                Some(&exe_path),
+                Some(home.as_os_str()),
+                Some(local_app.as_os_str()),
+                Some(&cwd),
+            )
+            .unwrap(),
+            exe_models
+        );
+        assert_eq!(
+            find_bundle_dir_for(
+                None,
+                None,
+                None,
+                Some(home.as_os_str()),
+                Some(local_app.as_os_str()),
+                Some(&cwd),
+            )
+            .unwrap(),
+            local_app.join("rpv/models")
+        );
+        assert_eq!(
+            find_bundle_dir_for(None, None, None, Some(home.as_os_str()), None, Some(&cwd))
+                .unwrap(),
+            home.join(".local/share/rpv/models")
+        );
+        assert_eq!(
+            find_bundle_dir_for(None, None, None, None, None, Some(&cwd)).unwrap(),
+            cwd.join("lab/nn/camflow/bundle")
+        );
+
+        // 4. Missing everywhere returns Err
+        assert!(
+            find_bundle_dir_for(
+                None,
+                Some(OsStr::new("")),
+                None,
+                Some(OsStr::new("")),
+                None,
+                Some(&root.0),
+            )
+            .is_err()
+        );
     }
 }

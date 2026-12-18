@@ -263,20 +263,6 @@ fn main() {
         push_hash(&mut rife_acc, &label, &hash);
         std::fs::write(out.join(&label), spv).unwrap();
     }
-    for file in [
-        "camflow-v1.json",
-        "cam_head.rpvnn",
-        "cam_block0.rpvnn",
-        "cam_block1.rpvnn",
-        "cam_block2.rpvnn",
-        "cam_block3.rpvnn",
-    ] {
-        let src = format!("../../lab/nn/camflow/bundle/{file}");
-        println!("cargo:rerun-if-changed={src}");
-        let raw = std::fs::read(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
-        let comp = miniz_oxide::deflate::compress_to_vec(&raw, 6);
-        std::fs::write(out.join(format!("{file}.z")), comp).unwrap();
-    }
     println!("cargo:rerun-if-changed=src/coop_spv.rs");
     let coop_hash = sha256::sha256(&std::fs::read("src/coop_spv.rs").unwrap());
     push_hash(&mut restore_acc, "coop_spv", &coop_hash);
