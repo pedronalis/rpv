@@ -1869,8 +1869,14 @@ impl Demuxer for MkvDemuxer {
                             .map(|ns| ns as u64);
                         if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
                             let additions = parse_additions(&children);
-                            let _ =
-                                self.block(block, cluster.time, key, duration, &additions, discard_ns);
+                            let _ = self.block(
+                                block,
+                                cluster.time,
+                                key,
+                                duration,
+                                &additions,
+                                discard_ns,
+                            );
                         }
                     }
                     self.block_scratch = scratch;

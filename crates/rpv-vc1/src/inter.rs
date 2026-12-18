@@ -81,29 +81,39 @@ pub(crate) struct Padded {
     pub(crate) v_field: Vec<u8>,
 }
 
-pub(crate) fn pad_plane(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
-    let out_stride = width + PAD * 2;
-    let mut out = vec![0u8; (height + PAD * 2) * out_stride];
+pub(crate) fn pad_plane_with(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    pad: usize,
+) -> Vec<u8> {
+    let out_stride = width + pad * 2;
+    let mut out = vec![0u8; (height + pad * 2) * out_stride];
     if width == 0 || height == 0 {
         return out;
     }
     for y in 0..height {
-        let row_start = (y + PAD) * out_stride;
+        let row_start = (y + pad) * out_stride;
         let dst = &mut out[row_start..row_start + out_stride];
         let src_row = &src[y * stride..y * stride + width];
-        dst[..PAD].fill(src_row[0]);
-        dst[PAD..PAD + width].copy_from_slice(src_row);
-        dst[PAD + width..].fill(src_row[width - 1]);
+        dst[..pad].fill(src_row[0]);
+        dst[pad..pad + width].copy_from_slice(src_row);
+        dst[pad + width..].fill(src_row[width - 1]);
     }
-    let first_row = PAD * out_stride;
-    for y in 0..PAD {
+    let first_row = pad * out_stride;
+    for y in 0..pad {
         out.copy_within(first_row..first_row + out_stride, y * out_stride);
     }
-    let last_row = (height + PAD - 1) * out_stride;
-    for y in height + PAD..height + PAD * 2 {
+    let last_row = (height + pad - 1) * out_stride;
+    for y in height + pad..height + pad * 2 {
         out.copy_within(last_row..last_row + out_stride, y * out_stride);
     }
     out
+}
+
+pub(crate) fn pad_plane(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
+    pad_plane_with(src, width, height, stride, PAD)
 }
 
 pub(crate) fn mid_pred(a: i32, b: i32, c: i32) -> i32 {

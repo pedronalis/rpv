@@ -29,7 +29,7 @@ pub fn avx2_enabled() -> bool {
 /// Samples fit in positive signed 16-bit integers (`<= 4095`); products accumulate in `i32`.
 pub fn filter_h<const T: usize>(row: &[u16], f: &[i16; T], out: &mut [i32], drop: i32) {
     let w = out.len();
-    debug_assert!(row.len() >= w + T - 1);
+    assert!(w == 0 || row.len() >= w + T - 1);
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() {
         if T == 8 && w >= 4 {
@@ -66,7 +66,7 @@ fn filter_h_scalar<const T: usize>(row: &[u16], f: &[i16; T], out: &mut [i32], d
 pub fn filter_v_u16<const T: usize>(rows: [&[u16]; T], f: &[i16; T], out: &mut [i32], shift: i32) {
     let w = out.len();
     for r in rows {
-        debug_assert!(r.len() >= w);
+        assert!(r.len() >= w);
     }
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() {
@@ -110,7 +110,7 @@ fn filter_v_u16_scalar<const T: usize>(
 pub fn filter_v_i16<const T: usize>(rows: [&[i16]; T], f: &[i16; T], out: &mut [i32], shift: i32) {
     let w = out.len();
     for r in rows {
-        debug_assert!(r.len() >= w);
+        assert!(r.len() >= w);
     }
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() {
@@ -152,7 +152,7 @@ fn filter_v_i16_scalar<const T: usize>(
 
 /// Writes an unweighted uni-predicted row: `dst[i] = ((src[i] + add) >> shift).clamp(0, max) as u16`.
 pub fn put_uni_row(dst: &mut [u16], src: &[i32], add: i32, shift: i32, max: i32) {
-    debug_assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), src.len());
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() && dst.len() >= 8 {
         // SAFETY: `avx2_enabled()` verified AVX2 support and `dst.len() == src.len() >= 8`.
@@ -166,8 +166,8 @@ pub fn put_uni_row(dst: &mut [u16], src: &[i32], add: i32, shift: i32, max: i32)
 
 /// Writes an unweighted bi-predicted row: `dst[i] = ((a[i] + b[i] + add) >> shift).clamp(0, max) as u16`.
 pub fn put_bi_row(dst: &mut [u16], a: &[i32], b: &[i32], add: i32, shift: i32, max: i32) {
-    debug_assert_eq!(dst.len(), a.len());
-    debug_assert_eq!(dst.len(), b.len());
+    assert_eq!(dst.len(), a.len());
+    assert_eq!(dst.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() && dst.len() >= 8 {
         // SAFETY: `avx2_enabled()` verified AVX2 support and slices have equal lengths `>= 8`.
@@ -181,9 +181,9 @@ pub fn put_bi_row(dst: &mut [u16], a: &[i32], b: &[i32], add: i32, shift: i32, m
 
 /// SAO edge-offset interior row pass over `p.len()` samples.
 pub fn sao_eo_row(p: &[u16], a: &[u16], b: &[u16], dst: &mut [u16], table: [i32; 5], max: i32) {
-    debug_assert_eq!(p.len(), a.len());
-    debug_assert_eq!(p.len(), b.len());
-    debug_assert_eq!(p.len(), dst.len());
+    assert_eq!(p.len(), a.len());
+    assert_eq!(p.len(), b.len());
+    assert_eq!(p.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled()
         && p.len() >= 16
@@ -212,7 +212,7 @@ pub fn sao_bo_row(
     offsets: [i32; 4],
     max: i32,
 ) {
-    debug_assert_eq!(p.len(), dst.len());
+    assert_eq!(p.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled()
         && p.len() >= 16
@@ -250,7 +250,7 @@ pub fn pack_u16_le(src: &[u16], dst: &mut Vec<u8>) {
 
 /// Adds a residual row in-place onto `dst`: `dst[i] = (dst[i] + res[i]).clamp(0, max) as u16`.
 pub fn add_res_inplace_row(dst: &mut [u16], res: &[i32], max: i32) {
-    debug_assert_eq!(dst.len(), res.len());
+    assert_eq!(dst.len(), res.len());
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() && dst.len() >= 4 {
         // SAFETY: `avx2_enabled()` verified AVX2 support and `dst.len() == res.len() >= 4`.
@@ -264,8 +264,8 @@ pub fn add_res_inplace_row(dst: &mut [u16], res: &[i32], max: i32) {
 
 /// Adds prediction + residual into `dst`: `dst[i] = (pred[i] + res[i]).clamp(0, max) as u16`.
 pub fn add_pred_res_row(dst: &mut [u16], pred: &[i32], res: &[i32], max: i32) {
-    debug_assert_eq!(dst.len(), pred.len());
-    debug_assert_eq!(dst.len(), res.len());
+    assert_eq!(dst.len(), pred.len());
+    assert_eq!(dst.len(), res.len());
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() && dst.len() >= 4 {
         // SAFETY: `avx2_enabled()` verified AVX2 support and `dst.len() == pred.len() == res.len() >= 4`.
@@ -279,7 +279,7 @@ pub fn add_pred_res_row(dst: &mut [u16], pred: &[i32], res: &[i32], max: i32) {
 
 /// Clamps prediction samples into `dst`: `dst[i] = pred[i].clamp(0, max) as u16`.
 pub fn clamp_pred_row(dst: &mut [u16], pred: &[i32], max: i32) {
-    debug_assert_eq!(dst.len(), pred.len());
+    assert_eq!(dst.len(), pred.len());
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() && dst.len() >= 4 {
         // SAFETY: `avx2_enabled()` verified AVX2 support and `dst.len() == pred.len() >= 4`.
@@ -302,8 +302,8 @@ pub(crate) fn inverse_idct_square(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if avx2_enabled() && matches!(n, 4 | 8 | 16 | 32) {
-        debug_assert_eq!(c16_flat.len(), n * n);
-        debug_assert_eq!(out.len(), n * n);
+        assert_eq!(c16_flat.len(), n * n);
+        assert_eq!(out.len(), n * n);
         match n {
             // SAFETY: `avx2_enabled()` verified AVX2 support and `c16_flat`/`out` have length `n * n`.
             4 => unsafe { idct4_2d_avx2(c16_flat, shift2, add2, out) },

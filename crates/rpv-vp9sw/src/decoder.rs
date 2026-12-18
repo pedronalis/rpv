@@ -840,9 +840,6 @@ impl Decoder {
                 self.reclaim_rowbuf(buf);
             }
             self.reclaim_tile_state(state);
-            if self.frame_pool.len() < 8 {
-                self.frame_pool.push(scratch);
-            }
             let filtered = match filter_res {
                 Ok(res) => res?,
                 Err(msg) => {
@@ -852,6 +849,9 @@ impl Decoder {
                 }
             };
             decode_res?;
+            if self.frame_pool.len() < 8 {
+                self.frame_pool.push(scratch);
+            }
             frame = filtered;
         }
 

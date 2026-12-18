@@ -359,7 +359,10 @@ impl OggDemuxer {
         }
         if self.streams.is_empty()
             || !link.got_data
-            || self.streams.iter().any(|s| s.header_pending || s.kind == Kind::Unknown)
+            || self
+                .streams
+                .iter()
+                .any(|s| s.header_pending || s.kind == Kind::Unknown)
         {
             return Ok(false);
         }
@@ -382,7 +385,9 @@ impl OggDemuxer {
                 let Some(h) = head_seq.iter_mut().find(|e| e.0 == meta.serial) else {
                     return Ok(false);
                 };
-                if meta.seq <= h.1 || (meta.granule != NO_GRANULE && h.2 != NO_GRANULE && meta.granule < h.2) {
+                if meta.seq <= h.1
+                    || (meta.granule != NO_GRANULE && h.2 != NO_GRANULE && meta.granule < h.2)
+                {
                     return Ok(false);
                 }
                 h.1 = meta.seq;
@@ -1460,7 +1465,9 @@ fn find_oggs(input: &mut Input, from: u64) -> Result<Option<u64>> {
     Ok(None)
 }
 
-fn verify_and_decode_page(input: &mut Input, at: u64) -> Result<Option<(PageMeta, [u8; 255], usize, usize)>> {
+type VerifiedPage = (PageMeta, [u8; 255], usize, usize);
+
+fn verify_and_decode_page(input: &mut Input, at: u64) -> Result<Option<VerifiedPage>> {
     let mut search = at;
     while let Some(start) = find_oggs(input, search)? {
         if start + 27 > input.len {

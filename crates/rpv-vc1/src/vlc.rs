@@ -137,22 +137,51 @@ mod fast_path_tests {
 
     #[test]
     fn pad_plane_matches_edge_clamping_reference() {
-        let (w, h, stride) = (7, 5, 11);
-        let mut src = vec![0u8; h * stride];
-        for y in 0..h {
-            for x in 0..w {
-                src[y * stride + x] = ((y * 37 + x * 13 + 5) & 0xFF) as u8;
+        for (fn_pad, got, pad) in [
+            (
+                32usize,
+                {
+                    let (w, h, stride) = (7, 5, 11);
+                    let mut src = vec![0u8; h * stride];
+                    for y in 0..h {
+                        for x in 0..w {
+                            src[y * stride + x] = ((y * 37 + x * 13 + 5) & 0xFF) as u8;
+                        }
+                    }
+                    crate::inter::pad_plane(&src, w, h, stride)
+                },
+                32usize,
+            ),
+            (
+                64usize,
+                {
+                    let (w, h, stride) = (7, 5, 11);
+                    let mut src = vec![0u8; h * stride];
+                    for y in 0..h {
+                        for x in 0..w {
+                            src[y * stride + x] = ((y * 37 + x * 13 + 5) & 0xFF) as u8;
+                        }
+                    }
+                    crate::inter::pad_plane_with(&src, w, h, stride, 64)
+                },
+                64usize,
+            ),
+        ] {
+            let (w, h, stride) = (7, 5, 11);
+            let mut src = vec![0u8; h * stride];
+            for y in 0..h {
+                for x in 0..w {
+                    src[y * stride + x] = ((y * 37 + x * 13 + 5) & 0xFF) as u8;
+                }
             }
-        }
-        let got = crate::inter::pad_plane(&src, w, h, stride);
-        let pad = 32usize;
-        let out_stride = w + pad * 2;
-        assert_eq!(got.len(), (h + pad * 2) * out_stride);
-        for y in 0..h + pad * 2 {
-            let sy = (y as isize - pad as isize).clamp(0, h as isize - 1) as usize;
-            for x in 0..w + pad * 2 {
-                let sx = (x as isize - pad as isize).clamp(0, w as isize - 1) as usize;
-                assert_eq!(got[y * out_stride + x], src[sy * stride + sx]);
+            let out_stride = w + pad * 2;
+            assert_eq!(got.len(), (h + pad * 2) * out_stride, "pad={fn_pad}");
+            for y in 0..h + pad * 2 {
+                let sy = (y as isize - pad as isize).clamp(0, h as isize - 1) as usize;
+                for x in 0..w + pad * 2 {
+                    let sx = (x as isize - pad as isize).clamp(0, w as isize - 1) as usize;
+                    assert_eq!(got[y * out_stride + x], src[sy * stride + sx]);
+                }
             }
         }
     }

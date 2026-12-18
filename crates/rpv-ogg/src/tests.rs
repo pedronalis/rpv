@@ -730,7 +730,9 @@ fn vp8_keyframe_seek_uses_granule_distance() {
     }
     let mut demux = OggDemuxer::from_bytes(file).unwrap();
     // Seek to frame 100 (3.33s): nearest preceding keyframe is frame 90 (NOT frame 0).
-    demux.seek(Duration::from_millis(3333), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(3333), SeekMode::Keyframe)
+        .unwrap();
     let pkt = demux.read_packet().unwrap().unwrap();
     assert!(pkt.keyframe);
     assert_eq!(pkt.pts, Some(90));
@@ -745,13 +747,11 @@ fn chained_reused_serial_falls_back_to_full_scan() {
     link.extend(page(1, 1, 0, 0, &[&tags]));
     // Make each link > 1.1 MiB so combined chained file exceeds 2 MiB fast-path threshold.
     let pkt_payload = vec![0x08u8; 1800];
-    let mut seq = 2u32;
     let total_pages = 700u32;
     for i in 1..=total_pages {
         let flags = if i == total_pages { FLAG_EOS } else { 0 };
         let granule = i64::from(i) * 960;
-        link.extend(page(1, seq, flags, granule, &[&pkt_payload]));
-        seq += 1;
+        link.extend(page(1, i + 1, flags, granule, &[&pkt_payload]));
     }
     let mut file = link.clone();
     file.extend_from_slice(&link);
@@ -760,5 +760,9 @@ fn chained_reused_serial_falls_back_to_full_scan() {
     assert_eq!(demux.link_count(), 2);
     let secs = demux.chain_seconds().unwrap();
     let single = f64::from(total_pages) * 960.0 / 48_000.0;
-    assert!((secs - single * 2.0).abs() < 0.05, "secs={secs} vs expected {}", single * 2.0);
+    assert!(
+        (secs - single * 2.0).abs() < 0.05,
+        "secs={secs} vs expected {}",
+        single * 2.0
+    );
 }

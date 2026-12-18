@@ -123,7 +123,7 @@ struct Pad {
 
 fn pad_plane(src: &[u8], width: usize, height: usize) -> (Vec<u8>, usize) {
     (
-        crate::inter::pad_plane(src, width, height, width),
+        crate::inter::pad_plane_with(src, width, height, width, PAD),
         width + PAD * 2,
     )
 }

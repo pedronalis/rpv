@@ -44,9 +44,7 @@ impl TextRenderer {
         let attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]> = std::sync::Arc::from(
             attachments
                 .iter()
-                .map(|a| {
-                    (a.name.clone(), std::sync::Arc::clone(&a.data))
-                })
+                .map(|a| (a.name.clone(), std::sync::Arc::clone(&a.data)))
                 .collect::<Vec<_>>(),
         );
         Self::new_shared(attachments, override_font)

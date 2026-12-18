@@ -1,4 +1,4 @@
-#![allow(unsafe_code, unsafe_op_in_unsafe_fn)]
+#![allow(unsafe_code)]
 //! Runtime-dispatched SIMD helpers shared across software video decoders.
 //!
 //! Disabled via `RPV_PACK_SIMD=0` or automatically bypassed when AVX2 is unavailable.
@@ -31,12 +31,12 @@ unsafe fn pack_u16_to_u8_raw(src: &[u16], dst: *mut u8, allow_simd: bool) {
     #[cfg(target_arch = "x86_64")]
     if allow_simd && len >= 32 && pack_avx2_enabled() {
         // SAFETY: AVX2 availability verified; caller guarantees `dst` is writable for `len` bytes.
-        i = pack_u16_to_u8_avx2(src, dst);
+        i = unsafe { pack_u16_to_u8_avx2(src, dst) };
     }
     let _ = allow_simd;
     while i < len {
-        // SAFETY: `i < len` and `dst` is valid for `len` bytes of unaligned writes.
-        dst.add(i).write(src[i] as u8);
+        // SAFETY: `i < len` and caller guarantees `dst` is valid for `len` bytes of unaligned writes.
+        unsafe { dst.add(i).write(src[i] as u8) };
         i += 1;
     }
 }
@@ -48,21 +48,24 @@ unsafe fn copy_u16_le_raw(src: &[u16], dst: *mut u8, allow_simd: bool) {
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     if allow_simd && len >= 16 && pack_avx2_enabled() {
         // SAFETY: little-endian x86_64 + AVX2 verified; caller guarantees `dst` is writable for `len * 2` bytes.
-        i = copy_u16_le_avx2(src, dst);
+        i = unsafe { copy_u16_le_avx2(src, dst) };
     }
     let _ = allow_simd;
     if i < len {
         #[cfg(target_endian = "little")]
         // SAFETY: little-endian `u16` matches `to_le_bytes`, and `dst` has `(len - i) * 2` writable bytes at `i * 2`.
-        std::ptr::copy_nonoverlapping(
-            src.as_ptr().add(i) as *const u8,
-            dst.add(i * 2),
-            (len - i) * 2,
-        );
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr().add(i) as *const u8,
+                dst.add(i * 2),
+                (len - i) * 2,
+            );
+        }
         #[cfg(not(target_endian = "little"))]
         for (idx, &s) in src[i..].iter().enumerate() {
             let b = s.to_le_bytes();
-            std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add((i + idx) * 2), 2);
+            // SAFETY: `i + idx < len` and caller guarantees `dst` is writable for `len * 2` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add((i + idx) * 2), 2) };
         }
     }
 }
@@ -136,16 +139,18 @@ unsafe fn pack_u16_to_u8_avx2(src: &[u16], dst: *mut u8) -> usize {
     let mask = _mm256_set1_epi16(0x00FF);
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len` and caller guarantees `dst` is writable for `len` bytes.
-        let v0 = _mm256_and_si256(
-            _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i),
-            mask,
-        );
-        let v1 = _mm256_and_si256(
-            _mm256_loadu_si256(src.as_ptr().add(i + 16) as *const __m256i),
-            mask,
-        );
-        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(v0, v1));
-        _mm256_storeu_si256(dst.add(i) as *mut __m256i, packed);
+        unsafe {
+            let v0 = _mm256_and_si256(
+                _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i),
+                mask,
+            );
+            let v1 = _mm256_and_si256(
+                _mm256_loadu_si256(src.as_ptr().add(i + 16) as *const __m256i),
+                mask,
+            );
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(v0, v1));
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, packed);
+        }
         i += 32;
     }
     i
@@ -159,8 +164,10 @@ unsafe fn copy_u16_le_avx2(src: &[u16], dst: *mut u8) -> usize {
     let mut i = 0usize;
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len` and caller guarantees `dst` is writable for `len * 2` bytes.
-        let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-        _mm256_storeu_si256(dst.add(i * 2) as *mut __m256i, v);
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            _mm256_storeu_si256(dst.add(i * 2) as *mut __m256i, v);
+        }
         i += 16;
     }
     i
@@ -485,10 +492,12 @@ unsafe fn simple_idct_8x8_regs_avx2(
     use std::arch::x86_64::*;
 
     let ptr = block.as_ptr();
-    let rows: [__m256i; 8] = std::array::from_fn(|r| {
+    // SAFETY: `block` has 64 `i16` values (`8` rows of `8`), so `ptr.add(r * 8)` reads 16 bytes in bounds for `r < 8`.
+    let rows: [__m256i; 8] = std::array::from_fn(|r| unsafe {
         _mm256_cvtepi16_epi32(_mm_loadu_si128(ptr.add(r * 8) as *const __m128i))
     });
-    let mut c = transpose8x8_i32(rows);
+    // SAFETY: Caller has AVX2 enabled and we are inside an AVX2 target-feature function.
+    let mut c = unsafe { transpose8x8_i32(rows) };
 
     let w1 = _mm256_set1_epi32(p.w[0]);
     let w2 = _mm256_set1_epi32(p.w[1]);
@@ -586,7 +595,8 @@ unsafe fn simple_idct_8x8_regs_avx2(
     }
 
     // Column pass (8 columns in parallel).
-    c = transpose8x8_i32(row_out);
+    // SAFETY: Inside an AVX2 target-feature function.
+    c = unsafe { transpose8x8_i32(row_out) };
     if p.col_c0_add_i16 != 0 {
         let added = _mm256_add_epi32(c[0], _mm256_set1_epi32(i32::from(p.col_c0_add_i16)));
         c[0] = _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(added));
@@ -647,11 +657,13 @@ unsafe fn simple_idct_8x8_regs_avx2(
 #[target_feature(enable = "avx2")]
 unsafe fn simple_idct_8x8_avx2(block: &[i16; 64], p: &SimpleIdctParams) -> [i32; 64] {
     use std::arch::x86_64::*;
-    let cols = simple_idct_8x8_regs_avx2(block, p);
+    // SAFETY: Caller guarantees AVX2 is enabled; `block` is `[i16; 64]`.
+    let cols = unsafe { simple_idct_8x8_regs_avx2(block, p) };
     let mut out = [0i32; 64];
     let optr = out.as_mut_ptr();
     for (y, row) in cols.into_iter().enumerate() {
-        _mm256_storeu_si256(optr.add(y * 8) as *mut __m256i, row);
+        // SAFETY: `y < 8` and `out` has 64 `i32` slots (`8` rows of 8).
+        unsafe { _mm256_storeu_si256(optr.add(y * 8) as *mut __m256i, row) };
     }
     out
 }
@@ -682,14 +694,16 @@ pub fn simple_idct_8x8(block: &[i16; 64], p: &SimpleIdctParams) -> [i32; 64] {
 #[target_feature(enable = "avx2")]
 unsafe fn simple_idct_put_u8_avx2(block: &[i16; 64], dest: &mut [u8], stride: usize) {
     use std::arch::x86_64::*;
-    let cols = simple_idct_8x8_regs_avx2(block, &SIMPLE_IDCT_8BIT);
+    // SAFETY: Caller guarantees AVX2 is enabled and `dest.len() >= stride * 7 + 8` with `stride >= 8`.
+    let cols = unsafe { simple_idct_8x8_regs_avx2(block, &SIMPLE_IDCT_8BIT) };
     let ptr = dest.as_mut_ptr();
     for (y, row) in cols.into_iter().enumerate() {
         let lo = _mm256_castsi256_si128(row);
         let hi = _mm256_extracti128_si256::<1>(row);
         let i16s = _mm_packs_epi32(lo, hi);
         let u8s = _mm_packus_epi16(i16s, i16s);
-        _mm_storel_epi64(ptr.add(y * stride) as *mut __m128i, u8s);
+        // SAFETY: `y < 8` and caller checked `dest.len() >= stride * 7 + 8`.
+        unsafe { _mm_storel_epi64(ptr.add(y * stride) as *mut __m128i, u8s) };
     }
 }
 
@@ -697,18 +711,22 @@ unsafe fn simple_idct_put_u8_avx2(block: &[i16; 64], dest: &mut [u8], stride: us
 #[target_feature(enable = "avx2")]
 unsafe fn simple_idct_add_u8_avx2(block: &[i16; 64], dest: &mut [u8], stride: usize) {
     use std::arch::x86_64::*;
-    let cols = simple_idct_8x8_regs_avx2(block, &SIMPLE_IDCT_8BIT);
+    // SAFETY: Caller guarantees AVX2 is enabled and `dest.len() >= stride * 7 + 8` with `stride >= 8`.
+    let cols = unsafe { simple_idct_8x8_regs_avx2(block, &SIMPLE_IDCT_8BIT) };
     let ptr = dest.as_mut_ptr();
     for (y, row) in cols.into_iter().enumerate() {
-        let dst_ptr = ptr.add(y * stride);
-        let cur = _mm_loadl_epi64(dst_ptr as *const __m128i);
-        let cur32 = _mm256_cvtepu8_epi32(cur);
-        let sum = _mm256_add_epi32(cur32, row);
-        let lo = _mm256_castsi256_si128(sum);
-        let hi = _mm256_extracti128_si256::<1>(sum);
-        let i16s = _mm_packs_epi32(lo, hi);
-        let u8s = _mm_packus_epi16(i16s, i16s);
-        _mm_storel_epi64(dst_ptr as *mut __m128i, u8s);
+        // SAFETY: `y < 8` and caller checked `dest.len() >= stride * 7 + 8`.
+        unsafe {
+            let dst_ptr = ptr.add(y * stride);
+            let cur = _mm_loadl_epi64(dst_ptr as *const __m128i);
+            let cur32 = _mm256_cvtepu8_epi32(cur);
+            let sum = _mm256_add_epi32(cur32, row);
+            let lo = _mm256_castsi256_si128(sum);
+            let hi = _mm256_extracti128_si256::<1>(sum);
+            let i16s = _mm_packs_epi32(lo, hi);
+            let u8s = _mm_packus_epi16(i16s, i16s);
+            _mm_storel_epi64(dst_ptr as *mut __m128i, u8s);
+        }
     }
 }
 
@@ -724,7 +742,8 @@ unsafe fn simple_idct_put_u16_clipped_avx2(
     wrap_i16_before_clamp: bool,
 ) {
     use std::arch::x86_64::*;
-    let cols = simple_idct_8x8_regs_avx2(block, p);
+    // SAFETY: Caller guarantees AVX2 is enabled and `dest.len() >= stride * 7 + 8` with `stride >= 8`.
+    let cols = unsafe { simple_idct_8x8_regs_avx2(block, p) };
     let vmin = _mm256_set1_epi32(min);
     let vmax = _mm256_set1_epi32(max);
     let ptr = dest.as_mut_ptr();
@@ -736,7 +755,8 @@ unsafe fn simple_idct_put_u16_clipped_avx2(
         let lo = _mm256_castsi256_si128(clamped);
         let hi = _mm256_extracti128_si256::<1>(clamped);
         let packed = _mm_packus_epi32(lo, hi);
-        _mm_storeu_si128(ptr.add(y * stride) as *mut __m128i, packed);
+        // SAFETY: `y < 8` and caller checked `dest.len() >= stride * 7 + 8`.
+        unsafe { _mm_storeu_si128(ptr.add(y * stride) as *mut __m128i, packed) };
     }
 }
 
@@ -748,10 +768,14 @@ pub fn simple_idct_put_u8_with_simd(
     stride: usize,
     allow_simd: bool,
 ) {
-    assert!(stride >= 8 && dest.len() >= stride * 7 + 8);
+    let needed = stride
+        .checked_mul(7)
+        .and_then(|v| v.checked_add(8))
+        .expect("block stride overflows usize");
+    assert!(stride >= 8 && dest.len() >= needed);
     #[cfg(target_arch = "x86_64")]
     if allow_simd && idct_avx2_enabled() {
-        // SAFETY: `stride >= 8 && dest.len() >= stride * 7 + 8` ensures each row's 8-byte store is in bounds, and AVX2 was verified.
+        // SAFETY: `stride >= 8 && dest.len() >= needed` ensures each row's 8-byte store is in bounds, and AVX2 was verified.
         unsafe { simple_idct_put_u8_avx2(block, dest, stride) };
         return;
     }
@@ -779,10 +803,14 @@ pub fn simple_idct_add_u8_with_simd(
     stride: usize,
     allow_simd: bool,
 ) {
-    assert!(stride >= 8 && dest.len() >= stride * 7 + 8);
+    let needed = stride
+        .checked_mul(7)
+        .and_then(|v| v.checked_add(8))
+        .expect("block stride overflows usize");
+    assert!(stride >= 8 && dest.len() >= needed);
     #[cfg(target_arch = "x86_64")]
     if allow_simd && idct_avx2_enabled() {
-        // SAFETY: `stride >= 8 && dest.len() >= stride * 7 + 8` ensures each row's 8-byte load/store is in bounds, and AVX2 was verified.
+        // SAFETY: `stride >= 8 && dest.len() >= needed` ensures each row's 8-byte load/store is in bounds, and AVX2 was verified.
         unsafe { simple_idct_add_u8_avx2(block, dest, stride) };
         return;
     }
@@ -817,10 +845,14 @@ pub fn simple_idct_put_u16_clipped_with_simd(
     allow_simd: bool,
 ) {
     assert!(min >= 0 && max <= i32::from(u16::MAX) && min <= max);
-    assert!(stride >= 8 && dest.len() >= stride * 7 + 8);
+    let needed = stride
+        .checked_mul(7)
+        .and_then(|v| v.checked_add(8))
+        .expect("block stride overflows usize");
+    assert!(stride >= 8 && dest.len() >= needed);
     #[cfg(target_arch = "x86_64")]
     if allow_simd && idct_avx2_enabled() {
-        // SAFETY: `stride >= 8 && dest.len() >= stride * 7 + 8` ensures each row's 16-byte store is in bounds, `[min, max]` fits `u16`, and AVX2 was verified.
+        // SAFETY: `stride >= 8 && dest.len() >= needed` ensures each row's 16-byte store is in bounds, `[min, max]` fits `u16`, and AVX2 was verified.
         unsafe {
             simple_idct_put_u16_clipped_avx2(
                 block,

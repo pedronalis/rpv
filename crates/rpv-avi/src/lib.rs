@@ -988,11 +988,7 @@ impl AviDemuxer {
                 self.cursor.at = bound;
                 continue;
             }
-            let Some(header) = self
-                .input
-                .read_exact_array::<8>(self.cursor.at)
-                .ok()
-            else {
+            let Some(header) = self.input.read_exact_array::<8>(self.cursor.at).ok() else {
                 self.cursor.at = bound;
                 continue;
             };

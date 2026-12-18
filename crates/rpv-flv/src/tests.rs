@@ -385,7 +385,11 @@ fn onmetadata_valid_keyframes_marks_scanned_and_seeks() {
     let k0_payload = [FRAME_KEY | 2, 1];
     let k1_payload = [FRAME_KEY | 2, 2];
     let header_len = 13u64;
-    let dummy_script = tag(TAG_SCRIPT, 0, &onmetadata_script_body(2.0, &[0.0, 1.0], &[0.0, 0.0]));
+    let dummy_script = tag(
+        TAG_SCRIPT,
+        0,
+        &onmetadata_script_body(2.0, &[0.0, 1.0], &[0.0, 0.0]),
+    );
     let pos0 = header_len + dummy_script.len() as u64;
     let t0 = tag(TAG_VIDEO, 0, &k0_payload);
     let pos1 = pos0 + t0.len() as u64;
@@ -407,14 +411,20 @@ fn onmetadata_valid_keyframes_marks_scanned_and_seeks() {
         "valid onMetaData keyframes should skip full rescan"
     );
     assert!(demux.keyframes.iter().any(|k| k.position == pos1));
-    demux.seek(Duration::from_millis(1000), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(1000), SeekMode::Keyframe)
+        .unwrap();
     let pkt = demux.read_packet().unwrap().unwrap();
     assert_eq!(pkt.data, vec![2]);
 }
 
 #[test]
 fn onmetadata_invalid_keyframes_falls_back_to_scan() {
-    let bad_script = tag(TAG_SCRIPT, 0, &onmetadata_script_body(2.0, &[0.0, 1.0], &[1.0, 2.0]));
+    let bad_script = tag(
+        TAG_SCRIPT,
+        0,
+        &onmetadata_script_body(2.0, &[0.0, 1.0], &[1.0, 2.0]),
+    );
     let data = file(
         0x01,
         &[
@@ -425,8 +435,13 @@ fn onmetadata_invalid_keyframes_falls_back_to_scan() {
     );
     let mut demux = open(data);
     let _ = demux.read_packet().unwrap().unwrap();
-    assert!(!demux.scanned_keyframes, "invalid onMetaData filepositions must be rejected");
-    demux.seek(Duration::from_millis(500), SeekMode::Keyframe).unwrap();
+    assert!(
+        !demux.scanned_keyframes,
+        "invalid onMetaData filepositions must be rejected"
+    );
+    demux
+        .seek(Duration::from_millis(500), SeekMode::Keyframe)
+        .unwrap();
     assert!(demux.scanned_keyframes);
     let pkt = demux.read_packet().unwrap().unwrap();
     assert_eq!(pkt.pts, Some(500));

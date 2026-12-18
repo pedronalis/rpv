@@ -1958,7 +1958,7 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     }
     let stts_bytes = table_slice(child(stbl, b"stts")?, 8)?;
     let mut total_stts = 0usize;
-    for row in stts_bytes.chunks_exact(8) {
+    for row in stts_bytes.as_chunks::<8>().0 {
         let count = u32at(row, 0)? as usize;
         total_stts = total_stts
             .checked_add(count)
@@ -1975,7 +1975,7 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
         }
         let mut runs = Vec::new();
         let mut total = 0usize;
-        for row in table_slice(ctts, 8)?.chunks_exact(8) {
+        for row in table_slice(ctts, 8)?.as_chunks::<8>().0 {
             let count = u32at(row, 0)? as usize;
             total = total
                 .checked_add(count)
@@ -1994,17 +1994,23 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     };
     let chunks = if let Some(stco) = optional(stbl, b"stco")? {
         table_slice(stco, 4)?
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|d| be(d, 0, 4))
             .collect::<Result<Vec<_>>>()?
     } else {
         table_slice(child(stbl, b"co64")?, 8)?
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|d| be(d, 0, 8))
             .collect::<Result<Vec<_>>>()?
     };
     let mapping = table_slice(child(stbl, b"stsc")?, 12)?
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|r| Ok((u32at(r, 0)?, u32at(r, 4)?, u32at(r, 8)?)))
         .collect::<Result<Vec<_>>>()?;
     if mapping.first().is_none_or(|m| m.0 != 1)
@@ -2015,7 +2021,7 @@ fn parse_samples(stbl: &[u8], track: &mut Track, budget: &mut SampleBudget) -> R
     }
     if let Some(stss) = optional(stbl, b"stss")? {
         let mut keys = Vec::new();
-        for r in table_slice(stss, 4)?.chunks_exact(4) {
+        for r in table_slice(stss, 4)?.as_chunks::<4>().0 {
             let s = u32at(r, 0)? as usize;
             if s >= 1 && s <= n {
                 keys.push(s - 1);
