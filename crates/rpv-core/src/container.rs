@@ -143,11 +143,11 @@ impl Input {
         }
         let data = self.read_slice(at, (end - at).min(16) as usize)?;
         let mut cursor = 0;
-        let (id, id_len) = vint(&data, &mut cursor, true)?;
+        let (id, id_len) = vint(data, &mut cursor, true)?;
         if id_len > 4 {
             return Err(invalid("EBML ID exceeds four bytes"));
         }
-        let (size, size_len) = vint(&data, &mut cursor, false)?;
+        let (size, size_len) = vint(data, &mut cursor, false)?;
         let unknown = size == (1u64 << (7 * size_len)) - 1;
         let data_at = at + cursor as u64;
         let next = if unknown {
