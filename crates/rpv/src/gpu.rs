@@ -854,7 +854,7 @@ impl Gpu {
         self.safe_from_env
     }
 
-    /// The image graph draws the video (the path in-between pictures are built for).
+    /// Whether the image graph is enabled for video rendering.
     pub fn image_quality_enabled(&self) -> bool {
         self.quality_enabled
     }

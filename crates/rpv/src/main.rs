@@ -2175,10 +2175,13 @@ impl App {
             KeyAction::ToggleInterp => {
                 // The panel's path: the engine changes and the choice is written to `rpv.conf`.
                 self.change_setting(el, rpv::settings::Key::Interp, None);
-                let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
+                let supported = self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.interp_target(self.settings.interp).is_ok());
                 Some(Notice::Interp(interp_notice(
                     self.settings.interp,
-                    quality,
+                    supported,
                     self.interp.unavailable.is_some(),
                 )))
             }
@@ -2945,10 +2948,11 @@ impl App {
                         chroma_guided: self.settings.image_chroma_guided,
                         ..Default::default()
                     };
+                    let previous = gpu.interp_target(self.settings.interp).ok();
                     gpu.apply_image_options(self.settings.image_quality, opts)
                         .map_err(|e| e.to_string())?;
                     self.info_panel = None;
-                    if !gpu.image_quality_enabled() {
+                    if previous != gpu.interp_target(self.settings.interp).ok() {
                         self.interp.reset();
                     }
                     return Ok(());
@@ -3215,7 +3219,8 @@ impl App {
         }
         // In-between pictures built less than twice per file picture add nothing but judder.
         let stride = self.interp.stride();
-        let interpolating = gpu.image_quality_enabled() && self.interp.unavailable.is_none();
+        let interpolating =
+            gpu.interp_target(self.settings.interp).is_ok() && self.interp.unavailable.is_none();
         let thin = interpolating
             && self.interp.mode.between()
             && stride > 1
@@ -3786,10 +3791,11 @@ impl App {
         // proven in I3); everything else paces exactly when the screen allows it.
         // Non-1.0x playback speed suspends exact pacing and frame interpolation.
         let normal_speed = (self.speed - 1.0).abs() < 1e-3;
+        let interp_target = gpu.interp_target(self.settings.interp).ok();
         let building = normal_speed
             && self.interp.mode.between()
             && self.interp.unavailable.is_none()
-            && gpu.image_quality_enabled();
+            && interp_target.is_some();
         let exact = if building || !normal_speed {
             None
         } else {
@@ -3986,12 +3992,16 @@ impl App {
                 let interp_start = Instant::now();
                 let interp_ctx = gpu.video_context().cloned();
                 let interp_period = gpu.refresh_period_ns();
-                let interp_active = gpu.image_quality_enabled();
-                let (between, canvas_synth, kind) = if !interp_active || !normal_speed {
-                    // Off for this device or non-1.0x speed: nothing invents in-between pictures.
-                    self.interp.hold_before_draw(interp_ctx.as_ref(), media);
-                    (None, None, rpv::interp::Kind::HoldOff)
-                } else {
+                let active = interp_target.filter(|_| normal_speed);
+                let (between, canvas_synth, kind) = if let Some(output) = active {
+                    // Rotated pictures bypass the image graph even when filters are enabled.
+                    let output = if self.settings.interp == rpv::interp::Mode::Camera
+                        && source.rotation_degrees() != 0
+                    {
+                        rpv::interp::Target::Video
+                    } else {
+                        output
+                    };
                     if rpv::neural::RIFE2X_RUNNER {
                         let metadata = source
                             .metadata()
@@ -4021,11 +4031,15 @@ impl App {
                         interp_period,
                         held,
                         invented,
+                        output,
                     );
                     gpu.paired_start(media.current.iter().chain(media.upcoming()), |f| {
                         self.interp.device_frame(f)
                     });
                     picked
+                } else {
+                    self.interp.hold_before_draw(interp_ctx.as_ref(), media);
+                    (None, None, rpv::interp::Kind::HoldOff)
                 };
                 let dump_tag = self.interp.encoded_dump_tag.take();
                 gpu.lock_shift = self.interp.lock_shift;
@@ -4187,7 +4201,7 @@ impl App {
                     });
                     file.poll_total();
                     let info_pipeline = if self.ui.panel == rpv::ui::Panel::Info {
-                        let interp = self.interp.label(gpu.image_quality_enabled());
+                        let interp = self.interp.label(interp_target.is_some());
                         let sig = (
                             self.paused,
                             self.ui_lang,
@@ -4697,7 +4711,7 @@ impl App {
                 if result.is_ok()
                     && let Some((a_ns, b_ns, global, shift, taps_a, taps_b)) = dump_tag
                     && let Some(dir) = self.interp.encoded_dump_dir()
-                    && let Ok(Some((bytes, extent))) = gpu.encoded_picture()
+                    && let Ok(Some((bytes, extent))) = gpu.interp_picture()
                 {
                     let _ = std::fs::create_dir_all(dir);
                     let raw_path = dir.join(format!("{a_ns}-2048.rgba"));
@@ -4753,7 +4767,8 @@ impl App {
                 });
                 let failed = self.interp.unavailable.is_some();
                 gpu.paired_submit(self.interp.motion_mut(), failed);
-                if interp_active {
+                // A hold without a camera lock just released the engine. Do not rebuild it.
+                if interp_target.is_some() && (normal_speed || self.interp.lock_shift.is_some()) {
                     self.interp
                         .pump_after_draw(interp_ctx.as_ref(), media, interp_period);
                 }
@@ -5161,11 +5176,11 @@ fn is_double_click(
 /// the engine runs yet (it catches up a few frames later); `None` when it cannot run here.
 fn interp_notice(
     asked: rpv::interp::Mode,
-    quality: bool,
+    supported: bool,
     unavailable: bool,
 ) -> Option<rpv::interp::Mode> {
     use rpv::interp::Mode;
-    let runs = quality && !unavailable;
+    let runs = supported && !unavailable;
     (asked == Mode::Off || runs).then_some(asked)
 }
 
@@ -5517,13 +5532,14 @@ fn fill_stats(
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
+    let target = gpu.interp_target(setting);
     let off = rpv::stats::interp_off(
         setting,
-        gpu.quality_off(),
+        target.err(),
         interp.unavailable,
         gpu.interp_mode_off(),
     );
-    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none();
+    let runs = target.is_ok() && interp.unavailable.is_none();
     stats.interp_setting = setting;
     stats.interp = if runs {
         interp.mode
@@ -6832,7 +6848,7 @@ mod interp_notice_tests {
         // An engine that failed on this file: unavailable, except "off".
         assert_eq!(interp_notice(Mode::All, true, true), None);
         assert_eq!(interp_notice(Mode::Off, true, true), Some(Mode::Off));
-        // Without the image chain nothing interpolates.
+        // Full interpolation still requires the image graph.
         assert_eq!(interp_notice(Mode::All, false, false), None);
     }
 }

@@ -1933,9 +1933,11 @@ impl Gpu {
     pub fn interp_mode_off(&self) -> Option<&rpv::stats::InterpOff> {
         self.quality_neural.mode_off.as_ref()
     }
-    /// Why the image graph does not draw.
-    pub fn quality_off(&self) -> Option<&rpv::stats::QualityOff> {
-        self.quality_off.as_ref()
+    pub fn interp_target(
+        &self,
+        setting: rpv::interp::Mode,
+    ) -> Result<rpv::interp::Target, &rpv::stats::QualityOff> {
+        rpv::interp::Target::for_image(setting, self.quality_off.as_ref(), self.quality_supported())
     }
     /// Slices in the active restoration network plan (0 without one).
     pub fn restoration_slice_count(&self) -> usize {

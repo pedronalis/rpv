@@ -72,8 +72,7 @@ impl EngineReason {
     }
 }
 
-/// Why the image graph does not draw the video (the compatibility renderer): no in-between
-/// pictures and no network either.
+/// Why video is drawn without the image graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QualityOff {
     /// `image-quality` is off in the settings.
@@ -104,7 +103,7 @@ pub fn quality_off(requested: bool, video_decode: bool, float_ok: bool) -> Optio
 pub enum InterpOff {
     /// The setting is off.
     Setting,
-    /// The image graph does not draw: in-between pictures are built only there.
+    /// The requested motion mode cannot run with this image configuration.
     Quality(QualityOff),
     /// The motion engine could not start or failed: its typed reason.
     Engine(EngineReason),
@@ -378,6 +377,44 @@ mod tests {
         );
         assert_eq!(quality_off(true, true, false), Some(QualityOff::NoFloat));
         assert_eq!(quality_off(true, true, true), None);
+    }
+
+    #[test]
+    fn camera_can_run_on_original_without_bypassing_device_or_engine_failures() {
+        use crate::interp::Target;
+        let original = Some(&QualityOff::Setting);
+        assert_eq!(
+            Target::for_image(Mode::Camera, original, true),
+            Ok(Target::Video)
+        );
+        assert_eq!(
+            Target::for_image(Mode::Camera, original, false),
+            Err(&QualityOff::Setting)
+        );
+        for mode in [Mode::Off, Mode::Steady, Mode::All] {
+            assert_eq!(
+                Target::for_image(mode, original, true),
+                Err(&QualityOff::Setting)
+            );
+        }
+        for mode in [Mode::Off, Mode::Steady, Mode::Camera, Mode::All] {
+            assert_eq!(Target::for_image(mode, None, true), Ok(Target::Canvas));
+        }
+        for reason in [
+            QualityOff::NoVideoDecode,
+            QualityOff::NoFloat,
+            QualityOff::Failed(EngineReason::Failed),
+        ] {
+            assert_eq!(
+                Target::for_image(Mode::Camera, Some(&reason), true),
+                Err(&reason)
+            );
+        }
+        let blocker = Target::for_image(Mode::Camera, original, true).err();
+        assert_eq!(
+            interp_off(Mode::Camera, blocker, Some(EngineReason::Failed), None),
+            Some(InterpOff::Engine(EngineReason::Failed))
+        );
     }
 
     #[test]

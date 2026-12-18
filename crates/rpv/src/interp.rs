@@ -110,6 +110,29 @@ impl Mode {
     }
 }
 
+/// Where the renderer can consume an in-between picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Video,
+    Canvas,
+}
+
+impl Target {
+    pub fn for_image(
+        setting: Mode,
+        off: Option<&crate::stats::QualityOff>,
+        supported: bool,
+    ) -> Result<Self, &crate::stats::QualityOff> {
+        match off {
+            None => Ok(Self::Canvas),
+            Some(crate::stats::QualityOff::Setting) if setting == Mode::Camera && supported => {
+                Ok(Self::Video)
+            }
+            Some(reason) => Err(reason),
+        }
+    }
+}
+
 /// What a shown instant got; the profile's `kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -405,13 +428,12 @@ impl Interp {
         interp.encoded_dump = EncodedDump::from_env();
         interp
     }
-    /// What the information panel tells: nothing while off. `quality`: the image graph draws,
-    /// the only path in-between pictures are built for.
-    pub fn label(&self, quality: bool) -> Option<crate::ui::Msg> {
+    /// What the information panel tells: nothing while off.
+    pub fn label(&self, supported: bool) -> Option<crate::ui::Msg> {
         use crate::ui::Msg;
         match self.mode {
             Mode::Off => None,
-            _ if self.unavailable.is_some() || !quality => Some(Msg::InterpUnavailable),
+            _ if self.unavailable.is_some() || !supported => Some(Msg::InterpUnavailable),
             Mode::Steady => Some(Msg::InterpLight),
             Mode::Camera => Some(Msg::InterpCamera),
             Mode::All => Some(Msg::InterpFull),
@@ -661,13 +683,14 @@ impl Interp {
         held: bool,
         invented: Option<&mut dyn Invented>,
     ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
-        let picked = self.poll_and_pick(ctx, media, t, interval_ns, held, invented);
+        let picked = self.poll_and_pick(ctx, media, t, interval_ns, held, invented, Target::Canvas);
         self.pump_after_draw(ctx, media, interval_ns);
         picked
     }
 
     /// Pre-draw phase: polls finished motion analysis and selects the frame or `CanvasSynth`
     /// for the current refresh, without submitting new background analysis or lookahead blends.
+    #[allow(clippy::too_many_arguments)]
     pub fn poll_and_pick(
         &mut self,
         ctx: Option<&Arc<DeviceContext>>,
@@ -676,6 +699,7 @@ impl Interp {
         interval_ns: u64,
         held: bool,
         invented: Option<&mut dyn Invented>,
+        target: Target,
     ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
         self.last_taps = 1;
         self.encoded_dump_tag = None;
@@ -795,7 +819,8 @@ impl Interp {
         if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns)) {
             self.dump_pair();
         }
-        if chain_ahead() {
+        // Original consumes video planes directly and cannot draw a deferred CanvasSynth.
+        if target == Target::Canvas && chain_ahead() {
             if !dump_encoded
                 && let Some((last_pair, synth, last_instant, step, taps)) = &self.last_canvas
                 && reuses(self.mode, *last_pair == a, built_ago, stride)
