@@ -83,11 +83,11 @@
     p a { color: var(--accent); }
     .note { font-size: 13px; margin-top: 12px; }
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin-top: 12px; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: anywhere; vertical-align: top; }
+    table { width: 100%; min-width: 580px; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: break-word; vertical-align: top; }
     th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
     td { color: var(--text); }
-    td:first-child { color: var(--muted); font-weight: 600; }
+    td:first-child { color: var(--muted); font-weight: 600; min-width: 150px; overflow-wrap: normal; }
     figure { margin: 0 0 6px; max-width: 100%; }
     figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
     figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; overflow-wrap: anywhere; }
@@ -137,13 +137,13 @@
             <tr><td>License and source</td><td>GPL-3.0-or-later; source, WGSL shaders, and weights on GitHub</td><td>Freeware for personal use; closed source</td></tr>
             <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+)</td><td>Windows only (DirectShow / Direct3D 9 GPU path)</td></tr>
             <tr><td>Setup</td><td>One Windows installer (49.4 MiB), portable zip, or Linux AppImage (41.7 MiB)</td><td>Host player + LAV Filters + unzip madVR + admin <code>install.bat</code></td></tr>
-            <tr><td>Anime restoration</td><td>2x neural redraw + block/banding/ringing cleanup with per-tile grain guard (4.3 ms on RTX 3080 Ti)</td><td>NGU scaling, reduce compression artifacts, debanding, and sharpening options</td></tr>
-            <tr><td>Motion interpolation</td><td>Built-in Camera mode (pans only, <code>CamFlow v1</code>) and Full mode (RIFE 4.26)</td><td>Smooth motion frame blending (no neural RIFE / camera-pan separation)</td></tr>
+            <tr><td>Anime restoration</td><td>2x neural redraw + block/banding/ringing cleanup with per-tile grain guard (4.3 ms at 1080p, 1.26 ms at 720p on RTX 3080 Ti); shader cleanup runs on any video</td><td>NGU scaling, reduce compression artifacts, debanding, and sharpening options</td></tr>
+            <tr><td>Motion interpolation</td><td>Built-in Camera mode (<code>CamFlow v1</code>, 0.77 ms warm / 98 MiB VRAM, pans only) and Full mode (RIFE 4.26, anime)</td><td>Smooth motion frame blending (no neural RIFE / camera-pan separation)</td></tr>
             <tr><td>HDR and 3DLUT</td><td>Basic playback only; advanced HDR tone mapping not documented</td><td>Extensive HDR dynamic tone mapping, 3DLUT calibration, and projector profiles</td></tr>
             <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB</td><td>Handled by the host player / XySubFilter</td></tr>
           </tbody>
         </table></div>
-        <p class="note">madVR details verified from madshi.net release v0.92.17 documentation on 2026-12-14. No comparative visual benchmark between madVR NGU and rpv has been run yet.</p>
+        <p class="note">madVR details verified from madshi.net release v0.92.17 documentation on 2026-12-14. No comparative visual capture between madVR NGU and rpv has been run yet; see our <a href="anime4k.html">1440p Anime4K comparison</a> and <a href="svp.html">Camera vs RIFE motion dumps</a> for measured v0.3.0 output.</p>
       </section>
 
       <section>

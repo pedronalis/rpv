@@ -15,11 +15,11 @@
   <a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
-# rpv: player de filmes, séries e animes que limpa a compressão na placa de vídeo
+# rpv: player de filmes, séries e animes com upscaler e interpolação na GPU
 
-O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem no dobro do tamanho com uma rede que a gente mesmo treinou. O modo Câmera suaviza as panorâmicas, e no anime o desenho continua trocando no tempo dele.
+O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem em 2x com uma rede que a gente mesmo treinou. O modo Câmera (`CamFlow v1`, 0,77 ms aquecido em 1080p) faz a interpolação de quadros só nas panorâmicas, e no anime o desenho continua trocando no tempo dele.
 
-É um instalador de 49,4 MiB para Windows 10/11 ou um AppImage de 41,7 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/).
+É um instalador de 49,4 MiB para Windows 10/11 ou um AppImage de 41,7 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
 
 ## Baixar e ver funcionando
 
@@ -30,7 +30,7 @@ O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes,
 
 <p align="center"><img alt="Comparação antes e depois da restauração de anime 480p e 720p na placa de vídeo" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/">Comparador interativo antes e depois em 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/pt-BR/">Comparador interativo antes e depois em 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -50,7 +50,15 @@ O rpv toca qualquer vídeo do seu computador e confere sozinho se o arquivo é a
 
 ## rpv, mpv + Anime4K, SVP e madVR: qual a diferença
 
-O rpv é um player completo, com restauração e movimento embutidos. O Anime4K é um conjunto de shaders GLSL que você carrega no mpv. O SVP acrescenta interpolação de quadros a um player que você já tem, e o madVR é um renderizador DirectShow que roda dentro do MPC-HC ou de outro player compatível. Não encontramos um teste publicado dos quatro programas nas mesmas condições, então a tabela fica no que cada projeto documenta. Os dados dos outros programas vêm das páginas oficiais e dos arquivos de lançamento, lidos em 14/12/2026.
+O rpv é um player completo, com restauração 2x e interpolação de quadros embutidas. O Anime4K é um conjunto de shaders GLSL que você carrega no mpv. O SVP acrescenta interpolação de quadros a um player que você já tem, e o madVR é um renderizador DirectShow que roda dentro do MPC-HC ou de outro player compatível. Abaixo estão capturas alinhadas em 1440p feitas em 17/12/2026 comparando Original, `mpv 0.41` + Anime4K v4 Mode A (HQ) e `rpv v0.3.0`, além de quadros intermediários em 60 fps comparando Original 24 fps, interpolação Completa (RIFE 4.26) e modo Câmera do rpv (`CamFlow v1`). Para SVP e madVR não rodamos capturas comparativas, então essas colunas ficam no que cada projeto documenta (lido em 14/12/2026).
+
+<p align="center"><img alt="Comparação em 1440p de anime 720p e 480p: Original vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redesenhada 2x" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
+
+<p align="center"><sub>Capturas alinhadas em 1440p de anime comprimido 720p (recorte 3x) e 480p (recorte 3,5x): o Anime4K Mode A (HQ) alisa o grão natural da pele e da parede, enquanto o rpv v0.3.0 limpa os blocos e preserva o grão. <a href="https://pedronalis.github.io/rpv/pt-BR/">Arraste o comparador Anime4K vs rpv em 1440p</a>.</sub></p>
+
+<p align="center"><img alt="Comparação em 60 fps: Original 24 fps vs RIFE 4.26 borrando mão a 12 fps vs modo Câmera CamFlow v1 do rpv" src="site/assets/vs-motion-camera.png" width="900"></p>
+
+<p align="center"><sub>Quadros intermediários (t = 0,5) do motor do rpv v0.3.0: o RIFE 4.26 completo duplica e borra os dedos numa troca de pose a 12 fps, enquanto o modo Câmera (CamFlow v1, 0,77 ms aquecido / 98 MiB VRAM) mantém o traço limpo e avança a panorâmica diagonal de 7,1 px/quadro sem engasgo.</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -66,7 +74,7 @@ O rpv é um player completo, com restauração e movimento embutidos. O Anime4K 
 - **mpv** roda no macOS, no Android e em BSDs, onde o rpv não tem versão. Se a maior parte dos seus arquivos é 1080p nativo, a fonte para a qual o Anime4K foi feito, o mpv com Anime4K, onde houver suporte, atende melhor, e o mpv deixa carregar seus próprios shaders GLSL com `--glsl-shaders`.
 - **SVP** atende melhor se você quer interpolação RIFE em filmes e live-action, onde o modo Completa do rpv ainda não roda, se assiste no macOS ou se quer o movimento suavizado no celular ou na TV pelos apps vendidos à parte. Ele também oferece NVIDIA Optical Flow e suporte a HDR.
 - **madVR** atende melhor se você já usa o MPC-HC no Windows e depende dos ajustes de mapeamento de HDR e de calibração de tela dele.
-- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. Medimos 4,3 ms por passada de restauração 2x numa RTX 3080 Ti no Linux Wayland; não encontramos teste comparativo contra os programas acima.
+- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. Numa RTX 3080 Ti no Linux Wayland medimos 4,3 ms por passada de restauração 2x em 1080p (1,26 ms em 720p, 0,63 ms em 480p) e 0,77 ms aquecido / 98 MiB de VRAM no modo Câmera (`CamFlow v1`). Acima há capturas alinhadas em 1440p contra `mpv + Anime4K Mode A (HQ)`; SVP e madVR seguem apenas nas especificações oficiais.
 
 ## O que ele faz
 
