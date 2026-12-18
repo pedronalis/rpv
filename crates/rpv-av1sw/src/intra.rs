@@ -95,7 +95,9 @@ fn edge_filter(buf: &mut [i32], sz: usize, strength: usize) {
     if strength == 0 {
         return;
     }
-    let edge: Vec<i32> = (0..sz).map(|i| buf[OFF + i - 1]).collect();
+    debug_assert!(sz <= 136);
+    let mut edge = [0i32; 136];
+    edge[..sz].copy_from_slice(&buf[OFF - 1..OFF - 1 + sz]);
     for i in 1..sz {
         let mut s = 0;
         for j in 0..INTRA_EDGE_TAPS as usize {
@@ -107,7 +109,8 @@ fn edge_filter(buf: &mut [i32], sz: usize, strength: usize) {
 }
 
 fn edge_upsample(buf: &mut [i32], num_px: usize, bd: u32) {
-    let mut dup = vec![0i32; num_px + 3];
+    debug_assert!(num_px + 3 <= 136);
+    let mut dup = [0i32; 136];
     dup[0] = buf[OFF - 1];
     for i in -1..num_px as isize {
         dup[(i + 2) as usize] = buf[(OFF as isize + i) as usize];
@@ -502,7 +505,8 @@ impl Fd {
         } else {
             self.b.cfl_alpha_v
         };
-        let mut l = vec![0i32; w * h];
+        let mut l_buf = [0i32; 4096];
+        let l = &mut l_buf[..w * h];
         let mut avg = 0i32;
         {
             let luma = &self.cur[0];

@@ -95,9 +95,11 @@ pub struct Fd {
     pub tx_types: Vec<u8>,
     pub lf_tx_sizes: [Vec<u8>; 3],
     pub palette_colors: [Vec<[u16; 8]>; 2],
-    pub prev_segment_ids: Vec<u8>,
+    pub prev_segment_ids: std::sync::Arc<Vec<u8>>,
     pub cdef_idx: Vec<i8>,
     pub lr: [LrPlane; 3],
+    pub collect_lr_writes: bool,
+    pub lr_written: Vec<(u8, usize)>,
 
     // Tile state.
     pub cdf: Box<Cdfs>,
@@ -137,7 +139,7 @@ pub struct Fd {
 }
 
 /// Per-block syntax values.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Block {
     pub mi_row: usize,
     pub mi_col: usize,
@@ -179,6 +181,102 @@ pub struct Block {
 
 impl Fd {
     pub fn new(h: std::sync::Arc<Header>, s: std::sync::Arc<Sequence>) -> Result<Self> {
+        Self::new_with_planes(h, s, true, false)
+    }
+
+    pub fn new_with_planes(
+        h: std::sync::Arc<Header>,
+        s: std::sync::Arc<Sequence>,
+        with_cur: bool,
+        collect_lr_writes: bool,
+    ) -> Result<Self> {
+        let mut fd = Self {
+            bit_depth: 0,
+            sub_x: 0,
+            sub_y: 0,
+            num_planes: 0,
+            mi_rows: 0,
+            mi_cols: 0,
+            mi_stride: 0,
+            mi_alloc_rows: 0,
+            frame_width: 0,
+            frame_height: 0,
+            upscaled_width: 0,
+            sb128: false,
+            frame_is_intra: false,
+            allow_intrabc: false,
+            screen_content: false,
+            tx_mode: 0,
+            reduced_tx_set: false,
+            enable_filter_intra: false,
+            enable_intra_edge_filter: false,
+            enable_cdef: false,
+            seg_enabled: false,
+            seg_update_map: false,
+            seg_temporal_update: false,
+            feature_enabled: [[false; 8]; 8],
+            feature_data: [[0; 8]; 8],
+            seg_id_pre_skip: false,
+            last_active_seg_id: 0,
+            lossless_array: [false; 8],
+            seg_qm_level: [[0; 8]; 3],
+            coded_lossless: true,
+            delta_q_present: false,
+            delta_lf_present: false,
+            delta_lf_multi: false,
+            cur: [Plane::default(), Plane::default(), Plane::default()],
+            mi: Vec::new(),
+            inter_tx_sizes: Vec::new(),
+            tx_types: Vec::new(),
+            lf_tx_sizes: [Vec::new(), Vec::new(), Vec::new()],
+            palette_colors: [Vec::new(), Vec::new()],
+            prev_segment_ids: std::sync::Arc::new(Vec::new()),
+            cdef_idx: Vec::new(),
+            lr: Default::default(),
+            collect_lr_writes,
+            lr_written: Vec::new(),
+            cdf: Cdfs::new(0),
+            mi_row_start: 0,
+            mi_row_end: 0,
+            mi_col_start: 0,
+            mi_col_end: 0,
+            current_q_index: 0,
+            delta_lf: [0; 4],
+            ref_sgr_xqd: [[0; 2]; 3],
+            ref_lr_wiener: [[[0; 3]; 2]; 3],
+            above_level: [Vec::new(), Vec::new(), Vec::new()],
+            above_dc: [Vec::new(), Vec::new(), Vec::new()],
+            above_seg_pred: Vec::new(),
+            left_level: [Vec::new(), Vec::new(), Vec::new()],
+            left_dc: [Vec::new(), Vec::new(), Vec::new()],
+            left_seg_pred: Vec::new(),
+            read_deltas: false,
+            block_decoded: [[[false; 34]; 34]; 3],
+            b: Block::default(),
+            quant: vec![0; 1024],
+            dequant: vec![0; 64 * 64],
+            residual_buf: vec![0; 64 * 64],
+            plane_tx_type: 0,
+            max_luma_w: 0,
+            max_luma_h: 0,
+            color_map_y: vec![0; 64 * 64],
+            color_map_uv: vec![0; 64 * 64],
+            ops: Vec::new(),
+            op_row: 0,
+            iv: crate::inter::InterState::new(&h, &s, 0, 0),
+            h: h.clone(),
+        };
+        fd.reset_for_frame(h, s, with_cur, collect_lr_writes);
+        Ok(fd)
+    }
+
+    pub fn reset_for_frame(
+        &mut self,
+        h: std::sync::Arc<Header>,
+        s: std::sync::Arc<Sequence>,
+        with_cur: bool,
+        collect_lr_writes: bool,
+    ) {
         let mono = s.color.flags.mono_chrome() != 0;
         let sub_x = s.color.subsampling_x as usize;
         let sub_y = s.color.subsampling_y as usize;
@@ -194,15 +292,15 @@ impl Fd {
         let pw = (mi_stride - 1) * 4 + 160;
         let ph = (mi_alloc_rows - 1) * 4 + 160;
         let num_planes = if mono { 1 } else { 3 };
-        let cur = std::array::from_fn(|p| {
-            if p == 0 {
-                Plane::new(pw, ph)
-            } else if p < num_planes {
-                Plane::new(pw >> sub_x, ph >> sub_y)
+        for p in 0..3 {
+            if with_cur && p == 0 {
+                self.cur[p].ensure_zeroed(pw, ph);
+            } else if with_cur && p < num_planes {
+                self.cur[p].ensure_zeroed(pw >> sub_x, ph >> sub_y);
             } else {
-                Plane::default()
+                self.cur[p].clear_storage();
             }
-        });
+        }
         let n = mi_stride * mi_alloc_rows;
         let d = &h.data;
         let fl = &d.flags;
@@ -225,108 +323,213 @@ impl Fd {
                 }
             }
         }
-        let mut fd = Self {
-            bit_depth: s.depth as u32,
-            sub_x,
-            sub_y,
-            num_planes,
-            mi_rows,
-            mi_cols,
-            mi_stride,
-            mi_alloc_rows,
-            frame_width,
-            frame_height,
-            upscaled_width: h.upscaled as usize,
-            sb128,
-            frame_is_intra: matches!(d.frame_type, 0 | 2),
-            allow_intrabc: fl.allow_intrabc() != 0,
-            screen_content: fl.allow_screen_content_tools() != 0,
-            tx_mode: d.TxMode,
-            reduced_tx_set: fl.reduced_tx_set() != 0,
-            enable_filter_intra: s.data.flags.enable_filter_intra() != 0,
-            enable_intra_edge_filter: s.data.flags.enable_intra_edge_filter() != 0,
-            enable_cdef: s.data.flags.enable_cdef() != 0,
-            seg_enabled,
-            seg_update_map: fl.segmentation_update_map() != 0,
-            seg_temporal_update: fl.segmentation_temporal_update() != 0,
-            feature_enabled: fe,
-            feature_data: fdata,
-            seg_id_pre_skip,
-            last_active_seg_id: last_active,
-            lossless_array: [false; 8],
-            seg_qm_level: [[0; 8]; 3],
-            coded_lossless: true,
-            delta_q_present: fl.delta_q_present() != 0,
-            delta_lf_present: fl.delta_lf_present() != 0,
-            delta_lf_multi: fl.delta_lf_multi() != 0,
-            cur,
-            mi: vec![Mi::default(); n],
-            inter_tx_sizes: vec![0; n],
-            tx_types: vec![0; n],
-            lf_tx_sizes: std::array::from_fn(|_| vec![0; n]),
-            palette_colors: std::array::from_fn(|_| vec![[0; 8]; n]),
-            prev_segment_ids: vec![0; n],
-            cdef_idx: vec![-1; n],
-            lr: Default::default(),
-            cdf: Cdfs::new(0),
-            mi_row_start: 0,
-            mi_row_end: 0,
-            mi_col_start: 0,
-            mi_col_end: 0,
-            current_q_index: 0,
-            delta_lf: [0; 4],
-            ref_sgr_xqd: [[0; 2]; 3],
-            ref_lr_wiener: [[[0; 3]; 2]; 3],
-            above_level: std::array::from_fn(|_| vec![0; mi_stride + 32]),
-            above_dc: std::array::from_fn(|_| vec![0; mi_stride + 32]),
-            above_seg_pred: vec![0; mi_stride + 32],
-            left_level: std::array::from_fn(|_| vec![0; mi_alloc_rows + 32]),
-            left_dc: std::array::from_fn(|_| vec![0; mi_alloc_rows + 32]),
-            left_seg_pred: vec![0; mi_alloc_rows + 32],
-            read_deltas: false,
-            block_decoded: [[[false; 34]; 34]; 3],
-            b: Block::default(),
-            quant: vec![0; 1024],
-            dequant: vec![0; 64 * 64],
-            residual_buf: vec![0; 64 * 64],
-            plane_tx_type: 0,
-            max_luma_w: 0,
-            max_luma_h: 0,
-            color_map_y: vec![0; 64 * 64],
-            color_map_uv: vec![0; 64 * 64],
-            ops: (0..mi_rows.div_ceil(if sb128 { 32 } else { 16 }))
-                .map(|_| Default::default())
-                .collect(),
-            op_row: 0,
-            iv: crate::inter::InterState::new(&h, &s, mi_rows, mi_cols),
-            h,
-        };
+        self.bit_depth = s.depth as u32;
+        self.sub_x = sub_x;
+        self.sub_y = sub_y;
+        self.num_planes = num_planes;
+        self.mi_rows = mi_rows;
+        self.mi_cols = mi_cols;
+        self.mi_stride = mi_stride;
+        self.mi_alloc_rows = mi_alloc_rows;
+        self.frame_width = frame_width;
+        self.frame_height = frame_height;
+        self.upscaled_width = h.upscaled as usize;
+        self.sb128 = sb128;
+        self.frame_is_intra = matches!(d.frame_type, 0 | 2);
+        self.allow_intrabc = fl.allow_intrabc() != 0;
+        self.screen_content = fl.allow_screen_content_tools() != 0;
+        self.tx_mode = d.TxMode;
+        self.reduced_tx_set = fl.reduced_tx_set() != 0;
+        self.enable_filter_intra = s.data.flags.enable_filter_intra() != 0;
+        self.enable_intra_edge_filter = s.data.flags.enable_intra_edge_filter() != 0;
+        self.enable_cdef = s.data.flags.enable_cdef() != 0;
+        self.seg_enabled = seg_enabled;
+        self.seg_update_map = fl.segmentation_update_map() != 0;
+        self.seg_temporal_update = fl.segmentation_temporal_update() != 0;
+        self.feature_enabled = fe;
+        self.feature_data = fdata;
+        self.seg_id_pre_skip = seg_id_pre_skip;
+        self.last_active_seg_id = last_active;
+        self.lossless_array = [false; 8];
+        self.seg_qm_level = [[0; 8]; 3];
+        self.coded_lossless = true;
+        self.delta_q_present = fl.delta_q_present() != 0;
+        self.delta_lf_present = fl.delta_lf_present() != 0;
+        self.delta_lf_multi = fl.delta_lf_multi() != 0;
+
+        self.mi.resize(n, Mi::default());
+        self.mi.fill(Mi::default());
+        self.inter_tx_sizes.resize(n, 0);
+        self.inter_tx_sizes.fill(0);
+        self.tx_types.resize(n, 0);
+        self.tx_types.fill(0);
+        for p in 0..3 {
+            self.lf_tx_sizes[p].resize(n, 0);
+            self.lf_tx_sizes[p].fill(0);
+        }
+        for p in 0..2 {
+            self.palette_colors[p].clear();
+        }
+        if let Some(prev) = std::sync::Arc::get_mut(&mut self.prev_segment_ids) {
+            prev.resize(n, 0);
+            prev.fill(0);
+        } else {
+            self.prev_segment_ids = std::sync::Arc::new(vec![0; n]);
+        }
+        self.cdef_idx.resize(n, -1);
+        self.cdef_idx.fill(-1);
+        self.collect_lr_writes = collect_lr_writes;
+        self.lr_written.clear();
+        self.mi_row_start = 0;
+        self.mi_row_end = 0;
+        self.mi_col_start = 0;
+        self.mi_col_end = 0;
+        self.current_q_index = 0;
+        self.delta_lf = [0; 4];
+        self.ref_sgr_xqd = [[0; 2]; 3];
+        self.ref_lr_wiener = [[[0; 3]; 2]; 3];
+        for p in 0..3 {
+            self.above_level[p].resize(mi_stride + 32, 0);
+            self.above_level[p].fill(0);
+            self.above_dc[p].resize(mi_stride + 32, 0);
+            self.above_dc[p].fill(0);
+            self.left_level[p].resize(mi_alloc_rows + 32, 0);
+            self.left_level[p].fill(0);
+            self.left_dc[p].resize(mi_alloc_rows + 32, 0);
+            self.left_dc[p].fill(0);
+        }
+        self.above_seg_pred.resize(mi_stride + 32, 0);
+        self.above_seg_pred.fill(0);
+        self.left_seg_pred.resize(mi_alloc_rows + 32, 0);
+        self.left_seg_pred.fill(0);
+        self.read_deltas = false;
+        self.block_decoded = [[[false; 34]; 34]; 3];
+        self.b = Block::default();
+        self.quant.resize(1024, 0);
+        self.quant.fill(0);
+        self.dequant.resize(64 * 64, 0);
+        self.dequant.fill(0);
+        self.residual_buf.resize(64 * 64, 0);
+        self.residual_buf.fill(0);
+        self.plane_tx_type = 0;
+        self.max_luma_w = 0;
+        self.max_luma_h = 0;
+        self.color_map_y.resize(64 * 64, 0);
+        self.color_map_y.fill(0);
+        self.color_map_uv.resize(64 * 64, 0);
+        self.color_map_uv.fill(0);
+        let op_rows = mi_rows.div_ceil(if sb128 { 32 } else { 16 });
+        for row in self.ops.iter_mut().take(op_rows) {
+            row.clear();
+        }
+        self.ops.resize_with(op_rows, Default::default);
+        self.op_row = 0;
+        self.iv.reset(&h, &s, mi_rows, mi_cols);
+        self.h = h;
+
         for seg in 0..8 {
-            let q = fd.get_qindex(true, seg);
-            let qd = &fd.h.quant;
-            fd.lossless_array[seg] = q == 0
+            let q = self.get_qindex(true, seg);
+            let qd = &self.h.quant;
+            self.lossless_array[seg] = q == 0
                 && qd.DeltaQYDc == 0
                 && qd.DeltaQUAc == 0
                 && qd.DeltaQUDc == 0
                 && qd.DeltaQVAc == 0
                 && qd.DeltaQVDc == 0;
-            if !fd.lossless_array[seg] {
-                fd.coded_lossless = false;
+            if !self.lossless_array[seg] {
+                self.coded_lossless = false;
             }
             if qd.flags.using_qmatrix() != 0 {
-                if fd.lossless_array[seg] {
-                    fd.seg_qm_level[0][seg] = 15;
-                    fd.seg_qm_level[1][seg] = 15;
-                    fd.seg_qm_level[2][seg] = 15;
+                if self.lossless_array[seg] {
+                    self.seg_qm_level[0][seg] = 15;
+                    self.seg_qm_level[1][seg] = 15;
+                    self.seg_qm_level[2][seg] = 15;
                 } else {
-                    fd.seg_qm_level[0][seg] = qd.qm_y;
-                    fd.seg_qm_level[1][seg] = qd.qm_u;
-                    fd.seg_qm_level[2][seg] = qd.qm_v;
+                    self.seg_qm_level[0][seg] = qd.qm_y;
+                    self.seg_qm_level[1][seg] = qd.qm_u;
+                    self.seg_qm_level[2][seg] = qd.qm_v;
                 }
             }
         }
-        fd.setup_lr();
-        Ok(fd)
+        self.setup_lr();
+    }
+
+    pub(crate) fn merge_tile_from(&mut self, tile: &mut Fd, tr: usize, tc: usize) {
+        let r0 = self.h.tiles.rows[tr] as usize;
+        let r1 = (self.h.tiles.rows[tr + 1] as usize).min(self.mi_rows);
+        let c0 = self.h.tiles.cols[tc] as usize;
+        let c1 = (self.h.tiles.cols[tc + 1] as usize).min(self.mi_cols);
+        let s = self.mi_stride;
+        let len = c1.saturating_sub(c0);
+        for r in r0..r1 {
+            let off = r * s + c0;
+            self.mi[off..off + len].copy_from_slice(&tile.mi[off..off + len]);
+            self.cdef_idx[off..off + len].copy_from_slice(&tile.cdef_idx[off..off + len]);
+            for p in 0..self.num_planes {
+                self.lf_tx_sizes[p][off..off + len]
+                    .copy_from_slice(&tile.lf_tx_sizes[p][off..off + len]);
+            }
+        }
+        for &(p, idx) in &tile.lr_written {
+            let pu = p as usize;
+            self.lr[pu].kind[idx] = tile.lr[pu].kind[idx];
+            self.lr[pu].wiener[idx] = tile.lr[pu].wiener[idx];
+            self.lr[pu].sgr_set[idx] = tile.lr[pu].sgr_set[idx];
+            self.lr[pu].sgr_xqd[idx] = tile.lr[pu].sgr_xqd[idx];
+        }
+        let sb4 = if self.sb128 { 32 } else { 16 };
+        let op_r0 = r0 / sb4;
+        let op_r1 = r1.div_ceil(sb4);
+        for sb_row in op_r0..op_r1 {
+            let src = &mut tile.ops[sb_row];
+            let dst = &mut self.ops[sb_row];
+            if src.ops.is_empty() {
+                continue;
+            }
+            let blk_base = dst.blocks.len() as u32;
+            let coef_base = dst.coefs.len() as u32;
+            let pal_base = dst.palette_data.len() as u32;
+            dst.coefs.extend_from_slice(&src.coefs);
+            dst.palette_data.extend_from_slice(&src.palette_data);
+            for mut blk in src.blocks.drain(..) {
+                if let Some(off) = &mut blk.color_map_y {
+                    *off += pal_base;
+                }
+                if let Some(off) = &mut blk.color_map_uv {
+                    *off += pal_base;
+                }
+                dst.blocks.push(blk);
+            }
+            for op in src.ops.drain(..) {
+                match op {
+                    crate::recon::Op::Block(idx) => {
+                        dst.ops.push(crate::recon::Op::Block(idx + blk_base));
+                    }
+                    crate::recon::Op::Recon {
+                        plane,
+                        tx,
+                        tx_type,
+                        x,
+                        y,
+                        qindex,
+                        start,
+                        end,
+                    } => {
+                        dst.ops.push(crate::recon::Op::Recon {
+                            plane,
+                            tx,
+                            tx_type,
+                            x,
+                            y,
+                            qindex,
+                            start: start + coef_base,
+                            end: end + coef_base,
+                        });
+                    }
+                    other => dst.ops.push(other),
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -369,6 +572,8 @@ impl Fd {
         for plane in 0..self.num_planes {
             let t = h.restoration.FrameRestorationType[plane];
             if t == 0 {
+                self.lr[plane].unit_rows = 0;
+                self.lr[plane].unit_cols = 0;
                 continue;
             }
             let (sx, sy) = if plane == 0 {
@@ -380,14 +585,17 @@ impl Fd {
             let rows = count_units(size, round2(self.frame_height as i32, sy as u32) as usize);
             let cols = count_units(size, round2(self.upscaled_width as i32, sx as u32) as usize);
             let n = rows * cols;
-            self.lr[plane] = LrPlane {
-                unit_rows: rows,
-                unit_cols: cols,
-                kind: vec![0; n],
-                wiener: vec![[[0; 3]; 2]; n],
-                sgr_set: vec![0; n],
-                sgr_xqd: vec![[0; 2]; n],
-            };
+            let lp = &mut self.lr[plane];
+            lp.unit_rows = rows;
+            lp.unit_cols = cols;
+            lp.kind.resize(n, 0);
+            lp.kind.fill(0);
+            lp.wiener.resize(n, [[0; 3]; 2]);
+            lp.wiener.fill([[0; 3]; 2]);
+            lp.sgr_set.resize(n, 0);
+            lp.sgr_set.fill(0);
+            lp.sgr_xqd.resize(n, [0; 2]);
+            lp.sgr_xqd.fill([0; 2]);
         }
     }
 
@@ -543,6 +751,9 @@ impl Fd {
             sd.symbol(&mut self.cdf.restoration_type) as i32
         };
         let idx = ur * self.lr[plane].unit_cols + uc;
+        if self.collect_lr_writes {
+            self.lr_written.push((plane as u8, idx));
+        }
         self.lr[plane].kind[idx] = rt as u8;
         if rt == RESTORE_WIENER {
             for pass in 0..2 {
@@ -828,6 +1039,12 @@ impl Fd {
             self.push_op(crate::recon::Op::Inter(avail));
         }
         self.residual(sd)?;
+        if self.b.palette_size_y > 0 && self.palette_colors[0].len() < self.mi.len() {
+            self.palette_colors[0].resize(self.mi.len(), [0; 8]);
+        }
+        if self.b.palette_size_uv > 0 && self.palette_colors[1].len() < self.mi.len() {
+            self.palette_colors[1].resize(self.mi.len(), [0; 8]);
+        }
         for y in 0..rows {
             for x in 0..cols {
                 let idx = (r + y) * self.mi_stride + c + x;
@@ -843,8 +1060,12 @@ impl Fd {
                 for i in 0..4 {
                     m.delta_lf[i] = self.delta_lf[i] as i8;
                 }
-                self.palette_colors[0][idx] = b.palette_colors_y;
-                self.palette_colors[1][idx] = b.palette_colors_u;
+                if b.palette_size_y > 0 {
+                    self.palette_colors[0][idx] = b.palette_colors_y;
+                }
+                if b.palette_size_uv > 0 {
+                    self.palette_colors[1][idx] = b.palette_colors_u;
+                }
             }
         }
         Ok(())

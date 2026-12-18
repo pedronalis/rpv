@@ -482,6 +482,26 @@ pub fn inverse_2d(
     let hi = (1i32 << (col_clamp - 1)) - 1;
     let in_w = w.min(32);
     let rect = (log2w as i32 - log2h as i32).abs() == 1;
+    if rows == 0 {
+        res.fill(0);
+        return;
+    }
+    if !lossless && rows == 1 && rk == 0 && ck == 0 && dequant[1..in_w].iter().all(|&v| v == 0) {
+        let mut v = dequant[0];
+        if rect {
+            v = round2_64(v as i64 * 2896, 12) as i32;
+        }
+        let rclip_lo = -(1i64 << (row_clamp - 1));
+        let rclip_hi = (1i64 << (row_clamp - 1)) - 1;
+        let row0 = clip3(rclip_lo, rclip_hi, round2_64(v as i64 * cos128(32), 12));
+        let row0 = clip3(lo, hi, round2_64(row0, row_shift) as i32);
+        let cclip_lo = -(1i64 << (col_clamp - 1));
+        let cclip_hi = (1i64 << (col_clamp - 1)) - 1;
+        let col0 = clip3(cclip_lo, cclip_hi, round2_64(row0 as i64 * cos128(32), 12));
+        let out = round2_64(col0, col_shift) as i32;
+        res.fill(out);
+        return;
+    }
     for i in 0..h {
         let out = &mut res[i * w..(i + 1) * w];
         if i >= rows.min(32) || dequant[i * 64..i * 64 + in_w].iter().all(|&v| v == 0) {
@@ -549,6 +569,88 @@ pub fn inverse_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inverse_2d_full_ref(
+        dequant: &[i32],
+        tx: usize,
+        tx_type: u8,
+        lossless: bool,
+        bd: u32,
+    ) -> Vec<i32> {
+        let log2w = TX_WIDTH_LOG2[tx] as u32;
+        let log2h = TX_HEIGHT_LOG2[tx] as u32;
+        let w = 1usize << log2w;
+        let h = 1usize << log2h;
+        let row_shift = if lossless {
+            0
+        } else {
+            TRANSFORM_ROW_SHIFT[tx] as u32
+        };
+        let col_shift = if lossless { 0 } else { 4 };
+        let row_clamp = bd + 8;
+        let col_clamp = (bd + 6).max(16);
+        let t32 = tx_type as i32;
+        let mut res = vec![0i32; w * h];
+        let mut buf = [0i32; 64];
+        let rk = row_kind(t32);
+        let ck = col_kind(t32);
+        let lo = -(1i32 << (col_clamp - 1));
+        let hi = (1i32 << (col_clamp - 1)) - 1;
+        let in_w = w.min(32);
+        let rect = (log2w as i32 - log2h as i32).abs() == 1;
+        for i in 0..h {
+            if i < 32 {
+                buf[..in_w].copy_from_slice(&dequant[i * 64..i * 64 + in_w]);
+            } else {
+                buf[..in_w].fill(0);
+            }
+            buf[in_w..w].fill(0);
+            if rect {
+                for v in buf.iter_mut().take(w) {
+                    *v = round2_64(*v as i64 * 2896, 12) as i32;
+                }
+            }
+            let mut t = T {
+                t: &mut buf,
+                r: row_clamp,
+            };
+            if lossless {
+                t.wht(2);
+            } else if rk == 0 {
+                t.dct(log2w);
+            } else if rk == 1 {
+                t.adst(log2w);
+            } else {
+                t.identity(log2w);
+            }
+            for (o, &v) in res[i * w..(i + 1) * w].iter_mut().zip(buf.iter()) {
+                *o = clip3(lo, hi, round2_64(v as i64, row_shift) as i32);
+            }
+        }
+        for j in 0..w {
+            for i in 0..h {
+                buf[i] = res[i * w + j];
+            }
+            let mut t = T {
+                t: &mut buf,
+                r: col_clamp,
+            };
+            if lossless {
+                t.wht(0);
+            } else if ck == 0 {
+                t.dct(log2h);
+            } else if ck == 1 {
+                t.adst(log2h);
+            } else {
+                t.identity(log2h);
+            }
+            for i in 0..h {
+                res[i * w + j] = round2_64(buf[i] as i64, col_shift) as i32;
+            }
+        }
+        res
+    }
+
     #[test]
     fn dc_only_dct4_spreads_evenly() {
         let mut d = vec![0i32; 64 * 64];
@@ -556,5 +658,34 @@ mod tests {
         let mut r = vec![0i32; 16];
         inverse_2d(&d, 1, TX_4X4 as usize, DCT_DCT as u8, false, 8, &mut r);
         assert!(r.iter().all(|&v| v == r[0]), "{r:?}");
+    }
+
+    #[test]
+    fn dc_only_fast_path_matches_full_across_all_tx_bd_types() {
+        let mut d = vec![0i32; 64 * 64];
+        let mut got = vec![0i32; 64 * 64];
+        for bd in [8u32, 10, 12] {
+            for tx in 0..TX_SIZES_ALL as usize {
+                for tx_type in 0..16u8 {
+                    for lossless in [false, true] {
+                        if lossless && (tx != TX_4X4 as usize || tx_type != DCT_DCT as u8) {
+                            continue;
+                        }
+                        for dc in [0, 1, -1, 1024, -1024, (1 << (bd + 6)) - 1, -(1 << (bd + 6))] {
+                            d[0] = dc;
+                            let rows = usize::from(dc != 0);
+                            inverse_2d(&d, rows, tx, tx_type, lossless, bd, &mut got);
+                            let exp = inverse_2d_full_ref(&d, tx, tx_type, lossless, bd);
+                            let n = (1usize << TX_WIDTH_LOG2[tx]) * (1usize << TX_HEIGHT_LOG2[tx]);
+                            assert_eq!(
+                                &got[..n],
+                                &exp[..n],
+                                "mismatch tx={tx} tx_type={tx_type} lossless={lossless} bd={bd} dc={dc}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
