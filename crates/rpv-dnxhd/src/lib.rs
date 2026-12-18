@@ -3,7 +3,8 @@
 //! The decoder reads the frame header itself: CID, bit depth, 4:2:2 or 4:4:4,
 //! interlace and adaptive macroblock interlace, the run-length coded
 //! codebooks and the row scan index. Rows are independent bitstreams, so each
-//! coding unit is split into macroblock-row bands and decoded by `std::thread`
+//! Slices/rows are independent bitstreams, so each coding unit is split into
+//! macroblock-row bands and decoded by persistent `rpv_core::pool::WorkerPool`
 //! workers; every worker owns a disjoint band of the three output planes.
 //! Interlaced packets carry two coding units, laid into the output frame by
 //! field parity.
@@ -20,8 +21,11 @@ mod idct;
 mod tables;
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bits::Bits;
+use rpv_core::pool::WorkerPool;
+use rpv_core::simd::append_packed_row;
 use rpv_core::{ColorInfo, Error, Packet, PixelFormat, Plane, Result, VideoDecoder, VideoFrame};
 use tables::{CidEntry, cid_entry};
 
@@ -41,11 +45,32 @@ const ZIGZAG: [usize; 64] = [
 #[derive(Default)]
 pub struct Decoder {
     queue: VecDeque<VideoFrame>,
+    pool: Option<WorkerPool>,
 }
 
 impl Decoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn worker_pool(&mut self, threads: usize) -> Result<Option<&WorkerPool>> {
+        if threads <= 1 {
+            return Ok(None);
+        }
+        match self.pool.as_mut() {
+            Some(pool) if pool.len() >= threads => {}
+            Some(pool) => {
+                pool.resize(threads)
+                    .map_err(|e| Error::Invalid(format!("dnxhd worker pool: {e}")))?;
+            }
+            None => {
+                self.pool = Some(
+                    WorkerPool::new("dnxhd-dec", threads)
+                        .map_err(|e| Error::Invalid(format!("dnxhd worker pool: {e}")))?,
+                );
+            }
+        }
+        Ok(self.pool.as_ref())
     }
 }
 
@@ -226,8 +251,12 @@ struct Node {
     symbol: i32,
 }
 
+const VLC_LUT_BITS: u32 = 9;
+const VLC_LUT_SIZE: usize = 1 << VLC_LUT_BITS;
+
 struct Vlc {
     nodes: Vec<Node>,
+    lut: [(i32, u8); VLC_LUT_SIZE],
 }
 
 impl Vlc {
@@ -236,6 +265,7 @@ impl Vlc {
             child: [-1, -1],
             symbol: -1,
         }];
+        let mut lut = [(-1i32, 0u8); VLC_LUT_SIZE];
         for (index, (&code, &len)) in codes.iter().zip(bits).enumerate() {
             if len == 0 || len > 16 {
                 return Err(Error::Invalid("dnxhd vlc code length".into()));
@@ -275,11 +305,30 @@ impl Vlc {
                     }
                 }
             }
+            if u32::from(len) <= VLC_LUT_BITS {
+                let pad = VLC_LUT_BITS - u32::from(len);
+                let start = usize::from(code) << pad;
+                let count = 1usize << pad;
+                lut[start..start + count].fill((i32::from(symbol), len));
+            }
         }
-        Ok(Self { nodes })
+        Ok(Self { nodes, lut })
     }
 
+    #[inline(always)]
     fn decode(&self, bits: &mut Bits<'_>) -> Result<u16> {
+        let (idx, avail) = bits.peek9();
+        if avail == 0 {
+            return Err(Error::Invalid("dnxhd truncated bitstream".into()));
+        }
+        let (sym, len) = self.lut[idx as usize];
+        if len > 0 {
+            if u32::from(len) <= avail {
+                bits.consume_cached(u32::from(len));
+                return Ok(sym as u16);
+            }
+            return Err(Error::Invalid("dnxhd truncated bitstream".into()));
+        }
         let mut node = 0usize;
         for _ in 0..16 {
             let bit = bits.read_bit()? as usize;
@@ -294,6 +343,26 @@ impl Vlc {
         }
         Err(Error::Invalid("dnxhd vlc too long".into()))
     }
+}
+
+type TablesCache = OnceLock<Mutex<Vec<((u32, u8), Arc<Tables>)>>>;
+
+fn cached_tables(cid: u32, bit_depth: u8, entry: &CidEntry) -> Result<Arc<Tables>> {
+    static CACHE: TablesCache = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tables)) = guard.iter().find(|&&(k, _)| k == (cid, bit_depth)) {
+            return Ok(Arc::clone(tables));
+        }
+    }
+    let built = Arc::new(Tables::new(entry, bit_depth)?);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, tables)) = guard.iter().find(|&&(k, _)| k == (cid, bit_depth)) {
+        return Ok(Arc::clone(tables));
+    }
+    guard.push(((cid, bit_depth), Arc::clone(&built)));
+    Ok(built)
 }
 
 struct Tables {
@@ -404,18 +473,13 @@ impl Frame {
             } else {
                 self.c_width
             };
+            let packed_bytes = if depth == 8 { 1 } else { 2 };
             for row in 0..header.height {
                 let start = row * source_width;
                 let samples = source
                     .get(start..start + width.min(source_width))
                     .ok_or_else(|| Error::Invalid("dnxhd plane crop".into()))?;
-                if depth == 8 {
-                    data.extend(samples.iter().map(|&value| value as u8));
-                } else {
-                    for &value in samples {
-                        data.extend_from_slice(&value.to_le_bytes());
-                    }
-                }
+                append_packed_row(samples, &mut data, packed_bytes);
             }
             planes.push(Plane { stride, data });
         }
@@ -1034,10 +1098,65 @@ fn decode_band(
     Ok(())
 }
 
+fn validate_frame_bounds(header: &Header) -> Result<(usize, usize, usize)> {
+    let y_width = header.mb_width * 16;
+    let height = header.mb_height * 16 * if header.interlaced { 2 } else { 1 };
+    let c_width = if header.is_444 { y_width } else { y_width / 2 };
+    let samples = (y_width + 2 * c_width)
+        .checked_mul(height)
+        .ok_or_else(|| Error::Invalid("dnxhd frame size".into()))?;
+    if samples
+        .checked_mul(2)
+        .is_none_or(|bytes| bytes > MAX_FRAME_BYTES)
+    {
+        return Err(Error::Unsupported("dnxhd frame too large".into()));
+    }
+    Ok((y_width, c_width, height))
+}
+
+fn plane_format_and_widths(header: &Header) -> (PixelFormat, [usize; 3]) {
+    let depth = header.bit_depth;
+    let format = match (header.is_444, header.act, depth) {
+        (true, true, 10) => PixelFormat::Yuv444p10,
+        (true, false, 10) => PixelFormat::Gbrp10,
+        (true, true, 12) => PixelFormat::Yuv444p12,
+        (true, false, 12) => PixelFormat::Gbrp12,
+        (false, _, 12) => PixelFormat::Yuv422p12,
+        (false, _, 10) => PixelFormat::Yuv422p10,
+        _ => PixelFormat::Yuv422p,
+    };
+    let cw = if header.is_444 {
+        header.width
+    } else {
+        header.width.div_ceil(2)
+    };
+    (format, [header.width, cw, cw])
+}
+
+fn pack_band_rows(
+    src: &[u16],
+    src_width: usize,
+    vis_width: usize,
+    vis_rows: usize,
+    packed_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(vis_width * packed_bytes * vis_rows);
+    let copy_w = vis_width.min(src_width);
+    for row in 0..vis_rows {
+        let start = row * src_width;
+        let samples = src
+            .get(start..start + copy_w)
+            .ok_or_else(|| Error::Invalid("dnxhd plane crop".into()))?;
+        append_packed_row(samples, &mut out, packed_bytes);
+    }
+    Ok(out)
+}
+
 fn decode_field(
     payload: &[u8],
-    header: &Header,
-    tables: &Tables,
+    header: &Arc<Header>,
+    tables: &Arc<Tables>,
+    pool: Option<&WorkerPool>,
     frame: &mut Frame,
     field: u8,
 ) -> Result<()> {
@@ -1050,48 +1169,175 @@ fn decode_field(
         .max(1);
     let rows_per_band = header.mb_height.div_ceil(threads);
     let band_count = header.mb_height.div_ceil(rows_per_band);
+    if band_count <= 1 || pool.is_none() {
+        return decode_band(
+            payload,
+            header,
+            tables,
+            0,
+            header.mb_height,
+            field,
+            &mut frame.y,
+            &mut frame.u,
+            &mut frame.v,
+        );
+    }
+
+    let pool = pool.expect("checked is_some above");
     let span = rows_per_band * 16 * multiplier;
     let y_width = frame.y_width;
     let c_width = frame.c_width;
-    let mut y_bands = frame.y.chunks_mut(span * y_width);
-    let mut u_bands = frame.u.chunks_mut(span * c_width);
-    let mut v_bands = frame.v.chunks_mut(span * c_width);
-    std::thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(band_count);
-        let mut first_row = 0usize;
-        for _ in 0..band_count {
-            let rows = (header.mb_height - first_row).min(rows_per_band);
-            let y = y_bands
-                .next()
-                .ok_or_else(|| Error::Invalid("dnxhd luma band".into()))?;
-            let u = u_bands
-                .next()
-                .ok_or_else(|| Error::Invalid("dnxhd chroma band".into()))?;
-            let v = v_bands
-                .next()
-                .ok_or_else(|| Error::Invalid("dnxhd chroma band".into()))?;
-            handles.push(scope.spawn(move || {
-                decode_band(payload, header, tables, first_row, rows, field, y, u, v)
-            }));
-            first_row += rows;
+    let payload_arc: Arc<[u8]> = Arc::from(payload);
+    struct FieldBand {
+        start_line: usize,
+        band_lines: usize,
+        y: Vec<u16>,
+        u: Vec<u16>,
+        v: Vec<u16>,
+    }
+    let mut handles = Vec::with_capacity(band_count);
+    let mut first_row = 0usize;
+    for _ in 0..band_count {
+        let rows = (header.mb_height - first_row).min(rows_per_band);
+        let band_lines = rows * 16 * multiplier;
+        let p = Arc::clone(&payload_arc);
+        let h = Arc::clone(header);
+        let t = Arc::clone(tables);
+        handles.push(pool.submit(move || -> Result<FieldBand> {
+            let mut y = vec![0u16; band_lines * y_width];
+            let mut u = vec![0u16; band_lines * c_width];
+            let mut v = vec![0u16; band_lines * c_width];
+            decode_band(&p, &h, &t, first_row, rows, field, &mut y, &mut u, &mut v)?;
+            Ok(FieldBand {
+                start_line: first_row * span,
+                band_lines,
+                y,
+                u,
+                v,
+            })
+        }));
+        first_row += rows;
+    }
+    for handle in handles {
+        let FieldBand {
+            start_line,
+            band_lines,
+            y: y_band,
+            u: u_band,
+            v: v_band,
+        } = handle
+            .join()
+            .map_err(|_| Error::Invalid("dnxhd row thread panicked".into()))??;
+        let step = if header.interlaced { 2 } else { 1 };
+        let start_parity = if header.interlaced {
+            usize::from(field)
+        } else {
+            0
+        };
+        for line in (start_parity..band_lines).step_by(step) {
+            let dst_line = start_line + line;
+            let dst_y = dst_line * y_width;
+            let src_y = line * y_width;
+            frame.y[dst_y..dst_y + y_width].copy_from_slice(&y_band[src_y..src_y + y_width]);
+            let dst_c = dst_line * c_width;
+            let src_c = line * c_width;
+            frame.u[dst_c..dst_c + c_width].copy_from_slice(&u_band[src_c..src_c + c_width]);
+            frame.v[dst_c..dst_c + c_width].copy_from_slice(&v_band[src_c..src_c + c_width]);
         }
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| Error::Invalid("dnxhd row thread panicked".into()))??;
-        }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
-fn decode_packet(packet: &Packet) -> Result<VideoFrame> {
+fn decode_progressive_parallel(
+    payload: &[u8],
+    header: &Arc<Header>,
+    tables: &Arc<Tables>,
+    pool: &WorkerPool,
+    y_width: usize,
+    c_width: usize,
+    pts: i64,
+) -> Result<VideoFrame> {
+    let threads = pool.len().min(header.mb_height).max(1);
+    let rows_per_band = header.mb_height.div_ceil(threads);
+    let band_count = header.mb_height.div_ceil(rows_per_band);
+    let payload_arc: Arc<[u8]> = Arc::from(payload);
+    let packed_bytes = if header.bit_depth == 8 { 1 } else { 2 };
+    let (format, widths) = plane_format_and_widths(header);
+    let mut handles = Vec::with_capacity(band_count);
+    let mut first_row = 0usize;
+    for _ in 0..band_count {
+        let rows = (header.mb_height - first_row).min(rows_per_band);
+        let p = Arc::clone(&payload_arc);
+        let h = Arc::clone(header);
+        let t = Arc::clone(tables);
+        handles.push(pool.submit(move || -> Result<[Vec<u8>; 3]> {
+            let band_lines = rows * 16;
+            let mut y = vec![0u16; band_lines * y_width];
+            let mut u = vec![0u16; band_lines * c_width];
+            let mut v = vec![0u16; band_lines * c_width];
+            decode_band(&p, &h, &t, first_row, rows, 0, &mut y, &mut u, &mut v)?;
+            let start_px_row = first_row * 16;
+            let vis_rows = h.height.saturating_sub(start_px_row).min(band_lines);
+            Ok([
+                pack_band_rows(&y, y_width, widths[0], vis_rows, packed_bytes)?,
+                pack_band_rows(&u, c_width, widths[1], vis_rows, packed_bytes)?,
+                pack_band_rows(&v, c_width, widths[2], vis_rows, packed_bytes)?,
+            ])
+        }));
+        first_row += rows;
+    }
+    let mut plane_data = [
+        Vec::with_capacity(widths[0] * packed_bytes * header.height),
+        Vec::with_capacity(widths[1] * packed_bytes * header.height),
+        Vec::with_capacity(widths[2] * packed_bytes * header.height),
+    ];
+    for handle in handles {
+        let band = handle
+            .join()
+            .map_err(|_| Error::Invalid("dnxhd row thread panicked".into()))??;
+        for idx in 0..3 {
+            plane_data[idx].extend_from_slice(&band[idx]);
+        }
+    }
+    let [py, pu, pv] = plane_data;
+    Ok(VideoFrame::new(rpv_core::VideoFrameParts {
+        pts,
+        width: header.width as u32,
+        height: header.height as u32,
+        format,
+        color: header.color,
+        planes: vec![
+            Plane {
+                stride: widths[0] * packed_bytes,
+                data: py,
+            },
+            Plane {
+                stride: widths[1] * packed_bytes,
+                data: pu,
+            },
+            Plane {
+                stride: widths[2] * packed_bytes,
+                data: pv,
+            },
+        ],
+    }))
+}
+
+fn decode_packet(decoder: &mut Decoder, packet: &Packet) -> Result<VideoFrame> {
     if packet.data.len() < 0x280 {
         return Err(Error::Invalid("dnxhd packet too short".into()));
     }
-    let first = parse_header(&packet.data, None)?;
+    let first = Arc::new(parse_header(&packet.data, None)?);
     let entry = header_entry(&first)?;
-    let tables = Tables::new(entry, first.bit_depth)?;
-    let mut frame = Frame::new(&first)?;
+    let tables = cached_tables(first.cid, first.bit_depth, entry)?;
+    let threads = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(first.mb_height)
+        .max(1);
+    let _ = decoder.worker_pool(threads)?;
+    let pool = decoder.pool.as_ref();
     let unit = first.coding_unit_size;
     let first_payload = if first.interlaced && unit != 0 {
         packet
@@ -1101,10 +1347,26 @@ fn decode_packet(packet: &Packet) -> Result<VideoFrame> {
     } else {
         &packet.data[..]
     };
+    if !first.interlaced {
+        let (y_width, c_width, _) = validate_frame_bounds(&first)?;
+        if let Some(pool) = pool.filter(|_| threads > 1) {
+            return decode_progressive_parallel(
+                &first_payload[first.data_offset..],
+                &first,
+                &tables,
+                pool,
+                y_width,
+                c_width,
+                packet.pts.unwrap_or(0),
+            );
+        }
+    }
+    let mut frame = Frame::new(&first)?;
     decode_field(
         &first_payload[first.data_offset..],
         &first,
         &tables,
+        pool,
         &mut frame,
         if first.interlaced { first.parity } else { 0 },
     )?;
@@ -1113,7 +1375,7 @@ fn decode_packet(packet: &Packet) -> Result<VideoFrame> {
             return Err(Error::Invalid("dnxhd missing second field".into()));
         }
         let second_data = &packet.data[unit..unit * 2];
-        let second = parse_header(second_data, Some(1 - first.parity))?;
+        let second = Arc::new(parse_header(second_data, Some(1 - first.parity))?);
         if second.width != first.width
             || second.height != first.height
             || second.bit_depth != first.bit_depth
@@ -1127,6 +1389,7 @@ fn decode_packet(packet: &Packet) -> Result<VideoFrame> {
             &second_data[second.data_offset..],
             &second,
             &tables,
+            pool,
             &mut frame,
             1 - first.parity,
         )?;
@@ -1142,7 +1405,7 @@ impl VideoDecoder for Decoder {
         if packet.data.is_empty() {
             return Err(Error::Invalid("dnxhd empty packet".into()));
         }
-        let frame = decode_packet(packet)?;
+        let frame = decode_packet(self, packet)?;
         let queued: usize = self
             .queue
             .iter()

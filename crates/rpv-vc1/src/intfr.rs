@@ -717,11 +717,13 @@ pub fn decode_p_frame_intfr_slices_state(
     for (start_row, end_row, data, bit_offset) in parts {
         let mut br = BitReader::new_at(data, bit_offset)?;
         state.esc3_level_length = 0;
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *TRACE.get_or_init(|| std::env::var("VC1_TRACE").is_ok());
         for mby in start_row..end_row {
             grid.slice_first_line = mby == start_row;
             state.set_slice_first_line(mby == start_row);
             for mbx in 0..geom.width {
-                if std::env::var("VC1_TRACE").is_ok() {
+                if trace {
                     eprintln!("TRACE MB {mbx},{mby} bit {}", br.bits_used());
                 }
                 let mb_pos = mby * geom.width + mbx;
@@ -732,7 +734,6 @@ pub fn decode_p_frame_intfr_slices_state(
                     None => false,
                 };
                 let mut block_cbp = 0u32;
-                let trace = std::env::var("VC1_TRACE").is_ok();
                 let mut block_tt = 0u32;
                 let mut block_intra = 0u8;
 

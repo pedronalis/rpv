@@ -8,8 +8,8 @@
 //! output frame by field parity.
 //!
 //! Slices are independent, so each field is split into row bands and decoded by
-//! `std::thread` workers. Every worker owns a disjoint band of the three output
-//! planes.
+//! persistent `rpv_core::pool::WorkerPool` workers. Every worker owns a disjoint band
+//! of the three output planes.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -23,8 +23,11 @@ mod bits;
 mod idct;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bits::Bits;
+use rpv_core::pool::WorkerPool;
+use rpv_core::simd::append_packed_row;
 use rpv_core::{ColorInfo, Error, Packet, PixelFormat, Plane, Result, VideoDecoder, VideoFrame};
 
 /// Upper bound for one decoded frame, so a damaged header cannot request an
@@ -55,11 +58,32 @@ const LEVEL_TO_CB: [u8; 10] = [0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0
 #[derive(Default)]
 pub struct Decoder {
     queue: VecDeque<VideoFrame>,
+    pool: Option<WorkerPool>,
 }
 
 impl Decoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn worker_pool(&mut self, threads: usize) -> Result<Option<&WorkerPool>> {
+        if threads <= 1 {
+            return Ok(None);
+        }
+        match self.pool.as_mut() {
+            Some(pool) if pool.len() >= threads => {}
+            Some(pool) => {
+                pool.resize(threads)
+                    .map_err(|e| Error::Invalid(format!("prores worker pool: {e}")))?;
+            }
+            None => {
+                self.pool = Some(
+                    WorkerPool::new("prores-dec", threads)
+                        .map_err(|e| Error::Invalid(format!("prores worker pool: {e}")))?,
+                );
+            }
+        }
+        Ok(self.pool.as_ref())
     }
 }
 
@@ -120,35 +144,36 @@ impl FrameHeader {
     }
 }
 
-struct Slice<'a> {
-    /// Starts at this slice; extends to the end of the picture so entropy
-    /// reads just past the declared plane size see the following bytes, as the
-    /// reference reader does.
-    data: &'a [u8],
+#[derive(Clone, Copy)]
+struct SliceMeta {
+    /// Byte offset inside the picture buffer; slice reads extend past `size`
+    /// into the remainder of the picture buffer, matching the reference reader.
+    offset: usize,
     size: usize,
     mb_x: usize,
     mb_y: usize,
     mb_count: usize,
 }
 
-struct Plane16 {
-    width: usize,
-    data: Vec<u16>,
-}
-
-impl Plane16 {
-    fn new(width: usize, height: usize) -> Self {
-        Self {
-            width,
-            data: vec![0; width * height],
-        }
-    }
+struct BandPlanes {
+    y_width: usize,
+    c_width: usize,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
+    packed: Option<[Vec<u8>; 3]>,
 }
 
 struct Field {
-    y: Plane16,
-    u: Plane16,
-    v: Plane16,
+    band_lines: usize,
+    bands: Vec<BandPlanes>,
+}
+
+#[derive(Default)]
+struct SliceScratch {
+    luma: Vec<i16>,
+    u: Vec<i16>,
+    v: Vec<i16>,
 }
 
 fn parse_frame_header(data: &[u8]) -> Result<FrameHeader> {
@@ -230,12 +255,12 @@ fn parse_frame_header(data: &[u8]) -> Result<FrameHeader> {
     })
 }
 
-fn parse_picture<'a>(
-    data: &'a [u8],
+fn parse_picture(
+    data: &[u8],
     width: usize,
     height: usize,
     frame_type: u8,
-) -> Result<(usize, Vec<Slice<'a>>)> {
+) -> Result<(usize, Vec<SliceMeta>)> {
     if data.len() < 8 {
         return Err(Error::Invalid("prores truncated picture header".into()));
     }
@@ -286,8 +311,8 @@ fn parse_picture<'a>(
         while mb_width - mb_x < slice_mb_count {
             slice_mb_count >>= 1;
         }
-        slices.push(Slice {
-            data: &data[data_offset..],
+        slices.push(SliceMeta {
+            offset: data_offset,
             size,
             mb_x,
             mb_y,
@@ -369,21 +394,24 @@ fn decode_blocks(
     blocks_per_slice: usize,
     scan: &[u8; 64],
     empty_is_zero: bool,
-) -> Result<Vec<i16>> {
+    blocks: &mut Vec<i16>,
+) -> Result<()> {
     if blocks_per_slice == 0 || blocks_per_slice > MAX_SLICES {
         return Err(Error::Invalid("prores block count".into()));
     }
-    let mut blocks = vec![0i16; blocks_per_slice * 64];
+    let count = blocks_per_slice * 64;
+    blocks.resize(count, 0);
+    blocks[..count].fill(0);
     if size == 0 {
         if empty_is_zero {
-            return Ok(blocks);
+            return Ok(());
         }
         return Err(Error::Invalid("prores empty luma slice".into()));
     }
     let mut bits = Bits::new(data, size);
-    decode_dc(&mut bits, &mut blocks, blocks_per_slice)?;
-    decode_ac(&mut bits, &mut blocks, blocks_per_slice, scan)?;
-    Ok(blocks)
+    decode_dc(&mut bits, &mut blocks[..count], blocks_per_slice)?;
+    decode_ac(&mut bits, &mut blocks[..count], blocks_per_slice, scan)?;
+    Ok(())
 }
 
 fn block_mut(blocks: &mut [i16], index: usize) -> &mut [i16; 64] {
@@ -401,7 +429,8 @@ fn qmat_for(qmat: &[i16; 64], qscale: i32) -> [i16; 64] {
 }
 
 fn decode_slice(
-    slice: &Slice<'_>,
+    picture: &[u8],
+    slice: SliceMeta,
     band_y: usize,
     four44: bool,
     twelve_bit: bool,
@@ -413,8 +442,9 @@ fn decode_slice(
     v: &mut [u16],
     y_width: usize,
     c_width: usize,
+    scratch: &mut SliceScratch,
 ) -> Result<()> {
-    let window = slice.data;
+    let window = &picture[slice.offset..];
     let size = slice.size;
     if size < 6 {
         return Err(Error::Invalid("prores short slice".into()));
@@ -449,32 +479,43 @@ fn decode_slice(
     let scaled_luma = qmat_for(qmat_luma, qscale);
     let scaled_chroma = qmat_for(qmat_chroma, qscale);
 
-    let mut luma_blocks =
-        decode_blocks(&window[y_start..], y_size, slice.mb_count * 4, scan, false).map_err(
-            |error| {
-                Error::Invalid(format!(
-                    "slice {}x{} luma: {error:?}",
-                    slice.mb_x, slice.mb_y
-                ))
-            },
-        )?;
+    decode_blocks(
+        &window[y_start..],
+        y_size,
+        slice.mb_count * 4,
+        scan,
+        false,
+        &mut scratch.luma,
+    )
+    .map_err(|error| {
+        Error::Invalid(format!(
+            "slice {}x{} luma: {error:?}",
+            slice.mb_x, slice.mb_y
+        ))
+    })?;
     let chroma_blocks_per_mb = if four44 { 4 } else { 2 };
-    let mut chroma_blocks = decode_blocks(
+    decode_blocks(
         &window[u_start..],
         u_size,
         slice.mb_count * chroma_blocks_per_mb,
         scan,
         true,
+        &mut scratch.u,
     )
     .map_err(|error| Error::Invalid(format!("slice {}x{} U: {error:?}", slice.mb_x, slice.mb_y)))?;
-    let mut chroma_v_blocks = decode_blocks(
+    decode_blocks(
         &window[v_start..],
         v_size,
         slice.mb_count * chroma_blocks_per_mb,
         scan,
         true,
+        &mut scratch.v,
     )
     .map_err(|error| Error::Invalid(format!("slice {}x{} V: {error:?}", slice.mb_x, slice.mb_y)))?;
+
+    let luma_blocks = &mut scratch.luma;
+    let chroma_blocks = &mut scratch.u;
+    let chroma_v_blocks = &mut scratch.v;
 
     let local_y = slice
         .mb_y
@@ -489,7 +530,7 @@ fn decode_slice(
             y_width,
             x,
             luma_y,
-            block_mut(&mut luma_blocks, block * 4),
+            block_mut(luma_blocks, block * 4),
             &scaled_luma,
             twelve_bit,
         );
@@ -498,7 +539,7 @@ fn decode_slice(
             y_width,
             x + 8,
             luma_y,
-            block_mut(&mut luma_blocks, block * 4 + 1),
+            block_mut(luma_blocks, block * 4 + 1),
             &scaled_luma,
             twelve_bit,
         );
@@ -507,7 +548,7 @@ fn decode_slice(
             y_width,
             x,
             luma_y + 8,
-            block_mut(&mut luma_blocks, block * 4 + 2),
+            block_mut(luma_blocks, block * 4 + 2),
             &scaled_luma,
             twelve_bit,
         );
@@ -516,7 +557,7 @@ fn decode_slice(
             y_width,
             x + 8,
             luma_y + 8,
-            block_mut(&mut luma_blocks, block * 4 + 3),
+            block_mut(luma_blocks, block * 4 + 3),
             &scaled_luma,
             twelve_bit,
         );
@@ -534,7 +575,7 @@ fn decode_slice(
                 c_width,
                 x,
                 chroma_y,
-                block_mut(&mut chroma_blocks, index),
+                block_mut(chroma_blocks, index),
                 &scaled_chroma,
                 twelve_bit,
             );
@@ -543,7 +584,7 @@ fn decode_slice(
                 c_width,
                 x,
                 chroma_y + 8,
-                block_mut(&mut chroma_blocks, index + 1),
+                block_mut(chroma_blocks, index + 1),
                 &scaled_chroma,
                 twelve_bit,
             );
@@ -552,7 +593,7 @@ fn decode_slice(
                 c_width,
                 x,
                 chroma_y,
-                block_mut(&mut chroma_v_blocks, index),
+                block_mut(chroma_v_blocks, index),
                 &scaled_chroma,
                 twelve_bit,
             );
@@ -561,7 +602,7 @@ fn decode_slice(
                 c_width,
                 x,
                 chroma_y + 8,
-                block_mut(&mut chroma_v_blocks, index + 1),
+                block_mut(chroma_v_blocks, index + 1),
                 &scaled_chroma,
                 twelve_bit,
             );
@@ -570,22 +611,49 @@ fn decode_slice(
     Ok(())
 }
 
-fn decode_band(
-    slices: &[Slice<'_>],
+fn pack_band_plane_u10(
+    src: &[u16],
+    src_width: usize,
+    vis_width: usize,
+    vis_rows: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vis_width * vis_rows * 2);
+    let copy_w = vis_width.min(src_width);
+    let pad = vis_width - copy_w;
+    for row in 0..vis_rows {
+        let start = row * src_width;
+        append_packed_row(&src[start..start + copy_w], &mut out, 2);
+        if pad > 0 {
+            out.resize(out.len() + pad * 2, 0);
+        }
+    }
+    out
+}
+
+fn decode_band_owned(
+    picture: &[u8],
+    slices: &[SliceMeta],
     band_y: usize,
+    band_rows: usize,
+    frame_width: usize,
+    frame_height: usize,
+    interlaced: bool,
     four44: bool,
     twelve_bit: bool,
     qmat_luma: &[i16; 64],
     qmat_chroma: &[i16; 64],
     scan: &[u8; 64],
-    y: &mut [u16],
-    u: &mut [u16],
-    v: &mut [u16],
     y_width: usize,
     c_width: usize,
-) -> Result<()> {
-    for slice in slices {
+) -> Result<BandPlanes> {
+    let band_height = band_rows * 16;
+    let mut y = vec![0u16; band_height * y_width];
+    let mut u = vec![0u16; band_height * c_width];
+    let mut v = vec![0u16; band_height * c_width];
+    let mut scratch = SliceScratch::default();
+    for &slice in slices {
         decode_slice(
+            picture,
             slice,
             band_y,
             four44,
@@ -593,17 +661,45 @@ fn decode_band(
             qmat_luma,
             qmat_chroma,
             scan,
-            y,
-            u,
-            v,
+            &mut y,
+            &mut u,
+            &mut v,
             y_width,
             c_width,
+            &mut scratch,
         )?;
     }
-    Ok(())
+    let packed = if !interlaced && !twelve_bit {
+        let start_row = band_y * 16;
+        let vis_rows = frame_height.saturating_sub(start_row).min(band_height);
+        let chroma_vis_width = if four44 {
+            frame_width
+        } else {
+            frame_width.div_ceil(2)
+        };
+        Some([
+            pack_band_plane_u10(&y, y_width, frame_width, vis_rows),
+            pack_band_plane_u10(&u, c_width, chroma_vis_width, vis_rows),
+            pack_band_plane_u10(&v, c_width, chroma_vis_width, vis_rows),
+        ])
+    } else {
+        None
+    };
+    Ok(BandPlanes {
+        y_width,
+        c_width,
+        y,
+        u,
+        v,
+        packed,
+    })
 }
 
-fn decode_field(header: &FrameHeader, picture: &[u8]) -> Result<(usize, Field)> {
+fn decode_field(
+    header: &FrameHeader,
+    picture: &[u8],
+    pool: Option<&WorkerPool>,
+) -> Result<(usize, Field)> {
     let (size, slices) = parse_picture(picture, header.width, header.height, header.frame_type)?;
     let mb_width = header.mb_width();
     let mb_height = header.mb_height();
@@ -613,10 +709,6 @@ fn decode_field(header: &FrameHeader, picture: &[u8]) -> Result<(usize, Field)> 
     } else {
         luma_width / 2
     };
-    let height = mb_height * 16;
-    let mut y = Plane16::new(luma_width, height);
-    let mut u = Plane16::new(chroma_width, height);
-    let mut v = Plane16::new(chroma_width, height);
     let slices_per_row = slices.len() / mb_height;
     let threads = std::thread::available_parallelism()
         .map(|value| value.get())
@@ -626,64 +718,85 @@ fn decode_field(header: &FrameHeader, picture: &[u8]) -> Result<(usize, Field)> 
         .max(1);
     let rows_per_band = mb_height.div_ceil(threads);
     let band_count = mb_height.div_ceil(rows_per_band);
-    let band_pixels = rows_per_band * 16;
+    let band_lines = rows_per_band * 16;
     let scan = header.scan();
     let qmat_luma = header.qmat_luma;
     let qmat_chroma = header.qmat_chroma;
+    let interlaced = header.interlaced();
     let four44 = header.four44;
     let twelve_bit = header.twelve_bit;
-    let y_width = y.width;
-    let c_width = u.width;
+    let frame_width = header.width;
+    let frame_height = header.height;
 
-    let mut y_bands = y.data.chunks_mut(band_pixels * y.width);
-    let mut u_bands = u.data.chunks_mut(band_pixels * u.width);
-    let mut v_bands = v.data.chunks_mut(band_pixels * v.width);
-    std::thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(band_count);
-        let mut first_row = 0usize;
-        for _ in 0..band_count {
-            let rows = (mb_height - first_row).min(rows_per_band);
-            let y_band = y_bands
-                .next()
-                .ok_or_else(|| Error::Invalid("prores luma band".into()))?;
-            let u_band = u_bands
-                .next()
-                .ok_or_else(|| Error::Invalid("prores chroma band".into()))?;
-            let v_band = v_bands
-                .next()
-                .ok_or_else(|| Error::Invalid("prores chroma band".into()))?;
-            let first_slice = first_row * slices_per_row;
-            let last_slice = (first_row + rows) * slices_per_row;
-            let band_slices = slices
-                .get(first_slice..last_slice)
-                .ok_or_else(|| Error::Invalid("prores band slices".into()))?;
-            let band_y = first_row;
-            handles.push(scope.spawn(move || {
-                decode_band(
-                    band_slices,
-                    band_y,
-                    four44,
-                    twelve_bit,
-                    &qmat_luma,
-                    &qmat_chroma,
-                    scan,
-                    y_band,
-                    u_band,
-                    v_band,
-                    y_width,
-                    c_width,
-                )
-            }));
-            first_row += rows;
+    if band_count <= 1 || pool.is_none() {
+        let band = decode_band_owned(
+            picture,
+            &slices,
+            0,
+            mb_height,
+            frame_width,
+            frame_height,
+            interlaced,
+            four44,
+            twelve_bit,
+            &qmat_luma,
+            &qmat_chroma,
+            scan,
+            luma_width,
+            chroma_width,
+        )?;
+        return Ok((
+            size,
+            Field {
+                band_lines,
+                bands: vec![band],
+            },
+        ));
+    }
+
+    let pool = pool.expect("checked is_some above");
+    let picture_arc: Arc<[u8]> = Arc::from(picture);
+    let slices_arc: Arc<[SliceMeta]> = Arc::from(slices);
+    let mut handles = Vec::with_capacity(band_count);
+    let mut first_row = 0usize;
+    for _ in 0..band_count {
+        let rows = (mb_height - first_row).min(rows_per_band);
+        let first_slice = first_row * slices_per_row;
+        let last_slice = (first_row + rows) * slices_per_row;
+        if last_slice > slices_arc.len() {
+            return Err(Error::Invalid("prores band slices".into()));
         }
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| Error::Invalid("prores slice thread panicked".into()))??;
-        }
-        Ok(())
-    })?;
-    Ok((size, Field { y, u, v }))
+        let pic = Arc::clone(&picture_arc);
+        let sl = Arc::clone(&slices_arc);
+        let band_y = first_row;
+        handles.push(pool.submit(move || {
+            decode_band_owned(
+                &pic,
+                &sl[first_slice..last_slice],
+                band_y,
+                rows,
+                frame_width,
+                frame_height,
+                interlaced,
+                four44,
+                twelve_bit,
+                &qmat_luma,
+                &qmat_chroma,
+                scan,
+                luma_width,
+                chroma_width,
+            )
+        }));
+        first_row += rows;
+    }
+    let mut bands = Vec::with_capacity(band_count);
+    for handle in handles {
+        let band = handle
+            .join()
+            .map_err(|_| Error::Invalid("prores slice thread panicked".into()))??;
+        bands.push(band);
+    }
+    Ok((size, Field { band_lines, bands }))
 }
 
 fn push_sample(out: &mut Vec<u8>, value: u16, twelve_bit: bool) {
@@ -700,7 +813,7 @@ fn push_sample(out: &mut Vec<u8>, value: u16, twelve_bit: bool) {
 }
 
 fn frame_plane(
-    fields: &[Field],
+    fields: &mut [Field],
     plane: usize,
     width: usize,
     height: usize,
@@ -708,31 +821,71 @@ fn frame_plane(
     interlaced: bool,
     twelve_bit: bool,
 ) -> Vec<u8> {
+    if !interlaced && !twelve_bit {
+        if let Some(field) = fields.first_mut() {
+            if field.bands.len() == 1 {
+                if let Some(packed) = field.bands[0].packed.as_mut() {
+                    return std::mem::take(&mut packed[plane]);
+                }
+            }
+            let mut out = Vec::with_capacity(width * height * 2);
+            for band in &field.bands {
+                if let Some(packed) = &band.packed {
+                    out.extend_from_slice(&packed[plane]);
+                }
+            }
+            if out.len() == width * height * 2 {
+                return out;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(width * height * 2);
     for row in 0..height {
-        let (field, line) = if interlaced {
-            let field = if row % 2 == parity0 { 0 } else { 1 };
-            (field, row / 2)
+        let (field_idx, line) = if interlaced {
+            let field_idx = if row % 2 == parity0 { 0 } else { 1 };
+            (field_idx, row / 2)
         } else {
             (0, row)
         };
-        let source = fields.get(field).map(|field| match plane {
-            0 => &field.y,
-            1 => &field.u,
-            _ => &field.v,
+        let row_slice = fields.get(field_idx).and_then(|field| {
+            let band_idx = line / field.band_lines.max(1);
+            let local_line = line % field.band_lines.max(1);
+            field.bands.get(band_idx).map(|band| {
+                let (data, src_width) = match plane {
+                    0 => (band.y.as_slice(), band.y_width),
+                    1 => (band.u.as_slice(), band.c_width),
+                    _ => (band.v.as_slice(), band.c_width),
+                };
+                let start = local_line * src_width;
+                (data, start, src_width)
+            })
         });
-        for column in 0..width {
-            let value = source
-                .and_then(|plane| plane.data.get(line * plane.width + column))
-                .copied()
-                .unwrap_or(0);
-            push_sample(&mut out, value, twelve_bit);
+        if !twelve_bit {
+            if let Some((data, start, _)) = row_slice {
+                if let Some(src) = data.get(start..) {
+                    let copy_w = width.min(src.len());
+                    append_packed_row(&src[..copy_w], &mut out, 2);
+                    if width > copy_w {
+                        out.resize(out.len() + (width - copy_w) * 2, 0);
+                    }
+                    continue;
+                }
+            }
+            out.resize(out.len() + width * 2, 0);
+        } else {
+            for column in 0..width {
+                let value = row_slice
+                    .and_then(|(data, start, _)| data.get(start + column))
+                    .copied()
+                    .unwrap_or(0);
+                push_sample(&mut out, value, true);
+            }
         }
     }
     out
 }
 
-fn assemble(header: &FrameHeader, fields: &[Field], pts: i64) -> VideoFrame {
+fn assemble(header: &FrameHeader, fields: &mut [Field], pts: i64) -> VideoFrame {
     let interlaced = header.interlaced();
     let parity0 = if header.top_field_first() { 0 } else { 1 };
     let chroma_width = if header.four44 {
@@ -801,22 +954,31 @@ fn assemble(header: &FrameHeader, fields: &[Field], pts: i64) -> VideoFrame {
     })
 }
 
-fn decode_packet(packet: &Packet) -> Result<VideoFrame> {
+fn decode_packet(decoder: &mut Decoder, packet: &Packet) -> Result<VideoFrame> {
     let header = parse_frame_header(&packet.data)?;
     let fields_in_frame = if header.interlaced() { 2 } else { 1 };
+    let mb_height = header.mb_height();
+    let threads = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(mb_height)
+        .max(1);
+    let _ = decoder.worker_pool(threads)?;
+    let pool = decoder.pool.as_ref();
     let mut fields = Vec::with_capacity(fields_in_frame);
     let mut offset = 8 + header.header_size;
     for _ in 0..fields_in_frame {
         if offset + 8 > packet.data.len() {
             return Err(Error::Invalid("prores missing field".into()));
         }
-        let (size, field) = decode_field(&header, &packet.data[offset..])?;
+        let (size, field) = decode_field(&header, &packet.data[offset..], pool)?;
         offset = offset
             .checked_add(size)
             .ok_or_else(|| Error::Invalid("prores field size".into()))?;
         fields.push(field);
     }
-    Ok(assemble(&header, &fields, packet.pts.unwrap_or(0)))
+    Ok(assemble(&header, &mut fields, packet.pts.unwrap_or(0)))
 }
 
 impl VideoDecoder for Decoder {
@@ -827,7 +989,7 @@ impl VideoDecoder for Decoder {
         if pkt.data.is_empty() {
             return Err(Error::Invalid("prores empty packet".into()));
         }
-        let frame = decode_packet(pkt)?;
+        let frame = decode_packet(self, pkt)?;
         let queued: usize = self
             .queue
             .iter()

@@ -897,7 +897,7 @@ impl<'a> Slice<'a> {
     fn mc_frame(&mut self, reference: &Frame, x: usize, y: usize, mv: [i32; 2], avg: bool) {
         let stride = self.frame.width;
         let (width, height) = (self.frame.width, self.frame.height);
-        let dst = y * stride + x;
+        let dst = (y - self.frame.row_offset_mb * 16) * stride + x;
         predict_plane(
             self.frame.plane_mut(0),
             dst,
@@ -920,10 +920,11 @@ impl<'a> Slice<'a> {
     fn mc_frame_chroma(&mut self, reference: &Frame, x: usize, y: usize, mv: [i32; 2], avg: bool) {
         let cw = self.frame.cwidth;
         let (ch, format) = (self.frame.cheight, self.frame.chroma_format);
+        let off_mb = self.frame.row_offset_mb;
         if format == 1 {
             let mx = mv[0] / 2;
             let my = mv[1] / 2;
-            let dst = (y / 2) * cw + x / 2;
+            let dst = (y / 2 - off_mb * 8) * cw + x / 2;
             predict_plane(
                 self.frame.plane_mut(1),
                 dst,
@@ -960,7 +961,7 @@ impl<'a> Slice<'a> {
             );
         } else {
             let mx = mv[0] / 2;
-            let dst = y * cw + x / 2;
+            let dst = (y - off_mb * 16) * cw + x / 2;
             for plane in 1..3 {
                 predict_plane(
                     self.frame.plane_mut(plane),
@@ -1004,7 +1005,8 @@ impl<'a> Slice<'a> {
             self.frame.cheight,
             self.frame.chroma_format,
         );
-        let dst = (luma_field_y * 2 + parity as usize) * stride + x;
+        let off_mb = self.frame.row_offset_mb;
+        let dst = ((luma_field_y - off_mb * 8) * 2 + parity as usize) * stride + x;
         if dst + (h.saturating_sub(1)) * 2 * stride + 16 > self.frame.y.len() {
             return;
         }
@@ -1028,7 +1030,7 @@ impl<'a> Slice<'a> {
         if format == 1 {
             let mx = mv[0] / 2;
             let my = mv[1] / 2;
-            let dst = (luma_field_y + parity as usize) * cw + x / 2;
+            let dst = (luma_field_y - off_mb * 8 + parity as usize) * cw + x / 2;
             let hc = h / 2;
             for plane in 1..3 {
                 predict_plane(
@@ -1051,7 +1053,7 @@ impl<'a> Slice<'a> {
             }
         } else {
             let mx = mv[0] / 2;
-            let dst = (luma_field_y * 2 + parity as usize) * cw + x / 2;
+            let dst = ((luma_field_y - off_mb * 8) * 2 + parity as usize) * cw + x / 2;
             for plane in 1..3 {
                 predict_plane(
                     self.frame.plane_mut(plane),
@@ -1085,14 +1087,14 @@ fn block_destination(
     index: usize,
 ) -> (usize, usize, usize) {
     let x = mb_x * 16;
-    let y = mb_y * 16;
+    let y = (mb_y - frame.row_offset_mb) * 16;
     let field_pic = pic.structure != 3;
     let parity = if field_pic {
         (pic.structure - 1) as usize
     } else {
         0
     };
-    let field_row = mb_y >> 1;
+    let field_row = (mb_y - frame.row_offset_mb) >> 1;
     if index < 4 {
         let stride = frame.width;
         let bx = x + (index & 1) * 8;
@@ -1330,8 +1332,11 @@ pub(crate) fn decode_slice(
     if field_pic {
         mb_y = mb_y * 2 + usize::from(pic.structure == 2);
     }
-    if mb_y >= seq.mb_height {
-        return Some(bits.bit_pos().saturating_sub(1) / 8);
+    if mb_y < frame.row_offset_mb || mb_y >= frame.band_mb_end {
+        if frame.row_offset_mb == 0 && frame.band_mb_end == seq.mb_height && mb_y >= seq.mb_height {
+            return Some(bits.bit_pos().saturating_sub(1) / 8);
+        }
+        return None;
     }
 
     let first = read_increment(&mut bits)?;
@@ -1343,6 +1348,7 @@ pub(crate) fn decode_slice(
         return None;
     }
 
+    let band_mb_end = frame.band_mb_end;
     let mut slice = Slice {
         bits,
         frame,
@@ -1357,8 +1363,8 @@ pub(crate) fn decode_slice(
     let mut skip = 0u32;
     let row_step = if field_pic { 2 } else { 1 };
     loop {
-        if mb_y >= seq.mb_height {
-            break;
+        if mb_y >= band_mb_end {
+            return None;
         }
         let normal = skip == 0;
         if normal {
@@ -1371,7 +1377,7 @@ pub(crate) fn decode_slice(
         if mb_x >= seq.mb_width {
             mb_x = 0;
             mb_y += row_step;
-            if mb_y >= seq.mb_height {
+            if mb_y >= seq.mb_height && band_mb_end == seq.mb_height {
                 break;
             }
         }

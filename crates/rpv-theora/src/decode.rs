@@ -6,6 +6,13 @@ use crate::huffman::Huffman;
 use crate::idct::{idct_add, idct_dc_add, idct_put};
 use crate::tables::*;
 use rpv_core::{ColorInfo, Error, PixelFormat, Result, VideoFrame};
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn theora_no_filter() -> bool {
+    static NO_FILTER: OnceLock<bool> = OnceLock::new();
+    *NO_FILTER.get_or_init(|| std::env::var_os("THNOFILTER").is_some())
+}
 
 const MODE_INTER_NO_MV: u8 = 0;
 const MODE_INTRA: u8 = 1;
@@ -219,8 +226,10 @@ pub struct Decoder {
     qmat: [[[[i32; 64]; 3]; 2]; 3],
     bounding: Vec<i32>,
 
-    current: Option<Frame>,
-    golden: Option<Frame>,
+    current: Option<Arc<Frame>>,
+    golden: Option<Arc<Frame>>,
+    blank: Option<Arc<Frame>>,
+    frame_pool: Vec<Frame>,
     frame_ready: bool,
     packet_pts: i64,
 }
@@ -327,6 +336,8 @@ impl Decoder {
             bounding: vec![0; 260],
             current: None,
             golden: None,
+            blank: None,
+            frame_pool: Vec::new(),
             frame_ready: false,
             packet_pts: 0,
         };
@@ -1465,7 +1476,6 @@ impl Decoder {
     fn render(&mut self, keyframe: bool) -> Result<()> {
         let width = self.width;
         let height = self.height;
-        let current = Frame::new(width, height, self.chroma_x_shift, self.chroma_y_shift);
         let last = self.current.take();
         let golden = self.golden.clone();
         if !keyframe && last.is_none() {
@@ -1473,10 +1483,43 @@ impl Decoder {
                 "theora: first frame is not a keyframe".into(),
             ));
         }
-        let blank = Frame::new(width, height, self.chroma_x_shift, self.chroma_y_shift);
-        let mut out = current;
-        let last_ref = last.as_ref().unwrap_or(&blank);
-        let golden_ref = golden.as_ref().unwrap_or(&blank);
+        let cw = width >> self.chroma_x_shift;
+        let ch = height >> self.chroma_y_shift;
+        self.frame_pool.retain(|f| {
+            f.widths[0] == width
+                && f.heights[0] == height
+                && f.widths[1] == cw
+                && f.heights[1] == ch
+        });
+        let mut out = self
+            .frame_pool
+            .pop()
+            .unwrap_or_else(|| Frame::new(width, height, self.chroma_x_shift, self.chroma_y_shift));
+        let blank_storage = if last.is_none() || golden.is_none() {
+            let need_blank = self.blank.as_ref().is_none_or(|b| {
+                b.widths[0] != width
+                    || b.heights[0] != height
+                    || b.widths[1] != cw
+                    || b.heights[1] != ch
+            });
+            if need_blank {
+                self.blank = Some(Arc::new(Frame::new(
+                    width,
+                    height,
+                    self.chroma_x_shift,
+                    self.chroma_y_shift,
+                )));
+            }
+            self.blank.clone()
+        } else {
+            None
+        };
+        let last_ref = last
+            .as_deref()
+            .unwrap_or_else(|| blank_storage.as_deref().expect("blank initialized"));
+        let golden_ref = golden
+            .as_deref()
+            .unwrap_or_else(|| blank_storage.as_deref().expect("blank initialized"));
 
         let c_sb_height = self.c_sb_height;
         for slice in 0..c_sb_height {
@@ -1484,17 +1527,28 @@ impl Decoder {
         }
         if self.version < 2
             && self.filter_limit_values[self.qps[0] as usize] != 0
-            && std::env::var_os("THNOFILTER").is_none()
+            && !theora_no_filter()
         {
             for plane in 0..3 {
                 let row = (self.height >> (3 + u32::from(plane > 0) * self.chroma_y_shift)) - 1;
                 self.apply_loop_filter(&mut out, plane, row, row + 1);
             }
         }
-        if keyframe {
-            self.golden = Some(out.clone());
-        }
+        let out = Arc::new(out);
+        let old_golden = if keyframe {
+            self.golden.replace(Arc::clone(&out))
+        } else {
+            None
+        };
         self.current = Some(out);
+        drop(golden);
+        for old in [last, old_golden].into_iter().flatten() {
+            if let Ok(reclaimed) = Arc::try_unwrap(old)
+                && self.frame_pool.len() < 3
+            {
+                self.frame_pool.push(reclaimed);
+            }
+        }
         Ok(())
     }
 
@@ -1587,7 +1641,7 @@ impl Decoder {
                 }
                 if self.version < 2
                     && self.filter_limit_values[self.qps[0] as usize] != 0
-                    && std::env::var_os("THNOFILTER").is_none()
+                    && !theora_no_filter()
                 {
                     let ystart = 4 * sb_y - usize::from(sb_y > 0);
                     let yend = (4 * sb_y + 3).min(fh - 1);
@@ -1758,6 +1812,8 @@ impl Decoder {
     pub fn reset(&mut self) {
         self.current = None;
         self.golden = None;
+        self.blank = None;
+        self.frame_pool.clear();
         self.frame_ready = false;
         self.packet_pts = 0;
         self.qps = [-1; 3];

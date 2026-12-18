@@ -956,6 +956,50 @@ fn hevc_cpu_decode_speed_of_a_real_file() {
 }
 
 #[test]
+#[ignore = "external: set RPV_ORACLE_FILE (and optionally RPV_ORACLE_FRAMEMD5)"]
+fn file_through_native_player_equals_framemd5() {
+    let path = std::env::var_os("RPV_ORACLE_FILE").expect("RPV_ORACLE_FILE");
+    let path = Path::new(&path);
+    let oracle: Vec<String> = match std::env::var_os("RPV_ORACLE_FRAMEMD5") {
+        Some(md5_path) => std::fs::read_to_string(md5_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+            .collect(),
+        None => ffmpeg_framemd5(path),
+    };
+    assert!(!oracle.is_empty(), "empty oracle for {}", path.display());
+    let mut source = crate::playback_source::open(path).unwrap();
+    let info = source
+        .demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut video = Video::new(&info, None).unwrap();
+    assert_eq!(video.backend(), "native", "{}", path.display());
+    let mut ours = Vec::new();
+    while let Some(packet) = source.demux.read_packet().unwrap() {
+        if packet.stream != info.index {
+            continue;
+        }
+        video.send(&packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            ours.push(record(frame).5);
+        }
+    }
+    video.finish().unwrap();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        ours.push(record(frame).5);
+    }
+    assert_eq!(video.backend(), "native", "{}", path.display());
+    assert_eq!(ours.len(), oracle.len(), "frame count {}", path.display());
+    assert_eq!(ours, oracle, "framemd5 {}", path.display());
+}
+
+#[test]
 fn av1_flush_with_frames_in_flight_restarts_cleanly() {
     let (info, packets) = inputs(AV1);
     let want = expected(&info, &packets);

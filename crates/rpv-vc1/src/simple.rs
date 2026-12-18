@@ -449,19 +449,6 @@ fn decode_dquant(br: &mut BitReader, dquant: u8) -> Result<bool> {
 
 const PAD: usize = 32;
 
-fn pad_plane(src: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
-    let out_stride = width + PAD * 2;
-    let mut out = vec![0u8; (height + PAD * 2) * out_stride];
-    for y in 0..height + PAD * 2 {
-        let sy = (y as isize - PAD as isize).clamp(0, height as isize - 1) as usize;
-        for x in 0..width + PAD * 2 {
-            let sx = (x as isize - PAD as isize).clamp(0, width as isize - 1) as usize;
-            out[y * out_stride + x] = src[sy * stride + sx];
-        }
-    }
-    out
-}
-
 struct Padded {
     y: Vec<u8>,
     u: Vec<u8>,
@@ -479,9 +466,9 @@ impl Padded {
         let uv_width = width / 2;
         let uv_height = height / 2;
         Self {
-            y: pad_plane(&reference.y, width, height, width),
-            u: pad_plane(&reference.u, uv_width, uv_height, uv_width),
-            v: pad_plane(&reference.v, uv_width, uv_height, uv_width),
+            y: crate::inter::pad_plane(&reference.y, width, height, width),
+            u: crate::inter::pad_plane(&reference.u, uv_width, uv_height, uv_width),
+            v: crate::inter::pad_plane(&reference.v, uv_width, uv_height, uv_width),
             y_stride: width + PAD * 2,
             uv_stride: uv_width + PAD * 2,
             width,

@@ -376,16 +376,20 @@ impl Decoder {
 
     fn parse_buffer(&mut self) -> Result<()> {
         let data = std::mem::take(&mut self.buffer);
+        self.parse_buffer_data(&data)
+    }
+
+    fn parse_buffer_data(&mut self, data: &[u8]) -> Result<()> {
         let mut pos = 0usize;
-        while let Some((at, code)) = find_start_code(&data, pos) {
+        while let Some((at, code)) = find_start_code(data, pos) {
             match code {
                 0x20 => {
-                    let end = find_next_marker(&data, at + 4).unwrap_or(data.len());
+                    let end = find_next_marker(data, at + 4).unwrap_or(data.len());
                     self.parse_vol(&data[at + 4..end])?;
                     pos = end;
                 }
                 0xb6 => {
-                    let end = find_next_marker(&data, at + 4).unwrap_or(data.len());
+                    let end = find_next_marker(data, at + 4).unwrap_or(data.len());
                     self.decode_vop(&data[at + 4..end], self.buffer_pts)?;
                     pos = end;
                 }
@@ -546,6 +550,8 @@ impl VideoDecoder for Decoder {
         }
         if next.h263 {
             next.parse_h263_buffer(&pkt.data)?;
+        } else if next.buffer.is_empty() {
+            next.parse_buffer_data(&pkt.data)?;
         } else {
             next.buffer.extend_from_slice(&pkt.data);
             next.parse_buffer()?;
@@ -612,7 +618,9 @@ impl Decoder {
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, u8)> {
     let mut i = from;
     while i + 4 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+        let rel = data[i..data.len() - 3].iter().position(|&b| b == 0)?;
+        i += rel;
+        if data[i + 1] == 0 && data[i + 2] == 1 {
             return Some((i, data[i + 3]));
         }
         i += 1;

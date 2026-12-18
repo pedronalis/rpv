@@ -94,6 +94,8 @@ pub(crate) struct Frame {
     pub bottom: bool,
     pub pts: Option<i64>,
     pub dummy: bool,
+    pub row_offset_mb: usize,
+    pub band_mb_end: usize,
 }
 
 impl Frame {
@@ -120,6 +122,37 @@ impl Frame {
             bottom: false,
             pts: None,
             dummy: false,
+            row_offset_mb: 0,
+            band_mb_end: seq.mb_height,
+        })
+    }
+
+    pub fn new_band(seq: &Seq, row_offset_mb: usize, band_mb_end: usize) -> Option<Self> {
+        if row_offset_mb >= band_mb_end || band_mb_end > seq.mb_height {
+            return None;
+        }
+        let width = seq.mb_width * 16;
+        let height = seq.mb_height * 16;
+        let cwidth = seq.chroma_width();
+        let cheight = seq.chroma_height();
+        let rows = band_mb_end - row_offset_mb;
+        let c_rows_per_mb = if seq.chroma_format == 1 { 8 } else { 16 };
+        Some(Self {
+            width,
+            height,
+            cwidth,
+            cheight,
+            chroma_format: seq.chroma_format,
+            y: vec![0; rows * 16 * width],
+            u: vec![0; rows * c_rows_per_mb * cwidth],
+            v: vec![0; rows * c_rows_per_mb * cwidth],
+            tr: 0,
+            top: false,
+            bottom: false,
+            pts: None,
+            dummy: false,
+            row_offset_mb,
+            band_mb_end,
         })
     }
 
@@ -169,6 +202,8 @@ impl Frame {
             bottom: self.bottom,
             pts: self.pts,
             dummy: self.dummy,
+            row_offset_mb: self.row_offset_mb,
+            band_mb_end: self.band_mb_end,
         }
     }
 
@@ -258,6 +293,7 @@ pub struct Decoder {
     eof: bool,
     flushed: bool,
     synthetic_pts: i64,
+    pool: Option<rpv_core::pool::WorkerPool>,
 }
 
 impl Default for Decoder {
@@ -284,7 +320,22 @@ impl Decoder {
             eof: false,
             flushed: false,
             synthetic_pts: 0,
+            pool: None,
         }
+    }
+
+    fn ensure_pool(&mut self) -> Option<&rpv_core::pool::WorkerPool> {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 4);
+        if workers <= 1 {
+            return None;
+        }
+        if self.pool.is_none() {
+            self.pool = rpv_core::pool::WorkerPool::new("rpv-mpeg2v", workers).ok();
+        }
+        self.pool.as_ref()
     }
 
     fn pts_at(&self, offset: usize) -> Option<i64> {
@@ -734,6 +785,7 @@ impl Decoder {
             frame.pts = self.pending_field.as_ref().and_then(|f| f.pts);
         }
 
+        let mut tried_parallel = false;
         loop {
             let (code_at, code) = cursor;
             match code {
@@ -806,6 +858,24 @@ impl Decoder {
                             self.last_ref = Some(Arc::new(Frame::dummy(&self.seq)));
                         } else if !second_field && !is_b && self.next_ref.is_none() {
                             self.next_ref = Some(Arc::new(Frame::dummy(&self.seq)));
+                        }
+                    }
+                    if !tried_parallel {
+                        tried_parallel = true;
+                        if let Some(pic_end) = self.try_decode_bands(
+                            (code_at, code),
+                            &pic,
+                            is_b,
+                            second_field,
+                            &mut frame,
+                        )? {
+                            return Ok(self.finish_picture(
+                                frame,
+                                pic,
+                                is_b,
+                                second_field,
+                                pic_end,
+                            ));
                         }
                     }
                     let refs = if !is_b && !second_field {
@@ -899,6 +969,170 @@ impl Decoder {
                 }
             }
         }
+    }
+
+    fn try_decode_bands(
+        &mut self,
+        first_cursor: (usize, u8),
+        pic: &Picture,
+        is_b: bool,
+        second_field: bool,
+        frame: &mut Frame,
+    ) -> std::result::Result<Option<usize>, Flow> {
+        if self.eof
+            || pic.structure != 3
+            || self.seq.mb_height < 32
+            || (self.seq.mpeg2 && self.seq.height > 2800)
+        {
+            return Ok(None);
+        }
+
+        let mut slices: Vec<(usize, u8)> = Vec::with_capacity(self.seq.mb_height);
+        let mut scan = first_cursor;
+        let pic_end = loop {
+            let (sc_at, sc) = scan;
+            if (1..=0xaf).contains(&sc) {
+                slices.push((sc_at, sc));
+                scan = find_start_code(&self.buf, sc_at + 4).ok_or(Flow::NeedMore)?;
+            } else if sc == 0xb2 {
+                scan = find_start_code(&self.buf, sc_at + 4).ok_or(Flow::NeedMore)?;
+            } else if sc == 0xb5 {
+                return Ok(None);
+            } else {
+                break sc_at;
+            }
+        };
+
+        if slices.len() < 4
+            || slices.windows(2).any(|w| w[1].1 < w[0].1)
+            || (slices.last().map_or(0, |s| s.1 as usize) > self.seq.mb_height)
+        {
+            return Ok(None);
+        }
+
+        let max_workers = self.ensure_pool().map_or(1, |p| p.len());
+        let workers = max_workers.min(slices.len() / 2);
+        if workers <= 1 {
+            return Ok(None);
+        }
+
+        let target_rows = self.seq.mb_height.div_ceil(workers);
+        let mut bands: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(workers);
+        let mut band_start_idx = 0usize;
+        let mut band_start_mb = 0usize;
+        for i in 1..slices.len() {
+            if bands.len() + 1 >= workers {
+                break;
+            }
+            if slices[i].1 > slices[i - 1].1 {
+                let next_mb = slices[i].1 as usize - 1;
+                if next_mb >= (bands.len() + 1) * target_rows {
+                    bands.push((band_start_idx, i, band_start_mb, next_mb));
+                    band_start_idx = i;
+                    band_start_mb = next_mb;
+                }
+            }
+        }
+        bands.push((
+            band_start_idx,
+            slices.len(),
+            band_start_mb,
+            self.seq.mb_height,
+        ));
+        if bands.len() <= 1 {
+            return Ok(None);
+        }
+
+        let base = first_cursor.0;
+        let end_with_next_sc = (pic_end + 4).min(self.buf.len());
+        #[derive(Clone)]
+        struct BandContext {
+            bytes: Arc<[u8]>,
+            seq: Seq,
+            pic: Picture,
+            ref_last: Option<Arc<Frame>>,
+            ref_next: Option<Arc<Frame>>,
+            ref_current: Option<Arc<Frame>>,
+        }
+
+        let (ref_last, ref_next) = if !is_b && !second_field {
+            (self.next_ref.clone(), None)
+        } else {
+            (self.last_ref.clone(), self.next_ref.clone())
+        };
+        let ctx = BandContext {
+            bytes: Arc::from(&self.buf[base..end_with_next_sc]),
+            seq: self.seq.clone(),
+            pic: pic.clone(),
+            ref_last,
+            ref_next,
+            ref_current: self.pending_field.clone(),
+        };
+
+        fn run_band(
+            ctx: BandContext,
+            band_slices: Vec<(usize, u8)>,
+            row_offset_mb: usize,
+            band_mb_end: usize,
+        ) -> Option<Frame> {
+            let mut band_frame = Frame::new_band(&ctx.seq, row_offset_mb, band_mb_end)?;
+            let refs = Refs {
+                last: ctx.ref_last.as_deref(),
+                next: ctx.ref_next.as_deref(),
+                current: ctx.ref_current.as_deref(),
+            };
+            for (rel_at, sc) in band_slices {
+                decode::decode_slice(
+                    &ctx.bytes,
+                    rel_at,
+                    sc,
+                    &mut band_frame,
+                    &ctx.pic,
+                    &ctx.seq,
+                    &refs,
+                    false,
+                )?;
+            }
+            Some(band_frame)
+        }
+
+        let mut handles = Vec::with_capacity(bands.len() - 1);
+        let Some(pool) = self.pool.as_ref() else {
+            return Ok(None);
+        };
+        for &(s0, s1, mb0, mb1) in &bands[1..] {
+            let band_slices: Vec<(usize, u8)> = slices[s0..s1]
+                .iter()
+                .map(|&(at, sc)| (at - base, sc))
+                .collect();
+            let ctx_c = ctx.clone();
+            handles.push(pool.submit(move || run_band(ctx_c, band_slices, mb0, mb1)));
+        }
+
+        let (s0, s1, mb0, mb1) = bands[0];
+        let first_slices: Vec<(usize, u8)> = slices[s0..s1]
+            .iter()
+            .map(|&(at, sc)| (at - base, sc))
+            .collect();
+        let mut results: Vec<Option<Frame>> = Vec::with_capacity(bands.len());
+        results.push(run_band(ctx, first_slices, mb0, mb1));
+        for handle in handles {
+            results.push(handle.join().ok().flatten());
+        }
+
+        if results.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+
+        let c_rows_per_mb = if frame.chroma_format == 1 { 8 } else { 16 };
+        for band in results.into_iter().flatten() {
+            let y_off = band.row_offset_mb * 16 * frame.width;
+            frame.y[y_off..y_off + band.y.len()].copy_from_slice(&band.y);
+            let c_off = band.row_offset_mb * c_rows_per_mb * frame.cwidth;
+            frame.u[c_off..c_off + band.u.len()].copy_from_slice(&band.u);
+            frame.v[c_off..c_off + band.v.len()].copy_from_slice(&band.v);
+        }
+        Ok(Some(pic_end))
     }
 
     fn finish_picture(

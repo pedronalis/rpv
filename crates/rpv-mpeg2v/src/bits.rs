@@ -152,12 +152,11 @@ impl<'a> Bits<'a> {
 /// Finds the next byte-aligned `00 00 01` start code at or after `from`, returning its offset
 /// and the byte after the prefix.
 pub fn find_start_code(data: &[u8], from: usize) -> Option<(usize, u8)> {
-    if data.len() < 4 {
-        return None;
-    }
     let mut i = from;
     while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+        let rel = data[i..data.len() - 3].iter().position(|&b| b == 0)?;
+        i += rel;
+        if data[i + 1] == 0 && data[i + 2] == 1 {
             return Some((i, data[i + 3]));
         }
         i += 1;
