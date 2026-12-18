@@ -761,7 +761,7 @@ pub struct Motion {
     camflow_cmds: [vk::CommandBuffer; 2],
     camflow_slot: usize,
     camflow_in_flight: [Option<ClassifyInFlight>; 2],
-    /// Shot, last picture, analysis timeline value and motion of the last CamFlow pair.
+    /// Last CamFlow pair's shot, end picture, timeline value and pan reference.
     camflow_history: Option<(u64, u64, u64, PairStats)>,
     dummy_cam_flow: Option<Plane>,
     dummy_cam_meta: Option<Plane>,
@@ -3498,9 +3498,22 @@ impl Motion {
             let mut p_zone = self.params(&a);
             p_zone.flags = 16;
             p_zone.count = u32::from(prev_meta.is_some());
-            if previous.is_some_and(|(_, prev)| stats.redraw_on_pan(prev, self.height)) {
+            // Consecutive redraws all break matches against the same pan. Comparing
+            // against the last redraw would protect only the first change of pose.
+            let reference = if let Some((_, pan)) = previous
+                && stats.redraw_on_pan(pan, self.height)
+            {
                 p_zone.flags |= 64;
-            }
+                // Slowly absorb sustained local motion so a new layer of parallax
+                // cannot keep the old pan reference indefinitely.
+                PairStats {
+                    camera: pan.camera + (stats.camera - pan.camera) / 16.0,
+                    consistent: pan.consistent + (stats.consistent - pan.consistent) / 16.0,
+                    ..pan
+                }
+            } else {
+                stats
+            };
             // The gate grows with the camera step.
             p_zone.glob_x = stats.global[0] / self.scale as f32;
             p_zone.glob_y = stats.global[1] / self.scale as f32;
@@ -3634,7 +3647,7 @@ impl Motion {
                 waits.push((self.analysis_timeline.handle, val));
             }
             let cam_done = self.submit_analysis(cam_cmd, &waits)?;
-            self.camflow_history = Some((pair.shot, pair.b, cam_done, stats));
+            self.camflow_history = Some((pair.shot, pair.b, cam_done, reference));
             flow.camflow_ready.store(cam_done, Ordering::Release);
             flow.has_camflow.store(true, Ordering::Release);
             self.camflow_in_flight[cslot] = Some(ClassifyInFlight {

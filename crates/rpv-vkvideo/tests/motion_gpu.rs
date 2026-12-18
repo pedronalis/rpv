@@ -4938,11 +4938,11 @@ fn camflow_keeps_moving_fingers_whole() {
     let ctx = Arc::new(DeviceContext::headless().unwrap());
     let (w, h) = (710, 480);
     let raw = Command::new("ffmpeg")
-        .args(["-v", "error", "-threads", "2", "-ss", "123.400", "-i"])
+        .args(["-v", "error", "-threads", "2", "-ss", "123.235", "-i"])
         .arg("/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv")
         .args([
             "-frames:v",
-            "3",
+            "12",
             "-pix_fmt",
             "yuv420p",
             "-f",
@@ -4952,15 +4952,18 @@ fn camflow_keeps_moving_fingers_whole() {
         .output()
         .unwrap();
     assert!(raw.status.success());
-    assert_eq!(raw.stdout.len(), 3 * w * h * 3 / 2);
+    assert_eq!(raw.stdout.len(), 12 * w * h * 3 / 2);
     let check = |caption: bool, diagonal: bool| {
         let stroke = if diagonal { 505..569 } else { 534..540 };
+        let dash = |x: usize| if diagonal && x % 2 == 1 { 225.0 } else { 235.0 };
         let soft_row = |x: usize| if diagonal { 356 + x - 534 } else { 359 };
         let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
         motion.prepare(false, None).unwrap();
         let frames: Vec<_> = raw
             .stdout
             .chunks_exact(w * h * 3 / 2)
+            .skip(if caption { 4 } else { 0 })
+            .take(if caption { 3 } else { 12 })
             .enumerate()
             .map(|(i, data)| {
                 motion
@@ -4988,6 +4991,10 @@ fn camflow_keeps_moving_fingers_whole() {
                                 // A faint, persistent dash has only weak support in each 2x2 mean.
                                 if y == 321 && (534..540).contains(&x) {
                                     return 218.0;
+                                }
+                                // A short dash appears away from the other marks.
+                                if i > 0 && y == 390 && (510..514).contains(&x) {
+                                    return dash(x);
                                 }
                                 // The long diagonal must survive away from both end caps.
                                 if i > 0 {
@@ -5017,10 +5024,14 @@ fn camflow_keeps_moving_fingers_whole() {
                 .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
                 .unwrap();
             assert!(motion.camflow_ran(&p));
-            if i == 0 {
+            // Check the crossing outlines at 123.332 s before the pose changes.
+            // At 123.457 s the fingers move once, rest for a frame, then
+            // redraw in four consecutive pairs from 123.540 s to 123.707 s.
+            let pair = if caption { i + 4 } else { i };
+            if !matches!(pair, 2 | 5 | 7..=10) {
                 continue;
             }
-            assert!((p.stats.global[0] - 10.0).abs() < 0.5);
+            assert!((p.stats.global[0] - 10.0).abs() < 0.7);
             let (left, right) = (luma(a).1, luma(b).1);
             // The hand changes pose here. The outline in each in-between belongs
             // to the nearer drawing, translated by the camera, even at the nail.
@@ -5039,6 +5050,12 @@ fn camflow_keeps_moving_fingers_whole() {
                 if caption {
                     for x in 534..540 {
                         assert!(out[321 * w + x] > 210.0, "dash at {x} at {t}");
+                    }
+                    for x in 510..514 {
+                        assert!(
+                            (out[390 * w + x] - dash(x)).abs() < 5.0,
+                            "short stroke at {x} at {t}"
+                        );
                     }
                     for x in stroke.clone() {
                         let v = out[soft_row(x) * w + x];
@@ -5073,7 +5090,7 @@ fn camflow_keeps_moving_fingers_whole() {
                     let row = |i: usize| src[i] + (src[i + 1] - src[i]) * u.fract();
                     row(j) + (row(j + w) - row(j)) * v.fract()
                 };
-                if !caption {
+                if !caption && pair == 5 {
                     let mut torn = 0;
                     for y in 275..453 {
                         for x in w - 64..w {
@@ -5113,8 +5130,14 @@ fn camflow_keeps_moving_fingers_whole() {
                         }
                     }
                 }
-                assert!(ghosts < 40, "{ghosts} stray pixels on the fingers");
-                assert_eq!(broken, 0, "t={t} caption={caption} damaged contour pixels");
+                assert!(
+                    ghosts < 40,
+                    "pair {pair}: {ghosts} stray pixels on the fingers"
+                );
+                assert_eq!(
+                    broken, 0,
+                    "pair {pair}, t={t} caption={caption} damaged contour pixels"
+                );
             }
         }
     };

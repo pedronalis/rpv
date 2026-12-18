@@ -665,22 +665,39 @@ fn new_stroke(q: vec2<f32>, step: vec2<f32>) -> bool {
  let sharp = max(dx, dy) > vec4<f32>(64.0 / 255.0);
  let edge = sharp & (max(abs(f), abs(r)) > vec4<f32>(32.0 / 255.0));
  let same = abs(a - b) < vec4<f32>(12.0 / 255.0);
- if (any(same & edge)) { return true; }
- let stationary = same & (both > vec4<f32>(40.0 / 255.0));
- if (!any(stationary)) { return false; }
- if ((pc.flags & 64u) == 0u || any(stationary & (stationary.wzyx | stationary.yxwz))) { return true; }
- // Two poses can briefly share a flat patch. An isolated match needs
- // an edge of the same polarity in both drawings. Look past a soft rim
- // so a one-pixel diagonal survives changes in antialiasing.
- let right = q + vec2<f32>(3, 0);
- let down = q + vec2<f32>(0, 3);
- let ax = a - textureGather(0, n1_y, lin_sampler, right / da);
- let bx = b - textureGather(0, n2_y, lin_sampler, right / db);
- let ay = a - textureGather(0, n1_y, lin_sampler, down / da);
- let by = b - textureGather(0, n2_y, lin_sampler, down / db);
- let across = max(min(ax, bx), min(-ax, -bx));
- let along = max(min(ay, by), min(-ay, -by));
- return any(stationary & (max(across, along) > vec4<f32>(12.0 / 255.0)));
+ if ((pc.flags & 64u) == 0u) {
+  return any(same & (edge | (both > vec4<f32>(40.0 / 255.0))));
+ }
+ // During a redraw two outlines can intersect, even in the preceding
+ // lock map. Confirm a stationary run along the stroke, in both sources.
+ let contrast = same & (edge | (both > vec4<f32>(20.0 / 255.0)));
+ if (!any(contrast)) { return false; }
+ let axes = array<vec2<f32>, 4>(vec2<f32>(1, 0), vec2<f32>(0, 1), vec2<f32>(1, 1), vec2<f32>(1, -1));
+ for (var i = 0; i < 4; i++) {
+  let axis = axes[i];
+  let before_a = textureGather(0, n1_y, lin_sampler, (q - axis) / da);
+  let before_b = textureGather(0, n2_y, lin_sampler, (q - axis) / db);
+  let after_a = textureGather(0, n1_y, lin_sampler, (q + axis) / da);
+  let after_b = textureGather(0, n2_y, lin_sampler, (q + axis) / db);
+  let lo = min(min(a, b), min(min(before_a, before_b), min(after_a, after_b)));
+  let hi = max(max(a, b), max(max(before_a, before_b), max(after_a, after_b)));
+  // A short line may vary in brightness along its length. Compare the
+  // two drawings point by point before allowing that extra variation.
+  let change = max(abs(a - b), max(abs(before_a - before_b), abs(after_a - after_b)));
+  let tolerance = select(vec4<f32>(7.5), vec4<f32>(23.5), change < vec4<f32>(4.5 / 255.0));
+  let run = contrast & (hi - lo < tolerance / 255.0);
+  if (any(run & edge)) { return true; }
+  if (!any(run)) { continue; }
+  // A flat area shared by two poses has no stroke across the run.
+  let n = vec2<f32>(-axis.y, axis.x) * 5.0;
+  let l = a - textureGather(0, n1_y, lin_sampler, (q + n) / da);
+  let r0 = b - textureGather(0, n2_y, lin_sampler, (q + n) / db);
+  let u = a - textureGather(0, n1_y, lin_sampler, (q - n) / da);
+  let v = b - textureGather(0, n2_y, lin_sampler, (q - n) / db);
+  let across = max(min(min(l, r0), min(u, v)), -max(max(l, r0), max(u, v)));
+  if (any(run & (across > vec4<f32>(12.0 / 255.0)))) { return true; }
+ }
+ return false;
 }
 
 // A moving outline can match itself for one pair. Binding 27 in this pass
@@ -725,7 +742,7 @@ fn camflow_zone(
    let margin = min(q, meta_size - q);
    if (changing_pose && any(margin <= vec2<f32>(1.0))) { continue; }
    marks |= 1u;
-   if (lock >= 0.125 && (lock < 0.5 || marks != 3u)) {
+   if (lock >= select(0.125, 0.0625, changing_pose) && (lock < 0.5 || marks != 3u)) {
     // At half resolution a lock spans four 2x2 gathers in the source.
     let side = i32(1.0 / inv_s);
     for (var y = 1 - side; y < side; y += 2) {
@@ -741,27 +758,22 @@ fn camflow_zone(
      }
     }
    }
-   // A single weak lock on the old outline can be incidental. During
-   // a redraw, accept a full texel in the previous 2x2 mean, or a row
-   // of weaker locks that persists in place (a thin, low-contrast line).
-   if (marks == 3u || lock < select(0.125, 0.0625, changing_pose)) { continue; }
-   var support = 0u;
-   var centred = false;
+   // On a changing pose the previous outline alone cannot prove a caption.
+   if (changing_pose || marks == 3u || lock < 0.125) { continue; }
+   var prior = false;
    for (var j = -1; j <= 1; j++) {
     for (var i = -1; i <= 1; i++) {
      let prev_q = q + 2.0 * vec2<f32>(f32(i), f32(j));
-     if (changing_pose && any(min(prev_q, meta_size - prev_q) <= vec2<f32>(1.0))) { continue; }
      let prev = textureSampleLevel(cam_zone_tex, lin_sampler, prev_q / meta_size, 0.0).w;
-     if (prev >= select(0.125, 0.25, changing_pose)) { marks |= 2u; }
-     if (prev >= 0.0625) {
-      support++;
-      if (i == 0 && j == 0) { centred = true; }
-     }
+     prior = prior || prev >= 0.125;
     }
    }
-   if (changing_pose && centred && support >= 2u) {
-    marks |= 2u;
-    zone_lock[k] = max(lock, 0.5);
+   if (prior) {
+    // A weak mark can cross the last position of another outline. At
+    // least one camera projection must miss a stationary overlay.
+    let p = q / inv_s;
+    if (lock >= 0.5 || abs(bilinear(n1_y, p) - bilinear(n2_y, p + step)) > 6.0 / 255.0
+        || abs(bilinear(n2_y, p) - bilinear(n1_y, p - step)) > 6.0 / 255.0) { marks |= 2u; }
    }
   }
  }
