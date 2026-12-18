@@ -21,7 +21,14 @@ impl Native for rpv_vp8::Decoder {}
 impl Native for rpv_theora::Decoder {}
 impl Native for rpv_prores::Decoder {}
 impl Native for rpv_dnxhd::Decoder {}
-impl Native for rpv_vp9sw::Decoder {}
+impl Native for rpv_vp9sw::Decoder {
+    fn finish(&mut self) -> Result<()> {
+        self.drain()
+    }
+    fn error_delay(&self) -> usize {
+        self.threads() + 1
+    }
+}
 impl Native for rpv_av1sw::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()

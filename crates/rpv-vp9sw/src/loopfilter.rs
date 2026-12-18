@@ -150,6 +150,33 @@ fn filter_pixel<const VERT: bool, const SIZE: u8, const SHIFT: u8>(
     }
 }
 
+/// Scalar fallback for one column of horizontal-edge filtering (used for AVX2 tail).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_pixel_scalar(
+    plane: &mut [u16],
+    stride: usize,
+    idx: &[usize; 16],
+    base: usize,
+    size: u8,
+    shift: u8,
+    limit: i32,
+    blimit: i32,
+    thresh: i32,
+    max: i32,
+) {
+    match (size, shift) {
+        (0, 0) => filter_pixel::<false, 0, 0>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (0, 2) => filter_pixel::<false, 0, 2>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (0, _) => filter_pixel::<false, 0, 4>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (1, 0) => filter_pixel::<false, 1, 0>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (1, 2) => filter_pixel::<false, 1, 2>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (1, _) => filter_pixel::<false, 1, 4>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (_, 0) => filter_pixel::<false, 2, 0>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (_, 2) => filter_pixel::<false, 2, 2>(plane, stride, idx, base, limit, blimit, thresh, max),
+        (_, _) => filter_pixel::<false, 2, 4>(plane, stride, idx, base, limit, blimit, thresh, max),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn filter_run<const VERT: bool, const SIZE: u8, const SHIFT: u8>(
@@ -164,6 +191,13 @@ fn filter_run<const VERT: bool, const SIZE: u8, const SHIFT: u8>(
     thresh: i32,
     max: i32,
 ) {
+    if !VERT
+        && crate::simd::filter_h_batch(
+            plane, stride, idx, base, count, SIZE, SHIFT, limit, blimit, thresh, max,
+        )
+    {
+        return;
+    }
     for k in 0..count {
         filter_pixel::<VERT, SIZE, SHIFT>(
             plane,
@@ -238,6 +272,82 @@ macro_rules! dispatch_size {
             _ => unreachable!(),
         }
     };
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn cell_filter_params(
+    x: usize,
+    y: usize,
+    vert: bool,
+    edge: usize,
+    sub: u8,
+    sub_x: u8,
+    sub_y: u8,
+    chroma: bool,
+    mi: &[crate::frame::Mi],
+    mi_cols: usize,
+    mi_rows: usize,
+    cfg: &Cfg,
+) -> Option<(u8, i32, bool)> {
+    if x >= mi_cols * 8 || y >= mi_rows * 8 {
+        return None;
+    }
+    let loop_col = ((x >> 3) >> sub_x) << sub_x;
+    let loop_row = ((y >> 3) >> sub_y) << sub_y;
+    if loop_col >= mi_cols || loop_row >= mi_rows {
+        return None;
+    }
+    let m = mi[loop_row * mi_cols + loop_col];
+    let size = m.size;
+    let tx = if chroma {
+        let t = m.tx;
+        t - u8::from(
+            (sub_x == 1 && crate::block::bwh4(size)[0] * 2 == (1usize << t))
+                || (sub_y == 1 && crate::block::bwh4(size)[1] * 2 == (1usize << t)),
+        )
+    } else {
+        m.tx
+    };
+    let sb_size = if sub == 0 { size } else { size.min(6) };
+    let skip = m.skip != 0;
+    let intra = m.refs[0] <= 0;
+    let block_edge = if vert {
+        x.is_multiple_of(8 * crate::block::bwh4(sb_size)[0])
+    } else {
+        y.is_multiple_of(8 * crate::block::bwh4(sb_size)[1])
+    };
+    let tx_edge_special =
+        !vert && sub_x == 1 && mi_cols % 2 == 1 && edge % 2 == 1 && x + 8 >= mi_cols * 8;
+    let tx_edge = if tx_edge_special {
+        false
+    } else {
+        edge.is_multiple_of(1usize << tx)
+    };
+    let on_screen =
+        !(x >= mi_cols * 8 || y >= mi_rows * 8 || (vert && x == 0) || (!vert && y == 0));
+    let apply_all = on_screen && tx_edge && (intra || !skip);
+    let apply_first = on_screen && block_edge;
+    if !apply_all && !apply_first {
+        return None;
+    }
+    let is32_edge = edge.is_multiple_of(8);
+    let base_size = if tx == 0 && is32_edge { 1 } else { tx.min(2) };
+    let mut filter_size = base_size;
+    if base_size == 2
+        && ((vert && sub_x == 1 && (x >> 3) == mi_cols - 1)
+            || (!vert && sub_y == 1 && (y >> 3) == mi_rows - 1))
+    {
+        filter_size = 1;
+    }
+    let seg = m.seg as usize;
+    let ref_idx = if intra { 0 } else { m.refs[0] as usize };
+    let mode_type = usize::from(!intra && m.mode != 12);
+    let lvl = cfg.lflvl[seg][ref_idx.min(3)][mode_type] as i32;
+    if lvl <= 0 {
+        return None;
+    }
+    Some((filter_size, lvl, tx_edge_special))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,77 +432,34 @@ fn filter_plane(
                         // Pixels inside one 8x8 mode-info cell share every
                         // threshold; run them as one fixed-size batch.
                         let v_coord = if vert { y } else { x };
-                        let mut run = ((8 - (v_coord & 7)) >> sub).max(1);
+                        let sub_v = if vert { sub_y } else { sub_x };
+                        let mut run = ((8 - (v_coord & 7)) >> sub_v).max(1);
                         run = run.min(edge_len - i);
-                        if x >= mi_cols * 8 || y >= mi_rows * 8 {
+                        let Some((filter_size, lvl, tx_edge_special)) = cell_filter_params(
+                            x, y, vert, edge, sub, sub_x, sub_y, chroma, mi, mi_cols, mi_rows, cfg,
+                        ) else {
                             i += run;
                             continue;
-                        }
-                        let loop_col = ((x >> 3) >> sub_x) << sub_x;
-                        let loop_row = ((y >> 3) >> sub_y) << sub_y;
-                        if loop_col >= mi_cols || loop_row >= mi_rows {
-                            i += run;
-                            continue;
-                        }
-                        let m = mi[loop_row * mi_cols + loop_col];
-                        let size = m.size;
-                        let tx = if chroma {
-                            let t = m.tx;
-                            t - u8::from(
-                                (sub_x == 1 && crate::block::bwh4(size)[0] * 2 == (1usize << t))
-                                    || (sub_y == 1
-                                        && crate::block::bwh4(size)[1] * 2 == (1usize << t)),
-                            )
-                        } else {
-                            m.tx
                         };
-                        let sb_size = if sub == 0 { size } else { size.min(6) };
-                        let skip = m.skip != 0;
-                        let intra = m.refs[0] <= 0;
-                        let block_edge = if vert {
-                            (x as usize).is_multiple_of(8 * crate::block::bwh4(sb_size)[0])
-                        } else {
-                            (y as usize).is_multiple_of(8 * crate::block::bwh4(sb_size)[1])
-                        };
-                        let tx_edge_special = !vert
-                            && sub_x == 1
-                            && mi_cols % 2 == 1
-                            && edge % 2 == 1
-                            && x + 8 >= mi_cols * 8;
-                        let tx_edge = if tx_edge_special {
-                            false
-                        } else {
-                            edge % (1usize << tx) == 0
-                        };
-                        let on_screen = !(x >= mi_cols * 8
-                            || y >= mi_rows * 8
-                            || (vert && x == 0)
-                            || (!vert && y == 0));
-                        let apply_all = on_screen && tx_edge && (intra || !skip);
-                        let apply_first = on_screen && block_edge;
-                        if !apply_all && !apply_first {
-                            i += run;
-                            continue;
-                        }
                         if tx_edge_special {
                             run = 1;
                         }
-                        let is32_edge = edge.is_multiple_of(8);
-                        let base_size = if tx == 0 && is32_edge { 1 } else { tx.min(2) };
-                        let mut filter_size = base_size;
-                        if base_size == 2
-                            && ((vert && sub_x == 1 && (x >> 3) == mi_cols - 1)
-                                || (!vert && sub_y == 1 && (y >> 3) == mi_rows - 1))
-                        {
-                            filter_size = 1;
-                        }
-                        let seg = m.seg as usize;
-                        let ref_idx = if intra { 0 } else { m.refs[0] as usize };
-                        let mode_type = usize::from(!intra && m.mode != 12);
-                        let lvl = cfg.lflvl[seg][ref_idx.min(3)][mode_type] as i32;
-                        if lvl <= 0 {
-                            i += run;
-                            continue;
+                        let mut count = run;
+                        if !vert && !tx_edge_special {
+                            let cell_step = (8usize >> sub_x).max(1);
+                            while i + count < edge_len {
+                                let nx = col * 8 + ((i + count) << sub_x);
+                                let Some((n_size, n_lvl, n_special)) = cell_filter_params(
+                                    nx, y, false, edge, sub, sub_x, sub_y, chroma, mi, mi_cols,
+                                    mi_rows, cfg,
+                                ) else {
+                                    break;
+                                };
+                                if n_special || n_size != filter_size || n_lvl != lvl {
+                                    break;
+                                }
+                                count += cell_step.min(edge_len - (i + count));
+                            }
                         }
                         let limit8 = if cfg.lf_sharp > 0 {
                             clip3(1, 9 - cfg.lf_sharp as i32, lvl >> shift)
@@ -404,7 +471,6 @@ fn filter_plane(
                         let scale = 1i32 << depth_shift;
                         let (limit, blimit, thresh) =
                             (limit8 * scale, blimit8 * scale, thresh8 * scale);
-                        let count = 1;
                         let px = (x >> sub_x) - x_origin;
                         let py = y >> sub_y;
                         if vert {

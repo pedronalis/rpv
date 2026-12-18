@@ -49,6 +49,21 @@ fn main() {
             break;
         }
     }
+    if got.len() < limit {
+        dec.drain().unwrap();
+        while let Some(frame) = dec.receive().unwrap() {
+            if got.is_empty() {
+                let _ = std::fs::write("target/ours.yuv", pack(&frame));
+            }
+            if std::env::var_os("RPV_DUMP_ALL").is_some() {
+                let _ = std::fs::write(format!("target/ours_{}.yuv", got.len()), pack(&frame));
+            }
+            got.push(hex(&md5(&pack(&frame))));
+            if got.len() >= limit {
+                break;
+            }
+        }
+    }
     let want = if args.get(3).is_some_and(|v| v == "--oracle") {
         oracle(path)
     } else {

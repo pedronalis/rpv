@@ -177,7 +177,7 @@ fn dct_core(t: &mut [i32], n: u32) {
     }
 }
 
-fn dct(t: &mut [i32], n: u32) {
+pub(crate) fn dct_1d(t: &mut [i32], n: u32) {
     let n0 = 1usize << n;
     let mut copy = [0i32; 32];
     copy[..n0].copy_from_slice(&t[..n0]);
@@ -358,7 +358,7 @@ fn adst16(t: &mut [i32]) {
     }
 }
 
-fn adst(t: &mut [i32], n: u32) {
+pub(crate) fn adst(t: &mut [i32], n: u32) {
     match n {
         2 => adst4(t),
         3 => adst8(t),
@@ -390,15 +390,26 @@ pub(crate) fn inverse(coef: &mut [i32], n: u32, tx_type: u8, lossless: bool) {
     let n0 = 1usize << n;
     let mut t = [0i32; 32];
     for row in 0..n0 {
-        t[..n0].copy_from_slice(&coef[row * n0..row * n0 + n0]);
+        let slice = &mut coef[row * n0..row * n0 + n0];
+        if !slice.iter().any(|&c| c != 0) {
+            continue;
+        }
+        t[..n0].copy_from_slice(slice);
         if lossless {
             wht(&mut t[..4], 2);
         } else if tx_type == DCT_DCT || tx_type == ADST_DCT {
-            dct(&mut t[..n0], n);
+            dct_1d(&mut t[..n0], n);
         } else {
             adst(&mut t[..n0], n);
         }
-        coef[row * n0..row * n0 + n0].copy_from_slice(&t[..n0]);
+        slice.copy_from_slice(&t[..n0]);
+    }
+    if !lossless && n >= 3 {
+        let kind = u8::from(tx_type != DCT_DCT && tx_type != DCT_ADST);
+        let shift = (n + 2).min(6);
+        if crate::simd::col_inv_shift(coef, n, kind, Some(shift)) {
+            return;
+        }
     }
     for col in 0..n0 {
         for row in 0..n0 {
@@ -407,7 +418,7 @@ pub(crate) fn inverse(coef: &mut [i32], n: u32, tx_type: u8, lossless: bool) {
         if lossless {
             wht(&mut t[..4], 0);
         } else if tx_type == DCT_DCT || tx_type == DCT_ADST {
-            dct(&mut t[..n0], n);
+            dct_1d(&mut t[..n0], n);
         } else {
             adst(&mut t[..n0], n);
         }
@@ -422,6 +433,16 @@ pub(crate) fn inverse(coef: &mut [i32], n: u32, tx_type: u8, lossless: bool) {
             }
         }
     }
+}
+
+/// Adds a DC-only DCT_DCT non-lossless transform block directly to `dst`.
+pub(crate) fn add_block_dc(dst: &mut [u16], stride: usize, n0: usize, dc_coef: i32, max: i32) {
+    let shift = (n0.trailing_zeros() + 2).min(6);
+    let c16 = i64::from(cos64(16));
+    let v1 = round2(i64::from(dc_coef) * c16, 14);
+    let v2 = round2(i64::from(v1) * c16, 14);
+    let dc_val = round2(i64::from(v2), shift);
+    crate::simd::add_block_dc(dst, stride, n0, dc_val, max);
 }
 
 /// Adds a transformed block to `dst`.
@@ -448,22 +469,34 @@ pub(crate) fn add_block(
     // Interior blocks cover `(n0 - 1) * stride + n0` samples; the padded
     // frame storage guarantees that much. Only the bottom/right frame edge
     // needs the per-sample clipping path.
-    if dst.len() >= (n0 - 1) * stride + n0 {
-        for row in 0..n0 {
-            let line = &mut dst[row * stride..row * stride + n0];
-            let src = &tmp[row * n0..row * n0 + n0];
-            for (d, &c) in line.iter_mut().zip(src) {
-                *d = (i32::from(*d) + c).clamp(0, max) as u16;
-            }
-        }
-    } else {
-        for row in 0..n0 {
-            for col in 0..n0 {
-                let p = row * stride + col;
-                if p >= dst.len() {
-                    continue;
+    crate::simd::add_residual(dst, stride, &tmp[..n0 * n0], n0, max);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_block_dc_matches_full_inverse() {
+        for n in 2..=5u32 {
+            let n0 = 1usize << n;
+            let stride = n0 + 7;
+            let mut coef = vec![0i32; n0 * n0];
+            let mut tmp = vec![0i32; n0 * n0];
+            for &dc in &[0, 1, -1, 37, -1234, 16384, -16384, 32767, -32768] {
+                coef[0] = dc;
+                for &max in &[255i32, 1023, 4095] {
+                    for &len in &[n0 * stride, (n0 - 1) * stride + 3] {
+                        let base: Vec<u16> = (0..len)
+                            .map(|i| ((i * 73 + 19) % (max as usize + 1)) as u16)
+                            .collect();
+                        let mut full = base.clone();
+                        let mut fast = base;
+                        add_block(&mut full, stride, &coef, n, DCT_DCT, false, max, &mut tmp);
+                        add_block_dc(&mut fast, stride, n0, dc, max);
+                        assert_eq!(fast, full, "n={n} dc={dc} max={max} len={len}");
+                    }
                 }
-                dst[p] = (i32::from(dst[p]) + tmp[row * n0 + col]).clamp(0, max) as u16;
             }
         }
     }

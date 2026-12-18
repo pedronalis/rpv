@@ -1,6 +1,7 @@
 //! VP9 inter prediction: motion compensation with or without reference scaling.
-use crate::frame::{Frame, Mv};
+use crate::frame::{Frame, Mv, RefFrame};
 use crate::subpel::SUBPEL;
+use rpv_core::Result;
 
 #[inline]
 fn round2(x: i32, n: u32) -> i32 {
@@ -17,7 +18,7 @@ fn scale_mv(v: i32, scale: i32) -> i32 {
 /// inner loops and interior pixels skip the per-tap edge clamps.
 #[allow(clippy::too_many_arguments)]
 fn predict_fixed(
-    rf: &Frame,
+    rf: &RefFrame,
     plane: usize,
     x: usize,
     y: usize,
@@ -27,7 +28,7 @@ fn predict_fixed(
     filter: u8,
     out: &mut [u16],
     scratch: &mut [i32],
-) {
+) -> Result<()> {
     let (sub_x, sub_y) = if plane == 0 {
         (0u8, 0u8)
     } else {
@@ -42,14 +43,17 @@ fn predict_fixed(
     let rh = rf.ph(plane) as i32;
     let last_x = rw - 1;
     let last_y = rh - 1;
-    let stride = rf.pstride(plane);
-    let src = rf.plane(plane);
     let max = rf.max;
     let base_x = start_x >> 4;
     let base_y = start_y >> 4;
-    let rows = h + 7;
     let phase_x = (start_x & 15) as usize;
     let phase_y = (start_y & 15) as usize;
+    let max_sy = if phase_y == 0 {
+        (base_y + h as i32 - 1).clamp(0, last_y) as usize
+    } else {
+        (base_y + h as i32 + 3).clamp(0, last_y) as usize
+    };
+    rf.wait_plane_row(plane, max_sy)?;
     let fx = &sub[phase_x];
     let (lo, hi) = if phase_x == 0 {
         (0usize, 0usize)
@@ -58,35 +62,92 @@ fn predict_fixed(
         let hi = (last_x - base_x - 3).min(w as i32).max(lo);
         (lo as usize, hi as usize)
     };
+    if phase_y == 0 {
+        // Integer vertical phase: only compute `h` rows and write straight to `out`.
+        if phase_x == 0 {
+            let all_inside = base_x >= 0 && base_x + (w as i32) <= rw;
+            for r in 0..h {
+                let sy = (base_y + r as i32).clamp(0, last_y) as usize;
+                let row = rf.row(plane, sy);
+                let dst = &mut out[r * w..r * w + w];
+                if all_inside {
+                    let bx = base_x as usize;
+                    dst.copy_from_slice(&row[bx..bx + w]);
+                } else {
+                    for (c, d) in dst.iter_mut().enumerate() {
+                        let sx = (base_x + c as i32).clamp(0, last_x) as usize;
+                        *d = row[sx];
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for r in 0..h {
+            let sy = (base_y + r as i32).clamp(0, last_y) as usize;
+            let row = rf.row(plane, sy);
+            let dst = &mut out[r * w..r * w + w];
+            for (c, d) in dst[..lo].iter_mut().enumerate() {
+                let p = base_x + c as i32;
+                let mut sum = 0i32;
+                for (t, &fv) in fx.iter().enumerate() {
+                    let sx = (p + t as i32 - 3).clamp(0, last_x) as usize;
+                    sum += i32::from(fv) * i32::from(row[sx]);
+                }
+                *d = round2(sum, 7).clamp(0, max) as u16;
+            }
+            if hi > lo {
+                let sx0 = (base_x + lo as i32 - 3) as usize;
+                crate::simd::mc_filter_h_u16(
+                    &row[sx0..sx0 + (hi - lo) + 7],
+                    &mut dst[lo..hi],
+                    fx,
+                    max,
+                );
+            }
+            for c in hi..w {
+                let p = base_x + c as i32;
+                let mut sum = 0i32;
+                for (t, &fv) in fx.iter().enumerate() {
+                    let sx = (p + t as i32 - 3).clamp(0, last_x) as usize;
+                    sum += i32::from(fv) * i32::from(row[sx]);
+                }
+                dst[c] = round2(sum, 7).clamp(0, max) as u16;
+            }
+        }
+        return Ok(());
+    }
+    let rows = h + 7;
     for r in 0..rows {
         let sy = (base_y + r as i32 - 3).clamp(0, last_y) as usize;
-        let row = &src[sy * stride..];
+        let row = rf.row(plane, sy);
         let dst = &mut scratch[r * w..r * w + w];
         if phase_x == 0 {
             // Integer horizontal phase: the 8-tap kernel is a delta.
-            for c in 0..w {
-                let sx = (base_x + c as i32).clamp(0, last_x) as usize;
-                dst[c] = i32::from(row[sx]);
+            if base_x >= 0 && base_x + (w as i32) <= rw {
+                let bx = base_x as usize;
+                for (d, &s) in dst.iter_mut().zip(&row[bx..bx + w]) {
+                    *d = i32::from(s);
+                }
+            } else {
+                for (c, d) in dst.iter_mut().enumerate() {
+                    let sx = (base_x + c as i32).clamp(0, last_x) as usize;
+                    *d = i32::from(row[sx]);
+                }
             }
             continue;
         }
-        for c in 0..lo {
+        for (c, d) in dst[..lo].iter_mut().enumerate() {
             let p = base_x + c as i32;
             let mut sum = 0i32;
             for (t, &fv) in fx.iter().enumerate() {
                 let sx = (p + t as i32 - 3).clamp(0, last_x) as usize;
                 sum += i32::from(fv) * i32::from(row[sx]);
             }
-            dst[c] = round2(sum, 7).clamp(0, max);
+            *d = round2(sum, 7).clamp(0, max);
         }
-        for c in lo..hi {
-            let sx = (base_x + c as i32 - 3) as usize;
-            let s = &row[sx..sx + 8];
-            let mut sum = 0i32;
-            for (t, &fv) in fx.iter().enumerate() {
-                sum += i32::from(fv) * i32::from(s[t]);
-            }
-            dst[c] = round2(sum, 7).clamp(0, max);
+        if hi > lo {
+            let sx0 = (base_x + lo as i32 - 3) as usize;
+            crate::simd::mc_filter_h(&row[sx0..sx0 + (hi - lo) + 7], &mut dst[lo..hi], fx, max);
         }
         for c in hi..w {
             let p = base_x + c as i32;
@@ -99,42 +160,14 @@ fn predict_fixed(
         }
     }
     let fy = &sub[phase_y];
-    if phase_y == 0 {
-        // Integer vertical phase: take the centre tap of the horizontal pass.
-        for r in 0..h {
-            let src = &scratch[(r + 3) * w..(r + 3) * w + w];
-            let dst = &mut out[r * w..r * w + w];
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = s as u16;
-            }
-        }
-        return;
-    }
-    // Accumulate one output row at a time so the inner loop walks contiguous
-    // rows: the previous per-column gather could not vectorize.
-    let mut acc = [0i32; 64];
-    for r in 0..h {
-        acc[..w].fill(0);
-        for (t, &fv) in fy.iter().enumerate() {
-            let fv = i32::from(fv);
-            if fv == 0 {
-                continue;
-            }
-            let rt = &scratch[(r + t) * w..(r + t) * w + w];
-            for c in 0..w {
-                acc[c] += fv * rt[c];
-            }
-        }
-        for c in 0..w {
-            out[r * w + c] = round2(acc[c], 7).clamp(0, max) as u16;
-        }
-    }
+    crate::simd::mc_filter_v(scratch, w, h, fy, out, max);
+    Ok(())
 }
 
 /// Computes one reference prediction into `out` (`w * h` samples).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict(
-    rf: &Frame,
+    rf: &RefFrame,
     plane: usize,
     x: usize,
     y: usize,
@@ -148,15 +181,14 @@ pub(crate) fn predict(
     out: &mut [u16],
     scratch: &mut [i32],
     cur_mi: [usize; 2],
-) {
+) -> Result<()> {
     let (sub_x, sub_y) = if plane == 0 {
         (0u8, 0u8)
     } else {
         (rf.ss_x, rf.ss_y)
     };
     if !scaled {
-        predict_fixed(rf, plane, x, y, w, h, mv, filter, out, scratch);
-        return;
+        return predict_fixed(rf, plane, x, y, w, h, mv, filter, out, scratch);
     }
     let (start_x, start_y, step_x, step_y);
     if !scaled {
@@ -220,20 +252,21 @@ pub(crate) fn predict(
     let rh = rf.ph(plane) as i32;
     let last_x = rw - 1;
     let last_y = rh - 1;
-    let stride = rf.pstride(plane);
-    let src = rf.plane(plane);
     let max = rf.max;
     let rows = ((((h as i32 - 1) * step_y + 15) >> 4) + 8) as usize;
     let base_y = start_y >> 4;
+    let max_sy = (base_y + rows as i32 - 4).clamp(0, last_y) as usize;
+    rf.wait_plane_row(plane, max_sy)?;
     for r in 0..rows {
         let sy = (base_y + r as i32 - 3).clamp(0, last_y) as usize;
+        let row = rf.row(plane, sy);
         for c in 0..w {
             let p = start_x + step_x * c as i32;
             let f = &sub[(p & 15) as usize];
             let mut s = 0i32;
             for t in 0..8 {
                 let sx = ((p >> 4) + t as i32 - 3).clamp(0, last_x) as usize;
-                s += i32::from(f[t]) * i32::from(src[sy * stride + sx]);
+                s += i32::from(f[t]) * i32::from(row[sx]);
             }
             scratch[r * w + c] = round2(s, 7).clamp(0, max);
         }
@@ -249,6 +282,7 @@ pub(crate) fn predict(
             out[r * w + c] = round2(s, 7).clamp(0, max) as u16;
         }
     }
+    Ok(())
 }
 
 pub(crate) fn put(
@@ -286,7 +320,5 @@ pub(crate) fn put(
 }
 
 pub(crate) fn average(dst: &mut [u16], other: &[u16], len: usize) {
-    for i in 0..len {
-        dst[i] = ((i32::from(dst[i]) + i32::from(other[i]) + 1) >> 1) as u16;
-    }
+    crate::simd::average(dst, other, len);
 }

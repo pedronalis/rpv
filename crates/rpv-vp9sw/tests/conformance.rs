@@ -159,6 +159,15 @@ fn framemd5() {
                         }
                     }
                 }
+                if got.len() < frame_limit() {
+                    dec.drain().map_err(|e| e.to_string())?;
+                    while let Some(f) = dec.receive().map_err(|e| e.to_string())? {
+                        got.push(md5(&pack(&f)));
+                        if got.len() >= frame_limit() {
+                            break;
+                        }
+                    }
+                }
                 Ok(got)
             }));
         let got = match decoded {

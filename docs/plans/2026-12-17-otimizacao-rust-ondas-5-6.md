@@ -43,9 +43,9 @@ Objetivo: Acelerar os 8 demuxers de contêiner, I/O comum e todos os decodificad
   - **Custo estimado:** ~1 a 1,5 sessão.
   - **Riscos:** Divergência na ordem de filtros/CDF entre tiles paralelos ou overflow em 10/12 bits no SGR/Wiener AVX2.
 
-- [ ] 5.4 **`rpv-vp9sw`: bug `phase_y == 0`, remoção de alocações por bloco, AVX2 e frame-threading.**
+- [x] 5.4 **`rpv-vp9sw`: bug `phase_y == 0`, remoção de alocações por bloco, AVX2 e frame-threading.**
   - **Escopo:** Fase segura: corrigir bug `rows = h + 7` com `phase_y == 0` em `inter.rs` (e cópia direta em `(0,0)`); eliminar `vec![0i32; n]` por transformada e `above_y_nnz.clone()` por bloco em `block.rs`, reusando os 6 buffers em `TileState` e preservando `eob` exato; reservatório `u64` + `#[inline]` em `bool.rs`; atalho DC-only e pulo de linhas/colunas zeradas em `transform.rs`; cortar cópia tripla multi-tile e reuso de `Stripe`/`RowBuf`/`TileState` sem clonar bitstream inteiro. Fase SIMD/MT: `#![deny(unsafe_code)]` + `src/simd.rs` (`RPV_VP9_SIMD=0`) para MC/média, IDCT/ADST (8 e 10/12 bits), loop filter e pack; paralelizar `tile_rows > 1` e adicionar frame-threading quando `frame_parallel_decoding_mode == 1`, protegendo referências ativas no DPB e `show_existing_frame`.
-  - **Prova:** `framemd5` nos 592 vetores bit-exatos em 1 e 4 threads e `RPV_VP9_SIMD=0`, 5× `persistent_pools_keep_thread_count_bounded`, sentinela `0xDEAD`, `mutation_smoke` e A/B `throughput_1080p` vs 5.0.
+  - **Prova:** `13/13` unitários (`AVX2` e `RPV_VP9_SIMD=0`, incluindo `add_block_dc` e sentinela `0xDEAD`) + `9/9` `threads` (`tile_workers_match_single_thread` + 5× `persistent_pools_keep_thread_count_bounded_across_frames_and_flushes`) + `quantizer` + `mutation` (5s) + `rpv --lib playback` (`171/171`) verdes; `conformance` nos `592` vetores com `592 iguais, 0 diferentes, 0 fora, 0 erros` em `RPV_THREADS=1`, `4` (AVX2) e `4` (`RPV_VP9_SIMD=0`). Benchmarks A/B vs 5.0 (1080p BBB `17.895` quadros): crate `throughput_1080p` `22,09 / 23,97 fps` → `73,49 / 98,68 fps` (`3,33×` 1T / `4,12×` 4T); player integrado (5s, `150` quadros): `25,12 → 88,99 fps` (`3,54×`).
   - **Custo estimado:** ~1 sessão.
   - **Riscos:** Reciclagem prematura de slot referenciado no DPB (`show_existing_frame`) ou oscilação no limite de threads do pool.
 

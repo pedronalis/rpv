@@ -2,7 +2,7 @@
 //! reconstruction and loop filtering. Working pictures are limited to 65536
 //! pixels per dimension and 64 MiB of planes, prediction metadata and shadows;
 //! larger allocations return Unsupported before payload decoding.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(
     clippy::manual_memcpy,
     clippy::needless_range_loop,
@@ -22,6 +22,7 @@ mod intra;
 mod loopfilter;
 mod probs;
 mod scan;
+mod simd;
 mod subpel;
 mod tables;
 mod tables_q;
