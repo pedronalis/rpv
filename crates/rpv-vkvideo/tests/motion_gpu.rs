@@ -4931,6 +4931,140 @@ fn camflow_rolling_credits_survive_compression_at_keyframes() {
 }
 
 #[test]
+#[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
+fn camflow_keeps_moving_fingers_whole() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (710, 480);
+    let raw = Command::new("ffmpeg")
+        .args(["-v", "error", "-threads", "2", "-ss", "123.400", "-i"])
+        .arg("/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv")
+        .args([
+            "-frames:v",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout.len(), 3 * w * h * 3 / 2);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let frames: Vec<_> = raw
+        .stdout
+        .chunks_exact(w * h * 3 / 2)
+        .enumerate()
+        .map(|(i, data)| {
+            motion
+                .upload(&picture(
+                    w,
+                    h,
+                    false,
+                    i as i64,
+                    &|x, y| data[y * w + x] as f32,
+                    &|p, x, y| data[w * h + (p - 1) * w * h / 4 + y * w / 2 + x] as f32,
+                ))
+                .unwrap()
+        })
+        .collect();
+    for (i, f) in frames.windows(2).enumerate() {
+        let (a, b) = (&f[0], &f[1]);
+        let p = motion
+            .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert!(motion.camflow_ran(&p));
+        if i == 0 {
+            continue;
+        }
+        assert!((p.stats.global[0] - 10.0).abs() < 0.5);
+        let mid = motion
+            .synth(&p, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        wait(&ctx, &mid);
+        let (left, right, out) = (luma(a).1, luma(b).1, luma(&mid).1);
+        // Count ghosts only where the originals agree after compensating the pan.
+        let mut ghosts = 0;
+        for y in 293..463 {
+            for x in 70..395 {
+                let j = y * w + x;
+                let (u, v) = (left[j - 5], right[j + 5]);
+                if (u - v).abs() < 12.0 && (out[j] - u).abs().min((out[j] - v).abs()) > 40.0 {
+                    ghosts += 1;
+                }
+            }
+        }
+        assert!(ghosts < 40, "{ghosts} stray pixels on the fingers");
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_preserves_new_thin_strokes_over_a_pan() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut motion = Motion::new(&ctx, 1280, 720, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let mut prev = None;
+    for i in 0..3 {
+        let b = motion
+            .upload(&picture(
+                1280,
+                720,
+                false,
+                i,
+                &|x, y| {
+                    let u = x as i64 - 8 * i;
+                    if i > 0
+                        && ((y == 343 && ((504..508).contains(&x) || (600..616).contains(&x)))
+                            || ((342..344).contains(&y) && (696..712).contains(&x)))
+                    {
+                        235.0
+                    } else if (336..352).contains(&y) {
+                        (64 + 64 * (u.div_euclid(8) & 1)) as f32
+                    } else {
+                        camflow_bg(u as f64, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            ))
+            .unwrap();
+        if let Some(a) = prev {
+            let p = motion
+                .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+                .unwrap();
+            assert!(motion.camflow_ran(&p));
+            if i == 2 {
+                for t in [0.25, 0.5, 0.75] {
+                    let mid = motion
+                        .synth(&p, &a, &b, &a, &b, t, [0.0; 2], [0.0; 2], false)
+                        .unwrap();
+                    wait(&ctx, &mid);
+                    let (w, y) = luma(&mid);
+                    // The long stroke overlaps itself after either pan offset.
+                    for (row, span) in [
+                        (343, 504..508),
+                        (343, 600..616),
+                        (342, 696..712),
+                        (343, 696..712),
+                    ] {
+                        let line = &y[row * w + span.start..row * w + span.end];
+                        assert!(
+                            line.iter().all(|v| *v > 210.0),
+                            "new stroke at {t}: {line:?}"
+                        );
+                    }
+                }
+            }
+        }
+        prev = Some(b);
+    }
+}
+
+#[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
 fn camflow_does_not_pan_from_black_into_a_credit_card() {
     ensure_camflow_bundle();
@@ -5250,7 +5384,7 @@ fn camflow_skips_held_shot_pairs() {
         "held pair did not hold frame a cleanly: {out1_err:?}"
     );
 
-    // Next pair in the same shot has clean pan, so HOLD_CARRY must keep the shot held and skip CamFlow.
+    // The noisy picture still participates. One pair must not release the hold.
     let pair2 = motion
         .analyze_with_detail(&b, &c, rpv_vkvideo::AnalysisDetail::CameraOnly)
         .unwrap();
@@ -5260,6 +5394,23 @@ fn camflow_skips_held_shot_pairs() {
         !motion.camflow_ran(&pair2),
         "CamFlow must skip carried held-shot pair"
     );
+    let mut prev = c;
+    for i in 3..=10 {
+        let next = motion.upload(&make_bad(i, false)).unwrap();
+        let pair = motion
+            .analyze_with_detail(&prev, &next, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert_eq!(pair.stats.verdict(), PairVerdict::Motion);
+        let mid = motion
+            .synth(
+                &pair, &prev, &next, &prev, &next, 0.5, [0.0; 2], [0.0; 2], false,
+            )
+            .unwrap();
+        wait(&ctx, &mid);
+        assert_eq!(motion.camflow_ran(&pair), i >= 6, "clean pan at {i}");
+        assert_eq!(luma(&mid).1 != luma(&prev).1, i >= 6, "synthesis at {i}");
+        prev = next;
+    }
 }
 
 #[test]

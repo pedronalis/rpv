@@ -32,7 +32,7 @@ var<immediate> pc: Params;
 
 // The pair's mean luma difference that neither the camera nor a fixed drawing explains, in 8-bit
 // levels: [0] the sum of each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255),
-// [1] the cells counted, [2] the shot was held before this pair, [3] the camera moves in this pair
+// [1] cells counted, [2] nonzero while held (CamFlow recovery countdown), [3] the camera moves
 // (a hold shows); [4..8] the same four words of the pair before it in the shot, else zero.
 @group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 8>;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
@@ -648,6 +648,30 @@ fn camflow_uv_meta(q_src: vec2<f32>) -> vec2<f32> {
 // texels; two locked texels of four are enough, one alone is noise. The gate is a separable max
 // over the workgroup's tile of locks: a few reads per texel whatever the camera step.
 // shortcut: the gate stops at 28 px@1080 (and 20 texels, ~40 source px, from 8K up), so in pans faster than ~32 px/frame a credit's tip can drag again; grow the cap and ZONE_R if credits flicker on such a pan
+
+// A new fixed stroke has no history yet. Look for a contrast against
+// both motion samples, or a sharp edge present in both pictures when a
+// wide stroke covers one of the motion samples.
+fn new_stroke(q: vec2<f32>, step: vec2<f32>) -> bool {
+ let da = vec2<f32>(textureDimensions(n1_y));
+ let db = vec2<f32>(textureDimensions(n2_y));
+ let a = textureGather(0, n1_y, lin_sampler, q / da);
+ let b = textureGather(0, n2_y, lin_sampler, q / db);
+ let f = a - textureGather(0, n2_y, lin_sampler, (q + step) / db);
+ let r = b - textureGather(0, n1_y, lin_sampler, (q - step) / da);
+ let both = max(min(f, r), min(-f, -r));
+ let dx = min(abs(a - a.wzyx), abs(b - b.wzyx));
+ let dy = min(abs(a - a.yxwz), abs(b - b.yxwz));
+ let sharp = max(dx, dy) > vec4<f32>(64.0 / 255.0);
+ let edge = sharp & (max(abs(f), abs(r)) > vec4<f32>(32.0 / 255.0));
+ return any((abs(a - b) < vec4<f32>(12.0 / 255.0)) & (edge | (both > vec4<f32>(40.0 / 255.0))));
+}
+
+// A moving outline can match itself for one pair. Binding 27 in this pass
+// is the preceding pair's raw meta. A persistent mark anywhere in the
+// expanded tile protects the whole tile, including the gaps between strokes.
+var<workgroup> zone_marks: atomic<u32>;
+var<workgroup> zone_error: array<atomic<u32>, 3>;
 const ZONE_R: i32 = 20;
 var<workgroup> zone_lock: array<f32, 2304>; // (8 + 2 * ZONE_R)^2
 var<workgroup> zone_row: array<f32, 384>; // (8 + 2 * ZONE_R) * 8
@@ -667,12 +691,63 @@ fn camflow_zone(
  let t = 8 + 2 * r;
  let origin = vec2<i32>(wg.xy) * 8 - r;
  let li = i32(lid.y * 8u + lid.x);
+ if (li == 0) {
+  atomicStore(&zone_marks, 0u);
+  for (var j = 0; j < 3; j++) { atomicStore(&zone_error[j], 0u); }
+ }
+ workgroupBarrier();
+ var marks = 0u;
  // The lock at each tile texel's centre, then its max along x over 2r + 1 texels, then along y.
  for (var k = li; k < t * t; k += 64) {
   let q = 2.0 * vec2<f32>(origin + vec2<i32>(k % t, k / t)) + 1.0;
-  zone_lock[k] = textureSampleLevel(cam_meta_tex, lin_sampler, q / meta_size, 0.0).w;
+  let lock = textureSampleLevel(cam_meta_tex, lin_sampler, q / meta_size, 0.0).w;
+  zone_lock[k] = lock;
+  if (pc.count != 0u && lock > 0.0) {
+   marks |= 1u;
+   if (lock >= 0.125 && (lock < 0.5 || marks != 3u)) {
+    // At half resolution a lock spans four 2x2 gathers in the source.
+    let side = i32(1.0 / inv_s);
+    for (var y = 1 - side; y < side; y += 2) {
+     for (var x = 1 - side; x < side; x += 2) {
+      let centre = q / inv_s + vec2<f32>(f32(x), f32(y));
+      // Cover the seams between gathers as well as their interiors.
+      if (new_stroke(centre, round(step)) || new_stroke(centre + 1.0, round(step))) {
+       // A one-pixel line can have a weak 2x2 mean even when both
+       // pictures agree. Give the confirmed line the full gate.
+       zone_lock[k] = max(lock, 0.5);
+       marks |= 2u;
+      }
+     }
+    }
+    if (marks == 3u) { continue; }
+    for (var j = -1; j <= 1; j++) {
+     for (var i = -1; i <= 1; i++) {
+      let prev = textureSampleLevel(cam_zone_tex, lin_sampler, (q + 2.0 * vec2<f32>(f32(i), f32(j))) / meta_size, 0.0).w;
+      if (prev >= 0.125) { marks |= 2u; }
+     }
+    }
+   }
+  }
  }
+ if (marks != 0u) { atomicOr(&zone_marks, marks); }
  workgroupBarrier();
+ // Compare stationary and camera-aligned luma in both directions. Sample
+ // the tile and its halo once per pair, never extrapolate across a border.
+ let check_motion = atomicLoad(&zone_marks) == 1u;
+ if (check_motion) {
+  let dims = vec2<f32>(f32(pc.w), f32(pc.h));
+  let q = (vec2<f32>(origin) + (vec2<f32>(lid.xy) + 0.5) * (f32(t) / 8.0)) * (2.0 / inv_s);
+  if (all(q >= abs(step) + 0.5) && all(q <= dims - abs(step) - 0.5)) {
+   let a = bilinear(n1_y, q);
+   let b = bilinear(n2_y, q);
+   let f = bilinear(n2_y, q + step);
+   let bwd = bilinear(n1_y, q - step);
+   let err = vec3<u32>(round(255.0 * abs(vec3<f32>(a - b, a - f, b - bwd))));
+   atomicAdd(&zone_error[0], err.x);
+   atomicAdd(&zone_error[1], err.y);
+   atomicAdd(&zone_error[2], err.z);
+  }
+ }
  for (var k = li; k < t * 8; k += 64) {
   let row = (k / 8) * t + k % 8;
   var m = 0.0;
@@ -684,7 +759,13 @@ fn camflow_zone(
  for (var j = 0; j <= 2 * r; j++) { gate = max(gate, zone_row[(i32(lid.y) + j) * 8 + i32(lid.x)]); }
  if (id.x < size.x && id.y < size.y) {
   let centre = 2.0 * vec2<f32>(id.xy) + 1.0;
-  textureStore(cam_zone_img, vec2<i32>(id.xy), vec4<f32>(stroke_halo(centre / inv_s), clamp(2.0 * gate, 0.0, 1.0), 0.0, 0.0));
+  let still = atomicLoad(&zone_error[0]);
+  let moved = max(atomicLoad(&zone_error[1]), atomicLoad(&zone_error[2]));
+  let release = gate > 0.0 && still > 64u * 6u && 5u * moved < 4u * still;
+  // Beyond the protected radius a redraw can land outside the patch.
+  // Keep the local occlusion choice there unless the camera fit is strong.
+  let rigid = release && (length(step) <= 28.0 * px || 6u * moved < still);
+  textureStore(cam_zone_img, vec2<i32>(id.xy), vec4<f32>(stroke_halo(centre / inv_s), clamp(2.0 * gate, 0.0, 1.0), f32(release), f32(rigid)));
  }
 }
 
@@ -694,11 +775,11 @@ fn still_luma(d: f32) -> f32 {
 }
 
 // `camflow_zone`'s band at source point q: x the stroke's rim, y the gate. Normalised by the band's
-// own storage.
-fn stroke_zone(q: vec2<f32>) -> vec2<f32> {
+// own storage. The last two channels flag an unconfirmed moving contour and a rigid fit.
+fn stroke_zone(q: vec2<f32>) -> vec4<f32> {
  let meta_size = vec2<f32>(textureDimensions(cam_meta_tex));
  let uv = camflow_uv_meta(q) * meta_size / (2.0 * vec2<f32>(textureDimensions(cam_zone_tex)));
- return textureSampleLevel(cam_zone_tex, lin_sampler, uv, 0.0).xy;
+ return textureSampleLevel(cam_zone_tex, lin_sampler, uv, 0.0);
 }
 
 fn stroke_lock(q: vec2<f32>) -> f32 {
@@ -801,14 +882,14 @@ fn rigid_frame(p: vec2<f32>, t: f32, shift: vec2<f32>, has_b: bool, scale: vec2<
 fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
  let t = clamp(pc.alpha, 0.0, 1.0);
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
- if (pc.nb[0].z > 0.5) {
+ let zone = stroke_zone(p_src);
+ if (pc.nb[0].z > 0.5 || zone.w > 0.5) {
   let frame = rigid_frame(p_src, t, shift, true, vec2<f32>(1.0));
   return sample_ar(frame, plane, p_src + (f32(frame) - t) * camera_step() - shift);
  }
  let cs = camflow_eval(p_src, t);
  let near_frame = select(1u, 0u, t < 0.5);
  let near_shift = select((1.0 - t) * camera_step() - shift, -(t * camera_step() + shift), t < 0.5);
- let zone = stroke_zone(p_src);
  var out_v = vec2<f32>(0.0);
  if (zone.y < 1.0 && cs.r_pm <= 0.151) {
   out_v = sample_ar(near_frame, plane, p_src + near_shift);
@@ -851,6 +932,7 @@ fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
    cam = mix(sample_ar(1u, plane, qb), sample_ar(0u, plane, qa), wa);
   }
   out_v = mix(out_v, cam, zone.y);
+  if (zone.z > 0.5) { return out_v; }
   // The band's 2x2 stillness would hold moving pixels beside still ones: this pixel decides its own.
   let rim = stroke_halo(p_src);
   let held = max(rim, zone.y * still_at(p_src));
@@ -1186,8 +1268,19 @@ fn classify(
   let hold_on = (pc.flags & 1u) == 0u && camera_moves();
   atomicStore(&hold[3], select(0u, 1u, warp_on) | select(0u, 2u, hold_on));
   let n = atomicLoad(&hold[5]);
-  let over = n > 0u && f32(atomicLoad(&hold[4])) > pc.hold_above * HOLD_UNIT * f32(n);
-  atomicStore(&hold[2], select(0u, 1u, atomicLoad(&hold[6]) != 0u || (over && atomicLoad(&hold[7]) != 0u)));
+  let limit = pc.hold_above * HOLD_UNIT * f32(n);
+  let residual = f32(atomicLoad(&hold[4]));
+  let moving = atomicLoad(&hold[7]) != 0u;
+  let over = n > 0u && residual > limit && moving;
+  let carry = atomicLoad(&hold[6]);
+  var pending = select(0u, 1u, carry != 0u || over);
+  // CamFlow can restart from a cold pair. Require three consecutive, clearly
+  // reliable pans first. A single dip below the cutoff would alternate cadence.
+  if ((pc.flags & 64u) != 0u && pending != 0u) {
+   let clean = moving && n > 0u && residual < 0.85 * limit;
+   pending = select(3u, carry - 1u, clean);
+  }
+  atomicStore(&hold[2], pending);
  }
 }
 // The cell's seeds. Not-camera evidence is a unit with no match within a unit of it (the
@@ -1384,8 +1477,8 @@ fn warp_weight(p: vec2<f32>, d: vec2<f32>) -> f32 {
  return 1.0 - (1.0 - w) * (store / over);
 }
 // The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
-// compression swamp it): every in-between picture is a, never a torn guess. A shot held once stays
-// held to its end: smooth and held pairs taking turns read worse than either.
+// compression swamp it): every in-between picture is a, never a torn guess. The classifier carries
+// the hold across pairs so borderline measurements do not change cadence every frame.
 fn held_pair() -> bool {
  if (pc.hold_above <= 0.0 || pc.alpha <= 0.0) { return false; }
  let n = atomicLoad(&hold[1]);
@@ -3056,7 +3149,8 @@ fn camflow_synth_rgb(
 ) -> vec3<f32> {
  let t = clamp(pc.alpha, 0.0, 1.0);
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
- if (pc.nb[0].z > 0.5) {
+ let zone = stroke_zone(p_src);
+ if (pc.nb[0].z > 0.5 || zone.w > 0.5) {
   let frame = rigid_frame(p_src, t, shift, has_b, to_out);
   let delta = ((f32(frame) - t) * camera_step() - shift) * to_out;
   return camflow_sample_rgb(frame, delta, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
@@ -3064,7 +3158,6 @@ fn camflow_synth_rgb(
  let cs = camflow_eval(p_src, t);
  let near_frame = select(1u, 0u, !has_b || t < 0.5);
  let near_shift = select(((1.0 - t) * camera_step() - shift) * to_out, -(t * camera_step() + shift) * to_out, near_frame == 0u);
- let zone = stroke_zone(p_src);
  var rigid_out = vec3<f32>(0.0);
  if (zone.y < 1.0 && cs.r_pm <= 0.151) {
   rigid_out = camflow_sample_rgb(near_frame, near_shift, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
@@ -3117,6 +3210,7 @@ fn camflow_synth_rgb(
    }
   }
   rigid_out = mix(rigid_out, cam, zone.y);
+  if (zone.z > 0.5) { return rigid_out; }
   let rim = stroke_halo(p_src);
   let src0 = fetch_rgb(0u, local_px, origin, out_size);
   var held: f32;

@@ -214,8 +214,7 @@ pub struct PairFlow {
     cam_flow: Option<Plane>,
     /// Full-internal-res metadata `rgba8unorm` (`occ_m, rigidity_r, fb_trust, fixed_stroke`).
     cam_meta: Option<Plane>,
-    /// Half of `cam_meta` per side, `rgba8unorm`: around its fixed strokes, how still the picture
-    /// stands (held at a), the gate where the synthesis reads it and the band itself.
+    /// Half of `cam_meta` per side, `rgba8unorm`: stroke rim, gate, moving contour, rigid motion.
     cam_zone: Option<Plane>,
     /// True once `CamFlow` produced valid flow/meta for the current pair.
     has_camflow: std::sync::atomic::AtomicBool,
@@ -736,14 +735,15 @@ pub struct Motion {
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
     /// Keeps the last pair classified: its shot and its flow. The next classified pair of the same shot
-    /// starts from it, so a shot held once stays held (one change of state per shot).
+    /// starts from it, including the recovery countdown for Camera mode.
     shot: Option<(u64, Arc<PairFlow>)>,
     /// In-house neural `CamFlow v1` runner for `Camera` / `Full` interpolation.
     camflow: Option<rpv_nn::CamFlow>,
     camflow_cmds: [vk::CommandBuffer; 2],
     camflow_slot: usize,
     camflow_in_flight: [Option<ClassifyInFlight>; 2],
-    camflow_last_shot: Option<u64>,
+    /// Shot, last picture and analysis timeline value of the last successful CamFlow pair.
+    camflow_history: Option<(u64, u64, u64)>,
     dummy_cam_flow: Option<Plane>,
     dummy_cam_meta: Option<Plane>,
     camflow_stats: CamFlowStats,
@@ -1074,7 +1074,7 @@ impl Motion {
     /// Attach a lazily constructed `CamFlow` runner and drop idle pre-attach `PairFlow`s lacking `cam_flow`.
     pub fn attach_camflow(&mut self, cf: rpv_nn::CamFlow) {
         self.camflow = Some(cf);
-        self.camflow_last_shot = None;
+        self.camflow_history = None;
         self.flows.retain(|f| f.cam_flow.is_some());
     }
 
@@ -1208,7 +1208,7 @@ impl Motion {
             camflow_cmds,
             camflow_slot: 0,
             camflow_in_flight: [None, None],
-            camflow_last_shot: None,
+            camflow_history: None,
             dummy_cam_flow: Some(dummy_cam_flow),
             dummy_cam_meta: Some(dummy_cam_meta),
             camflow_stats: CamFlowStats::default(),
@@ -3309,7 +3309,7 @@ impl Motion {
         {
             self.release_after([c._a.lease, c._b.lease], 0, c.value, 0);
         }
-        self.camflow_last_shot = None;
+        self.camflow_history = None;
         if let Some(est) = self.estimator.as_mut() {
             est.pyramid_ids = [0, 0];
         }
@@ -3374,7 +3374,7 @@ impl Motion {
         }
         if stats.verdict() != PairVerdict::Motion {
             if stats.verdict() == PairVerdict::Cut {
-                self.camflow_last_shot = None;
+                self.camflow_history = None;
             }
             if detail == AnalysisDetail::CameraOnly && self.camflow.is_some() {
                 self.camflow_stats.non_motion += 1;
@@ -3393,7 +3393,7 @@ impl Motion {
                 } else {
                     self.camflow_stats.skip_held += 1;
                 }
-                self.camflow_last_shot = None;
+                self.camflow_history = None;
                 flow.has_camflow.store(false, Ordering::Release);
                 let _ = self.same_shot(&pair, &flow);
                 flow.classify_ready.store(0, Ordering::Release);
@@ -3420,9 +3420,12 @@ impl Motion {
                     .inspect_err(|_| self.uncertain = true)?;
             }
             let run_hold_classify = detail == AnalysisDetail::CameraOnly && flow.is_nvof;
-            let (earlier, prev_cam_val, p_cls) = if run_hold_classify {
-                let earlier = self.same_shot(&pair, &flow);
-                let prev_cam_val = self.camflow_in_flight[cslot ^ 1].as_ref().map(|c| c.value);
+            let earlier = if detail == AnalysisDetail::CameraOnly {
+                self.same_shot(&pair, &flow)
+            } else {
+                None
+            };
+            let p_cls = if run_hold_classify {
                 let mut p_cls = self.params(&a);
                 p_cls.glob_x = stats.global[0] / self.scale as f32;
                 p_cls.glob_y = stats.global[1] / self.scale as f32;
@@ -3445,18 +3448,35 @@ impl Motion {
                         (21, &flow.warp),
                     ],
                 );
-                (earlier, prev_cam_val, Some(p_cls))
+                Some(p_cls)
             } else {
-                (None, None, None)
+                None
             };
             // `camflow_zone`: the band around the fixed strokes, once per pair from the meta.
+            // Only an adjacent pair can corroborate a fixed stroke. The timeline value
+            // distinguishes it from a previously classified pair after a pool reuse.
+            let prev_cam_val = earlier
+                .as_ref()
+                .map(|e| e.camflow_ready.load(Ordering::Acquire));
+            let prev_meta = earlier.as_ref().and_then(|e| {
+                let ready = prev_cam_val?;
+                (ready != 0 && self.camflow_history == Some((pair.shot, pair.a, ready)))
+                    .then_some(e.cam_meta.as_ref()?.shader)
+            });
             self.bind(
                 self.zone_sets[cslot],
-                &[(25, meta_img.shader), (26, zone_img.native)],
+                &[
+                    (11, a.luma),
+                    (13, b.luma),
+                    (25, meta_img.shader),
+                    (26, zone_img.native),
+                    (27, prev_meta.unwrap_or(meta_img.shader)),
+                ],
                 &[],
             );
             let mut p_zone = self.params(&a);
             p_zone.flags = 16;
+            p_zone.count = u32::from(prev_meta.is_some());
             // The gate grows with the camera step.
             p_zone.glob_x = stats.global[0] / self.scale as f32;
             p_zone.glob_y = stats.global[1] / self.scale as f32;
@@ -3482,8 +3502,9 @@ impl Motion {
                 cam_cmd,
                 &[flow_img.image, meta_img.image, zone_img.image],
             );
-            let reset_prev = self.camflow_last_shot != Some(pair.shot);
-            self.camflow_last_shot = Some(pair.shot);
+            let reset_prev = self
+                .camflow_history
+                .is_none_or(|(shot, _, _)| shot != pair.shot);
             let to_cam_in = |f: &GpuFrame| rpv_nn::CamFrameIn {
                 id: f.identity(),
                 luma: f.luma,
@@ -3585,12 +3606,11 @@ impl Motion {
                     .map_err(vk_error)?;
             }
             let mut waits = vec![a.ready, b.ready];
-            if earlier.is_some()
-                && let Some(val) = prev_cam_val
-            {
+            if let Some(val) = prev_cam_val.filter(|&value| value != 0) {
                 waits.push((self.analysis_timeline.handle, val));
             }
             let cam_done = self.submit_analysis(cam_cmd, &waits)?;
+            self.camflow_history = Some((pair.shot, pair.b, cam_done));
             flow.camflow_ready.store(cam_done, Ordering::Release);
             flow.has_camflow.store(true, Ordering::Release);
             self.camflow_in_flight[cslot] = Some(ClassifyInFlight {
@@ -3601,9 +3621,6 @@ impl Motion {
                 _earlier: earlier,
             });
             if detail == AnalysisDetail::CameraOnly {
-                if !flow.is_nvof {
-                    let _ = self.same_shot(&pair, &flow);
-                }
                 flow.classify_ready.store(0, Ordering::Release);
                 flow.classified.store(pair.a, Ordering::Release);
                 return Ok(Some(pair));
