@@ -14,7 +14,7 @@ struct Params {
  hold_above: f32,            // synth: hold the pair whose camera-compensated difference exceeds this (8-bit levels; 0 off)
  flags: u32,                 // classify bit 0: skip match_bits; bit 1: skip hold_cell
  nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight;
-                             // synth: nb[0].xy, the camera correction at a (where a held pair shows a)
+                             // synth: nb[0].xy, the camera correction at a, .z verified rigid pair
 }
 var<immediate> pc: Params;
 @group(0) @binding(0) var a_y: texture_2d<f32>;
@@ -98,7 +98,8 @@ fn luma(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // stats: [0] consistent textured points, [1] histogram samples, [2] textured points,
 // [3] sum of |a-b| in 1/1020, [4] largest 8x8 block mean |a-b| in 1/1020, [5] points,
-// [6] estimator camera S10.5 word, [7] near_x count (native), [8] near_y count (native), [9] spare,
+// [6] estimator camera S10.5 word, [7] near_x count (native), [8] near_y count (native),
+// [9] native: exact difference until dup_gate, then verified rigid motion; NVOF: camera y,
 // [10..] flow histograms of consistent textured points: x then y, BINS bins of 1/8 flow pixel.
 // Flat areas carry no motion evidence (the accelerator reports zero there), so they do not vote.
 const BINS: u32 = 2048u;
@@ -786,10 +787,25 @@ fn behind_stroke(w0: f32, k0: f32, k1: f32) -> f32 {
  return w0 + (1.0 - w0) * k1 * (1.0 - k0) - w0 * k0 * (1.0 - k1);
 }
 
+// A verified translation carries the complete stroke. At the leading and
+// trailing edges the nearer frame may not contain it yet (or any more).
+fn rigid_frame(p: vec2<f32>, t: f32, shift: vec2<f32>, has_b: bool, scale: vec2<f32>) -> u32 {
+ if (!has_b) { return 0u; }
+ let near = select(1u, 0u, t < 0.5);
+ let q = p + (f32(near) - t) * camera_step() - shift;
+ let inset = vec2<f32>(0.5) / scale;
+ let visible = all(q >= inset) && all(q <= vec2<f32>(f32(pc.w), f32(pc.h)) - inset);
+ return select(1u - near, near, visible);
+}
+
 fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
  let t = clamp(pc.alpha, 0.0, 1.0);
- let cs = camflow_eval(p_src, t);
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ if (pc.nb[0].z > 0.5) {
+  let frame = rigid_frame(p_src, t, shift, true, vec2<f32>(1.0));
+  return sample_ar(frame, plane, p_src + (f32(frame) - t) * camera_step() - shift);
+ }
+ let cs = camflow_eval(p_src, t);
  let near_frame = select(1u, 0u, t < 0.5);
  let near_shift = select((1.0 - t) * camera_step() - shift, -(t * camera_step() + shift), t < 0.5);
  let zone = stroke_zone(p_src);
@@ -3039,8 +3055,13 @@ fn camflow_synth_rgb(
  has_b: bool,
 ) -> vec3<f32> {
  let t = clamp(pc.alpha, 0.0, 1.0);
- let cs = camflow_eval(p_src, t);
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ if (pc.nb[0].z > 0.5) {
+  let frame = rigid_frame(p_src, t, shift, has_b, to_out);
+  let delta = ((f32(frame) - t) * camera_step() - shift) * to_out;
+  return camflow_sample_rgb(frame, delta, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+ }
+ let cs = camflow_eval(p_src, t);
  let near_frame = select(1u, 0u, !has_b || t < 0.5);
  let near_shift = select(((1.0 - t) * camera_step() - shift) * to_out, -(t * camera_step() + shift) * to_out, near_frame == 0u);
  let zone = stroke_zone(p_src);
@@ -3461,21 +3482,27 @@ fn est_sad(s: u32, origin: vec2<i32>, v: vec2<i32>) -> f32 {
  }
  return select(1e9, sum * 64.0 / n, n >= 16.0);
 }
-fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec2<f32> {
+fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec3<f32> {
  let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
  var sum_m = 0.0;
  var n_m = 0.0;
  var sum_s = 0.0;
  var n_s = 0.0;
+ var peak = 0.0;
  for (var j = -2; j < 6; j++) {
   for (var i = -2; i < 6; i++) {
    let p = origin + vec2<i32>(i, j);
    if (est_inside(p, size)) {
     let va = est_at(0u, 0u, p, size, 0u);
-    sum_s += abs(va - est_at(1u, 0u, p, size, 0u));
+    let fixed_error = abs(va - est_at(1u, 0u, p, size, 0u));
+    sum_s += fixed_error;
     n_s += 1.0;
     if (est_inside(p + v, size)) {
-     sum_m += abs(va - est_at(1u, 0u, p + v, size, 0u));
+     let d = abs(va - est_at(1u, 0u, p + v, size, 0u));
+     sum_m += d;
+     // Even one stationary mark can share its block with a strong pan.
+     let fixed_mark = d > 7.0 / 255.0 && fixed_error <= 7.0 / 255.0;
+     peak = max(peak, select(d, 1.0, fixed_mark));
      n_m += 1.0;
     }
    }
@@ -3483,7 +3510,7 @@ fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec2<f32> {
  }
  let moved = select(1e9, sum_m * 64.0 / n_m, n_m >= 16.0);
  let stays = select(1e9, sum_s * 64.0 / n_s, n_s >= 16.0);
- return vec2<f32>(moved, stays);
+ return vec3<f32>(moved, stays, peak);
 }
 fn est_inside(p: vec2<i32>, size: vec2<i32>) -> bool {
  return all(p >= vec2<i32>(0)) && all(p < size);
@@ -4326,8 +4353,13 @@ fn est_upsample_l2(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // The camera by the whole picture, as a viewer judges it: spatial 16x16 tiles × 16-candidate chunks
 // accumulate into fixed-point u32 sums in `out[sums..]`.
-var<workgroup> global_tile_b: array<f32, 1296>;
+var<workgroup> global_tile_b: array<f32, 3844>;
 var<workgroup> global_sums4: array<vec4<f32>, 32>;
+// CamFlow's first search spans +/-64 source pixels with 4 px spacing near
+// zero and 8 px outside. Tile width is at most 30 + 2 * 16 = 62.
+fn est_offset(q: i32) -> i32 {
+ return select(q, q + sign(q) * max(abs(q) - 4, 0), pc.count == 2u);
+}
 fn est_centre(level: u32) -> vec2<i32> {
  if (pc.nb[2].z > 0.5) { return vec2<i32>(0); } // the first search starts from no motion
  return vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[1].y)]))) / 32.0 / f32(1u << level)));
@@ -4362,12 +4394,23 @@ fn est_global(
  let ly = li / 16u;
  let gx = i32(wg.x * 16u + lx);
  let gy = i32(wg.y * 16u + ly);
- let in_bounds = gx < cols && gy < rows;
- let p = lo + vec2<i32>(gx, gy) * step;
+ // Use the entire overlap for CamFlow. A central window or gaps between
+ // tiles can hide a whole credit line. Stagger the sampling phase across
+ // rows and columns so a periodic stroke cannot fall between all samples.
+ let wide = pc.nb[0].z > 0.5;
+ let span = select(15 * step + 1, select(16 * step, 30, step == 2), wide);
+ let tile = select(lo, vec2<i32>(0), wide) + vec2<i32>(wg.xy) * 16 * step;
+ let local = vec2<i32>(i32(lx), i32(ly));
+ var offset = local * step;
+ if (wide) { offset = min(offset + local.yx % vec2<i32>(step), vec2<i32>(span - 1)); }
+ let p = tile + offset;
+ var in_bounds = gx < cols && gy < rows;
+ if (wide) { in_bounds = est_inside(p, size) && est_inside(p + centre, size); }
  let a_val = select(0.0, est_at(0u, pc.count, p, size, off), in_bounds);
 
- let b_origin = lo + vec2<i32>(i32(wg.x) * 16, i32(wg.y) * 16) * step + centre - r;
- let bw = 15 * step + 2 * r + 1;
+ let halo = est_offset(r);
+ let b_origin = tile + centre - halo;
+ let bw = span + 2 * halo;
  let b_total = u32(bw * bw);
  for (var idx = li; idx < b_total; idx += 256u) {
   let bx = i32(idx) % bw;
@@ -4390,7 +4433,7 @@ fn est_global(
     let is_still = base_c == still_cand;
     let ox = select(i32(base_c) % side - r, 0, is_still);
     let oy = select(i32(base_c) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v0 = min(abs(a_val - b_val), clip);
    }
    let c1 = base_c + 1u;
@@ -4398,7 +4441,7 @@ fn est_global(
     let is_still = c1 == still_cand;
     let ox = select(i32(c1) % side - r, 0, is_still);
     let oy = select(i32(c1) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v1 = min(abs(a_val - b_val), clip);
    }
    let c2 = base_c + 2u;
@@ -4406,7 +4449,7 @@ fn est_global(
     let is_still = c2 == still_cand;
     let ox = select(i32(c2) % side - r, 0, is_still);
     let oy = select(i32(c2) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v2 = min(abs(a_val - b_val), clip);
    }
    let c3 = base_c + 3u;
@@ -4414,7 +4457,7 @@ fn est_global(
     let is_still = c3 == still_cand;
     let ox = select(i32(c3) % side - r, 0, is_still);
     let oy = select(i32(c3) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v3 = min(abs(a_val - b_val), clip);
    }
   }
@@ -4446,7 +4489,8 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
  let sums = u32(pc.nb[1].z);
  let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
  let step = i32(pc.nb[2].y);
- let n = f32(max(size.x / 2 / step, 1) * max(size.y / 2 / step, 1));
+ let divisor = select(2, 1, pc.nb[0].z > 0.5);
+ let n = f32(max(size.x / divisor / step, 1) * max(size.y / divisor / step, 1));
  var my_val = 0xffffffffu;
  var my_idx = 0u;
  for (var i = li; i < total; i += 64u) {
@@ -4468,7 +4512,8 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
   workgroupBarrier();
  }
  if (li == 0u) {
-  let best_i = i32(ep_idx[0]);
+  // A flat match must not bias every refinement towards the top left.
+  let best_i = select(i32(ep_idx[0]), i32(total / 2u), atomicLoad(&out[sums + total / 2u]) == ep_val[0]);
   let best = vec2<i32>(best_i % side, best_i / side);
   let lowest = f32(ep_val[0]) / (4096.0 * n);
   var f = vec2<f32>(best - r);
@@ -4478,12 +4523,15 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
   if (best.y > 0 && best.y < side - 1) {
    f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1), n), lowest, est_mean(sums, side, best + vec2<i32>(0, 1), n));
   }
+  if (pc.count == 2u) {
+   f += sign(f) * max(abs(f) - 4.0, vec2<f32>(0.0));
+  }
   var camera = (vec2<f32>(est_centre(pc.count)) + f) * f32(1u << pc.count);
   // Drawings animated over a still camera leave a shallow best match elsewhere: on the first,
   // coarsest search (grain smoothed away there, so a real pan wins by far) a camera off standing
   // still must beat it by a clear margin.
   let moved = any(est_centre(pc.count) + best - r != vec2<i32>(0));
-  if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
+  if (pc.nb[2].z > 0.5 && moved && lowest >= EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
    camera = vec2<f32>(0.0);
   }
   let word = vec2<i32>(round(camera * 32.0));
@@ -4498,22 +4546,29 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
 }
 const EST_STILL_GAIN: f32 = 0.9;
 // After the camera search: 64 parallel workgroups vote on standing still vs camera-moved.
-var<workgroup> settle_votes: array<atomic<u32>, 4>;
+var<workgroup> settle_votes: array<atomic<u32>, 5>;
+fn settle_grid() -> vec2<u32> {
+ let stride = select(3u, 2u, pc.nb[2].z > 0.5);
+ return (vec2<u32>(pc.nb[2].xy) + stride - 1u) / stride;
+}
 @compute @workgroup_size(256)
 fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  let at = u32(pc.nb[1].y);
  let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
  if (all(camera == vec2<i32>(0))) { return; }
- if (li < 4u) { atomicStore(&settle_votes[li], 0u); }
+ if (li < 5u) { atomicStore(&settle_votes[li], 0u); }
  workgroupBarrier();
- let grid = vec2<u32>(u32(pc.nb[2].x) + 2u, u32(pc.nb[2].y) + 2u) / 3u;
+ let grid = settle_grid();
  var follow = 0u;
  var still = 0u;
  var dim_follow = 0u;
  var dim_still = 0u;
+ var residual = 0u;
  let total = grid.x * grid.y;
  for (var i = wg.x * 256u + li; i < total; i += 64u * 256u) {
-  let origin = vec2<i32>(vec2<u32>(i % grid.x, i / grid.x) * 12u);
+  // A 12-pixel stride leaves 4-pixel gaps where a fine fixed caption can hide.
+  let tile = vec2<u32>(i % grid.x, i / grid.x);
+  let origin = vec2<i32>(select(tile * 12u, tile * 8u + 2u, pc.nb[2].z > 0.5));
   let pair_sad = est_sad_pair(origin, camera);
   let moved = pair_sad.x;
   let stays = pair_sad.y;
@@ -4524,7 +4579,16 @@ fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   still += select(0u, 1u, counts && moved > 1.5 * clear && stays < moved);
   // CamFlow: a bright moving subject can outvote a dim wall. Count the
   // same matches down to half a luma level as a separate coverage check.
-  if (pc.nb[2].z > 0.5 && counts) {
+  if (pc.nb[2].z > 0.5) {
+   // Check every overlapping pixel at the integer shift. Compression at a
+   // keyframe can change a handful of edge samples. Allow that only where
+   // the same block matches the camera at least four times better than still.
+   if (pair_sad.z > 0.0) {
+    let quiet = pair_sad.z <= 7.0 / 255.0 && (!counts || moved <= 64.0 / 255.0);
+    let aligned = counts && 4.0 * moved < stays && moved <= 64.0 * 3.0 / 255.0 && pair_sad.z <= 0.2;
+    residual |= select(2u, 1u, quiet || aligned);
+   }
+   if (!counts) { continue; }
    let dim = 1.5 * max(min(moved, stays), EST_FLAT * 0.25);
    dim_follow += select(0u, 1u, stays > dim && moved < stays);
    dim_still += select(0u, 1u, moved > dim && stays < moved);
@@ -4534,11 +4598,14 @@ fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
  atomicAdd(&settle_votes[1], still);
  if (dim_follow > 0u) { atomicAdd(&settle_votes[2], dim_follow); }
  if (dim_still > 0u) { atomicAdd(&settle_votes[3], dim_still); }
+ // Bit 0: a small residual. Bit 1: the integer shift cannot explain this tile.
+ if (residual != 0u) { atomicOr(&settle_votes[4], residual); }
  workgroupBarrier();
- if (li < 4u) {
+ if (li < 5u) {
   let sums = u32(pc.nb[1].z);
   let votes = atomicLoad(&settle_votes[li]);
-  if (votes > 0u) { atomicAdd(&out[sums + li], votes); }
+  if (li == 4u) { atomicOr(&out[sums + li], votes); }
+  else if (votes > 0u) { atomicAdd(&out[sums + li], votes); }
  }
 }
 @compute @workgroup_size(1)
@@ -4551,19 +4618,27 @@ fn est_settle_finish() {
   let still = atomicLoad(&out[sums + 1u]);
   let dim_follow = atomicLoad(&out[sums + 2u]);
   let dim_still = atomicLoad(&out[sums + 3u]);
-  let grid = (vec2<u32>(pc.nb[2].xy) + 2u) / 3u;
+  let grid = settle_grid();
+  let fitted = vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0;
+  let near_integer = all(abs(fitted - vec2<f32>(camera)) <= vec2<f32>(0.125));
+  let residual = atomicLoad(&out[sums + 4u]);
   // A fixed caption alone cannot veto a pan. Both votes must favor stillness
   // and the lower-contrast matches must cover at least a fifth of the frame.
   let fixed_scenery = still > follow && dim_still > dim_follow && dim_still * 5u >= grid.x * grid.y;
   if (still > 2u * follow || fixed_scenery) {
    atomicStore(&out[at], 0u);
    atomicStore(&out[at + 1u], 0u);
+  } else if (pc.nb[2].z > 0.5 && follow >= 3u && still == 0u && (residual == 0u || (near_integer && residual == 1u))) {
+   atomicStore(&out[at], est_pack(camera * 32));
+   atomicStore(&out[at + 1u], est_pack(-camera * 32));
+   atomicStore(&stats[9], 1u);
   }
  }
  atomicStore(&out[sums], 0u);
  atomicStore(&out[sums + 1u], 0u);
  atomicStore(&out[sums + 2u], 0u);
  atomicStore(&out[sums + 3u], 0u);
+ atomicStore(&out[sums + 4u], 0u);
 }
 fn est_mean(sums: u32, side: i32, q: vec2<i32>, n: f32) -> f32 {
  return f32(atomicLoad(&out[sums + u32(q.y * side + q.x)])) / (4096.0 * n);

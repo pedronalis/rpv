@@ -228,6 +228,8 @@ pub struct Pair {
     pub b: u64,
     pub stats: PairStats,
     flow: Option<Arc<PairFlow>>,
+    /// The sampled picture agrees with one integer translation, including its edges.
+    rigid: bool,
     /// The shot the analysis put the pair in ([`Motion::shot_of`]).
     shot: u64,
 }
@@ -587,7 +589,18 @@ const LEVELS: usize = 4;
 /// blurs the blocks' vote away); level 0 settles the fraction.
 const GLOBAL_SEARCH: [(usize, u32, u32); 3] = [(3, 8, 1), (1, 2, 1), (0, 2, 2)];
 // The largest square of candidates, and no motion after it.
-const GLOBAL_CANDIDATES: u64 = 17 * 17 + 1;
+const GLOBAL_CANDIDATES: u64 = 21 * 21 + 1;
+
+fn global_search(camflow: bool) -> [(usize, u32, u32); 3] {
+    if camflow {
+        // At 1/8 scale, a repeated glyph one space away can align better than the
+        // actual half-step. Sample at 1/4, with wider spacing past 16 px (est_offset).
+        [(2, 10, 2), (1, 2, 2), (0, 2, 3)]
+    } else {
+        GLOBAL_SEARCH
+    }
+}
+
 /// The statistics word holding our estimator's camera (S10.5 pair, x low).
 const CAMERA_WORD: usize = 6;
 /// Our estimator's working memory: the pyramid levels below the flow resolution (one buffer per
@@ -2308,7 +2321,8 @@ impl Motion {
             } else {
                 None
             };
-            let precomputed = self.native_indirect_table(detail.coarse_flow());
+            let camflow_only = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
+            let precomputed = self.native_indirect_table(detail.coarse_flow(), camflow_only);
             let pre_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(precomputed.as_ptr().cast(), precomputed.len() * 4)
             };
@@ -2408,7 +2422,6 @@ impl Motion {
                 detail,
             );
             self.record_stats_into(cmd, a, b, &flow, &p, true);
-            let camflow_only = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
             if detail != AnalysisDetail::LockOnly {
                 let layout = self.resources.pipeline_layout;
                 let mut p_cg = p;
@@ -2715,7 +2728,7 @@ impl Motion {
         )?;
         Ok(flowed)
     }
-    fn native_indirect_table(&self, coarse_only: bool) -> [u32; INDIRECT_SLOTS * 3] {
+    fn native_indirect_table(&self, coarse_only: bool, camflow: bool) -> [u32; INDIRECT_SLOTS * 3] {
         let est = self.estimator.as_ref().unwrap();
         let mut table = [0u32; INDIRECT_SLOTS * 3];
         let mut set_slot = |slot: usize, x: u32, y: u32, z: u32| {
@@ -2723,12 +2736,19 @@ impl Motion {
             table[slot * 3 + 1] = y;
             table[slot * 3 + 2] = z;
         };
-        for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
+        for (n, (level, radius, step)) in global_search(camflow).into_iter().enumerate() {
             let e = est.levels[level].0;
             let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
             let cands_per_wg = if num_cands <= 32 { 32 } else { 16 };
-            let cols = (e.width / 2 / step).max(1);
-            let rows = (e.height / 2 / step).max(1);
+            let samples = |n: u32| {
+                if camflow {
+                    n.div_ceil(step)
+                } else {
+                    (n / 2 / step).max(1)
+                }
+            };
+            let cols = samples(e.width);
+            let rows = samples(e.height);
             let slot = match n {
                 0 => 0,
                 1 => 3,
@@ -2800,6 +2820,7 @@ impl Motion {
             &[
                 (17, &est.pyramid[slot_a]),
                 (18, &est.pyramid[slot_b]),
+                (8, &self.stats_gpu),
                 (9, &est.vectors),
             ],
         );
@@ -2850,13 +2871,14 @@ impl Motion {
                 );
                 transfer_to_compute_barrier(&d, cmd);
             }
-            for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
+            let camflow = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
+            for (n, (level, radius, step)) in global_search(camflow).into_iter().enumerate() {
                 let (e, at) = est.levels[level];
                 let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
                 let mut p = *base;
                 p.count = level as u32;
                 let [w, h] = size(e);
-                p.nb[0] = [w, h, 0.0, 0.0];
+                p.nb[0] = [w, h, f32::from(camflow), 0.0];
                 p.nb[1] = [
                     at as f32,
                     est.camera_at(0) as f32,
@@ -2908,7 +2930,6 @@ impl Motion {
                 let [w, h] = size(est.levels[0].0);
                 p.nb[0] = [w, h, 0.0, 0.0];
                 p.nb[1] = [0.0, est.camera_at(0) as f32, est.sums_at() as f32, 0.0];
-                let camflow = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
                 p.nb[2] = [grid.0 as f32, grid.1 as f32, f32::from(camflow), 0.0];
                 push(&p);
                 d.cmd_bind_pipeline(
@@ -3341,6 +3362,7 @@ impl Motion {
             b: b_id,
             stats,
             flow: Some(flow.clone()),
+            rigid: !flow.is_nvof && word(9) != 0,
             shot: self.shot_of(a_id, b_id, &stats),
         };
         if detail == AnalysisDetail::CameraOnly {
@@ -3748,6 +3770,7 @@ impl Motion {
             b,
             stats,
             flow: None,
+            rigid: false,
             shot: self.shot_of(a, b, &stats),
         })
     }
@@ -4015,7 +4038,7 @@ impl Motion {
         p.shift_x = shift[0];
         p.shift_y = shift[1];
         p.hold_above = self.hold_above;
-        p.nb[0] = [shift_at_a[0], shift_at_a[1], 0.0, 0.0];
+        p.nb[0] = [shift_at_a[0], shift_at_a[1], f32::from(pair.rigid), 0.0];
         let use_camflow = !local
             && alpha > 0.0
             && flow.has_camflow.load(Ordering::Acquire)
@@ -4330,7 +4353,7 @@ impl Motion {
         p.shift_x = shift[0];
         p.shift_y = shift[1];
         p.hold_above = self.hold_above;
-        p.nb[0] = [shift_at_a[0], shift_at_a[1], 0.0, 0.0];
+        p.nb[0] = [shift_at_a[0], shift_at_a[1], f32::from(pair.rigid), 0.0];
         p.nb[1] = [
             f32::from_bits(target.canvas[0]),
             f32::from_bits(target.canvas[1]),

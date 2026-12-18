@@ -4802,6 +4802,203 @@ fn camflow_preserves_native_grain_variance() {
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_rolling_credits_keep_their_strokes() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    // Cover the half-resolution flow path as well as the native 720p path.
+    for (w, h, lines) in [
+        (
+            1280usize,
+            720usize,
+            &[
+                (104, 20, 0, -6, true),
+                (606, 43, 0, -6, true),
+                (-9, 43, 0, -6, true),
+                (690, 43, 0, 4, false),
+                (315, 43, 12, 0, false),
+                (310, 43, 0, -18, true),
+            ][..],
+        ),
+        (3840, 2160, &[(1998, 43, 0, -12, true)][..]),
+    ] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.prepare(false, None).unwrap();
+        // Include strokes crossing the image boundary and others wider than a step.
+        for &(top, height, dx, dy, white) in lines {
+            let ink = |x: i32, y: i32| {
+                let u = x - 411;
+                let v = y - top;
+                (0..457).contains(&u)
+                    && (0..height).contains(&v)
+                    && (u % 37 < 3
+                        || (u % 37 < 26 && (v < 3 || (16..24).contains(&v)))
+                        || (u % 37 > 22 && u % 37 < 26 && v < 33))
+            };
+            let frame = |t: i32| {
+                picture(
+                    w,
+                    h,
+                    false,
+                    t as i64,
+                    &|x, y| {
+                        if ink(x as i32 - t * dx, y as i32 - t * dy) == white {
+                            235.0
+                        } else {
+                            16.0
+                        }
+                    },
+                    &|_, _, _| 128.0,
+                )
+            };
+            let a = motion.upload(&frame(0)).unwrap();
+            let b = motion.upload(&frame(1)).unwrap();
+            let pair = motion
+                .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+                .unwrap();
+            assert_eq!(
+                pair.stats.global,
+                [dx as f32, dy as f32],
+                "line at {top}: {:?}",
+                pair.stats
+            );
+            assert!(motion.camflow_ran(&pair), "line at {top}: {:?}", pair.stats);
+            for t in [0.25, 0.5, 0.75] {
+                let mid = motion
+                    .synth(&pair, &a, &b, &a, &b, t, [0.0; 2], [0.0; 2], false)
+                    .unwrap();
+                wait(&ctx, &mid);
+                let mut errors = 0;
+                for (i, &level) in levels(&mid)[0].iter().enumerate() {
+                    let x = (i % w) as f32 - t * dx as f32;
+                    let y = (i / w) as f32 - t * dy as f32;
+                    // A subpixel sample between ink and paper is deliberately grey.
+                    let lit = ink(x.floor() as i32, y.floor() as i32) == white;
+                    if lit == (ink(x.ceil() as i32, y.ceil() as i32) == white)
+                        && lit != (level > 125.0)
+                    {
+                        errors += 1;
+                    }
+                }
+                assert_eq!(errors, 0, "t={t}, line at {top}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
+fn camflow_rolling_credits_survive_compression_at_keyframes() {
+    ensure_camflow_bundle();
+    let orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.\
+               H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.\
+               That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv";
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let path = excerpt("orb01-1437.75-0.32.mkv", orb, "1437.75", "0.32");
+    let frames = decode(&path, &ctx);
+    assert!(frames.len() >= 12);
+    let mut motion = Motion::new(&ctx, 1920, 1080, 41_708_333).unwrap();
+    motion.prepare(false, Some(frames[0].extent())).unwrap();
+    let (w, mut prev) = luma(&frames[0]);
+    for (i, pair) in frames.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        let p = motion
+            .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert_eq!(p.stats.global, [0.0, -6.0], "pair {i}");
+        assert!(motion.camflow_ran(&p));
+        let mid = motion
+            .synth(&p, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        wait(&ctx, &mid);
+        let (_, next) = luma(b);
+        let (_, generated) = luma(&mid);
+        // Only judge strokes or background agreed on by both source pictures.
+        for j in 0..prev.len() - 6 * w {
+            let (x, y, z) = (prev[j + 6 * w], next[j], generated[j + 3 * w]);
+            assert!(
+                !(x.min(y) > 180.0 && z < 100.0 || x.max(y) < 40.0 && z > 120.0),
+                "pair {i}, pixel {j}: {x} -> {z} -> {y}"
+            );
+        }
+        prev = next;
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_keeps_subpixel_pans_and_thin_overlays() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    for step in [6.5, 6.0, 8.0] {
+        let frame = |t| {
+            picture(
+                w,
+                h,
+                false,
+                t,
+                &|x, y| {
+                    let u = x as f64 - step * t as f64;
+                    if step == 6.5 {
+                        // Low absolute error at either integer, but neither matches.
+                        (128.0 + 18.0 * (u / 11.0).sin() + 6.0 * (y as f64 / 9.0).cos()) as f32
+                    } else if step == 8.0 && (336..344).contains(&y) {
+                        // A four-pixel dash shares a block with strongly moving scenery.
+                        if y < 343 {
+                            64.0 + 64.0 * ((u as i32).div_euclid(8) & 1) as f32
+                        } else if (504..508).contains(&x) {
+                            224.0
+                        } else {
+                            184.0
+                        }
+                    } else if step == 6.0
+                        && (342..345).contains(&y)
+                        && (501..763).contains(&x)
+                        && x % 13 < 5
+                    {
+                        235.0
+                    } else {
+                        camflow_bg(u, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            )
+        };
+        let a = motion.upload(&frame(0)).unwrap();
+        let b = motion.upload(&frame(1)).unwrap();
+        let pair = motion
+            .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert!(motion.camflow_ran(&pair), "{:?}", pair.stats);
+        assert!(
+            (pair.stats.global[0] - step as f32).abs() < 0.2,
+            "{:?}",
+            pair.stats
+        );
+        if step != 6.5 {
+            let mid = motion
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+                .unwrap();
+            wait(&ctx, &mid);
+            let y = &levels(&mid)[0];
+            if step == 8.0 {
+                let dash = &y[343 * w + 504..343 * w + 508];
+                assert!(dash.iter().all(|v| *v > 204.0), "{dash:?}");
+                continue;
+            }
+            assert!(
+                (501..763)
+                    .filter(|x| x % 13 < 5)
+                    .all(|x| y[343 * w + x] > 200.0)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
 fn camflow_keeps_a_pan_with_a_fixed_caption_on_one_edge() {
     ensure_camflow_bundle();
     let ctx = Arc::new(DeviceContext::headless().unwrap());

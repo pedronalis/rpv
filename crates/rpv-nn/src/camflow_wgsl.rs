@@ -989,8 +989,11 @@ for (var col = 0u; col < 2u; col++) {{
   let ub = (clamp(pf - cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
   let df_v = abs(a0 - textureSampleLevel(pic1_tex, lin_samp, uf, 0.0).xyz);
   let db_v = abs(b0 - textureSampleLevel(pic0_tex, lin_samp, ub, 0.0).xyz);
-  let e_fwd = max(df_v.x, max(df_v.y, df_v.z));
-  let e_bwd = max(db_v.x, max(db_v.y, db_v.z));
+  // A clipped sample beyond the visible picture is not evidence of a fixed stroke.
+  let valid_fwd = all(pf + cam_step >= vec2<f32>(0.0)) && all(pf + cam_step <= lim);
+  let valid_bwd = all(pf - cam_step >= vec2<f32>(0.0)) && all(pf - cam_step <= lim);
+  let e_fwd = select(0.0, max(df_v.x, max(df_v.y, df_v.z)), valid_fwd);
+  let e_bwd = select(0.0, max(db_v.x, max(db_v.y, db_v.z)), valid_bwd);
   // Either direction the camera fails to explain marks the stroke: inside a stroke wider than the
   // step one of the two lands on the same stroke, so `min` missed 5-8 px credits.
   let e_move = max(e_fwd, e_bwd);
