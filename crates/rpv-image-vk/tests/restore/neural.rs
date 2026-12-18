@@ -2232,13 +2232,13 @@ fn cleanup_tradeoff_at_480p() {
         stage.pipeline.preserve_anime_source_detail();
         let mut total = [0.0_f64; 5];
         for t in 0..4usize {
-            for i in 0..w * h {
+            for (i, pixel) in bytes[..w * h].iter_mut().enumerate() {
                 let (x, y) = (i % w, i / w);
                 let mut noise = (i + t * w * h) as u32;
                 noise ^= noise >> 16;
                 noise = noise.wrapping_mul(0x7feb352d);
                 noise ^= noise >> 15;
-                bytes[i] = match y {
+                *pixel = match y {
                     0..160 => {
                         if (x / 8 + y / 8) % 2 == 0 {
                             124
