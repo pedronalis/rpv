@@ -4,17 +4,49 @@ use super::*;
 use rpv_image_vk::production::NeuralNet;
 use std::{cell::Cell, path::PathBuf, rc::Rc, time::Instant};
 
-const VECTORS: &str = "/home/pedro/dev/worktrees/rpv-restauro2-nn/target/phase9/vectors";
+const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/phase9/vectors");
 
-/// A test network (random weights, the real architecture), or `None` with a message.
-fn model(net: &str) -> Option<rpv_nn::Model> {
+/// The explicitly requested GPU proof requires its network.
+fn model(net: &str) -> rpv_nn::Model {
     let dir = std::env::var_os("RPV_NN_VECTORS").map_or(PathBuf::from(VECTORS), PathBuf::from);
     let path = dir.join(net).join("model.rpvnn");
-    let Ok(bytes) = std::fs::read(&path) else {
-        eprintln!("SKIP: test network {} is absent", path.display());
-        return None;
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "required GPU fixture {}: {e}. Set RPV_NN_VECTORS",
+            path.display()
+        )
+    });
+    let index = dir.join("index.json");
+    let expected = if index.exists() {
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        data["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == net)
+            .and_then(|v| v["model_sha256"].as_str())
+            .expect("model digest in vector index")
+            .to_owned()
+    } else {
+        let name = match net {
+            "net_C_64x48" => "rpv-restore1x-anime-v1.rpvnn",
+            "net_A_64x48" => "rpv-restore2x-anime-v2.rpvnn",
+            _ => panic!("no listed model for {net}"),
+        };
+        include_str!("../../../rpv-nn/models.sha256")
+            .lines()
+            .find_map(|line| {
+                let (digest, file) = line.split_once(char::is_whitespace)?;
+                (file.trim() == name).then(|| digest.to_owned())
+            })
+            .expect("listed production model digest")
     };
-    Some(rpv_nn::Model::parse(&bytes, &rpv_nn::sha256(&bytes)).unwrap())
+    let hash = rpv_nn::sha256(&bytes);
+    let actual: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(actual, expected, "unexpected model {}", path.display());
+    eprintln!("network {} sha256={actual}", path.display());
+    rpv_nn::Model::parse(&bytes, &hash).unwrap()
 }
 /// The lab's picture for the network (`lab/nn/degrade.py`): luma and chroma codes divided by the
 /// maximum; chroma enlarged bilinearly, left siting, cropped to the luma size.
@@ -287,9 +319,7 @@ fn neural_1x_stage_equals_the_engine_alone_on_the_lab_converted_input() {
     ) else {
         return;
     };
-    let Some(m) = model("net_C_64x48") else {
-        return;
-    };
+    let m = model("net_C_64x48");
     let mut worst = f64::MAX;
     for depth in [8, 10] {
         for extent in [[64_u32, 48], [65, 47], [33, 31]] {
@@ -344,7 +374,7 @@ fn anime_1x_keeps_source_chroma_and_limits_luma_changes() {
     else {
         return;
     };
-    let m = model("net_C_64x48").expect("1x network fixture");
+    let m = model("net_C_64x48");
     for depth in [8, 10] {
         let extent = [65, 47];
         let size = extent.map(|n| n as usize);
@@ -418,7 +448,7 @@ fn anime_1x_softens_diagonal_steps_and_leaves_straight_edges_intact() {
     else {
         return;
     };
-    let m = model("net_C_64x48").expect("1x network fixture");
+    let m = model("net_C_64x48");
     let extent = [33, 31];
     let [w, h] = extent.map(|n| n as usize);
     let (_, mut bytes) = fixture(extent, 8);
@@ -543,9 +573,7 @@ fn a_held_frame_is_not_recomputed_and_a_new_frame_is() {
     else {
         return;
     };
-    let Some(m) = model("net_C_64x48") else {
-        return;
-    };
+    let m = model("net_C_64x48");
     let extent = [64_u32, 48];
     let (_, bytes) = fixture(extent, 8);
     let mut st = stage(
@@ -586,9 +614,7 @@ fn neural_cost_is_recorded() {
     let Some(ctx) = guarded_device("neural::neural_cost_is_recorded") else {
         return;
     };
-    let (Some(c), Some(a)) = (model("net_C_64x48"), model("net_A_64x48")) else {
-        return;
-    };
+    let (c, a) = (model("net_C_64x48"), model("net_A_64x48"));
     fn time(mut frame: impl FnMut(u64)) -> f64 {
         for id in 0..3 {
             frame(id);
@@ -669,9 +695,7 @@ fn neural_2x_stage_equals_the_engine_alone_at_twice_the_size() {
     else {
         return;
     };
-    let Some(m) = model("net_A_64x48") else {
-        return;
-    };
+    let m = model("net_A_64x48");
     let mut worst = 0_u8;
     let mut mean_worst = 0.0_f64;
     for depth in [8_u8, 10] {
@@ -777,7 +801,8 @@ fn key_off_keeps_the_classic_bytes_and_the_stage_never_runs_without_a_network() 
                 picture(&ctx, &mut b, extent),
                 "{depth}-bit {extent:?}"
             );
-            if let Some(m) = &net {
+            {
+                let m = &net;
                 let plan = rpv_nn::Plan::new(
                     ctx.clone(),
                     m,
@@ -845,9 +870,7 @@ fn a_sliced_run_gives_the_bytes_of_the_whole_run_1x_and_2x() {
     else {
         return;
     };
-    let (Some(m1), Some(m2)) = (model("net_C_64x48"), model("net_A_64x48")) else {
-        return;
-    };
+    let (m1, m2) = (model("net_C_64x48"), model("net_A_64x48"));
     let extent = [64_u32, 48];
     let (_, bytes) = fixture(extent, 8);
     for (m, double) in [(&m1, false), (&m2, true)] {
@@ -884,7 +907,7 @@ fn fresh_2x_pipeline_can_run_slices_before_its_first_redraw() {
     else {
         return;
     };
-    let model = model("net_A_64x48").expect("official 2x network fixture");
+    let model = model("net_A_64x48");
     let extent = [64, 48];
     let canvas = [96, 72];
     for depth in [8, 10] {
@@ -964,9 +987,7 @@ fn a_late_1x_frame_is_the_classic_picture() {
     let Some(ctx) = guarded_device("neural::a_late_1x_frame_is_the_classic_picture") else {
         return;
     };
-    let Some(m) = model("net_C_64x48") else {
-        return;
-    };
+    let m = model("net_C_64x48");
     let extent = [64_u32, 48];
     let (_, bytes) = fixture(extent, 8);
     // The classic picture: the same source with the key off.
@@ -1004,7 +1025,7 @@ fn anime_1x_slices_keep_the_current_source_on_cpu_and_gpu() {
     else {
         return;
     };
-    let model = model("net_C_64x48").expect("1x network fixture");
+    let model = model("net_C_64x48");
     let extent = [33, 31];
     for depth in [8, 10] {
         let (_, a) = fixture(extent, depth);
@@ -1184,9 +1205,7 @@ fn banded_steps_give_the_bytes_of_the_unbanded_plan_int8_and_fp32() {
         ),
     ];
     for (name, net) in [("1x", "net_C_64x48"), ("2x", "net_A_64x48")] {
-        if let Some(m) = model(net) {
-            models.push((name, m));
-        }
+        models.push((name, model(net)));
     }
     // An odd height with 17 rows of 8-row workgroups, the last one three rows tall.
     let size = [13_u32, 131];
@@ -1284,9 +1303,7 @@ fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
     else {
         return;
     };
-    let Some(m) = model("net_A_64x48") else {
-        return;
-    };
+    let m = model("net_A_64x48");
     let extent = [64_u32, 48];
     let twice = extent.map(|n| n * 2);
     for depth in [8_u8, 10] {
@@ -1356,9 +1373,7 @@ fn sliced_first_step_is_isolated_from_subsequent_prepare_frame() {
     else {
         return;
     };
-    let Some(m) = model("net_C_64x48") else {
-        return;
-    };
+    let m = model("net_C_64x48");
     let extent = [64_u32, 48];
     let (mut planes_a, bytes_a) = fixture(extent, 8);
     let bytes_b: Vec<u8> = bytes_a.iter().map(|&v| v.wrapping_add(37)).collect();
@@ -1413,9 +1428,7 @@ fn anime_1x_luma_only_matches_three_channel_zero_ulp() {
     else {
         return;
     };
-    let Some(m) = model("net_C_64x48") else {
-        return;
-    };
+    let m = model("net_C_64x48");
     for extent in [[64_u32, 48], [63, 47]] {
         let (_, bytes) = fixture(extent, 8);
         let mut s = neural_settings(extent, 8);
@@ -1506,9 +1519,7 @@ fn neural_2x_fused_scale_h_matches_reference_and_cuts_vram() {
     else {
         return;
     };
-    let Some(m) = model("net_A_64x48") else {
-        return;
-    };
+    let m = model("net_A_64x48");
     let extent = [64_u32, 48];
     let seen = extent.map(|n| n * 2);
     let (_, bytes) = fixture(extent, 8);
@@ -1648,9 +1659,7 @@ fn duplicate_frame_skips_neural_while_updating_grain_and_detects_single_pixel_di
     ) else {
         return;
     };
-    let Some(m) = model("net_C_64x48") else {
-        return;
-    };
+    let m = model("net_C_64x48");
     let extent = [64, 48];
     let mut s = neural_settings(extent, 8);
     s.dither = true;
@@ -1804,9 +1813,7 @@ fn ping_pong_sliced_adopt_matches_hold_copy_and_skips_sliced_dup() {
     else {
         return;
     };
-    let Some(m) = model("net_C_64x48") else {
-        return;
-    };
+    let m = model("net_C_64x48");
     let extent = [64, 48];
     let s = neural_settings(extent, 8);
     let y_len = (extent[0] * extent[1]) as usize;
@@ -2195,5 +2202,96 @@ fn entry_barrier_preserves_encoded_and_retained_input_syncs_across_slots() {
         );
     });
     assert_eq!(enc_slot1.bytes(), want_2);
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+/// Separate regions with known ground truth. Changing the compression input
+/// leaves weights, motion, source samples and the grain protection unchanged.
+#[test]
+#[ignore = "GPU proof; run only through the offscreen guard"]
+fn cleanup_tradeoff_at_480p() {
+    let Some(ctx) = guarded_device("neural::cleanup_tradeoff_at_480p") else {
+        return;
+    };
+    let model = model("net_C_64x48");
+    let (w, h) = (720usize, 480usize);
+    let extent = [w as u32, h as u32];
+    let mut settings = neural_settings(extent, 8);
+    settings.clean = true;
+    settings.denoise = true;
+    settings.guard = true;
+    let mut bytes = vec![128u8; w * h * 3 / 2];
+    for qp in [0, 30, 40] {
+        let mut stage = stage(
+            &ctx,
+            &model,
+            settings.clone(),
+            &bytes,
+            precision(&ctx, &model),
+        );
+        stage.pipeline.preserve_anime_source_detail();
+        let mut total = [0.0_f64; 5];
+        for t in 0..4usize {
+            for i in 0..w * h {
+                let (x, y) = (i % w, i / w);
+                let mut noise = (i + t * w * h) as u32;
+                noise ^= noise >> 16;
+                noise = noise.wrapping_mul(0x7feb352d);
+                noise ^= noise >> 15;
+                bytes[i] = match y {
+                    0..160 => {
+                        if (x / 8 + y / 8) % 2 == 0 {
+                            124
+                        } else {
+                            132
+                        }
+                    }
+                    160..320 => 122 + (noise % 13) as u8,
+                    _ => {
+                        if (x + y / 3 + t * 3) % 23 == 0 {
+                            48
+                        } else {
+                            176
+                        }
+                    }
+                };
+            }
+            let q = restore::level::Quantizer::h26x(restore::level::Codec::Hevc, qp);
+            unsafe {
+                stage
+                    .pipeline
+                    .prepare_frame(Input::Cpu(&bytes), t as u64 + 2, Some(q), 1.0 / 24.0, false)
+                    .unwrap();
+            }
+            let out = unpack(&stage.draw(&ctx), [w, h]);
+            for (i, &sample) in out[0].iter().enumerate() {
+                let y = i / w;
+                let measured = f64::from(sample) * 255.0;
+                let src = f64::from(bytes[i]);
+                match y {
+                    4..156 => {
+                        total[0] += (measured - 128.0).abs();
+                        total[1] += 1.0;
+                    }
+                    164..316 => {
+                        total[2] += (measured - 128.0) * (src - 128.0);
+                        total[3] += (src - 128.0).powi(2);
+                    }
+                    324..476 => total[4] += (measured - src).abs(),
+                    _ => {}
+                }
+            }
+        }
+        let (blocks, grain, lines) = (
+            total[0] / total[1],
+            total[2] / total[3],
+            total[4] / total[1],
+        );
+        println!(
+            "480p qp={qp} frames=4 block_mae={blocks:.4} grain_gain={grain:.4} line_mae={lines:.4}"
+        );
+        assert_eq!(stage.runs.get(), 4);
+        assert!(blocks < 5.0 && grain > 0.0 && lines < 5.0);
+    }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }

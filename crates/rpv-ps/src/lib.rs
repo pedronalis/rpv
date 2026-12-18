@@ -122,8 +122,8 @@ impl Track {
                 if pts.zip(dts).is_some_and(|(p, d)| p != d) {
                     timing.b_frames = true;
                 }
-                if let Some(code) = frame_rate_code(&data) {
-                    timing.frame_duration = frame_rate_duration(code);
+                if let Some(ticks) = sequence_duration(&data) {
+                    timing.frame_duration = ticks;
                 }
                 if pts.is_none() && dts.is_none() {
                     if timing.b_frames && kind != 3 {
@@ -233,6 +233,7 @@ pub struct PsDemuxer {
     duration: Option<Duration>,
     /// Earliest first PTS of the audio and video tracks in the probe window (90 kHz).
     start: Option<i64>,
+    timed_video: bool,
     eof: bool,
 }
 
@@ -256,6 +257,7 @@ impl PsDemuxer {
             queue: VecDeque::new(),
             duration: None,
             start: None,
+            timed_video: false,
             eof: false,
         };
         if !this.looks_like_program_stream()? {
@@ -317,6 +319,10 @@ impl PsDemuxer {
             self.pos = header.payload + header.length as u64;
         }
         self.apply_probes(probes);
+        self.timed_video = self
+            .mpeg_video_id()
+            .and_then(|id| self.track_for(id))
+            .is_some_and(|track| firsts.contains_key(&track));
         // FFmpeg's `start_time`: the earliest first timestamp of an audio or video track.
         self.start = firsts.into_values().min().filter(|&pts| pts > 0);
         Ok(())
@@ -345,6 +351,17 @@ impl PsDemuxer {
                 }
                 if let Some(codec) = &probe.codec {
                     info.codec = codec.clone();
+                }
+                // A stream may carry its sequence parameters only once. The
+                // player sends this initialization again on decoder flush.
+                if matches!(info.codec, Codec::Mpeg1 | Codec::Mpeg2)
+                    && let Some(at) = data.windows(4).position(|w| w == [0, 0, 1, 0xb3])
+                    && let Some(end) = data[at..]
+                        .windows(4)
+                        .position(|w| w[..3] == [0, 0, 1] && matches!(w[3], 0 | 0xb8 | 0xb7))
+                    && (12..=4096).contains(&end)
+                {
+                    info.extradata = data[at..at + end].to_vec();
                 }
             }
             if let Some(codec) = probe.codec
@@ -818,63 +835,83 @@ impl PsDemuxer {
         Ok(Some((id, pts, dts, left, raw_ac3)))
     }
 
-    /// Last I picture at or before `position`, searched over a 2 MiB window.
-    fn keyframe_before(&mut self, position: u64) -> Option<u64> {
-        let start = position.saturating_sub(2 << 20);
-        let data = self.reader.vec(start, (position - start) as usize).ok()?;
-        if data.len() < 6 {
-            return None;
-        }
-        for at in (0..=data.len() - 6).rev() {
-            if data[at] == 0
-                && data[at + 1] == 0
-                && data[at + 2] == 1
-                && data[at + 3] == 0
-                && (data[at + 5] >> 3) & 7 == 1
-            {
-                let mut back = at;
-                while back > 0 {
-                    if data[back] == 0
-                        && data.get(back + 1) == Some(&0)
-                        && data.get(back + 2) == Some(&1)
-                        && data
-                            .get(back + 3)
-                            .is_some_and(|b| accepted(0x100 | u32::from(*b)))
-                    {
-                        return Some(start + back as u64);
-                    }
-                    back -= 1;
-                }
-                return Some(start + at as u64);
-            }
-        }
-        None
+    fn mpeg_video_id(&self) -> Option<u32> {
+        self.ids.iter().find_map(|&(id, index)| {
+            ((0x1e0..=0x1ef).contains(&id)
+                && matches!(self.tracks[index].codec, Codec::Mpeg1 | Codec::Mpeg2))
+            .then_some(id)
+        })
     }
 
-    /// First PES timestamp at or after `from`, with the PES start position.
-    fn timestamp_after(&mut self, from: u64) -> Result<Option<(u64, i64)>> {
+    /// A decodable anchor before `position`, searched over a 2 MiB window.
+    fn keyframe_before(&mut self, position: u64) -> Option<u64> {
+        let video = self.mpeg_video_id()? as u8;
+        let start = position.saturating_sub(2 << 20);
+        let data = self.reader.vec(start, (position - start) as usize).ok()?;
+        let mut header = None;
+        let mut last_i = None;
+        let mut anchor = None;
+        let mut pes = 0;
+        let mut end = 0;
+        for (at, w) in data.windows(6).enumerate() {
+            if w[..3] != [0, 0, 1] {
+                continue;
+            }
+            if w[3] == video && at >= end {
+                pes = at;
+                end = at + 6 + usize::from(u16::from_be_bytes([w[4], w[5]]));
+            } else if at + 6 <= end {
+                if w[3] == 0xb3 {
+                    header = Some(pes);
+                } else if w[3] == 0 && (w[5] >> 3) & 7 == 1 {
+                    // An open GOP needs the past reference to display its leading B pictures.
+                    let current = header.take().unwrap_or(pes);
+                    let leading = w[4] != 0 || w[5] >> 6 != 0;
+                    anchor = Some(if leading {
+                        last_i.unwrap_or(current)
+                    } else {
+                        current
+                    });
+                    last_i = Some(current);
+                }
+            }
+        }
+        anchor.map(|at| start + at as u64)
+    }
+
+    /// Prefer the video clock within one bounded scan. Unstamped
+    /// video can still seek using the other stream timestamps.
+    fn timestamp_after(&mut self, from: u64, video: Option<u32>) -> Result<Option<(u64, i64)>> {
         let len = self.reader.len();
+        let limit = from.saturating_add(MAX_SYNC).min(len);
         let mut at = from;
-        while at + 4 <= len {
+        let mut fallback = None;
+        while at + 4 <= limit {
             let Some((code_at, code)) = self.find_start_code(at)? else {
-                return Ok(None);
+                break;
             };
+            if code_at >= limit {
+                break;
+            }
+            at = code_at + 4;
             if !accepted(code) {
-                at = code_at + 4;
                 continue;
             }
             let Ok(data) = self
                 .reader
                 .read(code_at, (len - code_at).min(4096) as usize)
             else {
-                return Ok(None);
+                break;
             };
             if let Some((_, Some(pts), dts)) = parse_timestamp_fields(data) {
-                return Ok(Some((code_at, dts.unwrap_or(pts))));
+                let hit = (code_at, dts.unwrap_or(pts));
+                if video.is_none_or(|id| code == id) {
+                    return Ok(Some(hit));
+                }
+                fallback.get_or_insert(hit);
             }
-            at = code_at + 4;
         }
-        Ok(None)
+        Ok(fallback)
     }
 }
 
@@ -966,18 +1003,9 @@ fn is_i_picture(data: &[u8]) -> bool {
     picture_type(data) == 1
 }
 
-fn frame_rate_code(data: &[u8]) -> Option<u8> {
-    let mut at = 0;
-    while at + 8 <= data.len() {
-        if data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1 && data[at + 3] == 0xb3 {
-            return Some(data[at + 7] & 0x0f);
-        }
-        at += 1;
-    }
-    None
-}
-
-fn frame_rate_duration(code: u8) -> i64 {
+fn sequence_duration(data: &[u8]) -> Option<i64> {
+    let at = data.windows(4).position(|w| w == [0, 0, 1, 0xb3])?;
+    let code = data.get(at + 7)? & 0x0f;
     const RATES: [[i64; 2]; 9] = [
         [0, 0],
         [24_000, 1001],
@@ -989,11 +1017,19 @@ fn frame_rate_duration(code: u8) -> i64 {
         [60_000, 1001],
         [60, 1],
     ];
-    let [num, den] = RATES.get(code as usize).copied().unwrap_or([0, 0]);
+    let [num, den] = *RATES.get(code as usize)?;
     if num == 0 {
-        return 0;
+        return None;
     }
-    90_000 * den / num
+    // The sequence extension scales the nominal rate by (n + 1) / (d + 1).
+    let extension = data[at + 8..]
+        .windows(10)
+        .take_while(|w| w[..4] != [0, 0, 1, 0])
+        .find(|w| w[..4] == [0, 0, 1, 0xb5] && w[4] >> 4 == 1)
+        .map_or(0, |w| w[9]);
+    let n = i64::from((extension >> 5) & 3) + 1;
+    let d = i64::from(extension & 31) + 1;
+    Some(90_000 * den * d / (num * n))
 }
 
 /// Reads the PTS/DTS of a PES header starting at a `00 00 01 XX` code.
@@ -1126,7 +1162,13 @@ impl Demuxer for PsDemuxer {
         for track in &mut self.tracks {
             track.parser = new_parser(track.kind, &track.codec);
             if track.timing.is_some() {
-                track.timing = Some(Timing::default());
+                let frame_duration =
+                    sequence_duration(&self.streams[track.index as usize].extradata)
+                        .unwrap_or_default();
+                track.timing = Some(Timing {
+                    frame_duration,
+                    ..Timing::default()
+                });
             }
             track.audio_cur = None;
             track.audio_last_ts = None;
@@ -1135,34 +1177,53 @@ impl Demuxer for PsDemuxer {
         }
         self.eof = false;
         self.pos = 0;
+        // Audio may be muxed many pictures late. Anchor a video seek
+        // on that stream's clock, before the requested presentation time.
+        let video = if matches!(mode, SeekMode::Keyframe) {
+            self.mpeg_video_id()
+        } else {
+            None
+        };
+        // Untimed video derives its clock by counting pictures from zero.
+        // A late audio anchor would restart that count halfway into the file.
+        if video.is_some() && !self.timed_video {
+            return Ok(());
+        }
         let mut low = 0u64;
         let mut high = self.reader.len();
         while high.saturating_sub(low) > 64 * 1024 {
             let middle = low + (high - low) / 2;
-            match self.timestamp_after(middle)? {
+            match self.timestamp_after(middle, video)? {
                 Some((_, ts)) if ts <= target => low = middle,
                 Some(_) => high = middle,
                 None => high = middle,
             }
         }
         self.pos = low;
+        let mut previous = low;
         // Linear confirmation also handles a timestamp discontinuity between
         // cells, where PTS restarts instead of growing.
         let end = self.reader.len();
         while self.pos < end {
-            let Some((pos, ts)) = self.timestamp_after(self.pos)? else {
+            let Some((pos, ts)) = self.timestamp_after(self.pos, video)? else {
                 break;
             };
             if ts >= target {
-                self.pos = pos;
-                if matches!(mode, SeekMode::Keyframe) {
-                    self.pos = self.keyframe_before(pos).unwrap_or(pos);
+                if video.is_none() {
+                    self.pos = pos;
+                    return Ok(());
                 }
-                return Ok(());
+                break;
             }
+            previous = pos;
             self.pos = pos + 4;
         }
-        self.pos = low;
+        self.pos = if video.is_some() {
+            self.keyframe_before(previous)
+                .unwrap_or_else(|| previous.saturating_sub(2 << 20))
+        } else {
+            low
+        };
         Ok(())
     }
 }

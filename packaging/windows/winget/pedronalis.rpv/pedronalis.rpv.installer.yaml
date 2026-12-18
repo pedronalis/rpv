@@ -27,6 +27,31 @@ FileExtensions:
   - mpg
   - mpeg
   - vob
+  - mka
+  - mp3
+  - flac
+  - ogg
+  - oga
+  - opus
+  - m4a
+  - m4b
+  - aac
+  - wav
+  - ape
+  - wv
+  - tta
+  - dsf
+  - dff
+  - amr
+  - awb
+  - wma
+  - aif
+  - aiff
+  - ac3
+  - dts
+  - mp2
+  - 3gp
+  - eac3
 ProductCode: '{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1'
 AppsAndFeaturesEntries:
   - DisplayName: rpv

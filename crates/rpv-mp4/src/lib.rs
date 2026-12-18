@@ -1361,6 +1361,7 @@ fn parse_description(
         b"AVdn" | b"AVdh" => Codec::Other("dnxhd".into()),
         b"mp4a" => Codec::Aac,
         b"mp4v" => Codec::Mpeg4Asp,
+        b"jpeg" if info.kind == StreamKind::Video => Codec::Other("mjpeg".into()),
         b"ac-3" => Codec::Ac3,
         b"ec-3" => Codec::Eac3,
         b"Opus" => Codec::Opus,

@@ -1,12 +1,5 @@
-//! The first video on a card measures how busy the draws keep it and steps the settings down
-//! until they fit: interpolation first, then the image ladder (the picture wins over in-between
-//! pictures), never under Basic. The result is written like a choice in the panel, and a marker
-//! beside `rpv.conf` names the card, so the next videos are not measured again.
-//!
-//! shortcut: fitted once, on the first video's size; a 4K file after a 1080p one can weigh more.
-//! Measure per resolution if that shows up in use.
-//! shortcut: the fit only steps down, so a new, stronger card keeps what the old one was cut
-//! to (and a hybrid laptop refits on each switch). Remember a fit per card if that shows up.
+//! Automatic quality calibration by GPU, input and output size, refresh rate and HDR.
+//! User preferences stay separate from measured interpolation and image ladder steps.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -285,16 +278,123 @@ pub fn fitted(settings: &Path, card: &str) -> bool {
     std::fs::read_to_string(marker(settings)).is_ok_and(|s| s.trim() == card)
 }
 
-/// Whether the first video may fit the settings at `settings`. With no marker yet (a first run,
-/// or an update from before the fit), a picture or interpolation choice already saved there is
-/// the viewer's own and stays. Once a marker exists, its card decides (see [`fitted`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Load {
+    input: u8,
+    output: u8,
+    hz: u32,
+    hdr: bool,
+}
+impl Load {
+    pub fn new(input: [u32; 2], output: [u32; 2], period: u64, hdr: bool) -> Self {
+        let class = |size: [u32; 2]| {
+            let pixels = u64::from(size[0]) * u64::from(size[1]);
+            [409_920, 589_824, 921_600, 2_073_600, 3_686_400, 8_294_400]
+                .partition_point(|&p| p < pixels) as u8
+        };
+        Self {
+            input: class(input),
+            output: class(output),
+            hz: (1_000_000_000.0 / period.max(1) as f64).round() as u32,
+            hdr,
+        }
+    }
+    pub fn key(self, card: &str) -> String {
+        format!(
+            "{card}/{}/{}/{}/{}",
+            self.input,
+            self.output,
+            self.hz,
+            u8::from(self.hdr)
+        )
+    }
+}
+
+pub struct Profiles {
+    pub baseline: [usize; 2],
+    pub current: Option<String>,
+    pub checked: Option<Instant>,
+    pub overloads: u8,
+    signature: String,
+    rows: String,
+}
+impl Profiles {
+    pub fn load(path: &Path, settings: &crate::settings::Settings) -> Self {
+        use crate::settings::Key;
+        Self {
+            baseline: [
+                settings.active(Key::Interp),
+                settings.active(Key::ImageQuality),
+            ],
+            current: None,
+            checked: None,
+            overloads: 0,
+            signature: picture_signature(path),
+            rows: std::fs::read_to_string(marker(path)).unwrap_or_default(),
+        }
+    }
+    pub fn choices(&self, key: &str) -> Option<[usize; 2]> {
+        let line = self
+            .rows
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))?;
+        let (i, q) = line.split_once(' ')?;
+        let choices = [i.parse().ok()?, q.parse().ok()?];
+        (choices[0] <= self.baseline[0] && choices[1] <= self.baseline[1]).then_some(choices)
+    }
+    pub fn record(&mut self, path: &Path, key: &str, steps: [usize; 2]) -> std::io::Result<()> {
+        // A second window may have fitted another mode or saved a manual
+        // preference since we started measuring. Merge under the settings lock.
+        crate::settings::replace(&marker(path), |current| {
+            if current.lines().next() == Some("manual") || self.signature != picture_signature(path)
+            {
+                self.rows = current.to_owned();
+                return self.rows.clone();
+            }
+            let mut rows = format!("{}\n{key} {} {}\n", self.signature, steps[0], steps[1]);
+            for line in current
+                .lines()
+                .filter(|l| l.contains('/') && l.split_whitespace().next() != Some(key))
+                .take(63)
+            {
+                rows.push_str(line);
+                rows.push('\n');
+            }
+            self.rows = rows.clone();
+            rows
+        })?;
+        Ok(())
+    }
+}
+
+// Earlier versions wrote automatic choices to the same file as manual ones.
+// After the first migration, changing a picture key disables automatic fits.
+fn picture_signature(settings: &Path) -> String {
+    let text = std::fs::read_to_string(settings).unwrap_or_default();
+    let select = |text: &str| {
+        text.lines()
+            .filter(|line| {
+                crate::settings::setting(line).is_some_and(|(key, _)| chosen_by_hand(key))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let lines = select(&text);
+    if lines.is_empty() || lines == select(include_str!("../../../packaging/rpv.conf")) {
+        return "default".into();
+    }
+    format!("settings-{:02x?}", rpv_nn::sha256(lines.as_bytes()))
+}
+
 pub fn may_fit(settings: &Path) -> bool {
-    use crate::settings::setting;
-    marker(settings).exists()
-        || !std::fs::read_to_string(settings).is_ok_and(|text| {
-            text.lines()
-                .any(|line| setting(line).is_some_and(|(key, _)| chosen_by_hand(key)))
-        })
+    let marker = std::fs::read_to_string(marker(settings)).unwrap_or_default();
+    let signature = picture_signature(settings);
+    match marker.lines().next() {
+        None => signature == "default",
+        Some("manual") => false,
+        Some(line) if line.contains(':') && !line.contains('/') => true,
+        Some(line) => line == signature,
+    }
 }
 
 /// Marks a fit under way on `card`: the steps it saves are not the viewer's, so a run closed
@@ -538,6 +638,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn profile_key_covers_card_size_refresh_and_hdr_in_both_orders() {
+        let sizes = [
+            [854, 480],
+            [720, 576],
+            [1280, 720],
+            [1920, 1080],
+            [3840, 2160],
+        ];
+        let mut keys = std::collections::BTreeSet::new();
+        for card in ["10de:1", "10de:2"] {
+            for period in [16_666_667, 6_060_606] {
+                for hdr in [false, true] {
+                    for size in sizes {
+                        for output in [[2560, 1440], [3840, 2160]] {
+                            assert!(keys.insert(Load::new(size, output, period, hdr).key(card)));
+                        }
+                    }
+                    for size in sizes.into_iter().rev() {
+                        assert!(
+                            keys.contains(&Load::new(size, [2560, 1440], period, hdr).key(card))
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(keys.len(), 80);
+    }
+    #[test]
+    fn profiles_keep_light_and_heavy_playback_separate() {
+        let dir = std::env::temp_dir().join(format!("rpv-fit-profiles-{}", std::process::id()));
+        let path = dir.join("rpv.conf");
+        let mut p = Profiles::load(&path, &crate::settings::Settings::default());
+        p.baseline = [3, 4];
+        let hd = Load::new([1280, 720], [2560, 1440], 16_666_667, false).key("10de:1");
+        let uhd = Load::new([3840, 2160], [3840, 2160], 8_333_333, true).key("10de:1");
+        let mut other = Profiles::load(&path, &crate::settings::Settings::default());
+        other.record(&path, &hd, [3, 4]).unwrap();
+        p.record(&path, &uhd, [1, 3]).unwrap();
+        assert_eq!(p.choices(&hd), Some([3, 4]));
+        assert_eq!(p.choices(&uhd), Some([1, 3]));
+        assert!(may_fit(&path));
+        std::fs::write(
+            &path,
+            include_str!("../../../packaging/rpv.conf").replace('\n', "\r\n"),
+        )
+        .unwrap();
+        assert!(may_fit(&path));
+        std::fs::write(&path, "interp=camera\n").unwrap();
+        assert!(!may_fit(&path));
+        p.record(&path, &hd, [1, 2]).unwrap();
+        assert!(!may_fit(&path));
+        mark(&path, "10de:2208").unwrap();
+        assert!(may_fit(&path));
+        let mut p = Profiles::load(&path, &crate::settings::Settings::default());
+        p.record(&path, &hd, [2, 3]).unwrap();
+        assert!(may_fit(&path));
+        mark(&path, "manual").unwrap();
+        p.record(&path, &uhd, [1, 2]).unwrap();
+        assert_eq!(std::fs::read_to_string(marker(&path)).unwrap(), "manual\n");
+        std::fs::write(&path, "interp=off\n").unwrap();
+        assert!(!may_fit(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn the_marker_names_the_card_and_a_new_card_is_not_fitted() {
         let dir = std::env::temp_dir().join(format!("rpv-fit-{}", std::process::id()));

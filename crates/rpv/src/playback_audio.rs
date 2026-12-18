@@ -62,6 +62,15 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    pub(super) fn check(info: &StreamInfo, demux: &dyn Demuxer) -> Result<()> {
+        Self::with_coding(
+            info,
+            demux.audio_trim(info.index),
+            false,
+            demux.audio_coding(info.index),
+        )
+        .map(drop)
+    }
     pub fn from_demux(info: &StreamInfo, demux: &dyn Demuxer, at_start: bool) -> Result<Self> {
         let mut decoder = Self::with_coding(
             info,
@@ -83,7 +92,7 @@ impl Decoder {
     pub fn new(info: &StreamInfo, trim: Option<AudioTrim>, at_start: bool) -> Result<Self> {
         Self::with_coding(info, trim, at_start, AudioCoding::default())
     }
-    fn with_coding(
+    pub(super) fn with_coding(
         info: &StreamInfo,
         trim: Option<AudioTrim>,
         at_start: bool,
@@ -1119,6 +1128,39 @@ mod tests {
         assert_eq!(frame.samples.len() / 2, 960);
         assert_eq!(frame.pts, 0);
         assert!(decoder.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn aiff_keeps_center_dialogue_and_obeys_explicit_channel_layouts() {
+        fn stereo(samples: &[i16], layout: Option<u32>) -> Vec<f32> {
+            let mut data = b"FORM\0\0\0\0AIFFCOMM\0\0\0\x12".to_vec();
+            data.extend((samples.len() as u16).to_be_bytes());
+            data.extend(b"\0\0\0\x01\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0SSND");
+            data.extend((8 + 2 * samples.len() as u32).to_be_bytes());
+            data.extend([0; 8]);
+            for sample in samples {
+                data.extend(sample.to_be_bytes());
+            }
+            if let Some(tag) = layout {
+                data.extend(b"CHAN\0\0\0\x0c");
+                data.extend(tag.to_be_bytes());
+                data.extend([0; 8]);
+            }
+            let size = (data.len() - 8) as u32;
+            data[4..8].copy_from_slice(&size.to_be_bytes());
+            let mut demux = rpv_pcm::WavDemuxer::from_bytes(data).unwrap();
+            let mut decoder = Decoder::from_demux(&demux.streams()[0], &demux, true).unwrap();
+            decoder
+                .send(&demux.read_packet().unwrap().unwrap(), None)
+                .unwrap();
+            decoder.receive().unwrap().unwrap().samples
+        }
+        let voice = stereo(&[0, 0, 16384], None);
+        assert!(voice[0] > 0.3 && voice[0] == voice[1]);
+        let right = stereo(&[0, 0, 0, 16384, 0, 0], None);
+        assert_eq!(right, [0.0, 0.5]);
+        // In explicit MPEG 5.1 A the fourth channel is LFE.
+        assert_eq!(stereo(&[0, 0, 0, 16384, 0, 0], Some(0x790006)), [0.0, 0.0]);
     }
 
     #[test]

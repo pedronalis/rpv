@@ -125,9 +125,7 @@ fn all_frames(media: &mut Decoder) -> Vec<Frame> {
 /// audio (FFmpeg's too). A container may state a slightly shorter duration (WMA padding).
 /// `MUSIC` entries this build can open.
 fn music() -> impl Iterator<Item = &'static (&'static str, f64)> {
-    MUSIC
-        .iter()
-        .filter(|(file, _)| cfg!(feature = "ffmpeg") || !file.ends_with(".tta"))
+    MUSIC.iter()
 }
 
 const MUSIC: &[(&str, f64)] = &[
@@ -142,7 +140,6 @@ const MUSIC: &[(&str, f64)] = &[
     ("tests/fixtures/audio/adpcm-ms.wav", 0.15),
     ("tests/fixtures/audio/ape-stereo16.ape", 0.4),
     ("tests/fixtures/audio/wavpack-stereo16.wv", 0.4),
-    // The TTA container has no native demuxer: without the `ffmpeg` feature it is skipped.
     ("tests/fixtures/audio/tta-stereo16.tta", 1.2),
     ("../rpv-dsd/tests/data/stereo-lsbf.dsf", 0.0697),
     ("../rpv-dsd/tests/data/stereo.dff", 0.05),

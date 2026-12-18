@@ -865,6 +865,9 @@ fn idct(input: &[i32; 64], out: &mut [u8], stride: usize) {
 
 /// Decodes the components of a JPEG without upsampling or colour conversion.
 pub fn decode_raw(data: &[u8], limits: &Limits) -> Result<Raw> {
+    raw(data, limits, false)
+}
+fn raw(data: &[u8], limits: &Limits, mjpeg: bool) -> Result<Raw> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return Err(invalid("no SOI"));
     }
@@ -915,7 +918,18 @@ pub fn decode_raw(data: &[u8], limits: &Limits) -> Result<Raw> {
             0xda => {
                 let body = d.segment()?;
                 let scan = d.scan_header(body)?;
-                d.scan(&scan);
+                if mjpeg {
+                    // AVI frames may omit the four standard T.81 Annex K tables.
+                    // Their bodies are the DHT segments of tests/data/baseline-420.jpg.
+                    if d.dc.iter().chain(&d.ac).all(Option::is_none) {
+                        d.huffman_tables(include_bytes!("mjpeg.dht"))?;
+                    }
+                    let mut reader = Reader::new(d.data, d.pos);
+                    d.decode_scan(&scan, &mut reader)?;
+                    d.pos = reader.pos;
+                } else {
+                    d.scan(&scan);
+                }
                 scans += 1;
                 if !d.frame.as_ref().unwrap().progressive {
                     // A sequential frame with all its components in one scan is complete.
@@ -1090,7 +1104,12 @@ pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
 }
 
 pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
-    let raw = decode_raw(data, limits)?;
+    image(decode_raw(data, limits)?)
+}
+pub(super) fn mjpeg(data: &[u8]) -> Result<Image> {
+    image(raw(data, &Limits::default(), true)?)
+}
+fn image(raw: Raw) -> Result<Image> {
     let (width, height) = (raw.width, raw.height);
     let mut full: Vec<Vec<u8>> = raw
         .planes

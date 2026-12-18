@@ -3442,6 +3442,10 @@ impl Gpu {
             self.quality_edge_blocked = None;
         }
 
+        // Switching to or from Auto changes the source of the content verdict.
+        if (old_neural == NeuralKey::Auto) != (opts.neural == NeuralKey::Auto) {
+            self.quality_neural.content.reset();
+        }
         if !new_enabled || opts.neural == NeuralKey::Off {
             self.quality_neural.cancel_plan();
             self.quality_neural.plans = None;

@@ -17,6 +17,25 @@ trait Native: VideoDecoder {
     /// later frame at or before it replaces need not be output.
     fn set_seek_target(&mut self, _target: Option<i64>) {}
 }
+struct Mjpeg(Option<VideoFrame>);
+impl Native for Mjpeg {}
+impl VideoDecoder for Mjpeg {
+    fn send(&mut self, packet: &Packet) -> Result<()> {
+        if !packet.data.starts_with(&[0xff, 0xd8]) {
+            return Err(Error::Invalid("MJPEG packet has no JPEG header".into()));
+        }
+        let mut frame = rpv_still::mjpeg(&packet.data)?;
+        frame.pts = packet.pts.or(packet.dts).unwrap_or_default();
+        self.0 = Some(frame);
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        Ok(self.0.take())
+    }
+    fn flush(&mut self) {
+        self.0 = None
+    }
+}
 impl Native for rpv_vp8::Decoder {}
 impl Native for rpv_theora::Decoder {}
 impl Native for rpv_prores::Decoder {}
@@ -292,8 +311,11 @@ impl Software {
     }
     pub fn new(info: &StreamInfo) -> Result<Self> {
         let decoder: Box<dyn Native> = match &info.codec {
+            Codec::Other(codec) if codec == "mjpeg" => Box::new(Mjpeg(None)),
             Codec::Vp8 => Box::new(rpv_vp8::Decoder::new()),
-            Codec::Mpeg1 | Codec::Mpeg2 => Box::new(rpv_mpeg2v::Decoder::new()),
+            Codec::Mpeg1 | Codec::Mpeg2 => {
+                Box::new(rpv_mpeg2v::Decoder::with_time_base(info.time_base))
+            }
             Codec::Mpeg4Asp => Box::new(rpv_mpeg4v::Decoder::new()),
             Codec::Theora => match rpv_theora::Decoder::new(&info.extradata) {
                 Ok(d) => Box::new(d),
@@ -343,6 +365,7 @@ impl Software {
                 Err(e) => return Err(e),
             },
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
+            Codec::Other(name) if name == "flv1" => Box::new(rpv_mpeg4v::Decoder::spark()),
             Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
                 Box::new(rpv_mpeg4v::Decoder::new())
             }

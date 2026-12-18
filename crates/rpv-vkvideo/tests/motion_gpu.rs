@@ -5797,3 +5797,78 @@ fn motion_lazy_camflow_zero_vram_and_attach() {
         .unwrap();
     wait(&ctx, &cam_out);
 }
+
+/// Static credits and a moving foreground must not stop a fast background pan.
+/// Report credit damage separately from scenery drift on the synthesized frame.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn fast_pan_under_fixed_credits() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut damaged = Vec::new();
+    for (w, h) in [(1280usize, 720usize), (1920, 1080)] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.prepare(false, None).unwrap();
+        let fixed = |x: usize, y: usize| {
+            let x = x as i32 - w as i32 / 2;
+            let y = y as i32 - h as i32 / 2;
+            (-170..170).contains(&x)
+                && (-27..27).contains(&y)
+                && ((x + 170) % 18 < 3 || (y + 27) % 26 < 3)
+        };
+        let ground = |x: f64, y: f64| 0.6 * smooth_noise(x, y) + 0.32 * waves(x * 0.5, y);
+        for step in [0, 24, 32, 40] {
+            let make = |i: usize| {
+                picture(
+                    w,
+                    h,
+                    false,
+                    i as i64,
+                    &|x, y| {
+                        let actor = w / 2 - 240 + i * 35;
+                        if (actor..actor + 100).contains(&x)
+                            && (h / 2 - 100..h / 2 + 120).contains(&y)
+                        {
+                            48.0
+                        } else if fixed(x, y) {
+                            235.0
+                        } else {
+                            ground(x as f64 - (step * i) as f64, y as f64)
+                        }
+                    },
+                    &|_, _, _| 128.0,
+                )
+            };
+            let a = motion.upload(&make(0)).unwrap();
+            let b = motion.upload(&make(1)).unwrap();
+            let pair = motion.analyze(&a, &b).unwrap();
+            let f = motion
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+                .unwrap();
+            let got = &levels(&f)[0];
+            let credit = |x: usize, y: usize| x > w / 2 - 100 && fixed(x, y);
+            let (letters, n) = mean_error(got, w, h, &|_, _| 235.0, &credit);
+            let torn = (0..w * h)
+                .filter(|&i| credit(i % w, i / w) && (got[i] - 235.0).abs() > 16.0)
+                .count();
+            let (pan, _) = mean_error(
+                got,
+                w,
+                h,
+                &|x, y| ground(x as f64 - step as f64 * 0.5, y as f64),
+                &|x, y| (60..w - 60).contains(&x) && (60..h / 2 - 150).contains(&y),
+            );
+            println!(
+                "pan {h}p step={step} global={:?} letters={letters:.3} torn={torn}/{n} background={pan:.3}",
+                pair.stats.global
+            );
+            if !(n > 0 && letters <= 1.0 && torn * 200 <= n && pan <= 1.0) {
+                damaged.push((h, step));
+            }
+        }
+    }
+    assert!(
+        damaged.is_empty(),
+        "credit or background damage: {damaged:?}"
+    );
+}

@@ -18,6 +18,7 @@ enum Kind {
     Asf,
     Ogg,
     WavPack,
+    Tta,
     Ape,
     Amr,
     Dsf,
@@ -25,6 +26,7 @@ enum Kind {
     Flac,
     Mpa,
     Wav,
+    Aiff,
     /// Raw ADTS AAC, AC-3/E-AC-3 or DTS.
     Raw,
 }
@@ -66,6 +68,8 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         Some(Kind::Mkv)
     } else if header.starts_with(b"OggS") {
         Some(Kind::Ogg)
+    } else if audio.starts_with(b"TTA1") {
+        Some(Kind::Tta)
     } else if header.starts_with(b"wvpk") {
         Some(Kind::WavPack)
     } else if header.starts_with(b"MAC ") {
@@ -82,6 +86,8 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce, 0x6c,
     ]) {
         Some(Kind::Asf)
+    } else if rpv_pcm::is_aiff(header) {
+        Some(Kind::Aiff)
     } else if rpv_pcm::is_wav(header) {
         Some(Kind::Wav)
     } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"AVI ") {
@@ -126,16 +132,18 @@ fn native(kind: Kind, path: &Path) -> Result<Source> {
         Kind::Flv => Box::new(rpv_flv::FlvDemuxer::open(path)?),
         Kind::Asf => Box::new(rpv_asf::AsfDemuxer::open(path)?),
         Kind::WavPack => Box::new(rpv_wavpack::WvDemuxer::open(path)?),
+        Kind::Tta => Box::new(rpv_tta::TtaDemuxer::open(path)?),
         Kind::Ape => Box::new(rpv_ape::ApeDemuxer::open(path)?),
         Kind::Amr => Box::new(rpv_amr::AmrDemuxer::open(path)?),
         Kind::Dsf => Box::new(rpv_dsd::DsfDemuxer::open(path)?),
         Kind::Dff => Box::new(rpv_dsd::DffDemuxer::open(path)?),
         Kind::Flac => Box::new(rpv_flac::FlacDemuxer::open(path)?),
         Kind::Mpa => Box::new(rpv_mp3::Mp3Demuxer::open(path)?),
-        Kind::Wav => Box::new(rpv_pcm::WavDemuxer::open(path)?),
+        Kind::Wav | Kind::Aiff => Box::new(rpv_pcm::WavDemuxer::open(path)?),
         Kind::Raw => Box::new(rpv_ts::raw::RawAudioDemuxer::open(path)?),
         Kind::Ogg => {
             let demux = rpv_ogg::OggDemuxer::open(path)?;
+            #[cfg(feature = "ffmpeg")]
             if demux.has_unsupported_streams() {
                 return Err(Error::Unsupported(
                     "Ogg catalog contains unsupported codecs".into(),
@@ -306,6 +314,7 @@ pub(super) fn container(path: &Path) -> Option<&'static str> {
         Kind::Asf => "ASF",
         Kind::Ogg => "Ogg",
         Kind::WavPack => "WavPack",
+        Kind::Tta => "True Audio",
         Kind::Ape => "Monkey's Audio",
         Kind::Amr => "AMR",
         Kind::Dsf => "DSF",
@@ -313,6 +322,7 @@ pub(super) fn container(path: &Path) -> Option<&'static str> {
         Kind::Flac => "FLAC",
         Kind::Mpa => "MPEG áudio",
         Kind::Wav => "WAV",
+        Kind::Aiff => "AIFF",
         Kind::Raw => return None,
     })
 }
@@ -469,6 +479,27 @@ mod tests {
         let source = source.unwrap();
         assert_eq!(source.backend, "ffmpeg");
         assert_eq!(source.demux.streams().len(), 1);
+    }
+
+    #[cfg(not(feature = "ffmpeg"))]
+    #[test]
+    fn mixed_ogg_keeps_the_supported_stream() {
+        let tmp = std::env::temp_dir().join(format!("rpv-mixed-{}.ogg", std::process::id()));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut bytes = fs::read(root.join("../rpv-opus/tests/data/trim.opus")).unwrap();
+        let header = 27 + bytes[26] as usize;
+        let offset = header
+            + bytes[27..header]
+                .iter()
+                .map(|b| usize::from(*b))
+                .sum::<usize>();
+        bytes.splice(offset..offset, celt_ogg()[..88].iter().copied());
+        fs::write(&tmp, bytes).unwrap();
+        let result = open(&tmp);
+        fs::remove_file(tmp).unwrap();
+        let mut mux = result.unwrap().demux;
+        assert!(mux.streams().iter().any(|s| s.codec == Codec::Opus));
+        assert!(mux.read_packet().unwrap().is_some());
     }
 
     #[test]

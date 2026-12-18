@@ -6,5 +6,5 @@ Exec=rpv %f
 Icon=rpv
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=video/x-matroska;video/webm;video/mp4;video/quicktime;audio/mp4;audio/x-matroska;video/x-msvideo;video/vnd.avi;video/avi;video/msvideo;video/mp2t;video/mpeg;video/x-mpeg;video/x-ms-wmv;video/x-ms-asf;video/x-flv;video/ogg;
+MimeType=video/x-matroska;video/webm;video/mp4;video/quicktime;audio/mp4;audio/x-matroska;video/x-msvideo;video/vnd.avi;video/avi;video/msvideo;video/mp2t;video/mpeg;video/x-mpeg;video/x-ms-wmv;video/x-ms-asf;video/x-flv;video/ogg;video/3gpp;video/matroska;audio/matroska;application/vnd.ms-asf;audio/mpeg;audio/flac;audio/ogg;audio/x-vorbis+ogg;audio/x-flac+ogg;audio/x-speex+ogg;audio/x-opus+ogg;audio/x-m4b;audio/aac;audio/vnd.wave;audio/x-wav;audio/x-ape;audio/x-wavpack;audio/x-tta;audio/x-dsf;audio/x-dff;audio/AMR;audio/AMR-WB;audio/x-ms-wma;audio/x-aiff;audio/ac3;audio/eac3;audio/vnd.dts;audio/mp2;
 StartupNotify=false

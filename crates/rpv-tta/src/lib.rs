@@ -11,6 +11,8 @@
 //! [`AudioDecoder`] implementation scales them to `f32`.
 
 #![forbid(unsafe_code)]
+mod demux;
+pub use demux::TtaDemuxer;
 
 use rpv_core::{AudioDecoder, AudioFrame, Codec, Error, Packet, Rational, Result, StreamInfo};
 use std::collections::VecDeque;

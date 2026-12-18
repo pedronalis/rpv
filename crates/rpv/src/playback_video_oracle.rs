@@ -729,6 +729,28 @@ fn corrupt_hevc_packet_waits_for_a_keyframe_without_permanent_fallback() {
     assert_eq!(video.backend(), "native");
 }
 
+#[test]
+#[ignore = "external: FLV1 through the CPU player facade vs ffmpeg"]
+fn spark_frames_and_seek_match_ffmpeg() {
+    let path = std::env::var_os("RPV_SPARK_SAMPLE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/container.flv")
+        });
+    let (info, packets) = inputs_path(&path);
+    let want = ffmpeg_framemd5(&path);
+    assert!(!want.is_empty());
+    let mut video = Video::new(&info, None).unwrap();
+    for _ in 0..2 {
+        let pictures = actual(&mut video, &packets);
+        assert_eq!(pictures.len(), want.len());
+        for (i, (frame, hash)) in pictures.iter().zip(&want).enumerate() {
+            assert_eq!(&frame.5, hash, "frame {i}");
+        }
+        video.flush();
+    }
+}
+
 fn ffmpeg_framemd5(path: &Path) -> Vec<String> {
     let out = std::process::Command::new("/usr/bin/ffmpeg")
         .args(["-v", "error", "-threads", "2", "-i"])

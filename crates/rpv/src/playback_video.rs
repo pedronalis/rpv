@@ -590,6 +590,11 @@ impl Video {
             other => other,
         }
     }
+    // Deferred packets can outlive the demuxer's current stream metadata.
+    pub(super) fn is_theora(&self) -> bool {
+        self.info.codec == Codec::Theora
+    }
+
     pub(super) fn cleanup_codec(&self) -> Option<rpv_core::video_metadata::CleanupCodec> {
         use rpv_core::video_metadata::CleanupCodec;
         match self.info.codec {
