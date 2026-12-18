@@ -6,31 +6,29 @@ const INV_ANG: [i32; 9] = [0, 4096, 1638, 910, 630, 482, 390, 315, 256];
 const FILTER_SIZE: [i32; 5] = [10, 7, 1, 0, 10];
 
 pub struct Refs {
-    /// top-left followed by `2*w` top samples.
-    pub above: Vec<i32>,
-    /// top-left followed by `2*h` left samples.
-    pub left: Vec<i32>,
+    /// top-left followed by `2*w` top samples (`2*w + 1 <= 65`).
+    pub above: [i32; 65],
+    /// top-left followed by `2*h` left samples (`2*h + 1 <= 65`).
+    pub left: [i32; 65],
 }
 
-pub fn filter_refs(
-    r: &Refs,
+pub fn filter_refs_in_place(
+    r: &mut Refs,
     w: usize,
     h: usize,
     is_luma: bool,
     strong: bool,
     bit_depth: u8,
-) -> Refs {
-    let mut above = r.above.clone();
-    let mut left = r.left.clone();
+) {
     let width2 = 2 * w;
     let height2 = 2 * h;
     let use_strong = if is_luma && strong && w == 32 && h == 32 {
         let threshold = 1 << (bit_depth - 5);
-        let bottom_left = left[height2];
-        let top_left = above[0];
-        let top_right = above[width2];
-        let bilinear_left = ((bottom_left + top_left) - 2 * left[h]).abs() < threshold;
-        let bilinear_above = ((top_left + top_right) - 2 * above[w]).abs() < threshold;
+        let bottom_left = r.left[height2];
+        let top_left = r.above[0];
+        let top_right = r.above[width2];
+        let bilinear_left = ((bottom_left + top_left) - 2 * r.left[h]).abs() < threshold;
+        let bilinear_above = ((top_left + top_right) - 2 * r.above[w]).abs() < threshold;
         bilinear_left && bilinear_above
     } else {
         false
@@ -38,28 +36,31 @@ pub fn filter_refs(
     if use_strong {
         let shift_h = h.trailing_zeros() + 1;
         let shift_w = w.trailing_zeros() + 1;
-        let bottom_left = left[height2];
-        let top_left = above[0];
-        let top_right = above[width2];
+        let bottom_left = r.left[height2];
+        let top_left = r.above[0];
+        let top_right = r.above[width2];
         for i in 1..height2 {
-            left[i] = ((i as i32) * bottom_left + ((height2 - i) as i32) * top_left + h as i32)
+            r.left[i] = ((i as i32) * bottom_left + ((height2 - i) as i32) * top_left + h as i32)
                 >> shift_h;
         }
         for i in 1..width2 {
-            above[i] =
+            r.above[i] =
                 (((width2 - i) as i32) * top_left + (i as i32) * top_right + w as i32) >> shift_w;
         }
     } else {
+        let mut src_above = [0i32; 65];
+        let mut src_left = [0i32; 65];
+        src_above[..=width2].copy_from_slice(&r.above[..=width2]);
+        src_left[..=height2].copy_from_slice(&r.left[..=height2]);
         for i in 1..height2 {
-            left[i] = (r.left[i + 1] + 2 * r.left[i] + r.left[i - 1] + 2) >> 2;
+            r.left[i] = (src_left[i + 1] + 2 * src_left[i] + src_left[i - 1] + 2) >> 2;
         }
-        left[0] = (r.left[1] + 2 * r.left[0] + r.above[1] + 2) >> 2;
+        r.left[0] = (src_left[1] + 2 * src_left[0] + src_above[1] + 2) >> 2;
         for i in 1..width2 {
-            above[i] = (r.above[i + 1] + 2 * r.above[i] + r.above[i - 1] + 2) >> 2;
+            r.above[i] = (src_above[i + 1] + 2 * src_above[i] + src_above[i - 1] + 2) >> 2;
         }
-        above[0] = left[0];
+        r.above[0] = r.left[0];
     }
-    Refs { above, left }
 }
 
 pub fn wants_filter(
@@ -93,7 +94,7 @@ fn dc_value(r: &Refs, w: usize, h: usize) -> i32 {
     (sum + w as i32) / (w + h) as i32
 }
 
-pub fn predict(
+pub fn predict_into(
     r: &Refs,
     w: usize,
     h: usize,
@@ -101,8 +102,9 @@ pub fn predict(
     is_luma: bool,
     _strong: bool,
     max: i32,
-) -> Vec<i32> {
-    let mut out = vec![0i32; w * h];
+    out: &mut [i32],
+) {
+    let out = &mut out[..w * h];
     if mode == 0 {
         let bottom_left = r.left[h + 1];
         let top_right = r.above[w + 1];
@@ -124,13 +126,15 @@ pub fn predict(
         }
         for y in 0..h {
             let mut hor = left_col[y] + w as i32;
+            let rc = right_col[y];
+            let row = &mut out[y * w..y * w + w];
             for x in 0..w {
-                hor += right_col[y];
+                hor += rc;
                 top_row[x] += bottom_row[x];
-                out[y * w + x] = ((hor + top_row[x]) >> (shift_h + 1)).clamp(0, max);
+                row[x] = ((hor + top_row[x]) >> (shift_h + 1)).clamp(0, max);
             }
         }
-        return out;
+        return;
     }
     if mode == 1 {
         let dc = dc_value(r, w, h);
@@ -144,10 +148,9 @@ pub fn predict(
                 out[y * w] = ((r.left[y + 1] + 3 * out[y * w] + 2) >> 2).clamp(0, max);
             }
         }
-        return out;
+        return;
     }
-    predict_angular(r, w, h, mode, is_luma, max, &mut out);
-    out
+    predict_angular(r, w, h, mode, is_luma, max, out);
 }
 
 fn predict_angular(
@@ -175,8 +178,9 @@ fn predict_angular(
     // `main[base]` is the top-left sample and `main[base + 1 + i]` the i-th
     // main reference sample.
     let ptr = base;
-    let mut main = vec![0i32; 5 * n + 4];
-    let mut side = vec![0i32; 5 * n + 4];
+    let main_len = 5 * n + 4;
+    let mut main = [0i32; 164];
+    let mut side = [0i32; 164];
     // Compact index 0 is the top-left sample.
     for i in 0..=2 * n {
         main[base + i] = if vertical { r.above[i] } else { r.left[i] };
@@ -191,7 +195,7 @@ fn predict_angular(
             let s = sum >> 8;
             let value = side[base + s as usize];
             let idx = ptr as i32 + k;
-            if idx >= 0 && (idx as usize) < main.len() {
+            if idx >= 0 && (idx as usize) < main_len {
                 main[idx as usize] = value;
             }
             k -= 1;
@@ -201,17 +205,51 @@ fn predict_angular(
     if transposed {
         std::mem::swap(&mut width, &mut height);
     }
-    let mut tmp = vec![0i32; width * height];
-    if intra_angle == 0 {
+    if !transposed {
+        if intra_angle == 0 {
+            for y in 0..height {
+                let dst = &mut out[y * width..y * width + width];
+                for x in 0..width {
+                    dst[x] = main[ptr + x + 1].clamp(0, max);
+                }
+            }
+            if is_luma && w <= 16 && h <= 16 {
+                for y in 0..height {
+                    let v = out[y * width] + ((side[ptr + y + 1] - side[ptr]) >> 1);
+                    out[y * width] = v.clamp(0, max);
+                }
+            }
+        } else {
+            for y in 0..height {
+                let delta_pos = intra_angle * (y as i32 + 1);
+                let delta_int = delta_pos >> 5;
+                let delta_frac = delta_pos & 31;
+                let dst = &mut out[y * width..y * width + width];
+                let start = (ptr as i32 + delta_int + 1) as usize;
+                if delta_frac == 0 {
+                    for x in 0..width {
+                        dst[x] = main[start + x].clamp(0, max);
+                    }
+                } else {
+                    let f0 = 32 - delta_frac;
+                    for x in 0..width {
+                        let a = main[start + x];
+                        let b = main[start + x + 1];
+                        dst[x] = ((f0 * a + delta_frac * b + 16) >> 5).clamp(0, max);
+                    }
+                }
+            }
+        }
+    } else if intra_angle == 0 {
         for y in 0..height {
             for x in 0..width {
-                tmp[y * width + x] = main[ptr + x + 1].clamp(0, max);
+                out[x * w + y] = main[ptr + x + 1].clamp(0, max);
             }
         }
         if is_luma && w <= 16 && h <= 16 {
             for y in 0..height {
-                let v = tmp[y * width] + ((side[ptr + y + 1] - side[ptr]) >> 1);
-                tmp[y * width] = v.clamp(0, max);
+                let v = out[y] + ((side[ptr + y + 1] - side[ptr]) >> 1);
+                out[y] = v.clamp(0, max);
             }
         }
     } else {
@@ -219,25 +257,18 @@ fn predict_angular(
             let delta_pos = intra_angle * (y as i32 + 1);
             let delta_int = delta_pos >> 5;
             let delta_frac = delta_pos & 31;
-            for x in 0..width {
-                let idx = (ptr as i32 + delta_int + x as i32 + 1) as usize;
-                if delta_frac == 0 {
-                    tmp[y * width + x] = main[idx].clamp(0, max);
-                } else {
-                    let a = main[idx];
-                    let b = main[idx + 1];
-                    tmp[y * width + x] =
-                        (((32 - delta_frac) * a + delta_frac * b + 16) >> 5).clamp(0, max);
+            let start = (ptr as i32 + delta_int + 1) as usize;
+            if delta_frac == 0 {
+                for x in 0..width {
+                    out[x * w + y] = main[start + x].clamp(0, max);
                 }
-            }
-        }
-    }
-    if !transposed {
-        out.copy_from_slice(&tmp);
-    } else {
-        for y in 0..height {
-            for x in 0..width {
-                out[x * w + y] = tmp[y * width + x];
+            } else {
+                let f0 = 32 - delta_frac;
+                for x in 0..width {
+                    let a = main[start + x];
+                    let b = main[start + x + 1];
+                    out[x * w + y] = ((f0 * a + delta_frac * b + 16) >> 5).clamp(0, max);
+                }
             }
         }
     }

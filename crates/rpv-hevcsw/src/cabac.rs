@@ -1,6 +1,41 @@
 //! HEVC CABAC engine and context initialisation (8-bit renorm form).
 #![allow(clippy::needless_range_loop)]
 
+use std::sync::OnceLock;
+
+static BINTRACE: OnceLock<bool> = OnceLock::new();
+static EPTRACE: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn bintrace_enabled() -> bool {
+    *BINTRACE.get_or_init(|| debug_flag!("RPV_BINTRACE"))
+}
+
+#[inline]
+fn eptrace_enabled() -> bool {
+    *EPTRACE.get_or_init(|| debug_flag!("RPV_EPTRACE"))
+}
+
+#[cold]
+#[inline(never)]
+fn trace_bin(bin_n: u64, bit: u32, range: u32, value: u64, bits_needed: i32, s: u8) {
+    eprintln!(
+        "HBIN {} {} {} {} {} {}",
+        bin_n,
+        bit,
+        range,
+        value >> 32,
+        bits_needed,
+        s
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn trace_ep(bin_n: u64, r: u32, range: u32, value: u64) {
+    eprintln!("HEP {} {} {} {}", bin_n, r, range, value >> 32);
+}
+
 /// Number of context states used by the intra decoder.
 pub const CONTEXTS: usize = 204;
 
@@ -300,10 +335,12 @@ pub struct Cabac<'a> {
     pos: usize,
     end: usize,
     range: u32,
-    value: u32,
+    value: u64,
     bits_needed: i32,
     pcm_bit: u32,
     bin_n: u64,
+    bintrace: bool,
+    eptrace: bool,
 }
 
 impl<'a> Cabac<'a> {
@@ -327,22 +364,46 @@ impl<'a> Cabac<'a> {
             bits_needed: -8,
             pcm_bit: 0,
             bin_n: 0,
+            bintrace: bintrace_enabled(),
+            eptrace: eptrace_enabled(),
         };
         let a = out.byte();
         let b = out.byte();
-        out.value = (u32::from(a) << 8) | u32::from(b);
+        out.value = ((u64::from(a) << 8) | u64::from(b)) << 32;
         out
     }
 
-    #[inline]
+    #[inline(always)]
     fn byte(&mut self) -> u8 {
         let v = if self.pos < self.end {
-            self.data.get(self.pos).copied().unwrap_or(0)
+            self.data[self.pos]
         } else {
             0
         };
         self.pos += 1;
         v
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        let word = if let Some(chunk) = self
+            .data
+            .get(self.pos..self.pos + 4)
+            .filter(|_| self.pos + 4 <= self.end)
+        {
+            self.pos += 4;
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            let b0 = u32::from(self.byte());
+            let b1 = u32::from(self.byte());
+            let b2 = u32::from(self.byte());
+            let b3 = u32::from(self.byte());
+            (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        };
+        self.value = self
+            .value
+            .wrapping_add(u64::from(word) << (self.bits_needed as u32 + 8));
+        self.bits_needed -= 32;
     }
 
     pub fn bin_count(&self) -> u64 {
@@ -357,26 +418,26 @@ impl<'a> Cabac<'a> {
         self.bits_needed
     }
 
+    #[inline(always)]
     pub fn decode(&mut self, state: &mut u8) -> u32 {
         let this_n = self.bin_n;
         self.bin_n += 1;
         let s = *state;
-        let col = (self.range >> 6).saturating_sub(4).min(3) as usize;
+        // `self.range` stays in [256, 510] before subtracting `lps`, so `(range >> 6) - 4 == (range >> 6) & 3`.
+        let col = ((self.range >> 6) & 3) as usize;
         let lps = u32::from(LPS[(s >> 1) as usize][col]);
         self.range = self.range.wrapping_sub(lps);
-        let scaled = self.range << 7;
+        let scaled = u64::from(self.range) << 39;
         let bit;
         if self.value < scaled {
             bit = u32::from(s & 1);
             *state = NEXT_MPS[usize::from(s)];
-            if scaled < (256 << 7) {
-                self.range = scaled >> 6;
+            if scaled < (256u64 << 39) {
+                self.range = (scaled >> 38) as u32;
                 self.value = self.value.wrapping_add(self.value);
                 self.bits_needed += 1;
-                if self.bits_needed == 0 {
-                    self.bits_needed = -8;
-                    let b = self.byte();
-                    self.value = self.value.wrapping_add(u32::from(b));
+                if self.bits_needed >= 0 {
+                    self.refill();
                 }
             }
         } else {
@@ -387,23 +448,16 @@ impl<'a> Cabac<'a> {
             *state = NEXT_LPS[usize::from(s)];
             self.bits_needed += num_bits as i32;
             if self.bits_needed >= 0 {
-                let b = self.byte();
-                self.value = self
-                    .value
-                    .wrapping_add(u32::from(b).wrapping_shl(self.bits_needed as u32));
-                self.bits_needed -= 8;
+                self.refill();
             }
         }
-        thread_local! { static BINTRACE: bool = debug_flag!("RPV_BINTRACE"); }
-        if BINTRACE.with(|t| *t) {
-            eprintln!(
-                "HBIN {} {} {} {} {} {}",
-                this_n, bit, self.range, self.value, self.bits_needed, s
-            );
+        if self.bintrace {
+            trace_bin(this_n, bit, self.range, self.value, self.bits_needed, s);
         }
         bit
     }
 
+    #[inline(always)]
     pub fn bypass(&mut self) -> u32 {
         let r = if self.range == 256 {
             self.aligned_bins(1)
@@ -411,11 +465,9 @@ impl<'a> Cabac<'a> {
             self.value = self.value.wrapping_add(self.value);
             self.bits_needed += 1;
             if self.bits_needed >= 0 {
-                self.bits_needed = -8;
-                let b = self.byte();
-                self.value = self.value.wrapping_add(u32::from(b));
+                self.refill();
             }
-            let scaled = self.range << 7;
+            let scaled = u64::from(self.range) << 39;
             if self.value >= scaled {
                 self.value = self.value.wrapping_sub(scaled);
                 1
@@ -423,13 +475,13 @@ impl<'a> Cabac<'a> {
                 0
             }
         };
-        thread_local! { static EPTRACE: bool = debug_flag!("RPV_EPTRACE"); }
-        if EPTRACE.with(|t| *t) {
-            eprintln!("HEP {} {} {} {}", self.bin_n, r, self.range, self.value);
+        if self.eptrace {
+            trace_ep(self.bin_n, r, self.range, self.value);
         }
         r
     }
 
+    #[inline(always)]
     pub fn bins(&mut self, num_bins: u32) -> u32 {
         if num_bins == 0 {
             return 0;
@@ -439,14 +491,15 @@ impl<'a> Cabac<'a> {
         }
         let mut bins = 0;
         let mut left = num_bins;
-        while left > 8 {
-            let b = self.byte();
-            self.value = self
-                .value
-                .wrapping_shl(8)
-                .wrapping_add(u32::from(b).wrapping_shl((8 + self.bits_needed) as u32));
-            let mut scaled = self.range << 15;
-            for _ in 0..8 {
+        while left > 0 {
+            let take = left.min(8);
+            self.bits_needed += take as i32;
+            self.value <<= take;
+            if self.bits_needed >= 0 {
+                self.refill();
+            }
+            let mut scaled = u64::from(self.range) << (39 + take);
+            for _ in 0..take {
                 bins += bins;
                 scaled >>= 1;
                 if self.value >= scaled {
@@ -454,44 +507,25 @@ impl<'a> Cabac<'a> {
                     self.value = self.value.wrapping_sub(scaled);
                 }
             }
-            left -= 8;
-        }
-        self.bits_needed += left as i32;
-        self.value <<= left;
-        if self.bits_needed >= 0 {
-            let b = self.byte();
-            self.value = self
-                .value
-                .wrapping_add(u32::from(b).wrapping_shl(self.bits_needed as u32));
-            self.bits_needed -= 8;
-        }
-        let mut scaled = self.range << (left + 7);
-        for _ in 0..left {
-            bins += bins;
-            scaled >>= 1;
-            if self.value >= scaled {
-                bins += 1;
-                self.value = self.value.wrapping_sub(scaled);
-            }
+            left -= take;
         }
         bins
     }
 
+    #[inline(always)]
     pub fn aligned_bins(&mut self, num_bins: u32) -> u32 {
         let mut bins = 0;
         let mut left = num_bins;
         while left > 0 {
             let take = left.min(8);
-            let mask = (1u32 << take) - 1;
-            let new = (self.value >> (15 - take)) & mask;
+            let mask = (1u64 << take) - 1;
+            let new = ((self.value >> (47 - take)) & mask) as u32;
             bins = (bins << take) | new;
-            self.value = self.value.wrapping_shl(take) & 0x7FFF;
+            self.value = self.value.wrapping_shl(take) & 0x7FFF_FFFF_FFFF;
             left -= take;
             self.bits_needed += take as i32;
             if self.bits_needed >= 0 {
-                let b = self.byte();
-                self.value |= u32::from(b).wrapping_shl(self.bits_needed as u32);
-                self.bits_needed -= 8;
+                self.refill();
             }
         }
         bins
@@ -503,20 +537,19 @@ impl<'a> Cabac<'a> {
         self.range = 256;
     }
 
+    #[inline(always)]
     pub fn terminate(&mut self) -> u32 {
         self.range = self.range.wrapping_sub(2);
-        let scaled = self.range << 7;
+        let scaled = u64::from(self.range) << 39;
         if self.value >= scaled {
             1
         } else {
-            if scaled < (256 << 7) {
-                self.range = scaled >> 6;
+            if scaled < (256u64 << 39) {
+                self.range = (scaled >> 38) as u32;
                 self.value = self.value.wrapping_add(self.value);
                 self.bits_needed += 1;
-                if self.bits_needed == 0 {
-                    self.bits_needed = -8;
-                    let b = self.byte();
-                    self.value = self.value.wrapping_add(u32::from(b));
+                if self.bits_needed >= 0 {
+                    self.refill();
                 }
             }
             0
@@ -540,6 +573,8 @@ impl<'a> Cabac<'a> {
 
     /// Moves the raw-bit cursor to the first byte after the arithmetic-coded bits.
     pub fn align_pcm(&mut self) {
+        let extra = ((-self.bits_needed).max(0) as usize).saturating_sub(1) / 8;
+        self.pos = self.pos.saturating_sub(extra);
         self.pcm_bit = 0;
     }
 
@@ -547,11 +582,10 @@ impl<'a> Cabac<'a> {
     pub fn restart(&mut self) {
         self.start = self.pos;
         self.range = 0x1FE;
-        self.value = 0;
         self.bits_needed = -8;
         self.pcm_bit = 0;
         let a = self.byte();
         let b = self.byte();
-        self.value = (u32::from(a) << 8) | u32::from(b);
+        self.value = ((u64::from(a) << 8) | u64::from(b)) << 32;
     }
 }
