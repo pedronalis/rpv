@@ -18,6 +18,7 @@ struct State {
     start: f64,
     played: u64,
     anchor: Instant,
+    proof_pause: Option<Instant>,
     at_anchor: f64,
     latency: f64,
     rate: u32,
@@ -901,6 +902,7 @@ impl Audio {
                 start: 0.0,
                 played: 0,
                 anchor: Instant::now(),
+                proof_pause: None,
                 at_anchor: 0.0,
                 latency: 0.0,
                 rate: 48000,
@@ -2261,11 +2263,30 @@ mod shared_reset_test {
         }
     }
 }
+#[test]
+fn proof_dump_stops_only_its_own_clock_and_never_rewinds_it() {
+    let audio = Audio::new(true);
+    let control = audio.control();
+    let other = Audio::new(true);
+    let before = control.clock();
+    let mut during = 0.0;
+    let pause = control.proof_dump(|| {
+        during = audio.clock();
+        let independent = other.clock();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(during, audio.clock());
+        assert!(other.clock() > independent);
+    });
+    assert!(pause >= Duration::from_millis(2));
+    assert!(before <= during && during <= control.clock());
+}
+
 fn clock_locked_state(s: &State, simulated: bool) -> f64 {
     if s.paused {
         s.at_anchor
     } else if simulated {
-        s.at_anchor + s.anchor.elapsed().as_secs_f64() * s.speed
+        let now = s.proof_pause.unwrap_or_else(Instant::now);
+        s.at_anchor + now.saturating_duration_since(s.anchor).as_secs_f64() * s.speed
     } else {
         // Do not run beyond the samples actually accepted by the output callback.
         let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - s.latency) * s.speed;
@@ -2280,6 +2301,29 @@ fn clock_locked_state(s: &State, simulated: bool) -> f64 {
 }
 
 impl AudioControl {
+    /// Freeze all readers of this simulated clock, including the decoder. No audio
+    /// lock is held during GPU readback or disk I/O.
+    pub(crate) fn proof_dump(&self, dump: impl FnOnce()) -> Duration {
+        if !self.simulated {
+            dump();
+            return Duration::ZERO;
+        }
+        let start = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            s.proof_pause = Some(now);
+            now
+        };
+        dump();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let end = Instant::now();
+        // A concurrent seek may have established a new anchor during the dump.
+        let anchor = s.anchor;
+        s.anchor += end.saturating_duration_since(start.max(anchor));
+        s.proof_pause = None;
+        end.duration_since(start)
+    }
+
     fn clock_locked(&self, s: &State) -> f64 {
         clock_locked_state(s, self.simulated)
     }

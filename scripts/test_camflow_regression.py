@@ -323,13 +323,13 @@ class Harness(unittest.TestCase):
         self.assertEqual(len(cr.load_scenes('timing')), 2)
         self.assertTrue(all(s['video'].startswith('/') for s in quick))
         self.assertTrue(all(s['step'] >= 1 for s in quick))
-        with self.assertRaises(cr.Harness):
-            cr.load_scenes('general')
+        self.assertEqual(len(cr.load_scenes('general')), 9)
+        self.assertEqual(len(cr.load_scenes('validation')), 6)
         with self.assertRaises(cr.Harness):
             cr.load_scenes(names='hack_hand,nope')
-        hand = cr.load_scenes(names='hack_hand')[0]
-        self.assertEqual(len(hand['must']), 6)
-        self.assertIn(hand['worst'], hand['must'])
+        for hand in cr.load_scenes(names='hack_hand,hack_hand_original'):
+            self.assertEqual(hand['must'], [123.290, 123.332, 123.457, 123.540, 123.582, 123.624, 123.665])
+            self.assertIn(hand['worst'], hand['must'])
 
     def test_keys(self):
         s = cr.load_scenes(names='hack_hand')[0]
@@ -339,6 +339,26 @@ class Harness(unittest.TestCase):
         self.assertNotEqual(cr.list_spec(s), cr.list_spec(dict(s, must=s['must'][:2])))
         self.assertIsNone(cr.frozen({'hack_hand': {'spec': 'old'}}, s))
         self.assertEqual(cr.frozen({'hack_hand': {'spec': cr.list_spec(s), 'pairs': []}}, s)['pairs'], [])
+
+    def test_cached_pass_only_matches_the_inputs_that_wrote_it(self):
+        scene = cr.load_scenes(names='hack_hand')[0]
+        who = dict(bin='test', sha256='b', models='models', models_sha256='m', pts=True)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cr, 'STORE', Path(tmp)):
+            job = cr.job_for(scene, who, tmp, 'dumps', entry())
+            cr.finish(job)
+            self.assertTrue(cr.done(job))
+            for changed in (dict(sha256='other'), dict(models_sha256='other'), {'pass': 'plain'},
+                            dict(scene=dict(scene, start=0)), dict(list=dict(entry(), pairs=[])),
+                            dict(list=entry(must=(3,))), dict(list=dict(entry(), window=[0, 1])),
+                            dict(list=entry(worst=3))):
+                self.assertFalse(cr.done({**job, **changed}), changed)
+            plain = cr.job_for(scene, who, tmp, 'plain')
+            write_plain(tmp, late=(T[3],))
+            cr.finish(plain)
+            self.assertTrue(cr.done(dict(plain, list=entry())))
+            self.assertFalse(cr.done(dict(plain, list=entry(must=(3,)))))
+            Path(tmp, 'collected.json').write_text('{')
+            self.assertFalse(cr.done(plain))
 
     def test_lists_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -359,10 +379,11 @@ class Harness(unittest.TestCase):
         self.assertNotIn('.local/bin/rpv', plain)
         by_time = cr.scene_script(dict(job, **{'pass': 'dumps'}))
         self.assertIn('RPV_INTERP_DUMP_PTS=1000.000000,1041.666667,', by_time)
-        self.assertNotIn('RPV_INTERP_DUMP_EVERY', by_time)
+        self.assertNotIn('export RPV_INTERP_DUMP_EVERY=', by_time)
+        self.assertIn('unset RPV_INTERP_DUMP_PTS', plain)
         self.assertIn('RPV_INTERP_DUMP_EVERY=1', cr.scene_script(dict(job, pts=False, **{'pass': 'dumps'})))
         quiet = cr.scene_script(dict(job, scene=dict(s, profile='original'), **{'pass': 'timing'}))
-        self.assertNotIn('RPV_INTERP_DEBUG', quiet)
+        self.assertNotIn('export RPV_INTERP_DEBUG=', quiet)
         self.assertNotIn('--image-', quiet)
 
     def test_staged_binary_is_a_checked_copy_never_named_rpv(self):
@@ -447,13 +468,19 @@ class Analysis(unittest.TestCase):
         write_dumps(tmp / 'ref/dumps', camflow=marks, **(ref_dumps or {}))
         write_plain(tmp / 'cand/plain', camflow=marks, **(cand_plain or {}))
         write_dumps(tmp / 'cand/dumps', camflow=marks, **cand_dumps)
-        scene = {'name': 'pan', 'metric': metric, 'complaint': ''}
+        scene = dict(name='pan', metric=metric, complaint='', video='v', start=1., duration=1.,
+                     tracks=[0, 0], profile='original')
         item = {'scene': scene, 'list': entry(must, worst),
                 'baseline': {'plain': str(tmp / 'ref/plain'), 'dumps': str(tmp / 'ref/dumps')},
                 'candidate': {'plain': str(tmp / 'cand/plain'), 'dumps': str(tmp / 'cand/dumps')}}
         (tmp / 'run.json').write_text(json.dumps({
             'tier': 'quick', 'scenes': [item], 'candidate': {'sha256': 'c', 'models_sha256': 'm', 'pts': True},
             'baseline': {'sha256': 'b', 'models_sha256': 'm', 'pts': True}}))
+        run = json.loads((tmp / 'run.json').read_text())
+        for role in ('baseline', 'candidate'):
+            for kind, folder in item[role].items():
+                job = cr.job_for(scene, dict(run[role], bin='test', models='models'), folder, kind, item['list'])
+                cr.finish(job)
         code = cr.analyze(tmp)
         report = json.loads((tmp / 'report.json').read_text())
         return code, report['scenes'][0], tmp
@@ -481,12 +508,33 @@ class Analysis(unittest.TestCase):
         self.assertEqual(scene['baseline']['bad'], 0)
         self.assertFalse(scene['gates']['stuck']['ok'])
 
+    def test_improving_one_required_outline_cannot_hide_damage_to_another(self):
+        def hold(target):
+            return {'mids': lambda i, s: picture(i) if i == target else pan(picture(i), 8 * s)}
+
+        code, scene, _ = self.run_analysis(hold(3), ref_dumps=hold(2), must=(2, 3))
+        self.assertFalse(scene['gates']['bad_must_growth']['ok'])
+        self.assertEqual((code, scene['verdict']), (1, 'regression'))
+
+    def test_required_outline_must_be_shown_in_the_plain_pass_too(self):
+        for kind, expected in [('held', (1, 'regression')), ('late', (3, 'invalid')), ('drop', (3, 'invalid'))]:
+            with self.subTest(kind=kind):
+                code, scene, _ = self.run_analysis({}, cand_plain={kind: [T[2]]})
+                self.assertEqual((code, scene['verdict']), expected)
+
     def test_the_candidate_cannot_move_the_judge(self):
         # its own plain pass claims a still picture: the reference's camera still judges the pairs
         code, scene, _ = self.run_analysis({'mids': lambda i, _s: picture(i)}, cand_plain={'g': (0.0, 0.0)})
         self.assertEqual(code, 1)
         self.assertGreater(scene['candidate']['bad'], 0)
         self.assertGreater(scene['decisions']['analysis_changed'], 0)
+
+    def test_missing_mandatory_pair_on_disk_invalidates_analysis(self):
+        for role in ('ref', 'cand'):
+            missing = {'pairs': [0, 1, 3, 4, 5, 6]}
+            code, scene, _ = self.run_analysis(missing if role == 'cand' else {},
+                                               ref_dumps=missing if role == 'ref' else {})
+            self.assertEqual((code, scene['verdict']), (3, 'invalid'), scene)
 
     def test_losing_the_reference_worst_pair_is_invalid(self):
         def flawed(i, s):

@@ -4033,6 +4033,12 @@ impl App {
                         invented,
                         output,
                     );
+                    if !self.interp.proof_pause.is_zero() {
+                        if let Some(start) = &mut self.started {
+                            *start += self.interp.proof_pause;
+                        }
+                        gpu.proof_dump(self.interp.proof_pause);
+                    }
                     gpu.paired_start(media.current.iter().chain(media.upcoming()), |f| {
                         self.interp.device_frame(f)
                     });

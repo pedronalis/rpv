@@ -8,7 +8,7 @@
 //! `RPV_INTERP_DUMP_PTS=<ms>,<ms>,...` the pairs whose first picture is at those times (±1 ms);
 //! else `RPV_INTERP_DUMP_EVERY=<n>` (0, the default, dumps nothing; 1, every pair) the pair holding
 //! each multiple of n/24 s. Downloads wait for the card: a run with dumps proves pictures, never
-//! timing.
+//! timing. With RPV_TEST_AUDIO_CLOCK, proof readback pauses the simulated playback clock.
 use rpv_vkvideo::{GpuFrame, PairStats};
 use std::{fs::File, io::Write, path::PathBuf};
 

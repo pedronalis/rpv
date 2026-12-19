@@ -403,6 +403,8 @@ pub struct Interp {
     blend_failed: bool,
     /// `RPV_INTERP_DEBUG`, read at start-up (see [`crate::interp_debug`]).
     debug: Option<crate::interp_debug::Debug>,
+    /// Time a test-clock dump held this draw, for --duration and in-flight restoration.
+    pub proof_pause: std::time::Duration,
     /// `RPV_INTERP_DUMP_ENCODED`: deterministic `2560x1440` encoded dumps at `alpha = 0.5`.
     encoded_dump: Option<EncodedDump>,
     /// Set for one refresh when `encoded_dump` triggers a capture `(a_ns, b_ns, global, shift, taps_a, taps_b)`.
@@ -701,6 +703,7 @@ impl Interp {
         invented: Option<&mut dyn Invented>,
         target: Target,
     ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
+        self.proof_pause = std::time::Duration::ZERO;
         self.last_taps = 1;
         self.encoded_dump_tag = None;
         // Any refresh that does not show a built picture ends the run that may reuse one.
@@ -817,7 +820,11 @@ impl Interp {
         );
         let a = self.pics[0].frame.identity();
         if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns, b_ns)) {
-            self.dump_pair();
+            if std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some() {
+                self.proof_pause = media.audio.proof_dump(|| self.dump_pair());
+            } else {
+                self.dump_pair();
+            }
         }
         // Original consumes video planes directly and cannot draw a deferred CanvasSynth.
         if target == Target::Canvas && chain_ahead() {

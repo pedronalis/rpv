@@ -189,7 +189,7 @@ def list_spec(scene):
 
 
 def list_key(entry):
-    return digest(entry['pairs'])
+    return digest({k: entry[k] for k in ('pairs', 'must', 'worst', 'window')})
 
 
 def load_lists(path=None):
@@ -375,20 +375,39 @@ def seed_dir(sha):
 
 # ---------------------------------------------------------------- player runs
 
-def collected(folder):
+def pass_key(scene, who, kind, entry):
+    # The first plain pass selects the list, so only a dump pass can depend on it.
+    return {'sha256': who['sha256'], 'models_sha256': who['models_sha256'], 'spec': spec_key(scene),
+            'pass': kind, 'list': list_key(entry) if kind == 'dumps' else None}
+
+
+def collected(folder, key):
     folder = Path(folder)
-    return (folder / 'collected.json').is_file() and not (folder / 'pruned').exists()
+    try:
+        found = json.loads((folder / 'collected.json').read_text())
+    except (FileNotFoundError, ValueError):
+        return False
+    return (isinstance(found, dict) and all(found.get(k) == v for k, v in key.items())
+            and not (folder / 'pruned').exists())
 
 
 def done(job):
     if job['pass'] == 'prime':
         return (seed_dir(job['sha256']) / 'vk-pipeline-cache.bin').is_file()
-    return collected(job['dir'])
+    if not (Path(job['dir']) / 'collected.json').is_file():
+        return False
+    if not collected(job['dir'], pass_key(job['scene'], job, job['pass'], job['list'])):
+        return False
+    # A frozen list can add mandatory instants after the original plain pass.
+    if job['pass'] == 'plain' and job['scene']['metric'] == 'outline' and job['list']:
+        return not any(validate(job))
+    return True
 
 
 def job_for(scene, who, folder, kind, entry=None):
     return {'name': scene['name'], 'dir': str(folder), 'scene': scene, 'bin': who['bin'], 'sha256': who['sha256'],
-            'models': who['models'], 'pass': kind, 'pts': who.get('pts', False), 'list': entry}
+            'models': who['models'], 'models_sha256': who['models_sha256'], 'pass': kind,
+            'pts': who.get('pts', False), 'list': entry}
 
 
 def prime_job(who):
@@ -415,7 +434,8 @@ def scene_script(job):
             '--fullscreen', s['video']]
     q = lambda v: shlex.quote(str(v))  # noqa: E731
     log = q(d / 'log')
-    return '\n'.join(['set -eu', *(f'export {k}={q(v)}' for k, v in env.items()),
+    return '\n'.join(['set -eu', 'unset RPV_INTERP_DUMP_PTS RPV_INTERP_DUMP_EVERY RPV_INTERP_DUMP_ENCODED '
+                       'RPV_INTERP_PROFILE RPV_INTERP_DEBUG', *(f'export {k}={q(v)}' for k, v in env.items()),
                       ' '.join(map(q, args)) + f' >{log} 2>&1', f'echo "rpv exit 0" >>{log}', ''])
 
 
@@ -475,6 +495,10 @@ def validate(job):
         return errors + ['missing pairs.csv'], invalid
     if job['pass'] == 'plain':
         errors += [f'missing {n}' for n in ('profile.csv', 'tim.csv') if not (d / n).is_file()]
+        if not errors and s.get('metric') == 'outline' and job['list']:
+            display = classify(real_pairs(rows), shown(d))
+            if any(display.get(a) in (None, 'late') for a in job['list']['must']):
+                invalid.append('mandatory outline missing or late in plain pass')
     window = (job['list'] or {}).get('window') or ([ns(x) for x in s['window']] if 'window' in s else None)
     if window and (job['pass'] == 'plain' or job['pts']):
         bs = [int(r['b_ns']) for r in rows]
@@ -506,9 +530,8 @@ def finish(job):
         shutil.copytree(d / 'cache/rpv', seed)
     elif cache.is_file() and seeded.is_file() and cache.stat().st_size > seeded.stat().st_size:
         shutil.copy2(cache, seeded)  # keep pipelines a scene compiled late
-    (d / 'collected.json').write_text(json.dumps({
-        'sha256': job['sha256'], 'models': job['models'], 'spec': spec_key(job['scene']), 'pass': job['pass'],
-        'list': list_key(job['list']) if job['list'] else None, 'finished': time.time()}))
+    key = pass_key(job['scene'], job, job['pass'], job['list'])
+    (d / 'collected.json').write_text(json.dumps(dict(key, models=job['models'], finished=time.time())))
     for old in d.parent.glob(d.name + '-*-*'):
         for raw in old.glob('diag/*.yuv'):
             raw.unlink()
@@ -657,7 +680,7 @@ def gather(args, scenes, deadline):
         lists, fresh = load_lists(), []
         for s in scenes:
             plain = baseline_dir(baseline, s) / 'plain'
-            if not frozen(lists, s) and collected(plain):
+            if not frozen(lists, s) and collected(plain, pass_key(s, baseline, 'plain', None)):
                 lists[s['name']] = derive_list(s, plain, baseline['sha256'])
                 fresh.append(s['name'])
         if fresh:
@@ -1010,6 +1033,12 @@ def analyze_pairs(item, result, ref, cand):
     scene, entry = item['scene'], item['list']
     metric, primary_name = scene['metric'], PRIMARY[scene['metric']]
     must = set(entry['must'])
+    if entry['worst'] is not None:
+        must.add(entry['worst'])
+    if not must <= (ref.recorded & cand.recorded):
+        return dict(result, verdict='invalid', invalid='mandatory pair missing from dumps')
+    if metric == 'outline' and any(side.shown.get(a) in (None, 'late') for side in (ref, cand) for a in must):
+        return dict(result, verdict='invalid', invalid='mandatory outline missing or late in plain pass')
     roi_window = [ns(x) for x in scene['roi_window']] if 'roi_window' in scene else None
     per = {'baseline': {}, 'candidate': {}}
     prim = {'baseline': {}, 'candidate': {}}
@@ -1057,6 +1086,8 @@ def analyze_pairs(item, result, ref, cand):
                 changed_at[a] = changed_at.get(a, 0) + n
             extra['changed'] += changed_at.get(a, 0)
             extra['pairs_changed'] += changed_at.get(a, 0) > 0
+    if must - per['candidate'].keys():
+        return dict(result, verdict='invalid', invalid='mandatory pair not judged')
     both = sorted(per['candidate'])
     result['pairs'] = {'listed': len(entry['pairs']), 'baseline': len(per['baseline']),
                        'candidate': len(both), 'both': len(both)}
@@ -1078,6 +1109,12 @@ def analyze_pairs(item, result, ref, cand):
             totals[who].update(roll_motion(side.ordered, scene['roll_gy'], end),
                                built_after_end=built_after(side.shown, entry['window'], end))
     gates = {}
+    if metric == 'outline' and must:
+        # A gain at one instant cannot pay for a new broken finger at another.
+        growth = sum(max(0, prim['candidate'][a][q] - prim['baseline'][a][q]) for a in must for q in FRACTIONS)
+        held = sum(ref.shown[a] == 'built' and cand.shown[a] == 'held' for a in must)
+        for name, n in [('bad_must_growth', growth), ('held_must', held)]:
+            gates[name] = {'baseline': 0, 'candidate': n, 'floor': 0, 'ok': n == 0}
     for name in dict.fromkeys([*NO_MORE, *SCENE_NO_MORE.get(metric, ()), *NO_LESS]):
         if name in totals['baseline'] or name in totals['candidate']:
             b, c = totals['baseline'].get(name, 0), totals['candidate'].get(name, 0)
@@ -1207,9 +1244,10 @@ def analyze(run_dir, keep_dumps=False):
     items = [dict(i, out=str(run_dir)) for i in run['scenes']]
     for i in items:
         for role in ('baseline', 'candidate'):
-            for d in i[role].values():
-                if not d or not collected(d):
-                    raise Harness(f'{d} was not collected; run it first')
+            for kind in ('plain', 'dumps'):
+                d = i[role][kind]
+                if not d or not collected(d, pass_key(i['scene'], run[role], kind, i['list'])):
+                    raise Harness(f'{d} has no matching collection for this run')
     with ProcessPoolExecutor(3, mp_context=multiprocessing.get_context('fork')) as pool:
         scenes = list(pool.map(analyze_scene, items))
     verdicts = {s['verdict'] for s in scenes}

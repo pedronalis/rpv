@@ -144,9 +144,9 @@ profile = "pedro"
 step = 1
 metric = "outline"
 roi = [293, 463, 70, 395]
-must = [123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
+must = [123.290, 123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
 worst = 123.457
-complaint = "Finger contours break during the pan at 2:03.478 (18/12); the 9fa0d9aa build broke 5,548 pixels over 25, 50 and 75% of these six pairs, 2,193 at 50%"
+complaint = "The moving fingertip sticks at 2:03.290. At 2:03.478 the fingers break. Build 9fa0d9aa broke 5,548 pixels over the original six pairs, 2,193 at 50%."
 
 [[scene]]
 name = "gnosia_677"
@@ -290,7 +290,7 @@ profile = "original"
 step = 1
 metric = "outline"
 roi = [293, 463, 70, 395]
-must = [123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
+must = [123.290, 123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
 worst = 123.457
 complaint = "Finger contours in the Original picture mode (18/12)"
 

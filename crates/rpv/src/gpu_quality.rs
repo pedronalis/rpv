@@ -1939,6 +1939,11 @@ impl Gpu {
     ) -> Result<rpv::interp::Target, &rpv::stats::QualityOff> {
         rpv::interp::Target::for_image(setting, self.quality_off.as_ref(), self.quality_supported())
     }
+    pub fn proof_dump(&mut self, elapsed: std::time::Duration) {
+        if let Some(s) = self.quality.as_mut().and_then(|q| q.slicer.as_mut()) {
+            s.proof_dump(elapsed.as_nanos() as u64);
+        }
+    }
     /// Slices in the active restoration network plan (0 without one).
     pub fn restoration_slice_count(&self) -> usize {
         self.quality
