@@ -3,9 +3,11 @@
 //! decision and once per mask set with the fixed-stroke channel (`.w` of the meta) replaced, and
 //! writes what the scoring needs.
 //!
-//! usage: camflow_mask_probe LIST OUT [MASK_DIR...]
+//! usage: camflow_mask_probe LIST OUT [--learned] [MASK_DIR...]
 //! - LIST lines: `tag width height dir a b`, raw 8-bit 4:2:0 pictures `dir/a` and `dir/b`. A line
 //!   whose `a` is the previous line's `b` continues the sequence (same picture, same shot).
+//!   Append three optional x/y offsets to replay the player's path at 25%, 50% and 75%.
+//! - `--learned`: let the injected mask confirm a fixed stroke during a redraw.
 //! - `MASK_DIR/<tag>.w`: one byte per meta texel, the fixed-stroke channel for that pair; pairs
 //!   without one keep CamFlow's.
 //! - `OUT/<set>/`: `pairs.csv`, and per pair CamFlow ran on `<tag>.meta` (RGBA texels),
@@ -24,6 +26,7 @@ struct Line {
     dir: String,
     a: String,
     b: String,
+    shifts: [[f32; 2]; 3],
 }
 
 fn picture(line: &Line, name: &str) -> VideoFrame {
@@ -91,9 +94,10 @@ fn pass(
     lines: &[Line],
     out: &Path,
     masks: Option<(&Path, &Path)>,
+    learned: bool,
 ) -> usize {
     fs::create_dir_all(out).unwrap();
-    let mut csv = String::from("tag,verdict,gx,gy,camflow,override,meta\n");
+    let mut csv = String::from("tag,verdict,gx,gy,camflow,override,meta,learned\n");
     let mut model: Option<((usize, usize), Motion)> = None;
     let mut last: Option<(String, GpuFrame)> = None;
     let mut overridden = 0;
@@ -127,7 +131,7 @@ fn pass(
                     .collect::<Vec<[u8; 4]>>(),
             )
         });
-        m.debug_override_cam_meta(mask.as_deref()).unwrap();
+        m.debug_override_cam_meta(mask.as_deref(), learned).unwrap();
         let pair = m
             .analyze_with_detail(&a, &b, AnalysisDetail::CameraOnly)
             .unwrap();
@@ -142,7 +146,7 @@ fn pass(
         overridden += usize::from(mask.is_some());
         let mut meta_size = String::new();
         if ran && verdict == PairVerdict::Motion {
-            for q12 in [1024u32, 2048, 3072] {
+            for (q12, shift) in [1024u32, 2048, 3072].into_iter().zip(line.shifts) {
                 let mid = m
                     .synth(
                         &pair,
@@ -151,7 +155,7 @@ fn pass(
                         &a,
                         &b,
                         q12 as f32 / 4096.0,
-                        [0.0; 2],
+                        shift,
                         [0.0; 2],
                         false,
                     )
@@ -176,12 +180,13 @@ fn pass(
             }
         }
         csv += &format!(
-            "{},{verdict:?},{:.4},{:.4},{},{},{meta_size}\n",
+            "{},{verdict:?},{:.4},{:.4},{},{},{meta_size},{}\n",
             line.tag,
             g[0],
             g[1],
             u8::from(ran),
-            u8::from(mask.is_some())
+            u8::from(mask.is_some()),
+            u8::from(mask.is_some() && learned)
         );
         last = Some((line.b.clone(), b));
     }
@@ -191,14 +196,19 @@ fn pass(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    assert!(args.len() >= 3, "usage: camflow_mask_probe LIST OUT [MASK_DIR...]");
+    assert!(args.len() >= 3, "usage: camflow_mask_probe LIST OUT [--learned] [MASK_DIR...]");
     let lines: Vec<Line> = fs::read_to_string(&args[1])
         .unwrap()
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            assert_eq!(f.len(), 6, "list line: {l}");
+            assert!(matches!(f.len(), 6 | 12), "list line: {l}");
+            let mut shifts = [[0.0f32; 2]; 3];
+            for (dst, value) in shifts.iter_mut().flatten().zip(&f[6..]) {
+                *dst = value.parse().unwrap();
+                assert!(dst.is_finite(), "invalid shift: {l}");
+            }
             Line {
                 tag: f[0].into(),
                 w: f[1].parse().unwrap(),
@@ -206,17 +216,19 @@ fn main() {
                 dir: f[3].into(),
                 a: f[4].into(),
                 b: f[5].into(),
+                shifts,
             }
         })
         .collect();
     let out = Path::new(&args[2]);
     let ctx = Arc::new(DeviceContext::headless().unwrap());
     let rule = out.join("rule");
-    pass(&ctx, &lines, &rule, None);
-    for dir in &args[3..] {
+    pass(&ctx, &lines, &rule, None, false);
+    let learned = args.get(3).is_some_and(|s| s == "--learned");
+    for dir in &args[3 + usize::from(learned)..] {
         let dir = Path::new(dir);
         let set = dir.file_name().unwrap();
-        let n = pass(&ctx, &lines, &out.join(set), Some((dir, &rule)));
+        let n = pass(&ctx, &lines, &out.join(set), Some((dir, &rule)), learned);
         println!("{}: {n} pairs overridden", set.to_string_lossy());
     }
 }

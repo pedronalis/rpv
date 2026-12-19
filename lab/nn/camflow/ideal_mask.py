@@ -4,7 +4,7 @@ etapa 2): before training, check that a perfect `.w` saves what the hand rule lo
 through the real zone and synthesis, and what the same mask is worth capped by the rule's `ev_max`.
 
 Cases: the Codex's 4 px stroke (changing.py) whose 225 pixels turn into 225+j over a checkerboard
-moving 10 px a picture, and the .hack hand's six complaint pairs as the negative control (mask 0:
+moving 10 px a picture, and the .hack hand's seven complaint pairs as the negative control (mask 0:
 the fingers move, nothing on them is fixed).
 
   python3 lab/nn/camflow/ideal_mask.py build OUT     # frames and the probe's pair list
@@ -12,6 +12,12 @@ the fingers move, nothing on them is fixed).
   python3 lab/nn/camflow/ideal_mask.py masks OUT     # ideal, ceiling and zero masks for the CamFlow pairs
   <offscreen guard> camflow_mask_probe OUT/pairs.txt OUT/probe OUT/masks/ideal OUT/masks/ceiling OUT/masks/zero
   python3 lab/nn/camflow/ideal_mask.py score OUT     # stroke values, zone, finger outlines, mirror parity
+
+Replay a checkpoint before any integration in the player (OUT already has the rule pass):
+  python3.14 lab/nn/camflow/ideal_mask.py predict OUT TRAIN          # TRAIN has state.pt, report.json
+  <offscreen guard> camflow_mask_probe OUT/pairs.txt OUT/probe --learned OUT/masks/ideal OUT/masks/zero OUT/masks/mlp OUT/masks/conv
+  python3 lab/nn/camflow/ideal_mask.py runs OUT    # probe masks/runs and masks/runs-mlp the same way
+  python3 lab/nn/camflow/ideal_mask.py check OUT ideal mlp conv      # nonzero on lost stroke or finger damage
 """
 import csv
 import importlib.util
@@ -30,7 +36,7 @@ W, H = 710, 480
 STROKE_TS = (123415000000, 123457000000, 123498000000)
 JS = (0, 1, 4, 5, 6, 7, 8, 9, 10)
 ROW, X0 = 390, 510  # the stroke: row 390, columns 510-513
-HAND_MUST = (123332000000, 123457000000, 123540000000, 123582000000, 123624000000, 123665000000)
+HAND_MUST = (123290000000, 123332000000, 123457000000, 123540000000, 123582000000, 123624000000, 123665000000)
 HAND_ROI = (293, 463, 70, 395)
 FRACTIONS = (1024, 2048, 3072)
 SETS = ('rule', 'ideal', 'ceiling', 'zero', 'ones')
@@ -91,10 +97,15 @@ def build(out):
     print(f'{len(lines)} pairs in {out / "pairs.txt"}')
 
 
-def read_list(out):
+def read_list(out, shifts=None):
     rows = {}
     for line in (out / 'pairs.txt').read_text().splitlines():
-        tag, w, h, d, a, b = line.split()
+        tag, w, h, d, a, b, *offsets = line.split()
+        if len(offsets) not in (0, 6):
+            raise ValueError(f'{tag}: expected zero or three pairs of offsets')
+        if shifts is not None:
+            xy = list(map(float, offsets)) if offsets else [0.] * 6
+            shifts[tag] = dict(zip(FRACTIONS, zip(xy[::2], xy[1::2])))
         rows[tag] = (Path(d) / a, Path(d) / b)
     return rows
 
@@ -131,15 +142,97 @@ def luma_file(path):
     return np.fromfile(path, 'u1').reshape(H, W).astype(np.float32)
 
 
-def score(out):
+def stationary_runs(a, b, cam, confidence):
+    """Diagnostic only: require a stationary run on a moving backdrop. Reuse the pack's
+    ridge distance and the zone's luma contrasts. No sample may wrap across the picture."""
+    dx, dy = np.rint(cam).astype(int)
+    f = a - np.roll(b, (-dy, -dx), (0, 1))
+    r = b - np.roll(a, (dy, dx), (0, 1))
+    both = np.maximum(np.minimum(f, r), np.minimum(-f, -r))
+    y, x = np.ogrid[:a.shape[0], :a.shape[1]]
+    inside = ((np.minimum(x, a.shape[1] - 1 - x) >= abs(dx) + 3) &
+              (np.minimum(y, a.shape[0] - 1 - y) >= abs(dy) + 3))
+    candidate = inside & (np.abs(a - b) < 12) & (both > 20) & (confidence >= fixed_head.LOCK)
+    out = np.zeros_like(candidate)
+    for sy, sx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        lo, hi = np.full_like(a, 255.), np.full_like(a, -255.)
+        fits = candidate.copy()
+        for side in (-3, 3):
+            at = (side * sx, -side * sy)
+            for image, error in ((a, f), (b, r)):
+                diff = image - np.roll(image, at, (0, 1))
+                lo, hi = np.minimum(lo, diff), np.maximum(hi, diff)
+                fits &= np.abs(np.roll(error, at, (0, 1))) < 12
+        fits &= (lo > 12) | (hi < -12)
+        mid = fits & np.roll(fits, (sy, sx), (0, 1)) & np.roll(fits, (-sy, -sx), (0, 1))
+        out |= mid | np.roll(mid, (sy, sx), (0, 1)) | np.roll(mid, (-sy, -sx), (0, 1))
+    return out
+
+
+def runs(out):
+    """Ablation: compare the same spatial test with the MLP and without a classifier."""
+    pairs = read_list(out)
+    for name in ('runs', 'runs-mlp'):
+        (out / 'masks' / name).mkdir(parents=True, exist_ok=True)
+    for tag, row in probe_rows(out).items():
+        if row['camflow'] != '1' or row['verdict'] != 'Motion':
+            continue
+        a, b = (planes(np.fromfile(file, 'u1'))[0].astype(np.float32) for file in pairs[tag])
+        cam = float(row['gx']), float(row['gy'])
+        net = np.fromfile(out / 'masks/mlp' / f'{tag}.w', 'u1').reshape(a.shape) / 255
+        for name, weights in (('runs', 1.), ('runs-mlp', net)):
+            keep = stationary_runs(a, b, cam, weights)
+            (keep.astype('u1') * 255).tofile(out / 'masks' / name / f'{tag}.w')
+
+
+def predict(out, train):
+    """Replay the unmodified heads on full probe pictures, never on their labels."""
+    import torch
+    state = torch.load(train / 'state.pt', map_location='cpu', weights_only=True)
+    eps = json.loads((train / 'report.json').read_text())['eps']
+    nets = fixed_head._nets(torch)
+    for name, net in nets.items():
+        net.load_state_dict(state['nets'][name])
+        net.eval()
+        (out / 'masks' / name).mkdir(parents=True, exist_ok=True)
+    pairs = read_list(out)
+    with torch.no_grad():
+        for tag, row in probe_rows(out).items():
+            if row['camflow'] != '1' or row['verdict'] != 'Motion':
+                continue
+            cam = float(row['gx']), float(row['gy'])
+            meta = np.fromfile(out / 'probe/rule' / f'{tag}.meta', 'u1').reshape(H, W, 4)
+            x = torch.from_numpy(fixed_head.features(*(picture(p) for p in pairs[tag]), cam, meta))[None]
+            for name, net in nets.items():
+                p = net(fixed_head._net_in(torch, name, x, state))[0, 0].sigmoid().numpy()
+                mask = fixed_head.fixed_w(p, eps[name]) if any(cam) else meta[..., 3] / 255
+                np.round(mask * 255).astype('u1').tofile(out / 'masks' / name / f'{tag}.w')
+
+
+def passed(report, name):
+    """The same decision must keep a thin stroke and avoid pinning moving fingers."""
+    hand = report['hand'][name]
+    tags = ['vhshort4', 'vhshort5', *(f'even{j}' for j in JS)]
+    return (hand['pairs'] == len(HAND_MUST) and hand['bad'] == 0 and
+            all(report['stroke'].get(f'{name}/{tag}', {}).get('kept') for tag in tags))
+
+
+def score(out, extra=()):
     cr = regression()
-    pairs, rows = read_list(out), probe_rows(out)
+    shifts = {}
+    pairs, rows = read_list(out, shifts), probe_rows(out)
     report = {'stroke': {}, 'hand': {}, 'parity': {}}
+    for name in extra:
+        actual = probe_rows(out, name)
+        for tag, row in rows.items():
+            if row['camflow'] == '1' and (actual.get(tag, {}).get('override') != '1' or
+                                          actual[tag].get('learned') != '1'):
+                raise ValueError(f'{name}/{tag}: missing learned override')
     zw = (W + 1) // 2
     for case, _, _, what in CASES:
         print(f'\n{case}: {what}; row 390, columns 510-513')
         print('set      j  25%                  50%                  75%                  kept  .w on the stroke     zone (halo gate release rigid) at x 510 | 512')
-        for s in SETS[:-1]:
+        for s in dict.fromkeys((*SETS[:-1], *extra)):
             d = out / 'probe' / s
             for j in JS:
                 tag = f'{case}{j}'
@@ -152,8 +245,8 @@ def score(out):
                 zt = [zone[ROW // 2, x // 2].tolist() for x in (X0, X0 + 2)]
                 report['stroke'][f'{s}/{tag}'] = {'values': vals, 'kept': kept, 'w': meta, 'zone': zt}
                 print(f'{s:8} {j:2} ' + ' '.join(f'{str(v):20}' for v in vals) + f' {"yes" if kept else "NO ":4}  {str(meta):20} {zt[0]} | {zt[1]}')
-    print('\nhand, six complaint pairs, ROI rows 293-463 columns 70-395: outline pixels > 40 off (25+50+75%, 50% alone)')
-    for s in SETS:
+    print(f'\nhand, {len(HAND_MUST)} complaint pairs, ROI rows 293-463 columns 70-395: outline pixels > 40 off (25+50+75%, 50% alone)')
+    for s in dict.fromkeys((*SETS, *extra)):
         d = out / 'probe' / s
         total = mid = 0
         found = 0
@@ -165,7 +258,7 @@ def score(out):
             A, B = (planes(np.fromfile(f, 'u1'))[0].astype(np.float32) for f in pairs[tag])
             g = (float(rows[tag]['gx']), float(rows[tag]['gy']))
             for q in FRACTIONS:
-                n = cr.outline_count(A, B, luma_file(d / f'{tag}-{q}.y'), q / 4096, g, (0., 0.), HAND_ROI)
+                n = cr.outline_count(A, B, luma_file(d / f'{tag}-{q}.y'), q / 4096, g, shifts[tag][q], HAND_ROI)
                 total += n
                 mid += n if q == 2048 else 0
         report['hand'][s] = {'pairs': found, 'bad': total, 'bad_mid': mid}
@@ -196,9 +289,19 @@ def score(out):
     print(f"without a previous pair, ideal: {ok('ideal', 'solo4')}, {ok('ideal', 'solo5')}; "
           f"uniform stroke, ideal: " + ', '.join(f"j={j} {ok('ideal', f'even{j}')}" for j in JS))
     print(f"fingers: rule {bad('rule')}, ideal (mask 0) {bad('ideal')}, every finger fixed {bad('ones')}")
+    return report
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in ('build', 'masks', 'score'):
+    if len(sys.argv) == 4 and sys.argv[1] == 'predict':
+        predict(Path(sys.argv[2]), Path(sys.argv[3]))
+        sys.exit(0)
+    if len(sys.argv) >= 4 and sys.argv[1] == 'check':
+        names = sys.argv[3:]
+        result = score(Path(sys.argv[2]), names)
+        failed = [name for name in names if not passed(result, name)]
+        print(f'checked {names}, failed {failed}')
+        sys.exit(int(bool(failed)))
+    if len(sys.argv) != 3 or sys.argv[1] not in ('build', 'masks', 'runs', 'score'):
         sys.exit(__doc__)
-    {'build': build, 'masks': masks, 'score': score}[sys.argv[1]](Path(sys.argv[2]))
+    {'build': build, 'masks': masks, 'runs': runs, 'score': score}[sys.argv[1]](Path(sys.argv[2]))

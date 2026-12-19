@@ -742,6 +742,10 @@ fn camflow_zone(
    let margin = min(q, meta_size - q);
    if (changing_pose && any(margin <= vec2<f32>(1.0))) { continue; }
    marks |= 1u;
+   if (changing_pose && (pc.flags & 128u) != 0u && lock >= 0.5) {
+    marks |= 2u;
+    continue;
+   }
    if (lock >= select(0.125, 0.0625, changing_pose) && (lock < 0.5 || marks != 3u)) {
     // At half resolution a lock spans four 2x2 gathers in the source.
     let side = i32(1.0 / inv_s);
@@ -760,14 +764,9 @@ fn camflow_zone(
    }
    // On a changing pose the previous outline alone cannot prove a caption.
    if (changing_pose || marks == 3u || lock < 0.125) { continue; }
-   var prior = false;
-   for (var j = -1; j <= 1; j++) {
-    for (var i = -1; i <= 1; i++) {
-     let prev_q = q + 2.0 * vec2<f32>(f32(i), f32(j));
-     let prev = textureSampleLevel(cam_zone_tex, lin_sampler, prev_q / meta_size, 0.0).w;
-     prior = prior || prev >= 0.125;
-    }
-   }
+   // A stationary overlay must persist at the same coordinates. A neighbouring
+   // lock can be the trailing edge of the moving drawing.
+   let prior = textureSampleLevel(cam_zone_tex, lin_sampler, q / meta_size, 0.0).w >= 0.125;
    if (prior) {
     // A weak mark can cross the last position of another outline. At
     // least one camera projection must miss a stationary overlay.

@@ -5024,11 +5024,12 @@ fn camflow_keeps_moving_fingers_whole() {
                 .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
                 .unwrap();
             assert!(motion.camflow_ran(&p));
-            // Check the crossing outlines at 123.332 s before the pose changes.
+            // The pair at 123.290 s can pin the moving fingertip to a mark
+            // beside its previous position, before the crossing at 123.332 s.
             // At 123.457 s the fingers move once, rest for a frame, then
             // redraw in four consecutive pairs from 123.540 s to 123.707 s.
             let pair = if caption { i + 4 } else { i };
-            if !matches!(pair, 2 | 5 | 7..=10) {
+            if !matches!(pair, 1 | 2 | 5 | 7..=10) {
                 continue;
             }
             assert!((p.stats.global[0] - 10.0).abs() < 0.7);

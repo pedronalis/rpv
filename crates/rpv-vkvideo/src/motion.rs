@@ -769,7 +769,7 @@ pub struct Motion {
     dummy_cam_meta: Option<Plane>,
     camflow_stats: CamFlowStats,
     /// Test aid: meta texels the next CamFlow pair writes over its own (`debug_override_cam_meta`).
-    debug_meta: Option<Buffer>,
+    debug_meta: Option<(Buffer, bool)>,
     /// The pictures of the last pair analysed, unless it was a cut, and the shots counted so far:
     /// every pair passes the analysis, also those no picture is built for (a stepped pan, a
     /// repeated picture), so the shot is followed there and only a cut ends it.
@@ -3503,6 +3503,10 @@ impl Motion {
             );
             let mut p_zone = self.params(&a);
             p_zone.flags = 16;
+            // Only the probe can supply a learned mask. Never trust the hand rule on a redraw.
+            if matches!(self.debug_meta, Some((_, true))) {
+                p_zone.flags |= 128;
+            }
             p_zone.count = u32::from(prev_meta.is_some());
             // Consecutive redraws all break matches against the same pan. Comparing
             // against the last redraw would protect only the first change of pose.
@@ -3566,7 +3570,7 @@ impl Motion {
                 meta_view: meta_img.native,
                 global_cam: Some(stats.global),
             };
-            let debug_meta = self.debug_meta.take();
+            let debug_meta = self.debug_meta.take().map(|(buf, _)| buf);
             unsafe {
                 self.camflow
                     .as_mut()
@@ -3977,9 +3981,14 @@ impl Motion {
     /// Test aid: the meta picture (`meta_extent` texels of occlusion, rigidity, trust and fixed
     /// stroke) the next pair CamFlow runs on writes over its own right after CamFlow, so its zone
     /// and syntheses read these instead. `None` drops a pending one; set or drop it before each
-    /// analysis, since a pair CamFlow skips leaves it pending.
+    /// analysis, since a pair CamFlow skips leaves it pending. In learned mode,
+    /// a strong injected lock can also confirm a stroke on a changing pose.
     #[doc(hidden)]
-    pub fn debug_override_cam_meta(&mut self, texels: Option<&[[u8; 4]]>) -> Result<()> {
+    pub fn debug_override_cam_meta(
+        &mut self,
+        texels: Option<&[[u8; 4]]>,
+        learned: bool,
+    ) -> Result<()> {
         self.debug_meta = None;
         let Some(texels) = texels else {
             return Ok(());
@@ -4002,7 +4011,7 @@ impl Motion {
             None,
         )?;
         buffer.write(texels.as_flattened())?;
-        self.debug_meta = Some(buffer);
+        self.debug_meta = Some((buffer, learned));
         Ok(())
     }
     #[doc(hidden)]
