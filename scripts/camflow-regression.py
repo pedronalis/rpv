@@ -2,7 +2,8 @@
 """CamFlow regression runner: plays the regression scenes in the real player for a candidate and a
 baseline build (isolated Hyprland at 165 Hz), judges each scene against the baseline, gives a verdict.
 
-  check   [--candidate BIN] [--candidate-models DIR] [--baseline BIN] [--tier quick|full|general]
+  check   [--candidate BIN] [--candidate-models DIR] [--baseline BIN]
+          [--tier quick|full|validation|general|general2|general3]
           [--scenes a,b] [--out DIR] [--keep-dumps]
   run     (same arguments; player runs only)
   analyze RUN_DIR (metrics only)
@@ -59,17 +60,19 @@ MODELS = HOME / '.local/share/rpv/models'
 SUB_STYLES = HOME / '.config/rpv/sub-styles.conf'
 XID_FILES = (HOME / '.local/share/hypr-isolado/run/XID-ALERT', MAIN / 'target/GPU-XID-STOP')
 RECIPE = 2  # bump when the per-scene recipe changes, so cached baseline runs and frozen lists are redone
-PEDRO = ['--image-quality', '--image-deband', '--image-clean', '--image-grain', '--image-chroma-guided',
-         '--image-dering', '--image-denoise', '--image-grain-guard', '--image-neural', 'anime',
-         '--image-edge-upscale']
-PROFILES = {'pedro': PEDRO, 'original': []}
+RESTORED = ['--image-quality', '--image-deband', '--image-clean', '--image-grain', '--image-chroma-guided',
+            '--image-dering', '--image-denoise', '--image-grain-guard']
+PROFILES = {'original': [], 'basic': ['--image-quality'], 'debanded': ['--image-quality', '--image-deband'],
+            'restored': RESTORED,
+            **{name: [*RESTORED, '--image-neural', key, '--image-edge-upscale']
+               for name, key in [('pedro', 'anime'), ('auto', 'auto'), ('film', 'film')]}}
 METRICS = {'credits_static', 'credits_roll', 'credits_frame', 'outline', 'holds', 'control', 'invented',
            'timing'}
-TIERS = {'quick': {'quick'}, 'full': {'quick', 'full'}, 'validation': {'validation'}, 'general': {'general'},
-         'timing': {'timing'}}
+TIERS = {'quick': {'quick'}, 'full': {'quick', 'full'}, 'validation': {'validation'},
+         'general': {'general'}, 'general2': {'general2'}, 'general3': {'general3'}, 'timing': {'timing'}}
 REQUIRED = {'name', 'video', 'start', 'duration', 'tracks', 'tier', 'profile', 'metric'}
 OPTIONAL = {'step', 'window', 'roi', 'roi_window', 'must', 'worst', 'roll_gy', 'roll_end', 'credit_min',
-            'complaint'}
+            'complaint', 'held_pairs', 'source_pairs'}
 FRACTIONS = (1024, 2048, 3072)
 MS = 1_000_000
 PTS_SUPPORT = b'RPV_INTERP_DUMP_PTS'
@@ -150,17 +153,25 @@ def load_scenes(tier=None, names=None, manifest=MANIFEST):
     scenes = []
     for raw in data['scene']:
         s = dict(raw)
+        profiles = s.pop('full_profiles', [])
         s['video'] = videos.get(s['video'], s['video'])
         missing, unknown = REQUIRED - s.keys(), s.keys() - REQUIRED - OPTIONAL
         if s.get('tier') != 'timing' and 'step' not in s:
             missing.add('step')
         if missing or unknown or s['metric'] not in METRICS or s['profile'] not in PROFILES or \
-                s['tier'] not in {'quick', 'full', 'validation', 'general', 'timing'} or len(s['tracks']) != 2:
+                s['tier'] not in TIERS or len(s['tracks']) != 2:
             raise Harness(f"bad scene {s.get('name')}: missing {sorted(missing)}, unknown {sorted(unknown)} "
                           'or an unknown value')
         if s['metric'] == 'credits_roll' and not {'roll_gy', 'roll_end'} <= s.keys():
             raise Harness(f"{s['name']}: credits_roll needs roll_gy and roll_end")
+        counts = [s[k] for k in ('source_pairs', 'held_pairs') if k in s]
+        if counts and (s['metric'] != 'control' or len(counts) != 1 or type(counts[0]) is not int or counts[0] <= 0):
+            raise Harness(f"{s['name']}: expected a single positive control pair count")
         scenes.append(s)
+        for profile in profiles:
+            if profile not in PROFILES or profile == s['profile']:
+                raise Harness(f"{s['name']}: invalid additional profile {profile}")
+            scenes.append(dict(s, name=f"{s['name']}_{profile}", tier='full', profile=profile))
     seen = [s['name'] for s in scenes]
     if len(seen) != len(set(seen)):
         raise Harness('scene names repeat in the manifest')
@@ -230,14 +241,33 @@ def real_pairs(rows):
     return out
 
 
-def shown(folder):
+def shown(folder, window=None):
     """(instant_ns, kind) of every picture shown: an in-between's source instant, a held picture's time."""
     folder = Path(folder)
     with open(folder / 'profile.csv') as f:
         kinds = {r['seq']: r['kind'] for r in csv.DictReader(f)}
     with open(folder / 'tim.csv') as f:
-        return sorted((int(r['source_pts_us']) * 1000, kinds[r['seq']]) for r in csv.DictReader(f)
-                      if r['seq'] in kinds and int(r['source_pts_us']) >= 0)
+        rows, timed = [], set()
+        before, after = None, None
+        for r in csv.DictReader(f):
+            t = int(r['source_pts_us']) * 1000
+            if window:
+                seq = int(r['seq'])
+                if 0 <= t < window[0] - MS:
+                    before = seq
+                elif t >= window[1] - MS and after is None:
+                    after = seq
+                if t >= 0 and r['seq'] in kinds:
+                    timed.add(seq)
+            if t >= 0 and r['seq'] in kinds:
+                rows.append((t, kinds[r['seq']]))
+        if window:
+            # Bracket both edges. The last few submitted pictures at shutdown
+            # can lack presentation times, beyond the measured window.
+            first = before + 1 if before is not None else min(map(int, kinds), default=0)
+            if after is None or first >= after or any(seq not in timed for seq in range(first, after)):
+                raise Invalid('incomplete timing or profile in control window')
+        return sorted(rows)
 
 
 def classify(pairs, shows):
@@ -381,14 +411,23 @@ def pass_key(scene, who, kind, entry):
             'pass': kind, 'list': list_key(entry) if kind == 'dumps' else None}
 
 
+CADENCE_CHANGED = 'cadence changed during playback'
+
+
+def cadence_changed(log):
+    return 'cadence-dedup provisional=yes' in log or 'cadence-dedup verdict=yes' in log
+
+
 def collected(folder, key):
     folder = Path(folder)
+    log = folder / 'log'
     try:
         found = json.loads((folder / 'collected.json').read_text())
     except (FileNotFoundError, ValueError):
         return False
     return (isinstance(found, dict) and all(found.get(k) == v for k, v in key.items())
-            and not (folder / 'pruned').exists())
+            and not (folder / 'pruned').exists()
+            and log.is_file() and not cadence_changed(log.read_text(errors='replace')))
 
 
 def done(job):
@@ -471,6 +510,12 @@ def dump_index(folder):
     return rows, whole
 
 
+def picture_active(profile, stats):
+    mode = 'redrawn' if '--image-neural' in PROFILES[profile] else profile
+    active = 'false' if mode == 'original' else 'true'
+    return bool(stats and f'image mode={mode} active={active} ' in stats[-1])
+
+
 def validate(job):
     """(errors, invalid): a run that failed, and evidence that cannot decide (the window not covered,
     a must pair or more than one listed pair in ten missing, at least one allowed: the dumps' own
@@ -485,8 +530,12 @@ def validate(job):
     stats = [line for line in log.splitlines() if 'stats interp ' in line]
     if not stats or 'preparing=true' in stats[-1]:
         errors.append('cold')
+    if s.get('must') and not picture_active(s['profile'], stats):
+        errors.append('wrong image mode')
     if job['pass'] not in ('plain', 'dumps'):
         return errors, invalid
+    if cadence_changed(log):
+        invalid.append(CADENCE_CHANGED)
     try:
         rows, _ = read_rows(d)
     except (OSError, csv.Error):
@@ -515,6 +564,15 @@ def validate(job):
         if job['pts'] and len(rest) > max(1, len(listed) // 10):
             invalid.append(f'{len(rest)} of {len(listed)} listed pairs missing')
     return errors, invalid
+
+
+def seed_cadence(job):
+    # An asynchronous switch to dedup anchors the new timestamps at a different
+    # picture on each play. Replay with this build's own persisted verdict.
+    grao = seed_dir(job['sha256']) / 'grao'
+    for verdict in (Path(job['dir']) / 'cache/rpv/grao').glob('*.cadence1'):
+        grao.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(verdict, grao / verdict.name)
 
 
 def finish(job):
@@ -588,6 +646,8 @@ def isolated(jobs_file):
                     print(label, 'hung past --duration', flush=True)
                     return 5  # the teardown below stops the player left inside the isolate
                 errors, invalid = validate(job)
+                if CADENCE_CHANGED in invalid:
+                    seed_cadence(job)
                 if not errors and not invalid:
                     finish(job)
                     print(label, 'collected', flush=True)
@@ -1029,6 +1089,53 @@ def analyze_scene(item):
                     traceback=traceback.format_exc())
 
 
+def source_control(scene, entry, ref, cand):
+    """For a stationary camera, prove the source decisions even when there is no picture to dump."""
+    hold = 'held_pairs' in scene
+    count = scene.get('held_pairs', scene.get('source_pairs'))
+    lo, hi = entry['window']
+    if count <= 0 or hold == bool(entry['pairs']):
+        raise Invalid('unexpected control pair list')
+    expected = None
+    active, built = [], []
+    for side in (ref, cand):
+        if not side.marks or not side.dump_marks:
+            raise Invalid('missing CamFlow trace')
+        active.append(0)
+        built.append(0)
+        for folder, rows in ((side.plain, side.ordered), (side.dumps, side.dump_rows.values())):
+            pairs = [(a, b, r) for a, b, r in real_pairs(rows) if lo <= a < hi]
+            times = [(a, b) for a, b, _ in pairs]
+            if len(times) != count or (expected is not None and times != expected):
+                raise Invalid('incomplete or different source timestamps')
+            expected = times
+            states = classify(pairs, shown(folder, (times[0][0], times[-1][1])))
+            if len(states) != count or 'late' in states.values():
+                raise Invalid('incomplete display trace')
+            active[-1] += sum(r['camflow'] != '0' for _, _, r in pairs)
+            built[-1] += sum(v == 'built' for v in states.values())
+        # A sampled pair can be held during both dump runs. Only a documented
+        # hold on both sides justifies the absence of its three pictures.
+        for a, b in entry['pairs']:
+            if (a, b) not in times or (a in ref.recorded) != (a in cand.recorded):
+                raise Invalid('different control samples')
+            if a not in side.recorded and (states[a] != 'held' or any((a, q) in side.dumped for q in FRACTIONS)):
+                raise Invalid('missing control picture without a hold')
+            if a in side.recorded:
+                for q in FRACTIONS:
+                    row = side.dumped[a, q]
+                    if row.get('camflow') != '0' or int(row['b_ns']) != b:
+                        raise Invalid('unexpected control dump path or timestamp')
+        if hold and any(lo <= a < hi for a, _ in side.dumped):
+            raise Invalid('unexpected dump in hold-only window')
+    checks = {'camflow_active': active}
+    if hold:
+        checks['not_held'] = built
+    if any(v[0] for v in checks.values()):
+        raise Invalid('reference is not a stationary camera control')
+    return {k: dict(baseline=0, candidate=v[1], floor=0, ok=not v[1]) for k, v in checks.items()}
+
+
 def analyze_pairs(item, result, ref, cand):
     scene, entry = item['scene'], item['list']
     metric, primary_name = scene['metric'], PRIMARY[scene['metric']]
@@ -1037,6 +1144,25 @@ def analyze_pairs(item, result, ref, cand):
         must.add(entry['worst'])
     if not must <= (ref.recorded & cand.recorded):
         return dict(result, verdict='invalid', invalid='mandatory pair missing from dumps')
+    if entry['must']:
+        for side in (ref, cand):
+            for folder in (side.plain, side.dumps):
+                stats = [line for line in (folder / 'log').read_text(errors='replace').splitlines()
+                         if 'stats interp ' in line]
+                if not picture_active(scene['profile'], stats):
+                    return dict(result, verdict='invalid', invalid=f"wrong image mode in {folder}")
+    gates = {}
+    if metric == 'control' and ('held_pairs' in scene or 'source_pairs' in scene):
+        try:
+            gates = source_control(scene, entry, ref, cand)
+        except (Invalid, FileNotFoundError) as error:
+            return dict(result, verdict='invalid', invalid=str(error))
+        if 'held_pairs' in scene:
+            _, _, dec = decisions(entry['window'], ref, cand)
+            gates['analysis_changed'] = dict(baseline=0, candidate=dec['analysis_changed'],
+                                             floor=0, ok=not dec['analysis_changed'])
+            return dict(result, verdict='pass' if all(g['ok'] for g in gates.values()) else 'regression',
+                        gates=gates, decisions=dec, held_pairs=scene['held_pairs'], pairs={'both': 0})
     if metric == 'outline' and any(side.shown.get(a) in (None, 'late') for side in (ref, cand) for a in must):
         return dict(result, verdict='invalid', invalid='mandatory outline missing or late in plain pass')
     roi_window = [ns(x) for x in scene['roi_window']] if 'roi_window' in scene else None
@@ -1045,6 +1171,9 @@ def analyze_pairs(item, result, ref, cand):
     extra = dict.fromkeys(('changed', 'pairs_changed', 'path_differs', 'sh_differs', 'unjudged'), 0)
     changed_at = {}
     for a, b in map(tuple, entry['pairs']):
+        if any(side.dumped[a, q].get('b_ns') != str(b)
+               for side in (ref, cand) if a in side.recorded for q in FRACTIONS):
+            return dict(result, verdict='invalid', invalid=f'different source end timestamp at {a / 1e9:.3f} s')
         if a not in ref.recorded:
             continue
         judge = ref.rows.get(b) or ref.dump_rows.get(b)
@@ -1108,12 +1237,18 @@ def analyze_pairs(item, result, ref, cand):
         for who, side in (('baseline', ref), ('candidate', cand)):
             totals[who].update(roll_motion(side.ordered, scene['roll_gy'], end),
                                built_after_end=built_after(side.shown, entry['window'], end))
-    gates = {}
+    if 'source_pairs' in scene and any(extra[k] for k in ('path_differs', 'sh_differs', 'unjudged')):
+        return dict(result, verdict='invalid', invalid='unmatched control picture')
     if metric == 'outline' and must:
         # A gain at one instant cannot pay for a new broken finger at another.
         growth = sum(max(0, prim['candidate'][a][q] - prim['baseline'][a][q]) for a in must for q in FRACTIONS)
         held = sum(ref.shown[a] == 'built' and cand.shown[a] == 'held' for a in must)
-        for name, n in [('bad_must_growth', growth), ('held_must', held)]:
+        # Pixel equality alone cannot prove Camera actually ran in this picture mode.
+        missing = sum(cand.rows.get(b, {}).get('camflow') != '1' or
+                      cand.dump_rows.get(b, {}).get('camflow') != '1' or
+                      any(cand.dumped[a, q].get('camflow') != '1' for q in FRACTIONS)
+                      for a, b in entry['pairs'] if a in entry['must'])
+        for name, n in [('bad_must_growth', growth), ('held_must', held), ('camflow_missing', missing)]:
             gates[name] = {'baseline': 0, 'candidate': n, 'floor': 0, 'ok': n == 0}
     for name in dict.fromkeys([*NO_MORE, *SCENE_NO_MORE.get(metric, ()), *NO_LESS]):
         if name in totals['baseline'] or name in totals['candidate']:
@@ -1318,7 +1453,7 @@ def main(argv=None):
         p.add_argument('--max-wait', type=float, default=12, help='hours to keep retrying after yields')
         if name != 'timing':
             p.add_argument('--baseline')
-            p.add_argument('--tier', choices=('quick', 'full', 'validation', 'general'), default='quick')
+            p.add_argument('--tier', choices=tuple(t for t in TIERS if t != 'timing'), default='quick')
             p.add_argument('--scenes')
             p.add_argument('--out')
             p.add_argument('--keep-dumps', action='store_true')

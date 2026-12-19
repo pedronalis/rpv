@@ -22,7 +22,8 @@ spec.loader.exec_module(cr)
 W, H = 160, 120
 MS = 1_000_000
 T = [1_000_000_000 + round(i * 1e9 / 24) for i in range(8)]  # eight pictures, seven pairs
-GOOD_LOG = 'rpv: interp camera->camera\nrpv: stats interp camera off=None preparing=false |\nrpv exit 0\n'
+GOOD_LOG = ('rpv: interp camera->camera\nrpv: stats interp camera off=None preparing=false | '
+            'image mode=original active=false restore=false\nrpv exit 0\n')
 
 
 def texture(seed=1):
@@ -319,15 +320,27 @@ class Harness(unittest.TestCase):
     def test_manifest_tiers(self):
         quick = cr.load_scenes('quick')
         self.assertEqual(len(quick), 16)
-        self.assertEqual(len(cr.load_scenes('full')), 21)
+        full = cr.load_scenes('full')
+        self.assertEqual(len(full), 26)
         self.assertEqual(len(cr.load_scenes('timing')), 2)
         self.assertTrue(all(s['video'].startswith('/') for s in quick))
         self.assertTrue(all(s['step'] >= 1 for s in quick))
         self.assertEqual(len(cr.load_scenes('general')), 9)
+        prior = {s['video'] for tier in ('full', 'validation', 'general') for s in cr.load_scenes(tier)}
+        for tier in ('general2', 'general3'):
+            fresh = cr.load_scenes(tier)
+            self.assertEqual(len(fresh), 10)
+            self.assertFalse(prior & {s['video'] for s in fresh})
+            self.assertEqual(sum(s['metric'] == 'credits_frame' for s in fresh), 2)
+            self.assertEqual(sum(s['metric'] == 'outline' for s in fresh), 8)
+            prior.update(s['video'] for s in fresh)
         self.assertEqual(len(cr.load_scenes('validation')), 6)
         with self.assertRaises(cr.Harness):
             cr.load_scenes(names='hack_hand,nope')
-        for hand in cr.load_scenes(names='hack_hand,hack_hand_original'):
+        hands = [s for s in full if s['name'].startswith('hack_hand')]
+        self.assertEqual({s['profile'] for s in hands},
+                         {'original', 'basic', 'debanded', 'restored', 'auto', 'film', 'pedro'})
+        for hand in hands:
             self.assertEqual(hand['must'], [123.290, 123.332, 123.457, 123.540, 123.582, 123.624, 123.665])
             self.assertIn(hand['worst'], hand['must'])
 
@@ -341,11 +354,13 @@ class Harness(unittest.TestCase):
         self.assertEqual(cr.frozen({'hack_hand': {'spec': cr.list_spec(s), 'pairs': []}}, s)['pairs'], [])
 
     def test_cached_pass_only_matches_the_inputs_that_wrote_it(self):
-        scene = cr.load_scenes(names='hack_hand')[0]
+        scene = cr.load_scenes(names='hack_hand_original')[0]
         who = dict(bin='test', sha256='b', models='models', models_sha256='m', pts=True)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cr, 'STORE', Path(tmp)):
             job = cr.job_for(scene, who, tmp, 'dumps', entry())
             cr.finish(job)
+            self.assertFalse(cr.done(job))
+            Path(tmp, 'log').write_text(GOOD_LOG)
             self.assertTrue(cr.done(job))
             for changed in (dict(sha256='other'), dict(models_sha256='other'), {'pass': 'plain'},
                             dict(scene=dict(scene, start=0)), dict(list=dict(entry(), pairs=[])),
@@ -357,6 +372,9 @@ class Harness(unittest.TestCase):
             cr.finish(plain)
             self.assertTrue(cr.done(dict(plain, list=entry())))
             self.assertFalse(cr.done(dict(plain, list=entry(must=(3,)))))
+            Path(tmp, 'log').write_text(GOOD_LOG + 'rpv: cadence-dedup provisional=yes after=3\n')
+            self.assertFalse(cr.done(plain))
+            Path(tmp, 'log').write_text(GOOD_LOG)
             Path(tmp, 'collected.json').write_text('{')
             self.assertFalse(cr.done(plain))
 
@@ -412,6 +430,7 @@ class Harness(unittest.TestCase):
             shutil.rmtree(tmp / 'p')
             write_plain(tmp / 'p')
             self.assertEqual(cr.validate(job), ([], []))
+            self.assertIn('wrong image mode', cr.validate(dict(job, scene={'profile': 'basic', 'must': [1]}))[0])
             short = dict(job, list=dict(entry(), window=[T[0], T[-1] + 1]))
             self.assertIn('miss the window', cr.validate(short)[1][0])
             dumps = dict(job, dir=str(tmp / 'd'), **{'pass': 'dumps'})
@@ -424,6 +443,24 @@ class Harness(unittest.TestCase):
             write_dumps(tmp / 'd', pairs=[0, 1, 2, 4, 5, 6])  # Hikaru: one borderline pair held
             self.assertEqual(cr.validate(dumps), ([], []))
             self.assertEqual(cr.validate(dict(dumps, pts=False)), ([], []))  # old builds dump what they can
+
+    def test_learned_cadence_requires_a_warm_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cr, 'STORE', Path(tmp)):
+            d = Path(tmp, 'plain')
+            job = {'dir': str(d), 'sha256': 'a' * 64, 'scene': {}, 'pass': 'plain', 'list': None}
+            write_plain(d)
+            cache = d / 'cache/rpv/grao'
+            cache.mkdir(parents=True)
+            (cache / 'key.cadence1').write_bytes(b'verdict')
+            (cache / 'other').touch()
+            (d / 'log').write_text(GOOD_LOG + 'rpv: cadence-dedup verdict=yes stretches=[]\n')
+            self.assertEqual(cr.validate(job), ([], ['cadence changed during playback']))
+            cr.seed_cadence(job)
+            seed = cr.seed_dir(job['sha256']) / 'grao'
+            self.assertEqual((seed / 'key.cadence1').read_bytes(), b'verdict')
+            self.assertFalse((seed / 'other').exists())
+            (d / 'log').write_text(GOOD_LOG + 'rpv: cadence-dedup cached=yes step=33.362ms\n')
+            self.assertEqual(cr.validate(job), ([], []))
 
     def test_session_codes(self):
         job = {'pass': 'plain', 'dir': '/nonexistent/x', 'name': 'x', 'sha256': '0' * 64}
@@ -459,17 +496,85 @@ class Harness(unittest.TestCase):
 
 
 class Analysis(unittest.TestCase):
+    def test_outline_checks_the_end_time_of_every_fraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def side(name):
+                folder = Path(tmp) / name
+                write_plain(folder / 'plain')
+                write_dumps(folder / 'dumps')
+                return cr.Side({'plain': folder / 'plain', 'dumps': folder / 'dumps'})
+
+            ref, cand = side('ref'), side('cand')
+            item = {'scene': {'name': 'pan', 'metric': 'outline', 'profile': 'original'}, 'list': entry(), 'out': tmp}
+            self.assertEqual(cr.analyze_pairs(item, {}, ref, cand)['verdict'], 'pass')
+            for who in (ref, cand):
+                for q in cr.FRACTIONS:
+                    row = who.dumped[T[2], q]
+                    row['b_ns'] = str(T[3] + 1)
+                    self.assertEqual(cr.analyze_pairs(item, {}, ref, cand)['verdict'], 'invalid')
+                    row['b_ns'] = str(T[3])
+
+    def test_held_control_requires_all_source_pairs_and_no_interpolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def side(name, *, pairs=(), **kwargs):
+                folder = Path(tmp) / name
+                write_plain(folder / 'plain', camflow=0, **kwargs)
+                write_dumps(folder / 'dumps', pairs=pairs, camflow=0)
+                for trace in ('profile.csv', 'tim.csv'):
+                    shutil.copy(folder / 'plain' / trace, folder / 'dumps')
+                return cr.Side({'plain': folder / 'plain', 'dumps': folder / 'dumps'})
+
+            ref = side('ref', held=T)
+            item = {'scene': {'metric': 'control', 'held_pairs': 7},
+                    'list': dict(entry((), None), pairs=[])}
+            self.assertEqual(cr.analyze_pairs(item, {}, ref, ref)['verdict'], 'pass')
+            for who, expected in [(side('built', held=T[1:]), 'regression'),
+                                  (side('short', held=T, drop=(T[3],)), 'invalid'),
+                                  (side('late', held=T[1:], late=T[:1]), 'invalid')]:
+                self.assertEqual(cr.analyze_pairs(item, {}, ref, who)['verdict'], expected)
+            last = side('last', held=T)
+            last.dump_rows[T[-1]]['camflow'] = '1'
+            self.assertEqual(cr.analyze_pairs(item, {}, ref, last)['verdict'], 'regression')
+            last.dump_rows.pop(T[-1])
+            self.assertEqual(cr.analyze_pairs(item, {}, ref, last)['verdict'], 'invalid')
+            gap = side('end', held=T[:6])
+            times = gap.plain / 'tim.csv'
+            times.write_text(''.join(line for line in times.read_text().splitlines(True)
+                                     if not line.startswith('13,')))
+            self.assertEqual(cr.analyze_pairs(item, {}, ref, gap)['verdict'], 'invalid')
+            for trace in ('plain', 'dumps'):
+                for file in ('profile.csv', 'tim.csv'):
+                    gap = side(trace + file, held=T[1:])
+                    path = getattr(gap, trace) / file
+                    path.write_text(''.join(line for line in path.read_text().splitlines(True)
+                                            if not line.startswith('1,')))
+                    self.assertEqual(cr.analyze_pairs(item, {}, ref, gap)['verdict'], 'invalid')
+                    self.assertEqual(cr.analyze_pairs(item, {}, gap, ref)['verdict'], 'invalid')
+            del item['scene']['held_pairs']
+            self.assertEqual(cr.analyze_pairs(item, {}, ref, ref)['verdict'], 'invalid')
+            item.update(scene={'name': 'mixed', 'metric': 'control', 'source_pairs': 7},
+                        list=entry((), None), out=tmp)
+            mixed = side('mixed', pairs=range(1, 7), held=T[:1])
+            self.assertEqual(cr.analyze_pairs(item, {}, mixed, mixed)['verdict'], 'pass')
+            incomplete = side('missing', pairs=range(1, 7))
+            self.assertEqual(cr.analyze_pairs(item, {}, mixed, incomplete)['verdict'], 'invalid')
+            self.assertEqual(cr.analyze_pairs(item, {}, incomplete, incomplete)['verdict'], 'invalid')
+            for field, value in [('camflow', '1'), ('b_ns', str(T[4]))]:
+                wrong = side(field, pairs=range(1, 7), held=T[:1])
+                wrong.dumped[T[1], 3072][field] = value
+                self.assertEqual(cr.analyze_pairs(item, {}, mixed, wrong)['verdict'], 'invalid')
+
     def run_analysis(self, cand_dumps, metric='outline', cand_plain=None, ref_dumps=None, must=(2,),
-                     worst: int | None = 2):
+                     worst: int | None = 2, profile='original'):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         marks = 0 if metric == 'control' else 1
         write_plain(tmp / 'ref/plain', camflow=marks)
         write_dumps(tmp / 'ref/dumps', camflow=marks, **(ref_dumps or {}))
-        write_plain(tmp / 'cand/plain', camflow=marks, **(cand_plain or {}))
-        write_dumps(tmp / 'cand/dumps', camflow=marks, **cand_dumps)
+        write_plain(tmp / 'cand/plain', **dict({'camflow': marks}, **(cand_plain or {})))
+        write_dumps(tmp / 'cand/dumps', **dict({'camflow': marks}, **cand_dumps))
         scene = dict(name='pan', metric=metric, complaint='', video='v', start=1., duration=1.,
-                     tracks=[0, 0], profile='original')
+                     tracks=[0, 0], profile=profile)
         item = {'scene': scene, 'list': entry(must, worst),
                 'baseline': {'plain': str(tmp / 'ref/plain'), 'dumps': str(tmp / 'ref/dumps')},
                 'candidate': {'plain': str(tmp / 'cand/plain'), 'dumps': str(tmp / 'cand/dumps')}}
@@ -498,6 +603,16 @@ class Analysis(unittest.TestCase):
         self.assertFalse(list((tmp / 'cand/dumps/diag').glob('*.yuv')))
         self.assertTrue((tmp / 'cand/dumps/pruned').is_file())
         self.assertTrue(list((tmp / 'ref/dumps/diag').glob('*.yuv')))
+
+    def test_camera_cannot_silently_fall_back_on_required_outline_pairs(self):
+        for plain, dumps in [({'camflow': 0}, {}), ({}, {'camflow': 0})]:
+            code, scene, _ = self.run_analysis(dumps, cand_plain=plain)
+            self.assertEqual((code, scene['verdict']), (1, 'regression'))
+            self.assertEqual(scene['gates']['camflow_missing']['candidate'], 1)
+
+    def test_cached_capture_in_another_picture_mode_is_invalid(self):
+        code, scene, _ = self.run_analysis({}, profile='restored')
+        self.assertEqual((code, scene['verdict']), (3, 'invalid'))
 
     def test_held_in_betweens_fail_with_the_fixed_counts(self):
         code, scene, _ = self.run_analysis({'mids': lambda i, _s: picture(i)})

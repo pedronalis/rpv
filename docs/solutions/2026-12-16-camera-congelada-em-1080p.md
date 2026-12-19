@@ -57,6 +57,30 @@ g about 8 px).
   neither side stands still there. Letting a torn sample within 3 px of a lock yield too made the
   offscreen fast pan worse (worst 9 to 11): a wider rim needs another test than stillness.
 
+## A moving outline could borrow a nearby caption lock
+
+In the .hack hand pan, the camera advances roughly 10.5 source pixels at 480p. A lock
+near the fingertip in the previous pair was enough to pin a different piece of the drawing.
+Compare the displacement plus both 1.5 px rims with the continuous width of the protected
+band. Outside that width, require evidence at the same position and stronger contrast.
+Round only the texture footprint. Rounding the decision itself made the lock flip twice
+as the pan sped up.
+
+Compressed fixed lines have a different failure. Alternating values on a narrow stroke
+can lose the stationary mark on the first pair or during a redraw. Check the background
+in both camera directions and require a run of three supported positions. Reuse the
+pack pass's luminance storage after a barrier. The zone checks a varying line only with
+three full marks and contrast across the line. The synthesis pass is unchanged.
+
+## Matching source frames across replays
+
+In both seasons of Kaiji, the asynchronous cadence scan switched deduplication on
+after playback started. The anchor could move by 8 or 17 ms between passes.
+Reject such passes, including cached ones. Replay with the verdict the player
+saved in that build's isolated cache before freezing source times. Check both
+endpoints of all three fractions and compare the two decoded sources byte for
+byte. A wider time tolerance can pair different pictures.
+
 ## Regression scenes
 
 Every Camera, CamFlow or Completa change runs all of these with `python3 scripts/camflow-regression.py check` (scenes in `scripts/camflow-scenes.toml`; engine dumps in the isolated Hyprland at 165 Hz, compared pair by pair with a copy of the installed build) before install. A new complaint adds its row here and its scene to the manifest.
@@ -67,7 +91,7 @@ Every Camera, CamFlow or Completa change runs all of these with `python3 scripts
 | Orb S01E01 | 1:52 | Hand and face over a still wall: CamFlow takes the character for the camera and cuts hand and collar (17/12) | `orb_wall_hand` |
 | Orb S01E01 | 23:32.4-25:02.0 | End credits rolling at (0, -6), card at 24:55.95: letters blink (18/12) | `orb_end_credits_entry`, `orb_end_credits_roll`, `orb_end_credits_card`; whole ending in `full` |
 | .hack//SIGN EP1 (DVD) | 1:42-1:46 | The protection repeats frames (66 of 70 pairs): judder (18/12) | `hack_dunes` |
-| .hack//SIGN EP1 | 2:03.290 | A nearby stationary mark pins the moving fingertip during a pan | `hack_hand`, `hack_hand_original` |
+| .hack//SIGN EP1 | 2:03.290 | A nearby stationary mark pins the moving fingertip during a pan. All seven required pairs must run CamFlow in plain playback and all three dumped phases. | `hack_hand` and its `full_profiles` in the full suite |
 | .hack//SIGN EP1 | 2:03.478 | Finger contours break (18/12; the build before had it too) | `hack_hand` |
 | .hack//SIGN EP1 | 1:25.75 | Noise band already in the DVD: control, not a defect | `hack_noise_band` |
 | GNOSIA S01E01 | 677 s, 1136 s | Hair and face lines by false locks; error against the skipped frame (16/12) | `gnosia_677`, `gnosia_1136` |

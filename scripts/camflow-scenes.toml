@@ -1,10 +1,10 @@
 # CamFlow regression scenes, played by scripts/camflow-regression.py in the real player.
 #
 # quick: every row of "Regression scenes" in docs/solutions/2026-12-16-camera-congelada-em-1080p.md.
-# full: quick plus the long and Original runs and an HEVC 10-bit control (final gate).
+# full: quick plus the long runs, all picture modes and an HEVC 10-bit control.
 # validation and general: frozen windows nobody tuned for, from works and sequences in neither the
 # other set, the training sources nor the quick and full rows. Iteration uses validation only;
-# general decides once (docs/plans/2026-12-19-camflow-decisao.md, etapa 5).
+# Each general set decides once (docs/plans/2026-12-19-camflow-decisao.md, etapa 5).
 # timing: 165 Hz interval runs, no dumps.
 #
 # start/duration are seconds; duration counts from launch, as `--duration` does. tracks are the
@@ -31,6 +31,22 @@ gridman = "/media/Backup HD/Animes/SSSS.Gridman [BD 1080p FLAC]/[Zero Arms & New
 lazarus = "/media/Backup HD/Animes/Lazarus.S01.1080p.AMZN.WEB-DL.DDP2.0.H.264.DUAL-OLYMPUS/Lazarus.S01E01.Goodbye.Cruel.World.1080p.AMZN.WEB-DL.DDP2.0.H.264.DUAL-OLYMPUS.mkv"
 taktop = "/media/SSD/Animes/Takt Op. Destiny - [Chrl][WEBDL][1080p][H.264][AAC][DUAL] - 2021/01 - Takt Op. Destiny.mkv"
 windbreaker = "/media/Backup HD/Animes/Wind.Breaker.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Anitsu/Wind.Breaker.S01E01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Anitsu.mkv"
+# general2 (independent replacement after the first holdout was invalid)
+trigun = "/media/Backup HD/Animes/Trigun/Trigun/Trigun Ep. 01.mkv"
+turn = "/media/SSD/Animes/Turn A Gundam/Turn A Gundam 01- Uivando para a Lua.mkv"
+kaiji2 = "/media/Backup HD/Animes/[Erai-raws] Gyakkyou Burai Kaiji 2nd Season - 01 ~ 26 [480p][Multiple Subtitle]/[Erai-raws] Gyakkyou Burai Kaiji 2nd Season - 01 [480p][Multiple Subtitle].mkv"
+kaiji = "/media/Backup HD/Animes/[Erai-raws] Gyakkyou Burai Kaiji - 01 ~ 26 [480p][Multiple Subtitle]/[Erai-raws] Gyakkyou Burai Kaiji - 01 [480p][Multiple Subtitle].mkv"
+boogie = "/media/SSD/Animes/Boogiepop.Phantom.S01E/Boogiepop.Phantom.S01E01.Portraits.from.Memory.1080p.AO.WEB-DL.AAC2.0.H.264-Kallango.mkv"
+haibane = "/media/Backup HD/Animes/[Kyun] Haibane Renmei/[Kyun] Haibane Renmei - 01 (Novas Penas parte 1) [249EFE68].mkv"
+# general3 (separate series after the second holdout flagged a moving highlight)
+deadman = "/media/Backup HD/Animes/Deadman Wonderland (2011)/Season 1/Deadman Wonderland - S01E01 (1080p) - Dead Man Walking.mkv"
+tex = "/media/Backup HD/Animes/Texhnolyze/Texhnolyze_-_01_[Zettai][86A66215].mkv"
+harlock = "/media/Backup HD/Animes/Captain Harlock - TV/Captain Harlock - TV 01 [BD 1080p] [TNNAC e Weezy] [D85ACD3E].mkv"
+regios = "/media/SSD/Animes/[Aya]_Chrome_Shelled_Regios_/[Aya]_Chrome_Shelled_Regios_24_[DVD][92FF0801].mkv"
+gil = "/media/Backup HD/Animes/Gilgamesh/[ASUF]_Gilgamesh_01_[3EA43766].mkv"
+cobra = "/media/SSD/Animes/[FUCKILL] Space Adventure Cobra/[FUCKILL] Space Adventure Cobra - 01 [1080p].mkv"
+kuro = "/media/SSD/Animes/[EnergyFansubber]Kurozuka -/[EnergyFansubber]Kurozuka - 01 - (Softsub) - (HD 1280x720).mkv"
+bucky = "/media/Backup HD/Animes/Bucky/01 - Sou Bucky! Sonho em governar o mundo!.mkv"
 # validation (iteration)
 mashle = "/media/Backup HD/Animes/Mashle.Magic.And.Muscles.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-xprince00/Mashle.Magic.And.Muscles.S01E01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-xprince00.mkv"
 claymore = "/media/Backup HD/Animes/Claymore 1080p BluRay FLAC2.0 x264-Space_Heaven DUAL-Yatogam1/Claymore - 01 [BD 1080p DUAL].mkv"
@@ -136,6 +152,7 @@ complaint = "The protection repeats frames at 1:42-1:46 (66 of 70 pairs): judder
 [[scene]]
 name = "hack_hand"
 video = "hack"
+full_profiles = ["original", "basic", "debanded", "restored", "auto", "film"]
 start = 121.8
 duration = 3.35
 tracks = [2, 3]
@@ -278,21 +295,6 @@ metric = "credits_roll"
 roll_gy = -6
 roll_end = 1494.034
 complaint = "Whole end credits 24:17-25:02 with the card, sampled every 24th pair"
-
-[[scene]]
-name = "hack_hand_original"
-video = "hack"
-start = 121.8
-duration = 3.35
-tracks = [2, 3]
-tier = "full"
-profile = "original"
-step = 1
-metric = "outline"
-roi = [293, 463, 70, 395]
-must = [123.290, 123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
-worst = 123.457
-complaint = "Finger contours in the Original picture mode (18/12)"
 
 [[scene]]
 name = "orb_opening_credits_original"
@@ -467,7 +469,10 @@ tracks = [1, -3]
 tier = "validation"
 profile = "pedro"
 step = 2
-metric = "credits_frame"
+# Both players report subpixel camera motion here. Compare every sampled
+# in-between as a control, including the rolling text on the static picture.
+metric = "control"
+source_pairs = 89
 window = [1304.0, 1306.95]
 complaint = "Credits rolling 9 px a frame beside a still picture that must hold (29.97 fps)"
 
@@ -480,7 +485,9 @@ tracks = [1, -3]
 tier = "validation"
 profile = "pedro"
 step = 2
-metric = "credits_frame"
+# The installed rule held every source pair. Require the same 180 holds.
+metric = "control"
+held_pairs = 180
 window = [1323.0, 1329.0]
 complaint = "Credits rolling 9 px a frame beside pictures dissolving into each other (29.97 fps)"
 
@@ -546,3 +553,267 @@ tier = "timing"
 profile = "pedro"
 metric = "timing"
 complaint = "Frame pacing over the dunes pan"
+
+# ---- general2: source-selected windows, qualified only on the baseline ----
+
+[[scene]]
+name = "trigun_diner"
+video = "trigun"
+start = 306.56
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [309.06, 310.66]
+complaint = "Location title held over a moving road sign"
+
+[[scene]]
+name = "turn_car"
+video = "turn"
+start = 461.63
+duration = 5.1
+tracks = [0, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [464.13, 465.73]
+complaint = "Burned-in subtitle over a moving red car"
+
+[[scene]]
+name = "kaiji2_money"
+video = "kaiji2"
+start = 585.95
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [588.45, 590.05]
+complaint = "Hands against the banknote outlines"
+
+[[scene]]
+name = "kaiji_faces"
+video = "kaiji"
+start = 61.43
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [63.93, 65.53]
+complaint = "Hair and jacket outlines against the blinds"
+
+[[scene]]
+name = "boogie_hand"
+video = "boogie"
+start = 891.93
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [894.43, 896.03]
+complaint = "Raised fingers beside the face"
+
+[[scene]]
+name = "haibane_fall"
+video = "haibane"
+start = 13.6
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [16.1, 17.7]
+complaint = "Light figure against a flat dark sky"
+
+[[scene]]
+name = "kaiji_cards"
+video = "kaiji"
+start = 53.92
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [56.42, 58.02]
+complaint = "Playing cards on the table"
+
+[[scene]]
+name = "kaiji2_crowd"
+video = "kaiji2"
+start = 445.81
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [448.31, 449.91]
+complaint = "Faces and uniform outlines in a crowd"
+
+[[scene]]
+name = "boogie_taxi"
+video = "boogie"
+start = 1310.47
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [1312.97, 1314.57]
+complaint = "Taxi sign and roof edges at night"
+
+[[scene]]
+name = "kaiji2_alley"
+video = "kaiji2"
+start = 94.13
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [96.63, 98.23]
+complaint = "Moving neon signs on a dark background"
+
+# ---- general3: source-selected windows, qualified only on the baseline ----
+
+[[scene]]
+name = "deadman_class"
+video = "deadman"
+start = 2.76
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [5.26, 6.86]
+complaint = "Credits superimposed on moving artwork"
+
+[[scene]]
+name = "deadman_phone"
+video = "deadman"
+start = 125.29
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [127.79, 129.39]
+complaint = "Credits superimposed on moving artwork"
+
+[[scene]]
+name = "tex_hand"
+video = "tex"
+start = 225.48
+duration = 5.1
+tracks = [2, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [227.98, 229.58]
+complaint = "Fingers on a bare shoulder"
+
+[[scene]]
+name = "harlock_skull"
+video = "harlock"
+start = 254.47
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [256.97, 258.57]
+complaint = "Skull and uniform outlines"
+
+[[scene]]
+name = "regios_close"
+video = "regios"
+start = 94.31
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [96.81, 98.41]
+complaint = "Hair framing a closed eye"
+
+[[scene]]
+name = "gil_gate"
+video = "gil"
+start = 133.93
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [136.43, 138.03]
+complaint = "Figures under a metal archway"
+
+[[scene]]
+name = "cobra_ship"
+video = "cobra"
+start = 280.53
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [283.03, 284.63]
+complaint = "Spacecraft passing between buildings"
+
+[[scene]]
+name = "kuro_shards"
+video = "kuro"
+start = 65.32
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [67.82, 69.42]
+complaint = "Figure in a shower of glass"
+
+[[scene]]
+name = "bucky_hall"
+video = "bucky"
+start = 170.42
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [172.92, 174.52]
+complaint = "Folded arms in a lecture hall"
+
+[[scene]]
+name = "regios_eyes"
+video = "regios"
+start = 60.73
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [63.23, 64.83]
+complaint = "Eye and hair outlines"
