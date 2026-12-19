@@ -119,6 +119,32 @@ def camera_terms(a0, b0, cam, yy, xx):
     return e_fwd, e_bwd, np.clip((.25 * e_move - np.abs(a - b).max(-1)) / (.125 * e_move + 1e-6), 0, 1)
 
 
+def stationary_runs(a, b, cam, confidence=1.):
+    """Directional locks on a moving backdrop, in limited-range luma codes."""
+    dx, dy = np.rint(cam).astype(int)
+    if not (dx or dy):
+        return np.zeros(a.shape, dtype=bool)
+    f = a - np.roll(b, (-dy, -dx), (0, 1))
+    r = b - np.roll(a, (dy, dx), (0, 1))
+    sign = np.sign(f)
+    y, x = np.ogrid[:a.shape[0], :a.shape[1]]
+    inside = ((np.minimum(x, a.shape[1] - 1 - x) >= abs(dx) + 3) &
+              (np.minimum(y, a.shape[0] - 1 - y) >= abs(dy) + 3))
+    candidate = inside & (np.abs(a - b) < 12) & (np.minimum(abs(f), sign * r) > 20) & (confidence >= LOCK)
+    out = np.zeros_like(candidate)
+    for axis in (0, 1):
+        fits = candidate.copy()
+        for side in (-3, 3):
+            for image, error in ((a, f), (b, r)):
+                fits &= sign * (image - np.roll(image, side, axis)) > 12
+                fits &= np.abs(np.roll(error, side, axis)) < 12
+        for step in ((axis, 1 - axis), (1, 1), (1, -1)):
+            back = tuple(-v for v in step)
+            mid = fits & np.roll(fits, step, (0, 1)) & np.roll(fits, back, (0, 1))
+            out |= mid | np.roll(mid, step, (0, 1)) | np.roll(mid, back, (0, 1))
+    return out
+
+
 def pack(pa, pb, cam=None):
     """pack_meta_wgsl's local inputs and its fixed stroke (`.w`) for pictures `pa`, `pb` (as `picture`
     gives them) and the camera step `cam` in internal px (None: no camera). The shader loads its tile
@@ -144,7 +170,9 @@ def pack(pa, pb, cam=None):
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     e_fwd, e_bwd, still_rel = camera_terms(pa[0], pb[0], cam, yy, xx)
     moved = ev_max * np.maximum(still_c, still_rel) * np.clip((np.maximum(e_fwd, e_bwd) - .030) / .030, 0, 1)
-    out.update(e_fwd=e_fwd, e_bwd=e_bwd, still_rel=still_rel, fixed=np.where(ev_max > 1e-3, moved, out['fixed']))
+    base = np.where(ev_max > 1e-3, moved, out['fixed'])
+    runs = stationary_runs(pa[1] * 219, pb[1] * 219, cam)
+    out.update(e_fwd=e_fwd, e_bwd=e_bwd, still_rel=still_rel, base=base, fixed=np.maximum(base, runs))
     return out
 
 
@@ -185,7 +213,7 @@ def parity(pairs_txt, probe):
     rows = {r['tag']: r for r in csv.DictReader(open(probe / 'pairs.csv'))}
     diffs, worst = [], []
     for line in pairs_txt.read_text().splitlines():
-        tag, w, h, d, a, b = line.split()
+        tag, w, h, d, a, b = line.split()[:6]
         r = rows.get(tag)
         if not r or r['camflow'] != '1' or r['verdict'] != 'Motion':
             continue
@@ -194,8 +222,9 @@ def parity(pairs_txt, probe):
         meta = np.fromfile(probe / f'{tag}.meta', 'u1').reshape(h, w, 4)
         cam = (float(r['gx']), float(r['gy']))
         f = features(pa, pb, cam, meta)
-        mine = np.round(rule(f) * 255).astype(int)
-        assert np.abs(rule(f) - pack(pa, pb, cam)['fixed']).max() < 1e-5, tag  # float32 inputs
+        packed = pack(pa, pb, cam)
+        mine = np.round(packed['fixed'] * 255).astype(int)
+        assert np.abs(rule(f) - packed['base']).max() < 1e-5, tag  # float32 inputs
         dd = np.abs(mine - meta[..., 3].astype(int))[2:-2, 2:-2]
         diffs.append(dd.ravel())
         worst.append((float((dd > 5).mean()), tag, int(dd.max())))

@@ -9,6 +9,7 @@ the fingers move, nothing on them is fixed).
 
   python3 lab/nn/camflow/ideal_mask.py build OUT     # frames and the probe's pair list
   <offscreen guard> camflow_mask_probe OUT/pairs.txt OUT/probe          # the rule alone
+  python3 lab/nn/camflow/ideal_mask.py check OUT rule  # first pair, redraw and hand
   python3 lab/nn/camflow/ideal_mask.py masks OUT     # ideal, ceiling and zero masks for the CamFlow pairs
   <offscreen guard> camflow_mask_probe OUT/pairs.txt OUT/probe OUT/masks/ideal OUT/masks/ceiling OUT/masks/zero
   python3 lab/nn/camflow/ideal_mask.py score OUT     # stroke values, zone, finger outlines, mirror parity
@@ -142,33 +143,6 @@ def luma_file(path):
     return np.fromfile(path, 'u1').reshape(H, W).astype(np.float32)
 
 
-def stationary_runs(a, b, cam, confidence):
-    """Diagnostic only: require a stationary run on a moving backdrop. Reuse the pack's
-    ridge distance and the zone's luma contrasts. No sample may wrap across the picture."""
-    dx, dy = np.rint(cam).astype(int)
-    f = a - np.roll(b, (-dy, -dx), (0, 1))
-    r = b - np.roll(a, (dy, dx), (0, 1))
-    both = np.maximum(np.minimum(f, r), np.minimum(-f, -r))
-    y, x = np.ogrid[:a.shape[0], :a.shape[1]]
-    inside = ((np.minimum(x, a.shape[1] - 1 - x) >= abs(dx) + 3) &
-              (np.minimum(y, a.shape[0] - 1 - y) >= abs(dy) + 3))
-    candidate = inside & (np.abs(a - b) < 12) & (both > 20) & (confidence >= fixed_head.LOCK)
-    out = np.zeros_like(candidate)
-    for sy, sx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-        lo, hi = np.full_like(a, 255.), np.full_like(a, -255.)
-        fits = candidate.copy()
-        for side in (-3, 3):
-            at = (side * sx, -side * sy)
-            for image, error in ((a, f), (b, r)):
-                diff = image - np.roll(image, at, (0, 1))
-                lo, hi = np.minimum(lo, diff), np.maximum(hi, diff)
-                fits &= np.abs(np.roll(error, at, (0, 1))) < 12
-        fits &= (lo > 12) | (hi < -12)
-        mid = fits & np.roll(fits, (sy, sx), (0, 1)) & np.roll(fits, (-sy, -sx), (0, 1))
-        out |= mid | np.roll(mid, (sy, sx), (0, 1)) | np.roll(mid, (-sy, -sx), (0, 1))
-    return out
-
-
 def runs(out):
     """Ablation: compare the same spatial test with the MLP and without a classifier."""
     pairs = read_list(out)
@@ -181,7 +155,7 @@ def runs(out):
         cam = float(row['gx']), float(row['gy'])
         net = np.fromfile(out / 'masks/mlp' / f'{tag}.w', 'u1').reshape(a.shape) / 255
         for name, weights in (('runs', 1.), ('runs-mlp', net)):
-            keep = stationary_runs(a, b, cam, weights)
+            keep = fixed_head.stationary_runs(a, b, cam, weights)
             (keep.astype('u1') * 255).tofile(out / 'masks' / name / f'{tag}.w')
 
 
@@ -212,7 +186,7 @@ def predict(out, train):
 def passed(report, name):
     """The same decision must keep a thin stroke and avoid pinning moving fingers."""
     hand = report['hand'][name]
-    tags = ['vhshort4', 'vhshort5', *(f'even{j}' for j in JS)]
+    tags = (f'{case}{j}' for case, *_ in CASES for j in JS)
     return (hand['pairs'] == len(HAND_MUST) and hand['bad'] == 0 and
             all(report['stroke'].get(f'{name}/{tag}', {}).get('kept') for tag in tags))
 
@@ -223,6 +197,8 @@ def score(out, extra=()):
     pairs, rows = read_list(out, shifts), probe_rows(out)
     report = {'stroke': {}, 'hand': {}, 'parity': {}}
     for name in extra:
+        if name == 'rule':
+            continue
         actual = probe_rows(out, name)
         for tag, row in rows.items():
             if row['camflow'] == '1' and (actual.get(tag, {}).get('override') != '1' or
@@ -282,6 +258,8 @@ def score(out, extra=()):
         for n, tag, m, at in sorted(per_pair)[::-1][:8]:
             print(f'  {tag:14} {n:5} texels over 5 codes, max {m:3} at row {at[0]} column {at[1]}')
     (out / 'report.json').write_text(json.dumps(report, indent=1))
+    if not report['hand']['ideal']['pairs']:
+        return report
     ok = lambda s, tag: bool(report['stroke'].get(f'{s}/{tag}', {}).get('kept'))  # noqa: E731
     bad = lambda s: report['hand'].get(s, {}).get('bad')  # noqa: E731
     print(f"\nideal mask keeps 225->229 and 225->230: {ok('ideal', 'vhshort4')}, {ok('ideal', 'vhshort5')}; "

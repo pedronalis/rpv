@@ -687,7 +687,18 @@ fn new_stroke(q: vec2<f32>, step: vec2<f32>) -> bool {
   let tolerance = select(vec4<f32>(7.5), vec4<f32>(23.5), change < vec4<f32>(4.5 / 255.0));
   let run = contrast & (hi - lo < tolerance / 255.0);
   if (any(run & edge)) { return true; }
-  if (!any(run)) { continue; }
+  // A compressed line can vary along its length. In that case require
+  // three full locks at the same positions as well as two exposed sides.
+  var line = run;
+  let shimmer = (both > vec4<f32>(20.0 / 255.0)) & (change < vec4<f32>(12.0 / 255.0)) & !run;
+  if (any(shimmer) && (pc.flags & 32u) == 0u) {
+   let size = vec2<f32>(textureDimensions(cam_meta_tex));
+   let c = textureGather(3, cam_meta_tex, lin_sampler, q / size);
+   let l = textureGather(3, cam_meta_tex, lin_sampler, (q - axis) / size);
+   let r = textureGather(3, cam_meta_tex, lin_sampler, (q + axis) / size);
+   line |= shimmer & (min(c, min(l, r)) == vec4<f32>(1.0));
+  }
+  if (!any(line)) { continue; }
   // A flat area shared by two poses has no stroke across the run.
   let n = vec2<f32>(-axis.y, axis.x) * 5.0;
   let l = a - textureGather(0, n1_y, lin_sampler, (q + n) / da);
@@ -695,7 +706,7 @@ fn new_stroke(q: vec2<f32>, step: vec2<f32>) -> bool {
   let u = a - textureGather(0, n1_y, lin_sampler, (q - n) / da);
   let v = b - textureGather(0, n2_y, lin_sampler, (q - n) / db);
   let across = max(min(min(l, r0), min(u, v)), -max(max(l, r0), max(u, v)));
-  if (any(run & (across > vec4<f32>(12.0 / 255.0)))) { return true; }
+  if (any(line & (across > vec4<f32>(12.0 / 255.0)))) { return true; }
  }
  return false;
 }
@@ -719,7 +730,8 @@ fn camflow_zone(
  let px = f32(pc.h) / 1080.0;
  // The camera step from the push constants: the band never reads the stats buffer, unbound here.
  let step = vec2<f32>(pc.glob_x, pc.glob_y) * f32(pc.scale);
- let r = min(min(i32(ceil((6.0 * px + 0.25 * length(step)) * inv_s)), i32(ceil(14.0 * px * inv_s))), ZONE_R);
+ let radius = min(6.0 * px + 0.25 * length(step), min(14.0 * px, f32(ZONE_R) / inv_s));
+ let r = i32(ceil(radius * inv_s));
  let meta_size = vec2<f32>(textureDimensions(cam_meta_tex));
  let t = 8 + 2 * r;
  let origin = vec2<i32>(wg.xy) * 8 - r;
@@ -764,15 +776,25 @@ fn camflow_zone(
    }
    // On a changing pose the previous outline alone cannot prove a caption.
    if (changing_pose || marks == 3u || lock < 0.125) { continue; }
-   // A stationary overlay must persist at the same coordinates. A neighbouring
-   // lock can be the trailing edge of the moving drawing.
-   let prior = textureSampleLevel(cam_zone_tex, lin_sampler, q / meta_size, 0.0).w >= 0.125;
+   // A stroke and its 1.5 px rim on each side must fit inside the
+   // protected band. Beyond it, a nearby lock can be the trailing edge
+   // of a moving drawing. Require the same position and full contrast.
+   let fits = length(step) + 3.0 <= 2.0 * radius;
+   var prior = textureSampleLevel(cam_zone_tex, lin_sampler, q / meta_size, 0.0).w >= 0.125;
+   if (fits && !prior) {
+    for (var j = -1; j <= 1; j++) {
+     for (var i = -1; i <= 1; i++) {
+      let prev_q = q + 2.0 * vec2<f32>(f32(i), f32(j));
+      let prev = textureSampleLevel(cam_zone_tex, lin_sampler, prev_q / meta_size, 0.0).w;
+      prior = prior || prev >= 0.125;
+     }
+    }
+   }
    if (prior) {
-    // A weak mark can cross the last position of another outline. At
-    // least one camera projection must miss a stationary overlay.
     let p = q / inv_s;
-    if (lock >= 0.5 || abs(bilinear(n1_y, p) - bilinear(n2_y, p + step)) > 6.0 / 255.0
-        || abs(bilinear(n2_y, p) - bilinear(n1_y, p - step)) > 6.0 / 255.0) { marks |= 2u; }
+    let contrast = select(12.0, 6.0, fits) / 255.0;
+    if (lock >= 0.5 || abs(bilinear(n1_y, p) - bilinear(n2_y, p + step)) > contrast
+        || abs(bilinear(n2_y, p) - bilinear(n1_y, p - step)) > contrast) { marks |= 2u; }
    }
   }
  }
@@ -782,7 +804,7 @@ fn camflow_zone(
  // the tile and its halo once per pair, never extrapolate across a border.
  let evidence = atomicLoad(&zone_marks);
  let redraw = changing_pose && (evidence & 2u) == 0u;
- let check_motion = evidence == 1u && !redraw;
+ let check_motion = pc.count != 0u && (evidence & 2u) == 0u && !redraw;
  if (check_motion) {
   let dims = vec2<f32>(f32(pc.w), f32(pc.h));
   let q = (vec2<f32>(origin) + (vec2<f32>(lid.xy) + 0.5) * (f32(t) / 8.0)) * (2.0 / inv_s);
@@ -810,10 +832,11 @@ fn camflow_zone(
   let centre = 2.0 * vec2<f32>(id.xy) + 1.0;
   let still = atomicLoad(&zone_error[0]);
   let moved = max(atomicLoad(&zone_error[1]), atomicLoad(&zone_error[2]));
-  let release = gate > 0.0 && still > 64u * 6u && 5u * moved < 4u * still;
-  // Beyond the protected radius a redraw can land outside the patch.
-  // Keep the local occlusion choice there unless the camera fit is strong.
-  let rigid = redraw || (release && (length(step) <= 28.0 * px || 6u * moved < still));
+  let aligned = still > 64u * 6u && 5u * moved < 4u * still;
+  let release = gate > 0.0 && aligned;
+  // On an unmarked tile the local flow can still bend a thin outline.
+  // Follow the pan only if both projections explain the tile and its halo.
+  let rigid = redraw || (release && length(step) <= 28.0 * px) || (aligned && 6u * moved < still);
   textureStore(cam_zone_img, vec2<i32>(id.xy), vec4<f32>(stroke_halo(centre / inv_s), clamp(2.0 * gate, 0.0, 1.0), f32(release), f32(rigid)));
  }
 }

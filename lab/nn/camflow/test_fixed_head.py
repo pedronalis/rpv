@@ -42,14 +42,14 @@ class Mirror(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fh.crop_arrays(data, 'val')
 
-    def test_rule_from_inputs_is_the_pack_rule(self):
+    def test_rule_from_inputs_is_the_base_rule(self):
         rng = np.random.default_rng(3)
         for cam in ((3.0, 0.0), (2.4, -1.3), (0.0, 0.0)):
             pa, pb = pictures(rng)
             meta = rng.integers(0, 256, pa[1].shape + (4,)).astype(np.uint8)
             f = fh.features(pa, pb, cam, meta)
             self.assertEqual(f.shape, pa[1].shape + (len(fh.INPUTS),))
-            np.testing.assert_allclose(fh.rule(f), fh.pack(pa, pb, cam)['fixed'], atol=1e-6)  # float32 inputs
+            np.testing.assert_allclose(fh.rule(f), fh.pack(pa, pb, cam)['base'], atol=1e-6)  # float32 inputs
 
     def test_rejected_export_stays_in_the_lab(self):
         run = Path('/tmp/lab/train')
@@ -81,14 +81,17 @@ class Mirror(unittest.TestCase):
 
     def test_probe_requires_every_stroke_and_all_seven_clean_finger_pairs(self):
         self.assertIn(123290000000, im.HAND_MUST)
-        report = {'stroke': {'net/' + tag: {'kept': True} for tag in
-                             ['vhshort4', 'vhshort5', *(f'even{j}' for j in im.JS)]},
+        report = {'stroke': {f'net/{case}{j}': {'kept': True}
+                             for case in ('vhshort', 'even', 'solo') for j in im.JS},
                   'hand': {'net': {'bad': 0, 'pairs': 7}}}
         self.assertTrue(im.passed(report, 'net'))
         for bad, count in ((1, 7), (0, 6)):
             report['hand']['net'].update(bad=bad, pairs=count)
             self.assertFalse(im.passed(report, 'net'))
         report['hand']['net'].update(bad=0, pairs=7)
+        report['stroke']['net/solo5']['kept'] = False
+        self.assertFalse(im.passed(report, 'net'))
+        report['stroke']['net/solo5']['kept'] = True
         del report['stroke']['net/even10']
         self.assertFalse(im.passed(report, 'net'))
 
@@ -102,8 +105,23 @@ class Mirror(unittest.TestCase):
         want = np.zeros_like(a, dtype=bool)
         want[10, 18:22] = True
         net = np.ones_like(a)
-        np.testing.assert_array_equal(im.stationary_runs(a, b, (8, 0), net), want)
-        self.assertFalse(im.stationary_runs(a, b, (8, 0), net * 0).any())
+        np.testing.assert_array_equal(fh.stationary_runs(a, b, (8, 0), net), want)
+        self.assertFalse(fh.stationary_runs(a, b, (8, 0), net * 0).any())
+
+    def test_pack_recovers_only_supported_runs(self):
+        a = np.full((28, 48), 80, np.float32)
+        b = a.copy()
+        a[10, 18:22], b[10, 18:22] = 225, 235
+        uv = np.full((14, 24), 128, np.uint8)
+
+        def fixed(cam):
+            pa, pb = (fh.picture(y, uv, uv) for y in (a, b))
+            return fh.pack(pa, pb, cam)['fixed'][10, 18:22]
+
+        np.testing.assert_array_equal(fixed((8, 0)), np.ones(4))
+        self.assertFalse(fixed((0, 0)).any())
+        b[7, 26:30] = 160  # one side disagrees with the camera
+        self.assertFalse(fixed((8, 0))[1:3].any())
 
     def test_held_stroke_marked_fixed(self):
         pa, pb = pictures(np.random.default_rng(7))

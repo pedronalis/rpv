@@ -4953,9 +4953,15 @@ fn camflow_keeps_moving_fingers_whole() {
         .unwrap();
     assert!(raw.status.success());
     assert_eq!(raw.stdout.len(), 12 * w * h * 3 / 2);
-    let check = |caption: bool, diagonal: bool| {
+    let check = |caption: bool, diagonal: bool, shimmer: u8| {
         let stroke = if diagonal { 505..569 } else { 534..540 };
-        let dash = |x: usize| if diagonal && x % 2 == 1 { 225.0 } else { 235.0 };
+        let dash = |x: usize, i: usize| {
+            if (diagonal && x % 2 == 1) || (!diagonal && shimmer > 0) {
+                225.0 + if i == 2 { f32::from(shimmer) } else { 0.0 }
+            } else {
+                235.0
+            }
+        };
         let soft_row = |x: usize| if diagonal { 356 + x - 534 } else { 359 };
         let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
         motion.prepare(false, None).unwrap();
@@ -4994,7 +5000,8 @@ fn camflow_keeps_moving_fingers_whole() {
                                 }
                                 // A short dash appears away from the other marks.
                                 if i > 0 && y == 390 && (510..514).contains(&x) {
-                                    return dash(x);
+                                    // Compression changes the ink, not its position.
+                                    return dash(x, i);
                                 }
                                 // The long diagonal must survive away from both end caps.
                                 if i > 0 {
@@ -5029,7 +5036,7 @@ fn camflow_keeps_moving_fingers_whole() {
             // At 123.457 s the fingers move once, rest for a frame, then
             // redraw in four consecutive pairs from 123.540 s to 123.707 s.
             let pair = if caption { i + 4 } else { i };
-            if !matches!(pair, 1 | 2 | 5 | 7..=10) {
+            if !matches!(pair, 1..=3 | 5 | 7..=10) {
                 continue;
             }
             assert!((p.stats.global[0] - 10.0).abs() < 0.7);
@@ -5037,9 +5044,15 @@ fn camflow_keeps_moving_fingers_whole() {
             // The hand changes pose here. The outline in each in-between belongs
             // to the nearer drawing, translated by the camera, even at the nail.
             let [gx, gy] = p.stats.global;
-            for t in [0.25, 0.5, 0.75] {
+            for (phase, t) in [0.25, 0.5, 0.75].into_iter().enumerate() {
+                // At 123.373 s the playback path lands between samples.
+                let shift = if pair == 3 {
+                    [[-0.087, 0.004], [-0.055, 0.001], [-0.024, -0.004]][phase]
+                } else {
+                    [0.0; 2]
+                };
                 let mid = motion
-                    .synth(&p, a, b, a, b, t, [0.0; 2], [0.0; 2], false)
+                    .synth(&p, a, b, a, b, t, shift, [0.0; 2], false)
                     .unwrap();
                 wait(&ctx, &mid);
                 let out = luma(&mid).1;
@@ -5054,8 +5067,9 @@ fn camflow_keeps_moving_fingers_whole() {
                     }
                     for x in 510..514 {
                         assert!(
-                            (out[390 * w + x] - dash(x)).abs() < 5.0,
-                            "short stroke at {x} at {t}"
+                            (out[390 * w + x] - (dash(x, 1) + dash(x, 2)) * 0.5).abs() < 5.0,
+                            "short stroke at {x} at {t}, shimmer={shimmer}, got {}",
+                            out[390 * w + x]
                         );
                     }
                     for x in stroke.clone() {
@@ -5080,13 +5094,13 @@ fn camflow_keeps_moving_fingers_whole() {
                 // The DVD's last column is dark padding. When interpolation
                 // would touch it, the same point is intact in the first drawing.
                 let expected_at = |x: usize, y: usize| {
-                    let (src, dt) = if x as f32 + dt * gx > (w - 2) as f32 {
+                    let (src, dt) = if x as f32 + dt * gx - shift[0] > (w - 2) as f32 {
                         (&left, -t)
                     } else {
                         (pose, dt)
                     };
-                    let u = x as f32 + dt * gx;
-                    let v = y as f32 + dt * gy;
+                    let u = x as f32 + dt * gx - shift[0];
+                    let v = y as f32 + dt * gy - shift[1];
                     let j = v as usize * w + u as usize;
                     let row = |i: usize| src[i] + (src[i + 1] - src[i]) * u.fract();
                     row(j) + (row(j + w) - row(j)) * v.fract()
@@ -5142,9 +5156,11 @@ fn camflow_keeps_moving_fingers_whole() {
             }
         }
     };
-    check(false, false);
-    check(true, false);
-    check(true, true);
+    check(false, false, 0);
+    check(true, false, 0);
+    check(true, true, 0);
+    check(true, true, 5);
+    check(true, false, 10);
 }
 
 #[test]
