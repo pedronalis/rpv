@@ -271,6 +271,32 @@ class Decisions(unittest.TestCase):
         self.assertEqual(classes[T[4]], 'held')
         self.assertEqual(classes[T[5]], 'late')
 
+    def test_last_refresh_before_a_hold_stays_in_the_previous_pair(self):
+        # Hikaru at 1009.174343 s, 657 us before a held pair begins.
+        a, b, c = (t * MS for t in (1009133, 1009175, 1009217))
+        pairs = [(a, b, {}), (b, c, {})]
+        shows = [(a, 'source'), (b - 657_000, 'interp'), (b, 'source')]
+        self.assertEqual(cr.classify(pairs, shows), {a: 'built', b: 'held'})
+        self.assertEqual(cr.pair_at(pairs, b - 1), (a, b))
+        self.assertEqual(cr.pair_at(pairs, b), (b, c))
+        # The player logs even non-integral source boundaries in whole microseconds.
+        split = T[1] // 1000 * 1000
+        pairs = [(T[0], T[1], {}), (T[1], T[2], {})]
+        shows = [(T[0], 'source'), (split, 'interp')]
+        self.assertEqual(cr.classify(pairs, shows), {T[0]: 'held', T[1]: 'built'})
+
+    def test_quantized_interpolation_endpoints_keep_their_own_pair(self):
+        a, b, c = T[:3]
+        pairs = [(a, b, {}), (b, c, {})]
+        for phase, expected in [(4096, ('built', 'held')), (0, ('held', 'built'))]:
+            with self.subTest(phase=phase):
+                (self.tmp / 'profile.csv').write_text(
+                    f'seq,kind,alpha_q12\n1,source,0\n2,interp,{phase}\n3,source,0\n4,source,0\n')
+                (self.tmp / 'tim.csv').write_text(
+                    f'seq,source_pts_us\n1,{a // 1000}\n2,{b // 1000}\n3,{b // 1000}\n4,{c // 1000}\n')
+                shows = cr.shown(self.tmp, (a, c))
+                self.assertEqual(cr.classify(pairs, shows), dict(zip((a, b), expected)))
+
     def test_derive_list_freezes_built_pairs_by_step_plus_must(self):
         write_plain(self.tmp / 'p', verdicts={T[2]: 'Cut'}, held=(T[4],))
         scene = {'name': 's', 'video': 'v', 'start': 1.0, 'duration': 1.0, 'tracks': [1, 2], 'profile': 'pedro',

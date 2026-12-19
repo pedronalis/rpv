@@ -241,26 +241,36 @@ def real_pairs(rows):
     return out
 
 
+def timing_boundary(ns):
+    # The player writes interpolated instants as ns / 1000 in tim.csv.
+    return ns // 1000 * 1000
+
+
 def shown(folder, window=None):
     """(instant_ns, kind) of every picture shown: an in-between's source instant, a held picture's time."""
     folder = Path(folder)
     with open(folder / 'profile.csv') as f:
-        kinds = {r['seq']: r['kind'] for r in csv.DictReader(f)}
+        kinds = {r['seq']: (r['kind'], r['alpha_q12']) for r in csv.DictReader(f)}
     with open(folder / 'tim.csv') as f:
         rows, timed = [], set()
         before, after = None, None
         for r in csv.DictReader(f):
             t = int(r['source_pts_us']) * 1000
+            kind, phase = kinds.get(r['seq'], (None, None))
+            # A final refresh can round up to the next source PTS. Phase 0
+            # at the same timestamp belongs to the following pair instead.
+            if kind == 'interp' and phase == '4096':
+                t -= 1000
             if window:
                 seq = int(r['seq'])
-                if 0 <= t < window[0] - MS:
+                if 0 <= t < timing_boundary(window[0]):
                     before = seq
-                elif t >= window[1] - MS and after is None:
+                elif t >= timing_boundary(window[1]) and after is None:
                     after = seq
-                if t >= 0 and r['seq'] in kinds:
+                if t >= 0 and kind is not None:
                     timed.add(seq)
-            if t >= 0 and r['seq'] in kinds:
-                rows.append((t, kinds[r['seq']]))
+            if t >= 0 and kind is not None:
+                rows.append((t, kind))
         if window:
             # Bracket both edges. The last few submitted pictures at shutdown
             # can lack presentation times, beyond the measured window.
@@ -275,14 +285,16 @@ def classify(pairs, shows):
     times = [t for t, _ in shows]
     out = {}
     for a, b, _ in pairs:
-        kinds = {k for _, k in shows[bisect.bisect_left(times, a - MS):bisect.bisect_left(times, b - MS)]}
+        start = bisect.bisect_left(times, timing_boundary(a))
+        end = bisect.bisect_left(times, timing_boundary(b))
+        kinds = {k for _, k in shows[start:end]}
         out[a] = 'built' if 'interp' in kinds else 'held' if kinds and kinds <= HELD else 'late'
     return out
 
 
 def pair_at(pairs, t):
-    """The pair holding source time t (a - 1 ms <= t < b - 1 ms)."""
-    return next(((a, b) for a, b, _ in pairs if a - MS <= t < b - MS), None)
+    """The pair holding source time t in nanoseconds."""
+    return next(((a, b) for a, b, _ in pairs if a <= t < b), None)
 
 
 def derive_list(scene, plain, reference):

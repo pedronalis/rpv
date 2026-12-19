@@ -81,6 +81,13 @@ saved in that build's isolated cache before freezing source times. Check both
 endpoints of all three fractions and compare the two decoded sources byte for
 byte. A wider time tolerance can pair different pictures.
 
+For display decisions, use half-open source intervals at the precision of the
+timing log. Moving both boundaries 1 ms earlier counted the last interpolation
+of the previous pair as activity in a held pair. Hikaru at 1009.174343 s
+reproduced this against the very same binary. When a blend rounds up to
+`alpha_q12=4096`, its logged time matches the next source PTS. Assign that
+sample to the ending pair and phase zero to the starting one.
+
 ## Regression scenes
 
 Every Camera, CamFlow or Completa change runs all of these with `python3 scripts/camflow-regression.py check` (scenes in `scripts/camflow-scenes.toml`; engine dumps in the isolated Hyprland at 165 Hz, compared pair by pair with a copy of the installed build) before install. A new complaint adds its row here and its scene to the manifest.
