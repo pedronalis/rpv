@@ -373,6 +373,8 @@ struct ClassifyInFlight {
     _b: GpuFrame,
     _flow: Arc<PairFlow>,
     _earlier: Option<Arc<PairFlow>>,
+    /// The meta texels `debug_override_cam_meta` copied in, alive until the copy ran.
+    _debug_meta: Option<Buffer>,
 }
 
 /// Per-pass timing breakdown collected by `Motion::enable_bench_probe` + `take_bench_timings`.
@@ -766,6 +768,8 @@ pub struct Motion {
     dummy_cam_flow: Option<Plane>,
     dummy_cam_meta: Option<Plane>,
     camflow_stats: CamFlowStats,
+    /// Test aid: meta texels the next CamFlow pair writes over its own (`debug_override_cam_meta`).
+    debug_meta: Option<Buffer>,
     /// The pictures of the last pair analysed, unless it was a cut, and the shots counted so far:
     /// every pair passes the analysis, also those no picture is built for (a stepped pan, a
     /// repeated picture), so the shot is followed there and only a cut ends it.
@@ -1231,6 +1235,7 @@ impl Motion {
             dummy_cam_flow: Some(dummy_cam_flow),
             dummy_cam_meta: Some(dummy_cam_meta),
             camflow_stats: CamFlowStats::default(),
+            debug_meta: None,
             analysed: None,
             shots: 0,
             slots: Vec::new(),
@@ -2214,10 +2219,11 @@ impl Motion {
                         vk::Format::R8G8B8A8_UNORM,
                         vk::Format::R8G8B8A8_UNORM,
                         vk::OpticalFlowUsageFlagsNV::empty(),
-                        // `debug_cam_meta` copies it out.
+                        // `debug_cam_meta` copies it out, `debug_override_cam_meta` in.
                         vk::ImageUsageFlags::STORAGE
                             | vk::ImageUsageFlags::SAMPLED
-                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
                     )?;
                     let cz_plane = Plane::new(
                         &self.ctx,
@@ -3560,6 +3566,7 @@ impl Motion {
                 meta_view: meta_img.native,
                 global_cam: Some(stats.global),
             };
+            let debug_meta = self.debug_meta.take();
             unsafe {
                 self.camflow
                     .as_mut()
@@ -3567,6 +3574,36 @@ impl Motion {
                     .record_yuv(cam_cmd, &a_in, &b_in, reset_prev, out)
                     .map_err(|e| Error::Invalid(format!("camflow record_yuv: {e}")))?;
                 let d = &self.ctx.device;
+                if let Some(texels) = &debug_meta {
+                    let [mw, mh] = self.camflow.as_ref().unwrap().meta_extent();
+                    let written = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                    d.cmd_pipeline_barrier2(
+                        cam_cmd,
+                        &vk::DependencyInfo::default().memory_barriers(&written),
+                    );
+                    d.cmd_copy_buffer_to_image(
+                        cam_cmd,
+                        texels.handle,
+                        meta_img.image,
+                        vk::ImageLayout::GENERAL,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D {
+                                width: mw,
+                                height: mh,
+                                depth: 1,
+                            })],
+                    );
+                    transfer_to_compute_barrier(d, cam_cmd);
+                }
                 d.cmd_bind_pipeline(
                     cam_cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -3656,6 +3693,7 @@ impl Motion {
                 _b: b.clone(),
                 _flow: flow.clone(),
                 _earlier: earlier,
+                _debug_meta: debug_meta,
             });
             if detail == AnalysisDetail::CameraOnly {
                 flow.classify_ready.store(0, Ordering::Release);
@@ -3797,6 +3835,7 @@ impl Motion {
             _b: b,
             _flow: flow,
             _earlier: earlier,
+            _debug_meta: None,
         });
         Ok(Some(pair))
     }
@@ -3934,6 +3973,37 @@ impl Motion {
         self.timeline.wait(done)?;
         let texels = buffer.read()?.as_chunks::<4>().0.to_vec();
         Ok((texels, width))
+    }
+    /// Test aid: the meta picture (`meta_extent` texels of occlusion, rigidity, trust and fixed
+    /// stroke) the next pair CamFlow runs on writes over its own right after CamFlow, so its zone
+    /// and syntheses read these instead. `None` drops a pending one; set or drop it before each
+    /// analysis, since a pair CamFlow skips leaves it pending.
+    #[doc(hidden)]
+    pub fn debug_override_cam_meta(&mut self, texels: Option<&[[u8; 4]]>) -> Result<()> {
+        self.debug_meta = None;
+        let Some(texels) = texels else {
+            return Ok(());
+        };
+        let [w, h] = self
+            .camflow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("CamFlow is off".into()))?
+            .meta_extent();
+        if texels.len() != w as usize * h as usize {
+            return Err(Error::Invalid(format!(
+                "{} meta texels for a {w}x{h} meta picture",
+                texels.len()
+            )));
+        }
+        let buffer = Buffer::new(
+            &self.ctx,
+            texels.len() as u64 * 4,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            None,
+        )?;
+        buffer.write(texels.as_flattened())?;
+        self.debug_meta = Some(buffer);
+        Ok(())
     }
     #[doc(hidden)]
     pub fn debug_warp(&mut self, pair: &Pair) -> Result<Vec<u8>> {
