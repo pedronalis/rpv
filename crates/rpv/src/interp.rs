@@ -816,7 +816,7 @@ impl Interp {
             interval_ns,
         );
         let a = self.pics[0].frame.identity();
-        if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns)) {
+        if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns, b_ns)) {
             self.dump_pair();
         }
         // Original consumes video planes directly and cannot draw a deferred CanvasSynth.
@@ -1113,8 +1113,8 @@ impl Interp {
         want_2x(span, repeats, t_ns, held)
     }
 
-    /// `RPV_INTERP_DUMP_EVERY`: the pair `pics[0]`, `pics[1]` built at fixed fractions, saved with
-    /// its pictures (see [`crate::interp_debug`]).
+    /// `RPV_INTERP_DUMP_PTS` / `RPV_INTERP_DUMP_EVERY`: the pair `pics[0]`, `pics[1]` built at fixed
+    /// fractions, saved with its pictures (see [`crate::interp_debug`]).
     fn dump_pair(&mut self) {
         let (Some(motion), Some(Some(pair)), Some(debug)) = (
             self.motion.as_mut(),
@@ -1131,7 +1131,17 @@ impl Interp {
         };
         let taps = (a.taps, b.taps);
         let none = [0.0; 2];
-        debug.save(&format!("{}-a", a.ns), &a.frame, a.ns, b.ns, -1, none, taps);
+        let ran = motion.camflow_ran(pair);
+        debug.save(
+            &format!("{}-a", a.ns),
+            &a.frame,
+            a.ns,
+            b.ns,
+            -1,
+            none,
+            taps,
+            ran,
+        );
         debug.save(
             &format!("{}-b", a.ns),
             &b.frame,
@@ -1140,6 +1150,7 @@ impl Interp {
             4097,
             none,
             taps,
+            ran,
         );
         for alpha in crate::interp_debug::DUMP_ALPHAS {
             let instant = a.ns + ((b.ns - a.ns) as f64 * f64::from(alpha)).round() as i64;
@@ -1157,7 +1168,16 @@ impl Interp {
                 self.mode == Mode::All,
             );
             if let Ok(f) = built {
-                debug.save(&format!("{}-{q12}", a.ns), &f, a.ns, b.ns, q12, shift, taps);
+                debug.save(
+                    &format!("{}-{q12}", a.ns),
+                    &f,
+                    a.ns,
+                    b.ns,
+                    q12,
+                    shift,
+                    taps,
+                    ran,
+                );
             }
         }
     }
@@ -1335,7 +1355,7 @@ impl Interp {
                 && b.frame.identity() == pair.b
             {
                 if let Some(d) = self.debug.as_mut() {
-                    d.pair(b.ns, &pair.stats);
+                    d.pair(b.ns, &pair.stats, motion.camflow_ran(&pair));
                 }
                 match pair.stats.verdict() {
                     PairVerdict::Duplicate => {

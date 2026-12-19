@@ -59,15 +59,15 @@ g about 8 px).
 
 ## Regression scenes
 
-Every Camera, CamFlow or Completa change runs all of these in the player (engine dumps, isolated Hyprland) against the installed build before install. A new complaint adds its row.
+Every Camera, CamFlow or Completa change runs all of these with `python3 scripts/camflow-regression.py check` (scenes in `scripts/camflow-scenes.toml`; engine dumps in the isolated Hyprland at 165 Hz, compared pair by pair with a copy of the installed build) before install. A new complaint adds its row here and its scene to the manifest.
 
-| Episode | Time | What breaks there |
-|---|---|---|
-| Orb S01E01 (1080p H.264, path in `motion_gpu.rs`) | 0:49.4-0:56.5 | Opening credits over a slow pan (49.9 s, ~2.7 px a frame) and a fast one (53.0 s, ~8 px): letters flicker, or the scenery by them sticks at 24 Hz (16/12) |
-| Orb S01E01 | 1:52 | Hand and face over a still wall: CamFlow takes the character for the camera and cuts hand and collar (17/12) |
-| Orb S01E01 | 23:32.4-25:02.0 | End credits rolling at (0, -6), card at 24:55.95: letters blink (18/12) |
-| .hack//SIGN EP1 (DVD) | 1:42-1:46 | The protection repeats frames (66 of 70 pairs): judder (18/12) |
-| .hack//SIGN EP1 | 2:03.478 | Finger contours break (18/12; the build before had it too) |
-| .hack//SIGN EP1 | 1:25.75 | Noise band already in the DVD: control, not a defect |
-| GNOSIA S01E01 | 677 s, 1136 s | Hair and face lines by false locks; error against the skipped frame (16/12) |
-| GNOSIA 920 s, Hikaru 1010 s and 1271 s, Solo Leveling 173 s | - | No CamFlow pan pair: control, nothing may change |
+| Episode | Time | What breaks there | Scene in the manifest |
+|---|---|---|---|
+| Orb S01E01 (1080p H.264, path in `motion_gpu.rs`) | 0:46.2-0:53.6 | Opening credits over a slow pan (46.25-49.8 s, ~2.7 px a frame, up to the cut at 49.8 s), the fast diagonal pan right after the cut (credits fading in from 50.63 s) and a fast one (53.0 s, ~8 px): letters flicker, or the scenery by them sticks at 24 Hz (16/12) | `orb_opening_slow_pan` (46.2-49.75 s) and `orb_opening_after_cut` (49.78-51.4 s), judged like the Codex's `credits_hold`; `orb_opening_credits` (50.34-53.55 s) |
+| Orb S01E01 | 1:52 | Hand and face over a still wall: CamFlow takes the character for the camera and cuts hand and collar (17/12) | `orb_wall_hand` |
+| Orb S01E01 | 23:32.4-25:02.0 | End credits rolling at (0, -6), card at 24:55.95: letters blink (18/12) | `orb_end_credits_entry`, `orb_end_credits_roll`, `orb_end_credits_card`; whole ending in `full` |
+| .hack//SIGN EP1 (DVD) | 1:42-1:46 | The protection repeats frames (66 of 70 pairs): judder (18/12) | `hack_dunes` |
+| .hack//SIGN EP1 | 2:03.478 | Finger contours break (18/12; the build before had it too) | `hack_hand` |
+| .hack//SIGN EP1 | 1:25.75 | Noise band already in the DVD: control, not a defect | `hack_noise_band` |
+| GNOSIA S01E01 | 677 s, 1136 s | Hair and face lines by false locks; error against the skipped frame (16/12) | `gnosia_677`, `gnosia_1136` |
+| GNOSIA 920 s, Hikaru 1010 s and 1271 s, Solo Leveling 173 s | - | Control, nothing may change. CamFlow runs on about half of Hikaru 1271's pairs since 18/12: once dumps mark CamFlow pairs, those are judged by the motion metrics | `gnosia_920`, `hikaru_1010`, `hikaru_1271`, `solo_173` |

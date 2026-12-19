@@ -1,0 +1,330 @@
+# CamFlow regression scenes, played by scripts/camflow-regression.py in the real player.
+#
+# quick: every row of "Regression scenes" in docs/solutions/2026-12-16-camera-congelada-em-1080p.md.
+# full: quick plus the long and Original runs and an HEVC 10-bit control (final gate).
+# validation and general: frozen windows nobody tuned for, from works and sequences in neither the
+# other set, the training sources nor the quick and full rows. Iteration uses validation only;
+# general decides once (docs/plans/2026-12-19-camflow-decisao.md, etapa 5).
+# timing: 165 Hz interval runs, no dumps.
+#
+# start/duration are seconds; duration counts from launch, as `--duration` does. tracks are the
+# audio and subtitle stream indexes written to posicoes.tsv. roi is y0 y1 x0 x1 at source size.
+# step: the frozen pair list keeps every step-th pair the reference built in the judged window.
+# window (optional): the judged window, a_ns in [w0, w1) seconds; else from 0.3 s after the
+# reference's first pair to 0.5 s before its last. roi_window limits credits_static to a_ns in it.
+# must: times whose pairs are always dumped and judged (a pass without them is invalid); worst:
+# the pair the complaint names, shown on the page; both must name pairs the reference built. credits_roll
+# scenes check every analysed pair against roll_gy up to roll_end (seconds) and still after it,
+# in-betweens or not, and count the in-betweens built from roll_end on (the reference holds the card).
+# credit_min: credit pixels a pair needs for credits_frame (2,000, as motion_gpu.rs).
+
+[videos]
+orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv"
+hack = "/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv"
+gnosia = "/media/Backup HD/Animes/GNOSIA.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22/GNOSIA.S01E01.Starting.Point.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22.mkv"
+hikaru = "/media/SSD/Animes/The.Summer.Hikaru.Died.S01.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS/The.Summer.Hikaru.Died.S01E01.Replacement.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS.mkv"
+solo = "/media/SSD/Animes/Solo.Leveling.2024.1080p.BluRay.FLAC.x264.DUAL-Weezy/Solo.Leveling.S01E01.1080p.BluRay.FLAC.2.0.x264.DUAL-Weezy.mkv"
+kekkai = "/media/Backup HD/Animes/[2015] Kekkai Sensen [BD 1080p HEVC DUAL] [YusukeFLA]/Kekkai Sensen - 02 [BD 1080p HEVC DUAL] [YusukeFLA].mkv"
+
+# ---- quick ----
+
+[[scene]]
+name = "orb_opening_credits"
+video = "orb"
+start = 48.9
+duration = 7.9
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_static"
+roi = [62, 405, 210, 660]
+roi_window = [50.342, 53.554]
+complaint = "Opening credits over a slow pan (49.9 s) and a fast one (53.0 s): letters flicker, or the scenery by them sticks at 24 Hz (16/12)"
+
+[[scene]]
+name = "orb_wall_hand"
+video = "orb"
+start = 110.4
+duration = 3.4
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "invented"
+complaint = "Hand and face over a still wall at 1:52: CamFlow takes the character for the camera and cuts hand and collar (17/12)"
+
+[[scene]]
+name = "orb_end_credits_entry"
+video = "orb"
+start = 1412.0
+duration = 3.0
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+worst = 1413.725
+complaint = "End credits start rolling at (0, -6): letters blink; 23:33.725 lost 1,017 of 1,739 bright points before the 18/12 fix"
+
+[[scene]]
+name = "orb_end_credits_roll"
+video = "orb"
+start = 1436.7
+duration = 3.5
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "End credits rolling at (0, -6): letters blink (18/12)"
+
+[[scene]]
+name = "orb_end_credits_card"
+video = "orb"
+start = 1492.9
+duration = 9.2
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "Last rolling credits and the card at 24:55.95 (0, 0): letters blink (18/12); the roll stops at 24:54.034 and the card stays still to the end, held, with no in-between to dump"
+
+[[scene]]
+name = "hack_noise_band"
+video = "hack"
+start = 84.0
+duration = 3.65
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 1
+metric = "control"
+complaint = "Noise band already in the DVD at 1:25.75: control, not a defect"
+
+[[scene]]
+name = "hack_dunes"
+video = "hack"
+start = 101.65
+duration = 4.6
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 1
+metric = "holds"
+complaint = "The protection repeats frames at 1:42-1:46 (66 of 70 pairs): judder (18/12)"
+
+[[scene]]
+name = "hack_hand"
+video = "hack"
+start = 121.8
+duration = 3.35
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 1
+metric = "outline"
+roi = [293, 463, 70, 395]
+must = [123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
+worst = 123.457
+complaint = "Finger contours break during the pan at 2:03.478 (18/12); the 9fa0d9aa build broke 5,548 pixels over 25, 50 and 75% of these six pairs, 2,193 at 50%"
+
+[[scene]]
+name = "gnosia_677"
+video = "gnosia"
+start = 675.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "outline"
+complaint = "Hair and face lines by false locks; error against the skipped frame (16/12)"
+
+[[scene]]
+name = "gnosia_1136"
+video = "gnosia"
+start = 1134.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "outline"
+complaint = "Hair and face lines by false locks; error against the skipped frame (16/12)"
+
+[[scene]]
+name = "gnosia_920"
+video = "gnosia"
+start = 918.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "No CamFlow pan pair: control, nothing may change"
+
+[[scene]]
+name = "hikaru_1010"
+video = "hikaru"
+start = 1008.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "No CamFlow pan pair: control, nothing may change"
+
+[[scene]]
+name = "hikaru_1271"
+video = "hikaru"
+start = 1269.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "Control; CamFlow runs on about half its pairs since 18/12, so pairs the candidate marks as CamFlow are judged by the motion metrics instead"
+
+[[scene]]
+name = "solo_173"
+video = "solo"
+start = 171.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "No CamFlow pan pair: control, nothing may change"
+
+[[scene]]
+name = "orb_opening_slow_pan"
+video = "orb"
+start = 44.8
+duration = 8.5
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [46.2, 49.75]
+complaint = "First opening credits over the slow pan at 46.2-49.8 s (gx 2.7), up to the cut: the credit part of the Codex's 49.9 s excerpt, which ffmpeg starts at the 48.05 s key frame; never measured before 19/12"
+
+[[scene]]
+name = "orb_opening_after_cut"
+video = "orb"
+start = 49.0
+duration = 6.5
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [49.78, 51.4]
+complaint = "The cut at 49.8 s, the fast diagonal pan with no text up to 50.63 s and the credits fading in over it (the rest of the Codex's 49.9 s excerpt, up to 50.9 s), which the static count's 50.342-53.554 s window starts after"
+
+# ---- full (quick plus these) ----
+
+[[scene]]
+name = "orb_ending_part1"
+video = "orb"
+start = 1412.0
+duration = 45.0
+tracks = [1, 2]
+tier = "full"
+profile = "pedro"
+step = 24
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "Whole end credits 23:32-24:17, sampled every 24th pair"
+
+[[scene]]
+name = "orb_ending_part2"
+video = "orb"
+start = 1457.0
+duration = 45.1
+tracks = [1, 2]
+tier = "full"
+profile = "pedro"
+step = 24
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "Whole end credits 24:17-25:02 with the card, sampled every 24th pair"
+
+[[scene]]
+name = "hack_hand_original"
+video = "hack"
+start = 121.8
+duration = 3.35
+tracks = [2, 3]
+tier = "full"
+profile = "original"
+step = 1
+metric = "outline"
+roi = [293, 463, 70, 395]
+must = [123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
+worst = 123.457
+complaint = "Finger contours in the Original picture mode (18/12)"
+
+[[scene]]
+name = "orb_opening_credits_original"
+video = "orb"
+start = 48.9
+duration = 7.9
+tracks = [1, 2]
+tier = "full"
+profile = "original"
+step = 2
+metric = "credits_static"
+roi = [62, 405, 210, 660]
+roi_window = [50.342, 53.554]
+complaint = "Opening credits in the Original picture mode"
+
+[[scene]]
+name = "kekkai_hevc10_pan"
+video = "kekkai"
+start = 500.0
+duration = 4.0
+tracks = [2, 4]
+tier = "full"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "Control on the HEVC 10-bit 4:2:0 path (BD, ffprobe yuv420p10le): street pan at ~16 px a frame from 500 s; nothing may change"
+
+# ---- timing (165 Hz intervals, no dumps) ----
+
+[[scene]]
+name = "timing_hand"
+video = "hack"
+start = 119.6
+duration = 6.3
+tracks = [2, 3]
+tier = "timing"
+profile = "pedro"
+metric = "timing"
+complaint = "Frame pacing over the hand pan"
+
+[[scene]]
+name = "timing_pan"
+video = "hack"
+start = 101.65
+duration = 5.45
+tracks = [2, 3]
+tier = "timing"
+profile = "pedro"
+metric = "timing"
+complaint = "Frame pacing over the dunes pan"
