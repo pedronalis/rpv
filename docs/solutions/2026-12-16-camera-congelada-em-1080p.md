@@ -56,3 +56,18 @@ g about 8 px).
   3-8 px from the letters, on the soft rim where the still stroke blends with the moving scenery, so
   neither side stands still there. Letting a torn sample within 3 px of a lock yield too made the
   offscreen fast pan worse (worst 9 to 11): a wider rim needs another test than stillness.
+
+## Regression scenes
+
+Every Camera, CamFlow or Completa change runs all of these in the player (engine dumps, isolated Hyprland) against the installed build before install. A new complaint adds its row.
+
+| Episode | Time | What breaks there |
+|---|---|---|
+| Orb S01E01 (1080p H.264, path in `motion_gpu.rs`) | 0:49.4-0:56.5 | Opening credits over a slow pan (49.9 s, ~2.7 px a frame) and a fast one (53.0 s, ~8 px): letters flicker, or the scenery by them sticks at 24 Hz (16/12) |
+| Orb S01E01 | 1:52 | Hand and face over a still wall: CamFlow takes the character for the camera and cuts hand and collar (17/12) |
+| Orb S01E01 | 23:32.4-25:02.0 | End credits rolling at (0, -6), card at 24:55.95: letters blink (18/12) |
+| .hack//SIGN EP1 (DVD) | 1:42-1:46 | The protection repeats frames (66 of 70 pairs): judder (18/12) |
+| .hack//SIGN EP1 | 2:03.478 | Finger contours break (18/12; the build before had it too) |
+| .hack//SIGN EP1 | 1:25.75 | Noise band already in the DVD: control, not a defect |
+| GNOSIA S01E01 | 677 s, 1136 s | Hair and face lines by false locks; error against the skipped frame (16/12) |
+| GNOSIA 920 s, Hikaru 1010 s and 1271 s, Solo Leveling 173 s | - | No CamFlow pan pair: control, nothing may change |
