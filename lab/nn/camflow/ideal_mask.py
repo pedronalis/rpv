@@ -21,6 +21,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixed_head  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[3]
 SRC = Path('/home/pedro/dev/worktrees/rpv-reproducao-1712/target/camproof-edges-1812/input/h')
 W, H = 710, 480
@@ -47,10 +50,7 @@ def regression():
 
 
 def planes(raw):
-    cw, ch = (W + 1) // 2, (H + 1) // 2
-    assert raw.size == W * H + 2 * cw * ch, raw.size
-    return (raw[:W * H].reshape(H, W), raw[W * H:W * H + cw * ch].reshape(ch, cw),
-            raw[W * H + cw * ch:].reshape(ch, cw))
+    return fixed_head.planes(raw, W, H)
 
 
 def stroke_frame(j, i, even=False):
@@ -100,54 +100,7 @@ def read_list(out):
 
 
 def picture(path):
-    """colour_yuv_wgsl at cam_scale 1, BT.709 limited range as the probe tags every source: the
-    rgba8unorm pic_out, rgb and its 0.25/0.5/0.25 luma, in [0, 1]."""
-    y, u, v = planes(np.fromfile(path, 'u1'))
-    up = lambda c: np.repeat(np.repeat(c, 2, 0), 2, 1)[:H, :W].astype(np.float32)  # noqa: E731
-    yy, cb, cr = (y.astype(np.float32) - 16) / 219, (up(u) - 128) / 224, (up(v) - 128) / 224
-    rgb = np.clip(np.stack([yy + 1.5748 * cr, yy - .187324 * cb - .468124 * cr, yy + 1.8556 * cb], -1), 0, 1)
-    luma = rgb @ np.array([.25, .5, .25], np.float32)
-    return np.round(rgb * 255) / 255, np.round(luma * 255) / 255
-
-
-def bilinear(img, x, y):
-    x, y = np.clip(x, 0, W - 1), np.clip(y, 0, H - 1)
-    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
-    x1, y1 = np.minimum(x0 + 1, W - 1), np.minimum(y0 + 1, H - 1)
-    fx, fy = (x - x0)[..., None], (y - y0)[..., None]
-    return (img[y0, x0] * (1 - fx) + img[y0, x1] * fx) * (1 - fy) + (img[y1, x0] * (1 - fx) + img[y1, x1] * fx) * fy
-
-
-def pack_rule(pa, pb, cam=None):
-    """pack_meta_wgsl's fixed stroke (`.w`) and its ev_max, at cam_scale 1. The shader loads its tile
-    with clamped coordinates and computes ev one pixel past the picture: pad the inputs by 4."""
-    r = 4
-    pad = lambda m: np.pad(m, [(r, r), (r, r)] + [(0, 0)] * (m.ndim - 2), mode='edge')  # noqa: E731
-    ra, la, rb, lb = pad(pa[0]), pad(pa[1]), pad(pb[0]), pad(pb[1])
-    still = np.clip((.028 - np.abs(ra - rb).max(-1)) / .014, 0, 1)
-    win = lambda m, dy, dx: m[3 + dy:H + 5 + dy, 3 + dx:W + 5 + dx]  # noqa: E731  (picture rows -1..H)
-    cnt = sum((win(still, dy, dx) > .2142857).astype(np.float32) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
-    conn = np.clip((cnt - 2.5) / 1.5, 0, 1)
-    ridge = lambda m, dy, dx: win(m, 0, 0) - .5 * (win(m, -dy, -dx) + win(m, dy, dx))  # noqa: E731
-    va, vb, ha, hb = ridge(la, 3, 0), ridge(lb, 3, 0), ridge(la, 0, 3), ridge(lb, 0, 3)
-    sv = np.where(va * vb > 0, np.minimum(np.abs(va), np.abs(vb)), 0)
-    sh = np.where(ha * hb > 0, np.minimum(np.abs(ha), np.abs(hb)), 0)
-    ev = win(still, 0, 0) * conn * np.clip((np.maximum(sv, sh) - .08) / .05, 0, 1)
-    ev_max = np.max([ev[1 + dy:H + 1 + dy, 1 + dx:W + 1 + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)], 0)
-    still_c = still[r:r + H, r:r + W]
-    fixed = ev_max * still_c
-    if cam is not None:
-        a0, b0 = pa[0], pb[0]
-        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-        inside = lambda x, y: (x >= 0) & (y >= 0) & (x <= W - 1) & (y <= H - 1)  # noqa: E731
-        fx, fy, bx, by = xx + cam[0], yy + cam[1], xx - cam[0], yy - cam[1]
-        e_fwd = np.where(inside(fx, fy), np.abs(a0 - bilinear(b0, fx, fy)).max(-1), 0)
-        e_bwd = np.where(inside(bx, by), np.abs(b0 - bilinear(a0, bx, by)).max(-1), 0)
-        e_move = np.maximum(e_fwd, e_bwd)
-        still_rel = np.clip((.25 * e_move - np.abs(a0 - b0).max(-1)) / (.125 * e_move + 1e-6), 0, 1)
-        moved = ev_max * np.maximum(still_c, still_rel) * np.clip((e_move - .030) / .030, 0, 1)
-        fixed = np.where(ev_max > 1e-3, moved, fixed)
-    return fixed, ev_max
+    return fixed_head.picture(*planes(np.fromfile(path, 'u1')))
 
 
 def probe_rows(out, which='rule'):
@@ -165,7 +118,7 @@ def masks(out):
         ideal = np.zeros((H, W), np.float32)
         if tag.rstrip('0123456789') in {c[0] for c in CASES}:
             ideal[ROW, X0:X0 + 4] = 1
-        _, ev_max = pack_rule(picture(pairs[tag][0]), picture(pairs[tag][1]))
+        ev_max = fixed_head.pack(picture(pairs[tag][0]), picture(pairs[tag][1]))['ev_max']
         sets = [('ideal', ideal), ('ceiling', np.minimum(ideal, ev_max)), ('zero', np.zeros_like(ideal))]
         if tag.startswith('hand'):  # sensitivity of the negative control: every finger marked fixed
             sets.append(('ones', np.ones_like(ideal)))
@@ -223,7 +176,7 @@ def score(out):
         if r['camflow'] != '1' or r['verdict'] != 'Motion':
             continue
         gpu = np.fromfile(out / 'probe' / 'rule' / f'{tag}.meta', 'u1').reshape(H, W, 4)[..., 3].astype(int)
-        fixed, _ = pack_rule(picture(pairs[tag][0]), picture(pairs[tag][1]), (float(r['gx']), float(r['gy'])))
+        fixed = fixed_head.pack(picture(pairs[tag][0]), picture(pairs[tag][1]), (float(r['gx']), float(r['gy'])))['fixed']
         d = np.abs(np.round(fixed * 255).astype(int) - gpu)[2:-2, 2:-2]
         diffs.append(d)
         y, x = np.unravel_index(d.argmax(), d.shape)
