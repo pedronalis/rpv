@@ -20,13 +20,15 @@ duration = 3.35               # playback seconds after start (scene window)
 tracks = [2, 3]               # audio_idx, sub_idx written to posicoes.tsv
 tier = "quick"                # quick | full | general
 profile = "pedro"             # pedro (his rpv.conf image flags) | original
-dump_every = 1                # RPV_INTERP_DUMP_EVERY
+step = 1                      # every built pair, selected by source time
+must = [123.290, 123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
+worst = 123.457
 metric = "outline"            # credits_static | credits_roll | outline | holds | control
 roi = [293, 463, 70, 395]     # optional, y0 y1 x0 x1 at source resolution
 complaint = "finger contours break during the pan (18/12)"
 ```
 
-- `quick`: as 15 linhas de "Regression scenes". Orb: `orbstatic 48.9 7.9`, `orbwall 110.4 3.4`, `orbentry 1412 3`, `orbroll 1436.7 2.5`, `orbcard 1492.9 9.2`. .hack: `fall 84 3.65`, `dunes 101.65 4.6`, `hand 121.8 3.35`. GNOSIA: `675.5`, `1134.5`, controle `918.5`. Hikaru: `1008.5`, `1269.5`. Solo Leveling: `171.5`.
+- `quick` cobre 16 cenas de regressão. O manifesto é a referência para janelas, faixas e perfis de imagem.
 - `full`: o encerramento de Orb `1412.0` a `1502.1` em duas partes de até 50 s com `dump_every = 24`; `hack_hand` e `orbstatic` em `original`; um controle HEVC 10-bit 4:2:0 (profundidade conferida com ffprobe).
 - `general`: cerca de 10 janelas de créditos sobre movimento e de contornos que se mexem sobre pan, de episódios fora da tabela de regressão e das 11 fontes de treino. Congeladas antes da etapa 3, nunca usadas para ajuste.
 
@@ -106,6 +108,14 @@ Como ficou na etapa 1, depois da revisão de 19/12 (desvios dos contratos 1 a 4)
 - Onde se perde: em `camflow_zone`. O par tem a marca de troca de pose (`redraw_on_pan` contra o par anterior). Nela, o traço só é confirmado (`new_stroke`) por uma sequência ao longo dele que varie menos de 7,5 níveis quando as duas imagens diferem 4,5 níveis ou mais. O 235/225 varia 10, a confirmação falha, o ladrilho vira redesenho (`rigid` = 1) e a síntese leva o traço com a câmera. Provas: as mesmas imagens sem par anterior mantêm o traço com a máscara ideal em todo j de 0 a 10 (a síntese não perde nada); um traço uniforme de 225 depois de um par anterior se mantém até j = 7 e se perde de 8 em diante, o limiar de 7,5.
 - Dedos da mão do .hack (controle negativo; 6 pares da queixa, soma de 25, 50 e 75%): regra 0, máscara ideal (0 nos dedos) 0, teto 0; com todos os dedos marcados como fixos, 14.878 (5.326 no meio). O controle pega uma rede que marque contorno móvel como fixo.
 - Espelho da regra contra o `.w` da GPU, 59 pares: 99,98% dos texels dentro de 0,02, média de 0,005 código. Os outros ficam junto de limiares duros: 1 código de cor move `still_w` em 0,28, e a contagem de vizinhos parados salta de 0,33 para 1. A paridade da etapa 2 passa a ser ≥ 99,9% dos texels dentro de 0,02.
+
+### 7. Retomada em 19/12
+
+- A repetição da referência por ela mesma passou em 15 das 16 cenas. A abertura de Orb após o corte ficou inválida por falta de pares e passou em nova captura com 20 de 20. As duas versões antigas falharam nos controles de .hack e Orb. A referência instalada `f5fcf631d262` não grava por PTS. Para isolar o efeito do shader, a comparação nova usa a regra anterior com o mesmo relógio e a mesma instrumentação nos dois lados. Segue pendente a prova pelo player.
+- A validação usa os 3.804 recortes gravados, excluindo 1.020 posições reservadas sem dados. Erro da regra de 0,241929, do MLP de 0,165458 e da convolucional de 0,104442. O MLP excedeu a margem de 10%. O arquivo de laboratório `fixed-v1/train/cam_fixed.rpvnn` tem SHA-256 `564e23340b6310addf6f34255c49ba58ae282d8f1645d69a7d135e8e59f1f1d1`. Nenhum peso entrou no player.
+- Com a confirmação experimental de traço na zona, a máscara ideal preserva 225→229 e 225→230 e a mão fica em zero nos sete pares obrigatórios. O MLP causa 6.307 desvios e a convolucional 7.196 com a trajetória da mão registrada pelo player. Rejeitar ambos. O teste espacial isolado também passou nos exemplos sintéticos, mas prejudicou os créditos reais ao substituir a regra. Manter a injeção restrita à sonda. A regra do player ainda perde o traço sintético 225→230.
+- Em .hack, uma marca vizinha do contorno do dedo era aceita como prova de que ele estava parado. Verificar a persistência na mesma posição reduz 47 desvios a zero em 123,290 s e 89 a 42 nos 41 pares da sonda, com os mesmos deslocamentos nos dois lados. Nos 146 pares de Orb a luminância das 438 imagens intermediárias permaneceu idêntica. Isso mede a sonda, sem substituir a prova de exibição. A regressão protege sete pares em ambos os perfis, reprova piora em qualquer fração obrigatória ou retenção de um par antes exibido e invalida um par ausente ou atrasado.
+- A suíte offscreen passou nos 20 testes em grupos de 7, 7 e 6. Medianas quentes de síntese em 1440p de 0,394, 0,396 e 0,395 ms. O conjunto `general` continua reservado. Não instalar antes dos critérios finais.
 
 ## Etapas
 
