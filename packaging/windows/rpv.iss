@@ -42,7 +42,8 @@ Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 [Files]
 Source: "{#Stage}\rpv.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#Stage}\models\*"; DestDir: "{app}\share\rpv\models"; Flags: ignoreversion recursesubdirs createallsubdirs
-; The tested defaults; a config the person already has is never replaced.
+; Refresh the packaged base on upgrade and leave the user's overrides intact.
+Source: "{#Stage}\rpv.conf"; DestDir: "{app}\share\rpv"; Flags: ignoreversion
 Source: "{#Stage}\rpv.conf"; DestDir: "{userappdata}\rpv"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [InstallDelete]

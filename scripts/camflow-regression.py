@@ -60,6 +60,8 @@ MODELS = HOME / '.local/share/rpv/models'
 SUB_STYLES = HOME / '.config/rpv/sub-styles.conf'
 XID_FILES = (HOME / '.local/share/hypr-isolado/run/XID-ALERT', MAIN / 'target/GPU-XID-STOP')
 RECIPE = 2  # bump when the per-scene recipe changes, so cached baseline runs and frozen lists are redone
+# --log-timing bypasses rpv.conf. Replay the packaged choices on the same frozen source pairs.
+PLAYBACK = ['--cadence-dedup', 'off', '--hwdec', 'auto', '--pacing', 'nearest']
 RESTORED = ['--image-quality', '--image-deband', '--image-clean', '--image-grain', '--image-chroma-guided',
             '--image-dering', '--image-denoise', '--image-grain-guard']
 PROFILES = {'original': [], 'basic': ['--image-quality'], 'debanded': ['--image-quality', '--image-deband'],
@@ -407,7 +409,8 @@ def side(binary, role, models):
     staged = stage_binary(binary, role)
     staged['models'] = str(Path(models).resolve())
     staged['models_sha256'] = models_fingerprint(models)
-    staged['ident'] = staged['sha256'][:12] + '-' + staged['models_sha256'][:8]
+    staged['playback'] = PLAYBACK
+    staged['ident'] = staged['sha256'][:12] + '-' + staged['models_sha256'][:8] + '-' + digest(PLAYBACK)[:8]
     return staged
 
 
@@ -420,6 +423,7 @@ def seed_dir(sha):
 def pass_key(scene, who, kind, entry):
     # The first plain pass selects the list, so only a dump pass can depend on it.
     return {'sha256': who['sha256'], 'models_sha256': who['models_sha256'], 'spec': spec_key(scene),
+            **({'playback': who['playback']} if 'playback' in who else {}),
             'pass': kind, 'list': list_key(entry) if kind == 'dumps' else None}
 
 
@@ -458,7 +462,7 @@ def done(job):
 def job_for(scene, who, folder, kind, entry=None):
     return {'name': scene['name'], 'dir': str(folder), 'scene': scene, 'bin': who['bin'], 'sha256': who['sha256'],
             'models': who['models'], 'models_sha256': who['models_sha256'], 'pass': kind,
-            'pts': who.get('pts', False), 'list': entry}
+            'pts': who.get('pts', False), 'list': entry, 'playback': who.get('playback', PLAYBACK)}
 
 
 def prime_job(who):
@@ -481,7 +485,7 @@ def scene_script(job):
         else:
             env['RPV_INTERP_DUMP_EVERY'] = 1  # a build that cannot dump by time: every pair it keeps up with
     args = [job['bin'], '--duration', s['duration'], '--log-timing', d / 'tim.csv', '--interp', 'camera',
-            *PROFILES[s['profile']], '--cadence-dedup', 'auto', '--hwdec', 'auto', '--pacing', 'auto',
+            *PROFILES[s['profile']], *job.get('playback', PLAYBACK),
             '--fullscreen', s['video']]
     q = lambda v: shlex.quote(str(v))  # noqa: E731
     log = q(d / 'log')

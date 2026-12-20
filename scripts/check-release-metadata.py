@@ -210,11 +210,18 @@ def check_all(root: Path) -> list[str]:
         "image-grain-guard": "yes",
         "image-neural": "auto",
         "interp": "camera",
+        "pacing": "nearest",
+        "cadence-dedup": "off",
         "auto-update": "yes",
     }
     for key, want in required_conf.items():
         if conf_map.get(key) != want:
             errors.append(f"packaging/rpv.conf {key}={conf_map.get(key)!r} (expected {want!r})")
+    for key in ("interp", "pacing", "cadence-dedup"):
+        if f"{key}={required_conf[key]}" not in pkgbuild.splitlines():
+            errors.append(f"AUR fallback must set {key}={required_conf[key]}")
+    if r'Source: "{#Stage}\rpv.conf"; DestDir: "{app}\share\rpv"; Flags: ignoreversion' not in rpv_iss:
+        errors.append("Windows Setup must install the same base config as the portable ZIP")
 
     # 5. Playable extensions alignment across rpv.iss, Winget, and controls.rs::PLAYABLE
     iss_exts = set(re.findall(r'Ext\("\.([a-z0-9]+)"\)', rpv_iss))

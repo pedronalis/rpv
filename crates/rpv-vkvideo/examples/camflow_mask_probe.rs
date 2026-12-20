@@ -102,7 +102,10 @@ fn pass(
     let mut last: Option<(String, GpuFrame)> = None;
     let mut overridden = 0;
     for line in lines {
-        if model.as_ref().is_none_or(|(size, _)| *size != (line.w, line.h)) {
+        if model
+            .as_ref()
+            .is_none_or(|(size, _)| *size != (line.w, line.h))
+        {
             last = None;
             drop(model.take());
             let mut m = Motion::new(ctx, line.w as u32, line.h as u32, 41_708_333).unwrap();
@@ -196,7 +199,10 @@ fn pass(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    assert!(args.len() >= 3, "usage: camflow_mask_probe LIST OUT [--learned] [MASK_DIR...]");
+    assert!(
+        args.len() >= 3,
+        "usage: camflow_mask_probe LIST OUT [--learned] [MASK_DIR...]"
+    );
     let lines: Vec<Line> = fs::read_to_string(&args[1])
         .unwrap()
         .lines()

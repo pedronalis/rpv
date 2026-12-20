@@ -1405,7 +1405,7 @@ impl Gpu {
         };
         let mut bytes = self.read_back(v.output.size, Some(v.output.handle), None)?;
         // The direct video shader writes BGRA8. The dump format is RGBA8.
-        for pixel in bytes.chunks_exact_mut(4) {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         Ok(Some((bytes, [v.width, v.height])))

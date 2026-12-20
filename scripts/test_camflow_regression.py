@@ -389,6 +389,7 @@ class Harness(unittest.TestCase):
             Path(tmp, 'log').write_text(GOOD_LOG)
             self.assertTrue(cr.done(job))
             for changed in (dict(sha256='other'), dict(models_sha256='other'), {'pass': 'plain'},
+                            dict(playback=['--pacing', 'auto']),
                             dict(scene=dict(scene, start=0)), dict(list=dict(entry(), pairs=[])),
                             dict(list=entry(must=(3,))), dict(list=dict(entry(), window=[0, 1])),
                             dict(list=entry(worst=3))):
@@ -417,6 +418,10 @@ class Harness(unittest.TestCase):
         job = {'dir': '/x/hack_hand', 'scene': s, 'bin': '/s/bin/abc/candidate', 'models': '/m', 'pass': 'plain',
                'pts': True, 'list': entry()}
         plain = cr.scene_script(job)
+        config = (HERE.parent / 'packaging/rpv.conf').read_text().splitlines()
+        for key in ('pacing', 'cadence-dedup'):
+            value = next(line.split('=', 1)[1] for line in config if line.startswith(key + '='))
+            self.assertIn(f'--{key} {value}', plain)
         for needle in ('RPV_INTERP_DUMP_EVERY=0', 'RPV_TEST_AUDIO_CLOCK=1', 'RPV_MODELS_DIR=/m', 'RPV_INTERP_DEBUG=',
                        'RPV_INTERP_PROFILE=', '--interp camera', '--image-neural anime', 'echo "rpv exit 0"'):
             self.assertIn(needle, plain)
