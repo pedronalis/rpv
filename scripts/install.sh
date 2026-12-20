@@ -109,12 +109,15 @@ executable=${executable//\"/\\\"}
 executable=${executable//\$/\\\$}
 executable=${executable//\`/\\\`}
 executable=${executable//%/%%}
+# xdg-open's generic mode (Hyprland, Sway) splits Exec on spaces and keeps the quotes,
+# so a quoted path never launches: quote only a path that needs it.
+[[ $executable =~ ^[A-Za-z0-9/._+-]+$ ]] || executable="\"$executable\""
 cat > "$stage$prefix/share/applications/rpv.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=rpv
 Comment=Video player
-Exec="$executable" %f
+Exec=$executable %f
 Icon=rpv
 Terminal=false
 Categories=AudioVideo;Video;Player;
