@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>480pのアニメを1440pモニターでぼやけずに見る方法</title>
+  <meta name="description" content="DVDや480pのアニメが1440pの画面でぼやけてブロックノイズが目立つ理由と、グレインを残す無料のVulkanプレーヤーrpv（Windows・Linux）での直し方。">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html">
+  <link rel="alternate" hreflang="en" href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">
+  <link rel="alternate" hreflang="pt-BR" href="https://pedronalis.github.io/rpv/pt-BR/guia/anime-480p-em-monitor-1440p.html">
+  <link rel="alternate" hreflang="ja" href="https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html">
+  <link rel="alternate" hreflang="zh-CN" href="https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html">
+  <link rel="alternate" hreflang="x-default" href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+  <meta property="og:title" content="480pのアニメを1440pモニターでぼやけずに見る方法">
+  <meta property="og:description" content="DVDや480pのアニメが1440pの画面でぼやけてブロックノイズが目立つ理由と、グレインを残す無料のVulkanプレーヤーrpv（Windows・Linux）での直し方。">
+  <meta property="og:type" content="article">
+  <meta property="og:locale" content="ja_JP">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="480pのアニメを1440pモニターでぼやけずに見る方法">
+  <meta name="twitter:description" content="DVDや480pのアニメが1440pの画面でぼやけてブロックノイズが目立つ理由と、グレインを残す無料のVulkanプレーヤーrpv（Windows・Linux）での直し方。">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": "480pのアニメを1440pモニターで見る方法",
+      "description": "DVDや480pのアニメが1440pの画面でぼやけてブロックノイズが目立つ理由と、グレインを残す無料のVulkanプレーヤーrpv（Windows・Linux）での直し方。",
+      "inLanguage": "ja",
+      "author": {
+        "@type": "Person",
+        "name": "Pedro Guina Saltareli"
+      },
+      "datePublished": "2026-12-19",
+      "dateModified": "2026-12-19",
+      "image": "https://pedronalis.github.io/rpv/assets/guide-480p-crop.webp",
+      "mainEntityOfPage": "https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html",
+      "url": "https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "rpv",
+          "item": "https://pedronalis.github.io/rpv/ja/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "480pのアニメを1440pモニターで見る方法",
+          "item": "https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html"
+        }
+      ]
+    }
+  ]
+}
+  </script>
+  <style>
+    :root { --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f; --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", "Noto Sans CJK JP", "Noto Sans CJK SC", sans-serif; line-height: 1.6; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 56px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 14px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover, nav a[aria-current] { color: var(--accent); }
+    nav.langs { margin-bottom: 24px; font-size: 13px; }
+    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 12px; overflow-wrap: anywhere; }
+    .lead { color: var(--muted); font-size: 17px; max-width: 72ch; margin-bottom: 20px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
+    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+    section { margin-top: 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    h2 { font-size: 20px; margin-bottom: 10px; }
+    p, li { color: var(--muted); max-width: 74ch; overflow-wrap: anywhere; }
+    p { margin-bottom: 12px; }
+    p:last-child { margin-bottom: 0; }
+    ol { padding-left: 22px; }
+    li { margin-bottom: 10px; padding-left: 4px; }
+    li:last-child { margin-bottom: 0; }
+    strong { color: var(--text); font-weight: 600; }
+    p a, li a, .note a { color: var(--accent); }
+    .note { color: var(--muted); font-size: 13px; margin-top: 22px; max-width: 74ch; }
+    figure { margin: 0 0 6px; }
+    figure img { display: block; width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="ナビゲーション">
+      <a href="../../ja/">rpv ホーム</a>
+      <a href="../../vs/anime4k.html">mpv + Anime4K</a> <a href="../../vs/madvr.html">madVR</a> <a href="../../vs/svp.html">SVP</a> <a href="../../vs/vlc-mpv.html">VLC &amp; mpv</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
+    </nav>
+    <nav class="langs" aria-label="言語">
+      <a href="../../guide/480p-anime-on-1440p-monitor.html" hreflang="en" lang="en">English</a>
+      <a href="../../pt-BR/guia/anime-480p-em-monitor-1440p.html" hreflang="pt-BR" lang="pt-BR">Português</a>
+      <a href="../../ja/guide/480p-anime-1440p-monitor.html" hreflang="ja" lang="ja" aria-current="page">日本語</a>
+      <a href="../../zh-CN/guide/480p-anime-1440p-monitor.html" hreflang="zh-CN" lang="zh-CN">简体中文</a>
+    </nav>
+
+    <main>
+      <h1>480pのアニメを1440pモニターで見る方法</h1>
+      <p class="lead">1440pのモニターでは、480pの映像は縦横それぞれ3倍に引き伸ばされ、圧縮で生じたブロックノイズ、輪郭のにじみ、色の段差も一緒に大きくなります。先にその劣化を取り除き、そのあとアニメの線画で学習したネットワークで拡大するのが効果的です。rpvはWindowsとLinuxで、この2つを最初から行います。</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe">Windows版をダウンロード</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage">Linux AppImage</a>
+        <a class="btn" href="../../ja/#compare">比較スライダー</a>
+      </div>
+      <figure>
+        <img src="../../assets/guide-480p-crop.webp" alt="2560x1440の画面に表示した同じ480pアニメのフレームを2倍に拡大。左は通常の線形拡大、右はrpvの超解像" width="2096" height="780">
+        <figcaption>2560x1440の画面に表示した同じ480pのフレームを2倍に拡大。左は通常の線形拡大、右は旧バージョンのrpvで「超解像」を使った結果。</figcaption>
+      </figure>
+
+      <section>
+        <h2>480pが1080pより1440pで悪く見える理由</h2>
+        <p>1080pのモニターでは480pのフレームは2.25倍に拡大されますが、1440pでは3倍になるため、劣化の一つひとつが3分の1ほど大きく見えます。アニメのDVDは720x480（PALのディスクでは720x576）のMPEG-2で、その圧縮による劣化は、平らな部分や暗いシーンの四角いブロック、黒い輪郭のまわりのにじみ、空などのグラデーションの段差として現れます。</p>
+        <p>バイリニアやバイキュービックの拡大ではこれらがそのまま大きくなり、線もぼやけます。その上からシャープ化をかけると、にじみがさらに目立ちます。</p>
+      </section>
+
+      <section>
+        <h2>改善する方法</h2>
+        <p>まず元の解像度のままきれいにします。拡大する前に取り除いた劣化は、映像と一緒に大きくなりません。</p>
+        <p>次に、アニメの線画で学習したネットワークで拡大します。こうすると輪郭がぼやけず、しっかり出ます。</p>
+        <p>グレインは残します。ブロックを消すノイズ除去フィルターの多くは、肌や背景美術のグレインまで消してしまい、プラスチックのような絵になります。</p>
+        <p>作画のタイミングはそのままにします。キャラクターは1秒に12枚や8枚で描かれることが多く、一般的なフレーム補間ではそれが残像のように崩れます。カメラのパンだけを滑らかにすれば、これを避けられます。</p>
+      </section>
+
+      <section>
+        <h2>rpvでの設定</h2>
+        <ol>
+          <li><a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0">GitHubの現行リリース</a>から、WindowsインストーラーかLinux AppImageをダウンロードします。Vulkan 1.3対応のグラフィックカードが必要です。インストーラーにはまだコード署名がないため、初回起動時にWindowsのSmartScreenが警告を出します。</li>
+          <li><strong>O</strong>キーでエピソードを開きます。</li>
+          <li><strong>映像</strong>は<strong>超解像</strong>のままにします。公式インストーラーの初期設定です。グレインを守りながらブロック、にじみ、色の段差を取り除き、そのあとrpv独自の2倍ネットワークをかけます。v0.3.0での測定では、RTX 3080 Tiでネットワークの処理に480pで0.63 ms、720pで1.26 msかかりました。性能の低いカードでは<strong>修復</strong>にすると、ネットワークなしで除去処理だけを使えます。</li>
+          <li>カメラのパンが多い作品では、下のバーの歯車を開き、<strong>動き</strong>で<strong>カメラワーク</strong>を選びます。中間フレームではカメラに合わせて動く部分だけを動かし、作画は元のタイミングのまま切り替わります。<strong>U</strong>キーで補間のオンとオフを切り替えられます。</li>
+          <li><strong>F</strong>キーで全画面にします。</li>
+        </ol>
+      </section>
+
+      <section>
+        <h2>ほかの選択肢</h2>
+        <p>rpvにはmacOS版がありません。MacではmpvとAnime4Kのシェーダーの組み合わせがいちばん近い方法ですが、Anime4K自身のドキュメントには480pやDVD向けには最適化されていないと書かれています。Windowsでは、MPC-HCなどのDirectShowプレーヤーとmadVRの組み合わせが定番です。英語の比較ページで、それぞれを詳しく説明しています（<a href="../../vs/anime4k.html">mpv + Anime4K</a>、<a href="../../vs/madvr.html">madVR</a>、<a href="../../vs/svp.html">SVP</a>、<a href="../../vs/vlc-mpv.html">VLC・mpv</a>）。</p>
+      </section>
+
+      <section>
+        <h2>制限</h2>
+        <p>ネットワークはアニメで学習しているため、実写にはシェーダーによる除去だけがかかります。Vulkan 1.3対応のGPUが必要で、Windows 10/11（64ビット）とLinux x86_64（glibc 2.35以降）で動作します。</p>
+      </section>
+
+      <p class="note">rpvは無料で、ライセンスはGPL-3.0-or-later、アカウント不要でテレメトリもありません。コード、シェーダー、テストの多くは、人のレビューのもとでAIコーディングエージェントが書きました。処理時間はLinux Wayland上のRTX 3080 Tiでの測定値で、v0.3.0の仕様にもとづきます。</p>
+    </main>
+  </div>
+</body>
+</html>

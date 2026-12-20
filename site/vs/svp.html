@@ -30,7 +30,6 @@
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
         "softwareVersion": "0.4.0",
         "dateModified": "2026-12-19",
-        "fileSize": "42.7 MiB",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
         "url": "https://pedronalis.github.io/rpv/",
@@ -111,8 +110,8 @@
       <h1>rpv vs SVP: an open-source anime player whose Camera mode smooths only the pans</h1>
       <p class="lead">If you want an SVP alternative for anime files you already have on your PC, rpv is a free player for Windows 10/11 and Linux with its own interpolation built in. Its Camera mode smooths continuous camera pans to your display refresh rate and lets character drawings step at their authored timing. rpv is a player, not a converter: if you need to export smoothed video to a new file, it will not do that.</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (42.7 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (38.9 MiB)</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe">Download Windows installer</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../index.html">Interactive 1440p comparison</a>
       </div>
       <figure>
@@ -122,7 +121,7 @@
 
       <section>
         <h2>What changes when you swap SVP for rpv?</h2>
-        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 42.7 MiB Windows installer or a 38.9 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
+        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one Windows installer or a Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
         <p>The trade is flexibility. SVP keeps the player you already use (svp-team.com names VLC, IINA, and mpv on macOS, and VLC and mpv on Linux) and adds motion on top of it. rpv replaces that player: it reads MKV, WebM, MP4, AVI, and TS with built-in Rust demuxers, decodes H.264 (including 10-bit Hi10p), HEVC, AV1, and VP9 with built-in software decoders paired with Vulkan Video hardware decoding, and renders ASS/SSA subtitles on the GPU, so nothing else has to be configured.</p>
       </section>
 
@@ -173,7 +172,7 @@
 
       <section>
         <h2>How do I install rpv and verify the download?</h2>
-        <p>On Windows, download the 42.7 MiB installer (<code>rpv-setup.exe</code>) or 37.6 MiB portable zip from the <a href="https://github.com/pedronalis/rpv/releases/latest">latest GitHub release</a>; on Linux, download the 38.9 MiB <code>rpv-x86_64.AppImage</code> (with <code>.zsync</code> delta updates). Every release signs <code>SHA256SUMS.txt</code> with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
+        <p>On Windows, download the installer (<code>rpv-setup.exe</code>) or portable zip from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0">latest GitHub release</a>; on Linux, download the <code>rpv-x86_64.AppImage</code> (with <code>.zsync</code> delta updates). Every release signs <code>SHA256SUMS.txt</code> with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
         <p>SmartScreen warns because the installer does not carry a paid Authenticode certificate yet. Check the signature and the hash with:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
