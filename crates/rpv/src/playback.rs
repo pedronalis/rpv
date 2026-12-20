@@ -333,6 +333,8 @@ pub(super) struct Decoder {
     pub eof: bool,
     decoded_end: f64,
     decoded_audio_end: f64,
+    // The clock can run while the display is still before the first picture.
+    leading_audio: bool,
     last_video_pts: Option<f64>,
     frame_step: f64,
     /// `cadence-dedup`: pictures pass through it before they get a place in `pending`.
@@ -539,6 +541,7 @@ impl Decoder {
             eof: false,
             decoded_end: 0.0,
             decoded_audio_end: 0.0,
+            leading_audio: false,
             last_video_pts: None,
             frame_step: 1.0 / 24.0,
             cadence: None,
@@ -578,8 +581,28 @@ impl Decoder {
         self.pump(time, true, 16)
     }
     fn fill_one(&mut self, output_stalled: bool) -> Result<()> {
-        self.pump_for(self.audio.clock(), false, 1, None, output_stalled, false)
-            .map(drop)
+        let time = self.audio.clock();
+        let awaiting_first = self.last_video_pts.is_none();
+        self.pump_for(time, false, 1, None, output_stalled, false)?;
+        if awaiting_first && self.audio_before_first_picture(time) {
+            self.leading_audio = true;
+        }
+        Ok(())
+    }
+    fn audio_before_first_picture(&self, time: f64) -> bool {
+        self.video.is_some()
+            && self.audio_decoder.is_some()
+            && self.pending.front().is_some_and(|frame| {
+                // Allow ordinary priming and timestamp quantization, even when the previous
+                // VFR frame lasted much longer than a typical 24 fps source frame.
+                const PRIMING_TOLERANCE: f64 = 1.0 / 24.0;
+                seconds(frame.pts(), self.time_base) > time + PRIMING_TOLERANCE
+            })
+    }
+    fn audio_buffer_full(&self, time: f64) -> bool {
+        let video_reserved = self.decoded_end >= time + 0.5;
+        self.decoded_audio_end > time + if video_reserved { 1.0 } else { 2.0 }
+            || self.audio.queued_duration() > if video_reserved { 2.0 } else { 4.0 }
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
         self.pump_for(time, present, limit, None, false, false)
@@ -834,9 +857,13 @@ impl Decoder {
         }
         loop {
             self.prune_subtitles(time);
+            if present && self.current.is_none() && self.audio_before_first_picture(time) {
+                self.leading_audio = true;
+            }
             while present
                 && self.pending.front().is_some_and(|f| {
-                    self.current.is_none() || seconds(f.pts(), self.time_base) <= time
+                    (self.current.is_none() && !self.leading_audio)
+                        || seconds(f.pts(), self.time_base) <= time
                 })
             {
                 self.current = self.pending.pop_front();
@@ -873,21 +900,23 @@ impl Decoder {
                     .back()
                     .and_then(|p| p.pts)
                     .is_none_or(|pts| seconds(pts, self.time_base) < time + 2.0);
+            let audio_full = self.audio_buffer_full(time);
+            if audio_full && self.video.is_some() && self.last_video_pts.is_none() {
+                self.leading_audio = true;
+            }
             if self.eof
                 // Audio and reordered video share demux order. An audio lace may
                 // cross the soft horizon before packets needed by the next video
                 // frame. Permit bounded extra audio until video has a reserve;
                 // the hard horizon also bounds audio-only tails and broken input.
-                || (self.decoded_audio_end > time + 1.0 || self.audio.queued_duration() > 2.0)
-                    && (self.decoded_end >= time + 0.5
-                        || self.decoded_audio_end > time + 2.0
-                        || self.audio.queued_duration() > 4.0)
+                || audio_full
                 || full && !need_audio
                 || landing
-                    && self
+                    && (self
                         .current
                         .as_ref()
                         .is_some_and(|f| seconds(f.pts(), self.time_base) > time - 1e-3)
+                        || self.current.is_none() && self.leading_audio && !self.pending.is_empty())
             {
                 self.maybe_recover_subtitles(time);
                 self.drain_pending_subtitles(time);
@@ -1299,6 +1328,7 @@ impl Decoder {
         self.eof = false;
         self.decoded_end = 0.0;
         self.decoded_audio_end = 0.0;
+        self.leading_audio = false;
         self.last_video_pts = None;
         if let Some(cadence) = &mut self.cadence {
             cadence.reset();

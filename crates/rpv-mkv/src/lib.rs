@@ -1916,6 +1916,12 @@ impl Demuxer for MkvDemuxer {
         }
         .copied();
         let (target_cluster, cue_time, block_cursor, need_key) = match cue {
+            Some(c)
+                if c.time > ticks && self.streams.iter().any(|s| s.kind == StreamKind::Video) =>
+            {
+                // A seek within an audio intro must not skip to the first video cue.
+                (self.first_cluster, 0, None, true)
+            }
             Some(c) if self.is_cluster(c.cluster_pos) => {
                 let resolved = self.resolve_cue_position(c);
                 (c.cluster_pos, c.time, resolved, false)

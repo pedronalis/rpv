@@ -148,6 +148,7 @@ enum Command {
 }
 struct Snapshot {
     current: Option<Frame>,
+    leading_audio: bool,
     duration: Option<Duration>,
     eof: bool,
     audio_index: Option<u32>,
@@ -159,6 +160,7 @@ impl Snapshot {
     fn take(media: &mut Decoder) -> Self {
         Self {
             current: media.current.take(),
+            leading_audio: media.leading_audio,
             duration: media.duration(),
             eof: media.eof,
             audio_index: media.audio_index,
@@ -172,6 +174,7 @@ type CueSlot = Arc<std::sync::Mutex<Option<(u64, u64, u64, Vec<crate::subtitle::
 enum Output {
     Cues(CueSlot),
     End(u64, Option<Duration>),
+    LeadingAudio(u64),
     Tracks(u64, u64, Option<u32>, Option<u32>),
     Reply(u64, Result<Snapshot>),
     /// The first picture after a seek's reposition, sent once while it decodes to its target.
@@ -240,6 +243,7 @@ pub struct Playback {
     worker: Option<Pump>,
     pub demux: Metadata,
     pub audio: crate::audio::AudioControl,
+    leading_audio: bool,
     pub current: Option<Frame>,
     pending: VecDeque<Frame>,
     pub time_base: Rational,
@@ -378,6 +382,7 @@ impl Playback {
                     && media.demux.stream_byte_position().is_some(),
             },
             audio: media.audio.control(),
+            leading_audio: media.leading_audio,
             current: media.current.take(),
             pending: VecDeque::new(),
             time_base: media.time_base,
@@ -553,6 +558,7 @@ impl Playback {
             self.cues_version != state.cues_version || self.cues.len() != state.cues.len();
         self.subtitle_switching = false;
         self.current = state.current;
+        self.leading_audio = state.leading_audio;
         self.duration = state.duration;
         self.eof = state.eof;
         self.audio_index = state.audio_index;
@@ -566,6 +572,9 @@ impl Playback {
     fn notice(&mut self, output: Output) -> Result<()> {
         match output {
             Output::Cues(slot) => self.cue_slot = Some(slot),
+            Output::LeadingAudio(generation) if generation == self.generation => {
+                self.leading_audio = true;
+            }
             Output::End(generation, duration) if generation == self.generation => {
                 self.eof = true;
                 self.duration = duration;
@@ -636,13 +645,22 @@ impl Playback {
         }
     }
     fn select_current(&mut self, time: f64) {
-        while self
-            .pending
-            .front()
-            .is_some_and(|f| self.current.is_none() || seconds(f.pts(), self.time_base) <= time)
-        {
+        while self.pending.front().is_some_and(|f| {
+            (self.current.is_none() && !self.leading_audio)
+                || seconds(f.pts(), self.time_base) <= time
+        }) {
             self.current = self.pending.pop_front();
         }
+    }
+    /// The audio buffer is full before the first picture. Start sound against the same clock
+    /// used to select video, so that demux can continue without filling unbounded memory.
+    pub fn start_leading_audio(&mut self) {
+        if self.leading_audio && self.seeking.is_none() && self.audio.paused() {
+            self.audio.resume_after(0.0);
+        }
+    }
+    pub fn leading_audio(&self) -> bool {
+        self.leading_audio
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
         if let Some(media) = &mut self.direct {
@@ -707,6 +725,7 @@ impl Playback {
     fn command(&mut self, command: Command) -> Result<()> {
         let was_paused = self.audio.paused();
         self.audio.hold_for_seek();
+        self.leading_audio = false;
         self.pending.clear();
         self.current = None;
         // A seek this replaces never lands: the window still settles its clock and pacing.
@@ -813,6 +832,7 @@ impl Playback {
             return self.command(command);
         }
         self.audio.hold_for_seek();
+        self.leading_audio = false;
         let worker = self.worker.as_ref().unwrap();
         worker
             .cancel
@@ -1367,6 +1387,7 @@ fn decode(
     media.cancel = Some(cancel.clone());
     let mut ended = false;
     let mut backpressure = false;
+    let mut leading_audio_generation = None;
     let mut cues_version = None;
     let mut sub_gen = 0u64;
     let mut tracks = (media.audio_index, media.subtitle_index);
@@ -1493,6 +1514,12 @@ fn decode(
         if let Err(error) = media.fill_one(ended || backpressure) {
             let _ = output.send(Output::Error(error));
             return;
+        }
+        if media.leading_audio && leading_audio_generation != Some(generation) {
+            if output.send(Output::LeadingAudio(generation)).is_err() {
+                return;
+            }
+            leading_audio_generation = Some(generation);
         }
         let current_tracks = (media.audio_index, media.subtitle_index);
         if current_tracks != tracks {
@@ -1730,6 +1757,7 @@ mod scan_over_tests {
         // Landing with a snapshot that has cues again bumps revision even if cues_version matches.
         let snapshot = super::Snapshot {
             current: playback.current.take(),
+            leading_audio: playback.leading_audio,
             duration: playback.duration,
             eof: playback.eof,
             audio_index: playback.audio_index,

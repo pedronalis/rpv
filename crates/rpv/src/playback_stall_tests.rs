@@ -88,6 +88,215 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Keep the encoded audio and its timestamps, but remove the first five video GOPs.
+struct LeadingAudio {
+    inner: Box<dyn Demuxer>,
+    video: u32,
+    first_pts: i64,
+}
+impl Demuxer for LeadingAudio {
+    fn streams(&self) -> &[StreamInfo] {
+        self.inner.streams()
+    }
+    fn attachments(&self) -> &[Attachment] {
+        self.inner.attachments()
+    }
+    fn duration(&self) -> Option<Duration> {
+        self.inner.duration()
+    }
+    fn seek(&mut self, to: Duration, mode: SeekMode) -> Result<()> {
+        self.inner.seek(to, mode)
+    }
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        while let Some(packet) = self.inner.read_packet()? {
+            if packet.stream != self.video || packet.pts.is_some_and(|pts| pts >= self.first_pts) {
+                return Ok(Some(packet));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn leading_audio_fixture(first_picture: i64) -> Playback {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/start-offset/start-10.mkv");
+    let mut decoder = Decoder::open(&path).unwrap();
+    decoder.audio.enable_test_buffer();
+    decoder.audio.pause(true);
+    decoder.audio.reset(0.0);
+    let time_base = decoder.video_time_base;
+    decoder.demux = Box::new(LeadingAudio {
+        inner: decoder.demux,
+        video: decoder.video_index,
+        first_pts: first_picture * i64::from(time_base.den) / i64::from(time_base.num),
+    });
+    Playback::from_decoder(decoder)
+}
+
+#[test]
+fn a_full_audio_buffer_before_the_first_picture_can_start_playing() {
+    let mut media = leading_audio_fixture(5);
+    media.advance(0.0).unwrap();
+    assert!(media.audio.queued_duration() > 1.9);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(0.0).unwrap();
+        media.leading_audio()
+    });
+    assert!(media.audio.paused());
+    assert!(media.current.is_none());
+    assert!((1.9..2.1).contains(&media.audio.queued_duration()));
+    media.start_leading_audio();
+    let mut block = [0.0_f32; 960];
+    media.audio.test_fill(&mut block);
+    assert!(block.iter().any(|sample| sample.abs() > 0.001));
+    let mut queued_high_water: f64 = 0.0;
+    until(|| {
+        media.audio.test_fill(&mut block);
+        let time = media.audio.clock();
+        media.advance(time).unwrap();
+        queued_high_water = queued_high_water.max(media.audio.queued_duration());
+        if let Some(frame) = &media.current {
+            let pts = seconds(frame.pts(), media.time_base);
+            assert_eq!(pts, 5.0);
+            assert!((pts..pts + 0.1).contains(&time));
+            return true;
+        }
+        false
+    });
+    assert!(
+        queued_high_water < 2.2,
+        "queued {queued_high_water} s of PCM"
+    );
+}
+
+#[test]
+fn a_short_audio_intro_and_a_seek_into_it_wait_for_the_first_picture_pts() {
+    let mut media = leading_audio_fixture(1);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(0.0).unwrap();
+        media.leading_audio() && media.next_pts().is_some()
+    });
+    assert!(media.audio.paused());
+    assert!(media.current.is_none());
+    assert_eq!(media.next_pts(), Some(1.0));
+    media.advance(1.0).unwrap();
+    assert!(media.current.is_some());
+
+    media.seek_async(0.5).unwrap();
+    until(|| {
+        media.advance(media.audio.clock()).unwrap();
+        media.take_jump() == Some(Jump::Landed)
+    });
+    assert!(media.audio.paused());
+    assert!(media.leading_audio());
+    assert!(media.current.is_none());
+    media.advance(media.audio.clock()).unwrap();
+    assert!(media.current.is_none());
+    media.start_leading_audio();
+    assert!(!media.audio.paused());
+    assert!((0.5..0.55).contains(&media.audio.clock()));
+    media.audio.pause(true);
+    let paused = media.audio.clock();
+    media.advance(paused).unwrap();
+    assert!(media.current.is_none());
+    assert_eq!(media.audio.clock(), paused);
+}
+
+#[test]
+fn a_previous_long_vfr_frame_does_not_allow_showing_a_future_picture() {
+    let mut media = leading_audio_fixture(1);
+    let decoder = media.direct.as_mut().unwrap();
+    decoder.frame_step = 0.8;
+    let time = decoder.seek_begin(0.5).unwrap();
+    until(|| decoder.seek_step(time, Duration::from_millis(4)).unwrap());
+    assert!(decoder.leading_audio);
+    assert!(decoder.current.is_none());
+    assert_eq!(
+        seconds(decoder.pending.front().unwrap().pts(), decoder.time_base),
+        1.0
+    );
+}
+
+#[test]
+#[ignore = "set RPV_PREROLL_INPUT to a real file with more than two seconds of leading audio"]
+fn a_real_file_with_leading_audio_reaches_its_first_picture() {
+    let path = std::env::var_os("RPV_PREROLL_INPUT").expect("RPV_PREROLL_INPUT must be set");
+    let mut prefs = crate::tracks::Preferences::default();
+    if let Ok(language) = std::env::var("RPV_PREROLL_LANGUAGE") {
+        prefs.audio.insert(0, language);
+    }
+    let baseline = std::env::var_os("RPV_PREROLL_BASELINE").is_some();
+    let require_sound = std::env::var_os("RPV_PREROLL_REQUIRE_SOUND").is_some();
+    let mut decoder = Decoder::open_with(Path::new(&path), &prefs).unwrap();
+    if require_sound {
+        decoder.audio.enable_test_buffer();
+    }
+    let mut media = Playback::from_decoder(decoder);
+    media.audio.pause(true);
+    media.audio.reset(0.0);
+    media.start_buffering().unwrap();
+    if let Ok(target) = std::env::var("RPV_PREROLL_SEEK") {
+        let target = target.parse::<f64>().unwrap();
+        media.seek_async(target).unwrap();
+        until(|| {
+            media.advance(media.audio.clock()).unwrap();
+            media.take_jump() == Some(Jump::Landed)
+        });
+        assert!(media.current.is_none(), "seek displayed a future picture");
+        assert!((media.audio.clock() - target).abs() < 0.002);
+    }
+    let mut block = [0.0_f32; 960];
+    if require_sound {
+        until(|| {
+            media.advance(media.audio.clock()).unwrap();
+            media.leading_audio() && media.audio.queued_duration() > 0.05
+        });
+        media.start_leading_audio();
+        media.audio.test_fill(&mut block);
+        assert!(
+            block.iter().any(|sample| sample.abs() > 0.001),
+            "leading audio samples were missing at {:.3}",
+            media.audio.clock(),
+        );
+    }
+    let started = std::time::Instant::now();
+    loop {
+        if require_sound {
+            media.audio.test_fill(&mut block);
+        }
+        let time = media.audio.clock();
+        media.advance(time).unwrap();
+        if let Some(frame) = &media.current {
+            let pts = seconds(frame.pts(), media.time_base);
+            if baseline {
+                assert!(
+                    (0.0..0.25).contains(&pts) && time < 0.25,
+                    "first PTS {pts} at audio {time}"
+                );
+            } else {
+                assert!(
+                    pts >= 2.0 && (pts..pts + 0.25).contains(&time),
+                    "first PTS {pts} at audio {time}"
+                );
+            }
+            eprintln!(
+                "first video PTS {pts:.3} at audio {time:.3} in {:.3} s",
+                started.elapsed().as_secs_f64()
+            );
+            break;
+        }
+        media.start_leading_audio();
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "first video picture missing after 8 s (clock {time:.3}, next picture {:?})",
+            media.next_pts(),
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn buffered_output_preserves_every_frame_plane_pts_and_eof_duration() {
     use rpv_bridge::BridgeVideoDecoder;
