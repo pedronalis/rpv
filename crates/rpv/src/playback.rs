@@ -1491,6 +1491,12 @@ mod seek_parity_tests {
     fn skipping_disposable_packets_during_seek_preserves_exact_landing_frame() {
         for (rel, times) in [
             ("../../test-data/hevc.mkv", [0.6, 1.2, 1.8].as_slice()),
+            ("../../test-data/hevc.mp4", [0.6, 1.2, 1.8].as_slice()),
+            (
+                "../../test-data/hevc-fragmented.mp4",
+                [0.6, 1.2, 1.8].as_slice(),
+            ),
+            ("../../test-data/ts-hevc-ac3.ts", [0.6, 1.2, 1.8].as_slice()),
             ("../../test-data/h264.mkv", [0.6, 1.2, 1.8].as_slice()),
             ("../../test-data/av1.mkv", [0.6, 1.2, 1.8].as_slice()),
             (

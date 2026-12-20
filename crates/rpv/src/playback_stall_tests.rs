@@ -845,6 +845,128 @@ fn land(media: &mut Playback) -> Vec<(Jump, f64)> {
 }
 
 #[test]
+#[ignore = "run in release mode with RPV_SEEK_PROOF_PATH and RPV_SEEK_PROOF_TARGET"]
+fn seek_timing_on_long_media() {
+    use std::time::Instant;
+
+    let path = std::env::var_os("RPV_SEEK_PROOF_PATH").expect("proof media path");
+    let path = Path::new(&path);
+    let target = std::env::var("RPV_SEEK_PROOF_TARGET")
+        .expect("proof seek target in seconds")
+        .parse::<f64>()
+        .unwrap();
+    let rounds = std::env::var("RPV_SEEK_PROOF_ROUNDS")
+        .ok()
+        .map_or(1, |n| n.parse::<usize>().unwrap());
+    let mut reference = Decoder::open(path).unwrap();
+    reference.disable_seek_skip = true;
+    reference.audio.enable_test_buffer();
+    reference.audio.pause(true);
+    assert!(reference.duration().unwrap().as_secs_f64() > target);
+    reference.seek(target).unwrap();
+    let Frame::Cpu(expected) = reference.current.take().unwrap() else {
+        panic!("software decoding expected");
+    };
+    let track = reference.audio_index.expect("proof media audio track");
+    reference.advance(target + 0.25).unwrap();
+    let codec = &reference
+        .demux
+        .streams()
+        .iter()
+        .find(|stream| stream.index == reference.video_index)
+        .unwrap()
+        .codec;
+    let expected_audio = reference.audio.control().test_queued_samples();
+    assert!(
+        expected_audio.len() >= 4096,
+        "seek reference needs playable sound"
+    );
+    eprintln!(
+        "seek_media codec={codec:?} duration_s={:.3} size={}x{} format={:?} track={track}",
+        reference.duration().unwrap().as_secs_f64(),
+        expected.width,
+        expected.height,
+        expected.format,
+    );
+    drop(reference);
+
+    for round in 0..rounds {
+        let mut decoder = Decoder::open(path).unwrap();
+        decoder.audio.enable_test_buffer();
+        decoder.audio.pause(true);
+        decoder.advance(0.0).unwrap();
+        let mut media = Playback::from_decoder(decoder);
+        media.start_buffering().unwrap();
+        let sent = Instant::now();
+        media.seek_async(target).unwrap();
+        let enqueue = sent.elapsed();
+        let mut preview = None;
+        let mut max_advance = Duration::ZERO;
+        let mut advances = 0;
+        let landed = loop {
+            let start = Instant::now();
+            media.advance(media.audio.clock()).unwrap();
+            max_advance = max_advance.max(start.elapsed());
+            advances += 1;
+            assert!(media.audio.paused());
+            let shown = media
+                .current
+                .as_ref()
+                .expect("seek blanked the picture")
+                .pts();
+            match media.take_jump() {
+                Some(Jump::Preview) => {
+                    assert!(preview.replace((sent.elapsed(), shown)).is_none());
+                }
+                Some(Jump::Landed) => break sent.elapsed(),
+                None => (),
+            }
+            assert!(
+                sent.elapsed() < Duration::from_secs(60),
+                "seek never landed"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        let Frame::Cpu(actual) = media.current.take().unwrap() else {
+            panic!("software decoding expected");
+        };
+        let actual_time = seconds(actual.pts, media.time_base);
+        let preview_ms = preview.map(|(t, _)| t.as_secs_f64() * 1000.0);
+        let preview_pts = preview.map(|(_, pts)| seconds(pts, media.time_base));
+        eprintln!(
+            "seek_sample round={round} target_s={target:.3} enqueue_ms={:.3} preview_ms={preview_ms:?} preview_s={preview_pts:?} landed_ms={:.3} landed_s={actual_time:.3} max_advance_ms={:.3} advances={advances}",
+            enqueue.as_secs_f64() * 1000.0,
+            landed.as_secs_f64() * 1000.0,
+            max_advance.as_secs_f64() * 1000.0,
+        );
+        assert_eq!(media.seeking(), None);
+        assert_eq!(media.audio_index, Some(track));
+        assert!((media.audio.clock() - target).abs() < 1e-3);
+        assert_eq!(actual.pts, expected.pts);
+        assert_eq!(actual.planes.len(), expected.planes.len());
+        assert!(
+            actual
+                .planes
+                .iter()
+                .zip(&expected.planes)
+                .all(|(a, b)| a.data == b.data)
+        );
+        let (preview_at, preview_pts) = preview.expect("long seek must show a preview");
+        assert!(preview_at < landed && preview_pts < actual.pts);
+        until(|| {
+            media.advance(target).unwrap();
+            media.audio.queued_duration() >= 0.1
+        });
+        let audio = media.audio.test_queued_samples();
+        assert!(audio.len() >= 4096, "seek did not queue sound again");
+        assert!(
+            audio[..4096] == expected_audio[..4096],
+            "stale or missing sound"
+        );
+    }
+}
+
+#[test]
 fn an_async_seek_returns_at_once_shows_its_keyframe_then_lands_and_keeps_the_pause_state() {
     for paused in [false, true] {
         let mut media = slow_buffered(paused, None);
