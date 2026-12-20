@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>如何在1440p显示器上看480p动画，不糊也没有色块</title>
+  <meta name="description" content="为什么DVD和480p动画在1440p屏幕上又糊又有色块，以及如何用rpv解决。rpv是免费的Vulkan播放器，支持Windows和Linux，并保留颗粒感。">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html">
+  <link rel="alternate" hreflang="en" href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">
+  <link rel="alternate" hreflang="pt-BR" href="https://pedronalis.github.io/rpv/pt-BR/guia/anime-480p-em-monitor-1440p.html">
+  <link rel="alternate" hreflang="ja" href="https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html">
+  <link rel="alternate" hreflang="zh-CN" href="https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html">
+  <link rel="alternate" hreflang="x-default" href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+  <meta property="og:title" content="如何在1440p显示器上看480p动画，不糊也没有色块">
+  <meta property="og:description" content="为什么DVD和480p动画在1440p屏幕上又糊又有色块，以及如何用rpv解决。rpv是免费的Vulkan播放器，支持Windows和Linux，并保留颗粒感。">
+  <meta property="og:type" content="article">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="如何在1440p显示器上看480p动画，不糊也没有色块">
+  <meta name="twitter:description" content="为什么DVD和480p动画在1440p屏幕上又糊又有色块，以及如何用rpv解决。rpv是免费的Vulkan播放器，支持Windows和Linux，并保留颗粒感。">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": "如何在1440p显示器上看480p动画",
+      "description": "为什么DVD和480p动画在1440p屏幕上又糊又有色块，以及如何用rpv解决。rpv是免费的Vulkan播放器，支持Windows和Linux，并保留颗粒感。",
+      "inLanguage": "zh-CN",
+      "author": {
+        "@type": "Person",
+        "name": "Pedro Guina Saltareli"
+      },
+      "datePublished": "2026-12-19",
+      "dateModified": "2026-12-19",
+      "image": "https://pedronalis.github.io/rpv/assets/guide-480p-crop.webp",
+      "mainEntityOfPage": "https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html",
+      "url": "https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "rpv",
+          "item": "https://pedronalis.github.io/rpv/zh-CN/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "如何在1440p显示器上看480p动画",
+          "item": "https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html"
+        }
+      ]
+    }
+  ]
+}
+  </script>
+  <style>
+    :root { --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f; --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", "Noto Sans CJK JP", "Noto Sans CJK SC", sans-serif; line-height: 1.6; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 56px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 14px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover, nav a[aria-current] { color: var(--accent); }
+    nav.langs { margin-bottom: 24px; font-size: 13px; }
+    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 12px; overflow-wrap: anywhere; }
+    .lead { color: var(--muted); font-size: 17px; max-width: 72ch; margin-bottom: 20px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
+    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+    section { margin-top: 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    h2 { font-size: 20px; margin-bottom: 10px; }
+    p, li { color: var(--muted); max-width: 74ch; overflow-wrap: anywhere; }
+    p { margin-bottom: 12px; }
+    p:last-child { margin-bottom: 0; }
+    ol { padding-left: 22px; }
+    li { margin-bottom: 10px; padding-left: 4px; }
+    li:last-child { margin-bottom: 0; }
+    strong { color: var(--text); font-weight: 600; }
+    p a, li a, .note a { color: var(--accent); }
+    .note { color: var(--muted); font-size: 13px; margin-top: 22px; max-width: 74ch; }
+    figure { margin: 0 0 6px; }
+    figure img { display: block; width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="导航">
+      <a href="../../zh-CN/">rpv 首页</a>
+      <a href="../../vs/anime4k.html">mpv + Anime4K</a> <a href="../../vs/madvr.html">madVR</a> <a href="../../vs/svp.html">SVP</a> <a href="../../vs/vlc-mpv.html">VLC &amp; mpv</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
+    </nav>
+    <nav class="langs" aria-label="语言">
+      <a href="../../guide/480p-anime-on-1440p-monitor.html" hreflang="en" lang="en">English</a>
+      <a href="../../pt-BR/guia/anime-480p-em-monitor-1440p.html" hreflang="pt-BR" lang="pt-BR">Português</a>
+      <a href="../../ja/guide/480p-anime-1440p-monitor.html" hreflang="ja" lang="ja">日本語</a>
+      <a href="../../zh-CN/guide/480p-anime-1440p-monitor.html" hreflang="zh-CN" lang="zh-CN" aria-current="page">简体中文</a>
+    </nav>
+
+    <main>
+      <h1>如何在1440p显示器上看480p动画</h1>
+      <p class="lead">在1440p显示器上，480p的画面在横竖两个方向都被放大3倍，压缩留下的色块、线条周围的光晕和颜色断层也会跟着变大。有效的做法是先清除这些损伤，再用以动画线稿训练的网络放大。rpv在Windows和Linux上默认就会做这两步。</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">下载Windows版（49.4 MiB）</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage（41.7 MiB）</a>
+        <a class="btn" href="../../zh-CN/#compare">前后对比滑块</a>
+      </div>
+      <figure>
+        <img src="../../assets/guide-480p-crop.webp" alt="同一帧480p动画画面在2560x1440屏幕上放大2倍：左边是普通线性放大，右边是rpv的重绘" width="2096" height="780">
+        <figcaption>同一帧480p画面在2560x1440屏幕上放大2倍。左边是普通的线性放大，右边是画面设为“重绘”的rpv。</figcaption>
+      </figure>
+
+      <section>
+        <h2>为什么480p在1440p上比在1080p上更难看</h2>
+        <p>在1080p显示器上，480p画面放大2.25倍；在1440p上是3倍，每处损伤看起来都大了三分之一。动画DVD是720x480（PAL光盘为720x576）的MPEG-2，这种压缩的损伤表现为平坦区域和暗场里的方块、黑色轮廓周围的光晕，以及天空等渐变里的断层。</p>
+        <p>双线性或双三次放大会把这些一起放大，线条也会变软。如果再加锐化，光晕会更明显。</p>
+      </section>
+
+      <section>
+        <h2>怎么解决</h2>
+        <p>先在原始分辨率下清理。放大之前去掉的损伤，不会跟着画面一起变大。</p>
+        <p>再用以动画线稿训练的网络放大，让轮廓清晰扎实，而不是一片模糊。</p>
+        <p>保留颗粒。很多能去掉色块的降噪滤镜，也会把皮肤和手绘背景上的颗粒一起抹掉，画面就会像塑料一样。</p>
+        <p>让作画保持原本的节奏。角色常常是每秒12张或8张画，普通的插帧会把它们变成残影。只平滑镜头平移，就能避免这个问题。</p>
+      </section>
+
+      <section>
+        <h2>在rpv中设置</h2>
+        <ol>
+          <li>从<a href="https://github.com/pedronalis/rpv/releases/latest">GitHub最新版本</a>下载Windows安装程序或Linux AppImage。需要支持Vulkan 1.3的显卡。安装程序还没有代码签名，所以第一次运行时Windows SmartScreen会弹出警告。</li>
+          <li>按<strong>O</strong>打开剧集。</li>
+          <li>把<strong>画面</strong>保持在<strong>重绘</strong>，这是官方安装程序的默认设置。它会在保护颗粒的同时清除色块、光晕和断层，然后运行rpv自己的2倍网络。在RTX 3080 Ti上，网络在480p下需要0.63 ms，720p下需要1.26 ms。显卡较弱时，选<strong>修复</strong>可以只保留清理，不运行网络。</li>
+          <li>镜头平移多的作品，打开底栏的齿轮，在<strong>运动</strong>里选<strong>运镜</strong>。它在中间帧里只移动跟随镜头的部分，作画仍按原来的节奏切换。按<strong>U</strong>可以开关插帧。</li>
+          <li>按<strong>F</strong>全屏。</li>
+        </ol>
+      </section>
+
+      <section>
+        <h2>其他选择</h2>
+        <p>rpv没有macOS版本。在Mac上，mpv配合Anime4K着色器是最接近的方案，不过Anime4K自己的文档写明它没有针对480p或DVD优化。在Windows上，madVR配合MPC-HC等DirectShow播放器是老牌方案。英文对比页面分别有详细说明：<a href="../../vs/anime4k.html">mpv + Anime4K</a>、<a href="../../vs/madvr.html">madVR</a>、<a href="../../vs/svp.html">SVP</a>、<a href="../../vs/vlc-mpv.html">VLC 与 mpv</a>。</p>
+      </section>
+
+      <section>
+        <h2>限制</h2>
+        <p>网络是用动画训练的，所以真人内容只做着色器清理。rpv需要支持Vulkan 1.3的显卡，支持Windows 10/11（64位）和Linux x86_64（glibc 2.35或更新）。</p>
+      </section>
+
+      <p class="note">rpv免费，采用GPL-3.0-or-later许可，无需账号，没有遥测。大部分代码、着色器和测试由AI编程代理在人工审核下编写。耗时数据测于Linux Wayland上的RTX 3080 Ti，来自v0.3.0规格。</p>
+    </main>
+  </div>
+</body>
+</html>
