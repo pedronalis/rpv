@@ -8,7 +8,7 @@
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0"><img alt="Latest release" src="https://img.shields.io/badge/Release-v0.4.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#built-from-scratch-no-ffmpeg"><img alt="Rust, no FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#requirements"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 license" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -19,13 +19,13 @@
 
 rpv plays the videos already on your computer (movies, series, anime, old DVD rips) and uses the graphics card to clean up compression damage. Blocks, banding and ringing go away, and the grain stays. On anime it goes further as a real-time 2x GPU upscaler that redraws compressed 480p and 720p frames with a network we trained ourselves. Camera mode handles frame interpolation on continuous pans (`CamFlow v1`, 0.77 ms warm at 1080p) while anime drawings keep their own timing.
 
-It's one 42.7 MiB installer for Windows 10/11 or a 38.9 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [latest release](https://github.com/pedronalis/rpv/releases/latest), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
+It's one 42.7 MiB installer for Windows 10/11 or a 38.9 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [latest release](https://github.com/pedronalis/rpv/releases/tag/v0.4.0), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
 
 ## Download and see it
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Download for Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage"><img alt="Download for Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="Before and after comparison showing 480p and 720p anime restoration on GPU" src="docs/readme/before-after.png" width="900"></p>

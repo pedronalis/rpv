@@ -109,13 +109,13 @@
       <h1>480pのアニメを1440pモニターで見る方法</h1>
       <p class="lead">1440pのモニターでは、480pの映像は縦横それぞれ3倍に引き伸ばされ、圧縮で生じたブロックノイズ、輪郭のにじみ、色の段差も一緒に大きくなります。先にその劣化を取り除き、そのあとアニメの線画で学習したネットワークで拡大するのが効果的です。rpvはWindowsとLinuxで、この2つを最初から行います。</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows版をダウンロード（49.4 MiB）</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage（41.7 MiB）</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe">Windows版をダウンロード</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../../ja/#compare">比較スライダー</a>
       </div>
       <figure>
         <img src="../../assets/guide-480p-crop.webp" alt="2560x1440の画面に表示した同じ480pアニメのフレームを2倍に拡大。左は通常の線形拡大、右はrpvの超解像" width="2096" height="780">
-        <figcaption>2560x1440の画面に表示した同じ480pのフレームを2倍に拡大。左は通常の線形拡大、右は映像を「超解像」にしたrpv。</figcaption>
+        <figcaption>2560x1440の画面に表示した同じ480pのフレームを2倍に拡大。左は通常の線形拡大、右は旧バージョンのrpvで「超解像」を使った結果。</figcaption>
       </figure>
 
       <section>
@@ -135,9 +135,9 @@
       <section>
         <h2>rpvでの設定</h2>
         <ol>
-          <li><a href="https://github.com/pedronalis/rpv/releases/latest">GitHubの最新リリース</a>から、WindowsインストーラーかLinux AppImageをダウンロードします。Vulkan 1.3対応のグラフィックカードが必要です。インストーラーにはまだコード署名がないため、初回起動時にWindowsのSmartScreenが警告を出します。</li>
+          <li><a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0">GitHubの現行リリース</a>から、WindowsインストーラーかLinux AppImageをダウンロードします。Vulkan 1.3対応のグラフィックカードが必要です。インストーラーにはまだコード署名がないため、初回起動時にWindowsのSmartScreenが警告を出します。</li>
           <li><strong>O</strong>キーでエピソードを開きます。</li>
-          <li><strong>映像</strong>は<strong>超解像</strong>のままにします。公式インストーラーの初期設定です。グレインを守りながらブロック、にじみ、色の段差を取り除き、そのあとrpv独自の2倍ネットワークをかけます。RTX 3080 Tiでは、ネットワークの処理は480pで0.63 ms、720pで1.26 msです。性能の低いカードでは<strong>修復</strong>にすると、ネットワークなしで除去処理だけを使えます。</li>
+          <li><strong>映像</strong>は<strong>超解像</strong>のままにします。公式インストーラーの初期設定です。グレインを守りながらブロック、にじみ、色の段差を取り除き、そのあとrpv独自の2倍ネットワークをかけます。v0.3.0での測定では、RTX 3080 Tiでネットワークの処理に480pで0.63 ms、720pで1.26 msかかりました。性能の低いカードでは<strong>修復</strong>にすると、ネットワークなしで除去処理だけを使えます。</li>
           <li>カメラのパンが多い作品では、下のバーの歯車を開き、<strong>動き</strong>で<strong>カメラワーク</strong>を選びます。中間フレームではカメラに合わせて動く部分だけを動かし、作画は元のタイミングのまま切り替わります。<strong>U</strong>キーで補間のオンとオフを切り替えられます。</li>
           <li><strong>F</strong>キーで全画面にします。</li>
         </ol>

@@ -109,13 +109,13 @@
       <h1>如何在1440p显示器上看480p动画</h1>
       <p class="lead">在1440p显示器上，480p的画面在横竖两个方向都被放大3倍，压缩留下的色块、线条周围的光晕和颜色断层也会跟着变大。有效的做法是先清除这些损伤，再用以动画线稿训练的网络放大。rpv在Windows和Linux上默认就会做这两步。</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">下载Windows版（49.4 MiB）</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage（41.7 MiB）</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe">下载Windows版</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../../zh-CN/#compare">前后对比滑块</a>
       </div>
       <figure>
         <img src="../../assets/guide-480p-crop.webp" alt="同一帧480p动画画面在2560x1440屏幕上放大2倍：左边是普通线性放大，右边是rpv的重绘" width="2096" height="780">
-        <figcaption>同一帧480p画面在2560x1440屏幕上放大2倍。左边是普通的线性放大，右边是画面设为“重绘”的rpv。</figcaption>
+        <figcaption>同一帧480p画面在2560x1440屏幕上放大2倍。左边是普通的线性放大，右边是旧版 rpv 的“重绘”效果。</figcaption>
       </figure>
 
       <section>
@@ -135,9 +135,9 @@
       <section>
         <h2>在rpv中设置</h2>
         <ol>
-          <li>从<a href="https://github.com/pedronalis/rpv/releases/latest">GitHub最新版本</a>下载Windows安装程序或Linux AppImage。需要支持Vulkan 1.3的显卡。安装程序还没有代码签名，所以第一次运行时Windows SmartScreen会弹出警告。</li>
+          <li>从<a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0">GitHub当前版本</a>下载Windows安装程序或Linux AppImage。需要支持Vulkan 1.3的显卡。安装程序还没有代码签名，所以第一次运行时Windows SmartScreen会弹出警告。</li>
           <li>按<strong>O</strong>打开剧集。</li>
-          <li>把<strong>画面</strong>保持在<strong>重绘</strong>，这是官方安装程序的默认设置。它会在保护颗粒的同时清除色块、光晕和断层，然后运行rpv自己的2倍网络。在RTX 3080 Ti上，网络在480p下需要0.63 ms，720p下需要1.26 ms。显卡较弱时，选<strong>修复</strong>可以只保留清理，不运行网络。</li>
+          <li>把<strong>画面</strong>保持在<strong>重绘</strong>，这是官方安装程序的默认设置。它会在保护颗粒的同时清除色块、光晕和断层，然后运行rpv自己的2倍网络。v0.3.0 在 RTX 3080 Ti 上的实测结果为 480p 需 0.63 ms，720p 需 1.26 ms。显卡较弱时，选<strong>修复</strong>可以只保留清理，不运行网络。</li>
           <li>镜头平移多的作品，打开底栏的齿轮，在<strong>运动</strong>里选<strong>运镜</strong>。它在中间帧里只移动跟随镜头的部分，作画仍按原来的节奏切换。按<strong>U</strong>可以开关插帧。</li>
           <li>按<strong>F</strong>全屏。</li>
         </ol>

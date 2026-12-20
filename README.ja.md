@@ -10,7 +10,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="最新リリース" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0"><img alt="最新リリース" src="https://img.shields.io/badge/Release-v0.4.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#ffmpeg-なしのゼロベース設計"><img alt="Rust — FFmpeg なし" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#動作環境"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 ライセンス" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -19,11 +19,11 @@
 
 rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い DVD のリッピング）を再生し、圧縮で傷んだ画質をグラフィックカードできれいにします。ブロックノイズ、バンディング、リンギングを取り除き、グレインは残します。アニメではさらに、私たちが自分で学習させたネットワークで、画面を 2 倍のサイズに再描画できます。カメラワークモードはパンを滑らかにし、アニメでは作画が本来のタイミングのまま動きます。
 
-Windows 10/11 向けは 42.7 MiB のインストーラー 1 つ（37.6 MiB のポータブル zip あり）、Linux 向けは 38.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/latest)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
+Windows 10/11 向けは 42.7 MiB のインストーラー 1 つ（37.6 MiB のポータブル zip あり）、Linux 向けは 38.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/tag/v0.4.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="480p・720p アニメの GPU 修復ビフォー・アフター比較" src="docs/readme/before-after.png" width="900"></p>

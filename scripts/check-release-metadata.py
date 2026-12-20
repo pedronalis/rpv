@@ -10,6 +10,8 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from release_links import COMPARISON_PAGES, RELEASES, pin_release_links, public_pages
+
 PUBLISHER = "Pedro Guina Saltareli"
 PRODUCT_GUID = "{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}"
 PRODUCT_CODE = f"{PRODUCT_GUID}_is1"
@@ -18,6 +20,10 @@ HOME_PATH_RE = re.compile(r"/home/[A-Za-z0-9._-]+/")
 SITE_PAGES = ["site/index.html", "site/pt-BR/index.html", "site/ja/index.html", "site/zh-CN/index.html"]
 SPECS_RE = r'id="specs-heading">[^<(]*\(v([0-9.]+)\)'
 RELEASE_DD_RE = r"<dd>v([0-9.]+) \(([0-9]{4}-[0-9]{2}-[0-9]{2})\)([^<]*<code>[^<]*</code>[^<]*)</dd>"
+DOWNLOAD_LABEL_RE = re.compile(
+    rf'<a\b[^>]*\bhref="{re.escape(RELEASES)}download/[^"/]+/'
+    r'rpv-(?:setup\.exe|x86_64\.AppImage)"[^>]*>(.*?)</a>', re.S
+)
 
 
 def repo_root() -> Path:
@@ -49,6 +55,7 @@ def check_all(root: Path) -> list[str]:
         root / "packaging/windows/winget/pedronalis.rpv/pedronalis.rpv.installer.yaml"
     ).read_text(encoding="utf-8")
     site_pages = {rel: (root / rel).read_text(encoding="utf-8") for rel in SITE_PAGES}
+    comparison_pages = {rel: (root / rel).read_text(encoding="utf-8") for rel in COMPARISON_PAGES}
     sitemap = (root / "site/sitemap.xml").read_text(encoding="utf-8")
     update_rs = (root / "crates/rpv/src/update.rs").read_text(encoding="utf-8")
     controls_rs = (root / "crates/rpv/src/controls.rs").read_text(encoding="utf-8")
@@ -126,7 +133,7 @@ def check_all(root: Path) -> list[str]:
         errors.append(f"rpv.appdata.xml invalid XML: {exc}")
 
     # Parse each site page's JSON-LD
-    for rel, html in site_pages.items():
+    for rel, html in (site_pages | comparison_pages).items():
         ld_match = re.search(
             r'<script type="application/ld\+json">\s*(\{.*?\})\s*</script>', html, re.S
         )
@@ -144,7 +151,11 @@ def check_all(root: Path) -> list[str]:
                 else:
                     versions[f"{rel} JSON-LD softwareVersion"] = app_node.get("softwareVersion")
                     dates[f"{rel} JSON-LD dateModified"] = app_node.get("dateModified")
-                    dl_url = app_node.get("downloadUrl", "")
+                    if not versions[f"{rel} JSON-LD softwareVersion"] or not dates[f"{rel} JSON-LD dateModified"]:
+                        errors.append(f"{rel} JSON-LD missing softwareVersion or dateModified")
+                    if rel in comparison_pages and "fileSize" in app_node:
+                        errors.append(f"{rel} JSON-LD must omit fileSize for the rolling download")
+                    dl_url = app_node.get("downloadUrl") or ""
                     m_dl = re.match(r"^https://github\.com/pedronalis/rpv/releases/tag/v([0-9.]+)$", dl_url)
                     if not m_dl:
                         errors.append(f"{rel} JSON-LD unexpected downloadUrl: {dl_url!r}")
@@ -160,6 +171,17 @@ def check_all(root: Path) -> list[str]:
     non_null_dates = {k: v for k, v in dates.items() if v is not None}
     if len(set(non_null_dates.values())) > 1:
         errors.append(f"release date mismatch across metadata files: {non_null_dates}")
+
+    version = versions["PKGBUILD"]
+    if version is not None:
+        for path in public_pages(root):
+            text = path.read_text(encoding="utf-8")
+            if pin_release_links(text, version) != text:
+                errors.append(f"{path.relative_to(root)}: public release links must target v{version}")
+            if path.parent.name in {"guide", "guia", "vs"} and any(
+                re.search(r"\b(?:MiB|MB)\b", label) for label in DOWNLOAD_LABEL_RE.findall(text)
+            ):
+                errors.append(f"{path.relative_to(root)}: rolling download buttons must omit package sizes")
 
     # 2. AUR PKGBUILD <-> .SRCINFO exact alignment
     pkgrel_pb = req_match(r"(?m)^pkgrel=([0-9]+)$", pkgbuild, "PKGBUILD pkgrel", errors)

@@ -109,13 +109,13 @@
       <h1>How to watch 480p anime on a 1440p monitor</h1>
       <p class="lead">On a 1440p monitor a 480p episode is stretched three times in each direction, and every compression block, halo and color band in the file grows with it. The fix is to clean that damage first and then upscale with a network trained on anime line art. rpv does both by default, on Windows and Linux.</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download for Windows (49.4 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (41.7 MiB)</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe">Download for Windows</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../#compare">Before/after slider</a>
       </div>
       <figure>
         <img src="../assets/guide-480p-crop.webp" alt="The same 480p anime frame on a 2560x1440 screen, zoomed 2x: plain linear upscale on the left, rpv Redrawn on the right" width="2096" height="780">
-        <figcaption>The same 480p frame on a 2560x1440 screen, zoomed 2x. Left, a plain linear upscale. Right, rpv with Picture on Redrawn.</figcaption>
+        <figcaption>The same 480p frame on a 2560x1440 screen, zoomed 2x. Left, a plain linear upscale. Right, Redrawn in an earlier build of rpv.</figcaption>
       </figure>
 
       <section>
@@ -135,9 +135,9 @@
       <section>
         <h2>Setting it up in rpv</h2>
         <ol>
-          <li>Download the Windows installer or the Linux AppImage from the <a href="https://github.com/pedronalis/rpv/releases/latest">latest GitHub release</a>. You need a graphics card with Vulkan 1.3. The installer isn't code-signed yet, so Windows SmartScreen warns on the first run.</li>
+          <li>Download the Windows installer or the Linux AppImage from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0">current release on GitHub</a>. You need a graphics card with Vulkan 1.3. The installer isn't code-signed yet, so Windows SmartScreen warns on the first run.</li>
           <li>Press <strong>O</strong> to open the episode.</li>
-          <li>Leave <strong>Picture</strong> on <strong>Redrawn</strong>, which is where the official installers start. It cleans blocks, halos and banding with a grain guard and then runs rpv's own 2x network. On an RTX 3080 Ti the network takes 0.63 ms at 480p and 1.26 ms at 720p. On a weaker card, <strong>Restored</strong> keeps the cleanup without the network.</li>
+          <li>Leave <strong>Picture</strong> on <strong>Redrawn</strong>, which is where the official installers start. It cleans blocks, halos and banding with a grain guard and then runs rpv's own 2x network. In v0.3.0, the network took 0.63 ms at 480p and 1.26 ms at 720p on an RTX 3080 Ti. On a weaker card, <strong>Restored</strong> keeps the cleanup without the network.</li>
           <li>For shows with a lot of camera pans, open the gear in the bottom bar and pick <strong>Camera</strong> under <strong>Motion</strong>. It moves only what follows the camera in the in-between frames, and the drawings keep their own timing. <strong>U</strong> turns interpolation on and off.</li>
           <li>Press <strong>F</strong> for fullscreen.</li>
         </ol>
