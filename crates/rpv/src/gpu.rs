@@ -193,6 +193,8 @@ pub struct Gpu {
     fence_waitable: [std::cell::Cell<bool>; FRAMES_IN_FLIGHT],
     frame: usize,
     pub present_id: u64,
+    /// Latest present accepted by the active swapchain.
+    pub accepted_present_id: u64,
     clock: Clock,
     has_id2: bool,
     has_wait2: bool,
@@ -818,6 +820,7 @@ impl Gpu {
             fence_waitable: std::array::from_fn(|_| std::cell::Cell::new(true)),
             frame: 0,
             present_id: 0,
+            accepted_present_id: 0,
             clock: Clock::Cpu,
             has_id2,
             has_wait2,
@@ -1772,6 +1775,11 @@ impl Gpu {
     pub fn expose(&mut self) {
         self.must_present = true;
     }
+    /// A paused draw reused the on-screen picture, with no pending retry.
+    pub fn holds_presented_picture(&self) -> bool {
+        self.still && !self.must_present
+    }
+
     fn present(&mut self, index: u32) -> Res<Vec<Row>> {
         self.must_present = false;
         self.present_id += 1;
@@ -1854,10 +1862,12 @@ impl Gpu {
                     eprintln!("rpv: present_timing queue full, draining reports");
                 }
                 let _ = self.collect();
+                self.must_present = true;
                 return Ok(vec![]);
             }
             Err(e) => return Err(e.into()),
         }
+        self.accepted_present_id = self.present_id;
         present_profile(self.present_id, aim, self.aim_bias_ns, submit_ns);
         let mut rows = self.collect()?;
         for row in &mut rows {

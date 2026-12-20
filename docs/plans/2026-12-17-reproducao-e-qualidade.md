@@ -17,7 +17,7 @@ Medir a experiência do perfil real, com estado descartável, antes de promover 
 - [x] 2. Áudio tardio no caminho direto e no trabalhador, testes de amostras reais e integração contínua. CPU cargo test -j4 -p rpv --lib playback e TELA em VOB/MPG e controles, 5–15 min. Conferir saída em vez de só decodificação.
 - [x] 3. Legendas externas, retomada periódica e histórico isolado. CPU cargo test -j4 -p rpv --lib e testes de prioridade de legendas, 4–10 min.
 - [x] 4. Unificar extensões, conferir MJPEG e TTA, setas e inibição de ociosidade Wayland. CPU cargo test -j4 -p rpv e TELA, 5–12 min.
-- [ ] 4a. Mostrar o tempo real do salto e o idioma da faixa alternativa no aviso existente após aprovação visual de Pedro.
+- [x] 4a. Aplicar o desenho aprovado por Pedro para o tempo real do salto e o idioma da faixa alternativa. Implementação e prova fora da tela na etapa 6a de `2026-12-19-proximos-rpv.md`. A captura na janela segue na etapa 6b.
 - [x] 5. Ajuste de GPU por situação, custo frio e quente, seleção de restauração e preservação do grão em 480p, créditos rápidos. CPU cargo test -p rpv --lib e scripts/phase7-offscreen-guard.py com os testes selecionados, TELA com perfil real. 10–35 min. Sem promover rede sem voto.
 - [x] 6. Verificações de modelos, medição de abertura real, atualização em cópias e recuperação. CPU cargo test -j4 -p rpv --lib update e cargo check --target x86_64-pc-windows-gnu -p rpv, 5–15 min.
 - [ ] 6a. Validar o instalador, a versão portátil e a atualização em Windows real. Antes de publicar, garantir que a 2026.12.9 receba a ponte 2026.12.12 pelo canal de distribuição.

@@ -554,7 +554,76 @@ struct App {
     thumbnail_save: ThumbnailWorker,
     checkpoint: Checkpoint,
     opened_at: Option<Instant>,
-    arrow_from: Option<f64>,
+    stable_seek_us: Option<i64>,
+    arrow_seek: Option<ArrowSeek>,
+    audio_fallback_pending: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ArrowSeek {
+    generation: u64,
+    from_us: i64,
+    landed: bool,
+}
+
+impl ArrowSeek {
+    fn origin(previous: Option<Self>, generation: u64, shown_us: Option<i64>) -> Option<i64> {
+        previous
+            .filter(|s| s.generation == generation)
+            .map(|s| s.from_us)
+            .or(shown_us)
+    }
+
+    fn observe(mut self, generation: u64, jump: Option<rpv::playback::Jump>) -> Option<Self> {
+        self.landed |= jump == Some(rpv::playback::Jump::Landed);
+        (self.generation == generation).then_some(self)
+    }
+
+    fn landed_delta(self, landed_us: i64) -> i32 {
+        ((landed_us as f64 - self.from_us as f64) / 1e6).round() as i32
+    }
+}
+
+fn stable_seek_position(
+    media: &rpv::playback::Playback,
+    shown_video_us: Option<i64>,
+) -> Option<i64> {
+    if media.seeking().is_some() {
+        None
+    } else if media.video_index == u32::MAX {
+        Some((media.audio.clock() * 1e6).round() as i64)
+    } else {
+        shown_video_us
+    }
+}
+
+fn choose_preferred_audio(
+    indices: Vec<u32>,
+    mut select: impl FnMut(u32) -> rpv_core::Result<()>,
+) -> rpv_core::Result<bool> {
+    let mut refused = false;
+    for index in indices {
+        match select(index) {
+            Err(rpv_core::Error::Unsupported(_)) => refused = true,
+            result => return result.map(|()| refused),
+        }
+    }
+    Ok(false)
+}
+
+fn notify_audio_fallback(
+    pending: &mut bool,
+    ui: &mut rpv::ui::UiState,
+    audio_index: Option<u32>,
+    now: Instant,
+    uncovered: bool,
+) {
+    if *pending && uncovered && ui.notice_at(now).is_none() {
+        *pending = false;
+        if audio_index.is_some() {
+            ui.notify(rpv::ui::Notice::AudioFallback, now);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1586,28 +1655,45 @@ impl App {
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
         // Repeated arrows add up from the target still decoding, not from the old picture.
-        let Some((from, target)) = self.playback.as_ref().map(|p| {
+        let Some((origin, target)) = self.playback.as_ref().map(|p| {
             let from = p.seeking().unwrap_or(p.audio.clock());
             // Like mpv's arrows: a CPU-decoded file lands on a keyframe instead of decoding a GOP.
             let target = p
                 .demux
                 .snap_keyframe(from, from + delta)
                 .unwrap_or(from + delta);
-            (from, target)
+            let stable = stable_seek_position(p, None).or(self.stable_seek_us);
+            let origin = ArrowSeek::origin(self.arrow_seek, p.command_generation(), stable);
+            (origin, target)
         }) else {
             return;
         };
         self.seek_to(el, target);
-        if self
-            .playback
-            .as_ref()
-            .is_some_and(|p| p.seeking().is_some())
+        if let (Some(from_us), Some(p)) = (origin, &self.playback)
+            && self.pending_open.is_none()
+            && p.seeking().is_some()
         {
-            self.arrow_from = Some(from);
+            self.arrow_seek = Some(ArrowSeek {
+                generation: p.command_generation(),
+                from_us,
+                landed: false,
+            });
+        }
+    }
+    fn clear_arrow_seek(&mut self) {
+        self.arrow_seek = None;
+        if matches!(self.ui.notice, Some((rpv::ui::Notice::Seek(_), _))) {
+            self.ui.notice = None;
+        }
+    }
+    fn clear_audio_fallback(&mut self) {
+        self.audio_fallback_pending = false;
+        if matches!(self.ui.notice, Some((rpv::ui::Notice::AudioFallback, _))) {
+            self.ui.notice = None;
         }
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
-        self.arrow_from = None;
+        self.clear_arrow_seek();
         // The viewer's own seek ends the measuring screen where they chose.
         self.fit_screen_off(el, false);
         self.bg_click.clear_pending_pause();
@@ -1617,6 +1703,8 @@ impl App {
         self.info_panel = None;
         self.seek_resume_pending = false;
         if let Some(p) = &mut self.playback {
+            // An audio seek resets its clock before landing, while the cover keeps the same PTS.
+            self.stable_seek_us = stable_seek_position(p, None).or(self.stable_seek_us);
             let time = time.max(0.0);
             if let Err(e) = p.seek_async(time) {
                 self.fail(el, e);
@@ -2033,6 +2121,7 @@ impl App {
             return Ok(());
         }
         p.select_audio(index)?;
+        self.clear_audio_fallback();
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
@@ -2137,7 +2226,7 @@ impl App {
             }
             KeyAction::Seek(seconds) => {
                 self.seek_by(el, f64::from(seconds));
-                Some(Notice::Seek(seconds))
+                None
             }
             KeyAction::CycleAudio => {
                 self.selection_clock.reset();
@@ -2149,6 +2238,7 @@ impl App {
                     eprintln!("rpv: áudio: {e}");
                     return self.ui.notify(Notice::NotApplied, Instant::now());
                 }
+                self.clear_audio_fallback();
                 self.log_tracks();
                 Some(Notice::Audio)
             }
@@ -2368,7 +2458,9 @@ impl App {
     /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
     /// its volume and mute stay for the next file.
     fn close_media(&mut self) {
-        self.arrow_from = None;
+        self.clear_arrow_seek();
+        self.clear_audio_fallback();
+        self.stable_seek_us = None;
         self.bg_click.clear_pending_pause();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
@@ -2440,6 +2532,7 @@ impl App {
             self.ui.notify(rpv::ui::Notice::CannotOpen, Instant::now());
             return;
         }
+        self.clear_arrow_seek();
         self.pending_open = Some(PendingOpen {
             generation,
             path,
@@ -2523,12 +2616,6 @@ impl App {
             gpu.update_hdr(false, false, None, Default::default())
                 .map_err(|err| err.to_string())?;
         }
-        if playback.audio_fallback {
-            eprintln!(
-                "rpv: preferred audio unavailable, selected={:?}",
-                playback.audio_index
-            );
-        }
         self.frame_step_ns = frame_step_ns;
         self.prefetched_file_meta = Some((file_size, container));
         if !removal
@@ -2600,6 +2687,13 @@ impl App {
             eprintln!("rpv: retomada={:.3}", saved.seconds);
         }
         let dv_profile = playback.demux.dolby_vision_profile(playback.video_index);
+        self.audio_fallback_pending = playback.audio_fallback && !is_still;
+        if self.audio_fallback_pending {
+            eprintln!(
+                "rpv: preferred audio unavailable, selected={:?}",
+                playback.audio_index
+            );
+        }
         self.playback = Some(playback);
         self.interp.unavailable = None;
         self.selection_clock.reset();
@@ -2784,6 +2878,13 @@ impl App {
             p.no_grain_scan();
         }
         let dv_profile = p.demux.dolby_vision_profile(p.video_index);
+        self.audio_fallback_pending = p.audio_fallback && !is_still;
+        if self.audio_fallback_pending {
+            eprintln!(
+                "rpv: preferred audio unavailable, selected={:?}",
+                p.audio_index
+            );
+        }
         self.playback = Some(p);
         self.interp.unavailable = None;
         self.selection_clock.reset();
@@ -2824,6 +2925,7 @@ impl App {
     /// Opens the file at `at` again, after a change of decoding (`hwdec`) or, with `new_gpu`,
     /// of the image pipeline, which needs a new device.
     fn reopen(&mut self, new_gpu: bool, at: (std::path::PathBuf, Start)) -> Result<(), String> {
+        let fallback_pending = self.audio_fallback_pending;
         self.pending_open = None;
         if new_gpu {
             // Drain any in-flight presentation command buffers before dropping the decoder and
@@ -2874,7 +2976,9 @@ impl App {
             self.close_media();
             return Err("falha simulada (RPV_TEST_FAIL_APPLY)".into());
         }
-        self.open(path, start)
+        self.open(path, start)?;
+        self.audio_fallback_pending &= fallback_pending;
+        Ok(())
     }
     /// Puts `key`'s value in `self.settings` to work on what is playing; `at` is where the
     /// file reopens if the setting needs it.
@@ -2895,12 +2999,11 @@ impl App {
                             .into_iter()
                             .map(|s| s.index)
                             .collect();
-                    for index in indices {
-                        match self.select_audio(index) {
-                            Err(rpv_core::Error::Unsupported(_)) => continue,
-                            result => return result.map_err(|e| e.to_string()),
-                        }
-                    }
+                    let fallback =
+                        choose_preferred_audio(indices, |index| self.select_audio(index))
+                            .map_err(|e| e.to_string())?;
+                    self.clear_audio_fallback();
+                    self.audio_fallback_pending = fallback;
                     return Ok(());
                 }
                 let audio_lang = p
@@ -3735,6 +3838,9 @@ impl App {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
+        if self.ui.notice.is_some_and(|(_, until)| t0 >= until) {
+            self.ui.notice = None;
+        }
         let mut decode_took = Duration::ZERO;
         let mut presentation_took = Duration::ZERO;
         self.started.get_or_insert_with(Instant::now);
@@ -3936,7 +4042,11 @@ impl App {
             // A seek in flight put its first picture or its target on screen: pacing and
             // in-between pictures start over from it; at the target, defer audio resume until
             // after this landed frame is submitted via `resume_after(until)`.
-            if let Some(jump) = media.take_jump() {
+            let jump = media.take_jump();
+            self.arrow_seek = self
+                .arrow_seek
+                .and_then(|seek| seek.observe(media.command_generation(), jump));
+            if let Some(jump) = jump {
                 self.selection_clock.reset();
                 self.pace.reset();
                 self.interp.reset();
@@ -3970,6 +4080,7 @@ impl App {
         };
         let has_current = self.playback.as_ref().is_some_and(|m| m.current.is_some());
         let playing = has_current && media_step.as_ref().is_some_and(|s| !s.4);
+        let mut media_visible = false;
         let drawn = if has_current
             && let (Some(media), Some((target, position, audio_at, shown_at, held))) =
                 (self.playback.as_mut(), media_step)
@@ -4702,6 +4813,7 @@ impl App {
                         .map(|o| o.words.as_slice())
                         .or_else(|| self.preroll.then_some(warmup.as_slice()))
                 };
+                let before_present = gpu.accepted_present_id;
                 let result = hdr_result.and_then(|()| {
                     let synth_ref = canvas_synth
                         .as_ref()
@@ -4714,6 +4826,30 @@ impl App {
                     )
                 });
                 presentation_took = presentation_start.elapsed();
+                if result.is_ok() && self.home.is_none() {
+                    let presented = gpu.accepted_present_id != before_present;
+                    media_visible = presented || gpu.holds_presented_picture();
+                    if media_visible
+                        && let Some(landed_us) =
+                            stable_seek_position(media, presented.then_some(source_pts_us))
+                    {
+                        self.stable_seek_us = Some(landed_us);
+                        if let Some(seek) = self.arrow_seek.filter(|seek| seek.landed) {
+                            self.arrow_seek = None;
+                            let from = seek.from_us as f64 / 1e6;
+                            let landed = landed_us as f64 / 1e6;
+                            eprintln!(
+                                "rpv: arrow from={from:.3} landed={landed:.3} delta={:+.3}",
+                                landed - from
+                            );
+                            self.ui.notify(
+                                rpv::ui::Notice::Seek(seek.landed_delta(landed_us)),
+                                Instant::now(),
+                            );
+                            self.woken = true;
+                        }
+                    }
+                }
                 if result.is_ok()
                     && let Some((a_ns, b_ns, global, shift, taps_a, taps_b)) = dump_tag
                     && let Some(dir) = self.interp.encoded_dump_dir()
@@ -4946,7 +5082,10 @@ impl App {
             .then_some(self.ui.update_toast_until)
             .flatten()
             .filter(|&t| now_after < t);
-        self.still_until = poll_until.map(|a| toast_until.map_or(a, |b| a.min(b)));
+        self.still_until = poll_until.map(|poll| {
+            let poll = toast_until.map_or(poll, |until| poll.min(until));
+            self.ui.notice.map_or(poll, |(_, until)| poll.min(until))
+        });
         let took = t0.elapsed();
         if self.opts.log_timing.is_some() && took > Duration::from_millis(50) {
             // Separate media work from presentation before attributing a stall to the driver.
@@ -4976,18 +5115,6 @@ impl App {
                         gpu.output_hdr(),
                         gpu.refresh_period_ns(),
                         gpu.present_id
-                    );
-                }
-                if let Some(from) = self.arrow_from
-                    && let Some(p) = &self.playback
-                    && p.seeking().is_none()
-                    && let Some(frame) = &p.current
-                {
-                    self.arrow_from = None;
-                    let landed = rpv::playback::seconds(frame.pts(), p.time_base);
-                    eprintln!(
-                        "rpv: arrow from={from:.3} landed={landed:.3} delta={:+.3}",
-                        landed - from
                     );
                 }
                 self.startup_frames = self.startup_frames.saturating_add(1);
@@ -5092,6 +5219,26 @@ impl App {
             Err(e) => return self.fail(el, e),
         }
         self.fit_refresh(el, playing);
+        if self.audio_fallback_pending
+            && let Some(media) = &self.playback
+        {
+            // The first moving frame can bring up the calibration screen. Its return seek
+            // must land before the fallback notice starts, too.
+            let uncovered = media_visible
+                && self.pending_open.is_none()
+                && !self.preroll
+                && self.fit_screen.is_none()
+                && media.seeking().is_none()
+                && (playing || self.paused || media.video_index == u32::MAX);
+            notify_audio_fallback(
+                &mut self.audio_fallback_pending,
+                &mut self.ui,
+                media.audio_index,
+                Instant::now(),
+                uncovered,
+            );
+            self.woken |= !self.audio_fallback_pending;
+        }
         self.bar_x = self.bar_x.wrapping_add(step);
         if self.playback.as_ref().is_some_and(|p| {
             p.eof
@@ -5355,6 +5502,15 @@ fn ui_frame(
             external_shown,
         },
     );
+    let audio_fallback_detail = match (state.notice_at(now), media.audio_index) {
+        (Some(rpv::ui::Notice::AudioFallback), Some(index)) => media
+            .demux
+            .streams()
+            .iter()
+            .find(|stream| stream.index == index)
+            .map(|stream| rpv::ui::data::audio_codec_detail(stream, lang)),
+        _ => None,
+    };
     let (volume, muted) = media.audio.level();
     // The line moves in steps of a pixel and a quarter second, the clock in whole seconds:
     // the larger of the two never shows a second early nor moves the line between steps.
@@ -5428,6 +5584,7 @@ fn ui_frame(
             fullscreen,
             maximized,
             audio: file.track_cache.audio.clone(),
+            audio_fallback_detail,
             subtitles: file.track_cache.subtitles.clone(),
             info,
             settings: None,
@@ -6261,8 +6418,18 @@ impl ApplicationHandler for App {
                     || p.subtitle_switching()
                     || (p.current.is_none() && p.video_index != u32::MAX)
             });
+        // Even an expired notice needs a redraw to remove it from a paused, unfocused window.
+        let retrying_fallback = self.audio_fallback_pending
+            && self.home.is_none()
+            && self.fit_screen.is_none()
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.still && !g.holds_presented_picture());
         let pending_work = loading_media
-            || self.ui.notice_at(now).is_some()
+            || self.arrow_seek.is_some_and(|seek| seek.landed)
+            || retrying_fallback
+            || self.ui.notice.is_some()
             || self.ui.next.is_some()
             || (self.playback.is_some() && !self.subtitle_ready)
             || self.gpu.as_ref().is_some_and(|g| !g.neural_idle())
@@ -6710,7 +6877,9 @@ fn main() -> ExitCode {
         thumbnail_save: ThumbnailWorker::default(),
         checkpoint: Checkpoint::default(),
         opened_at,
-        arrow_from: None,
+        stable_seek_us: None,
+        arrow_seek: None,
+        audio_fallback_pending: false,
     };
     rpv::crash_win32::set_sentinel_tracking(!app.opts.automated());
     if !app.opts.automated() {
@@ -6811,6 +6980,209 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,
+    }
+}
+
+#[cfg(test)]
+mod notice_flow_tests {
+    use super::*;
+    use rpv::ui::Notice;
+
+    #[test]
+    fn a_preview_keeps_the_previous_stable_picture_for_the_next_arrow() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/start-offset/sync-10.mkv");
+        let mut media = rpv::playback::Playback::open(&path).unwrap();
+        assert_ne!(media.video_index, u32::MAX);
+        media.audio.pause(true);
+        media.start_buffering().unwrap();
+        let stable = stable_seek_position(&media, Some(2_000_000));
+
+        media.seek_async(4.0).unwrap();
+        let after_preview = stable_seek_position(&media, Some(3_500_000)).or(stable);
+        assert_eq!(
+            ArrowSeek::origin(None, media.command_generation(), after_preview),
+            stable
+        );
+        assert_eq!(stable, Some(2_000_000));
+    }
+
+    #[test]
+    fn audio_arrow_lands_on_the_clock_even_without_a_new_cover_present() {
+        use rpv::playback::Jump;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rpv-vorbis/tests/data/six.ogg");
+        let mut media = rpv::playback::Playback::open(&path).unwrap();
+        assert_eq!(media.video_index, u32::MAX);
+        media.audio.pause(true);
+        media.audio.reset(0.15);
+        media.advance(0.15).unwrap();
+        assert_eq!(media.current.as_ref().unwrap().pts(), 0);
+        media.start_buffering().unwrap();
+
+        let from = stable_seek_position(&media, None);
+        assert_eq!(from, Some(150_000));
+        media.seek_async(2.15).unwrap();
+        let pending = ArrowSeek {
+            generation: media.command_generation(),
+            from_us: from.unwrap(),
+            landed: false,
+        };
+
+        // A repeated arrow uses the queued target for movement and keeps the original origin.
+        let next = media.seeking().unwrap() + 5.0;
+        let from_us = ArrowSeek::origin(
+            Some(pending),
+            media.command_generation(),
+            stable_seek_position(&media, None),
+        )
+        .unwrap();
+        media.seek_async(next).unwrap();
+        let arrow = ArrowSeek {
+            generation: media.command_generation(),
+            from_us,
+            landed: false,
+        };
+        let wait_for_landing = |media: &mut rpv::playback::Playback, at: f64, arrow: ArrowSeek| {
+            let limit = Instant::now() + Duration::from_secs(3);
+            loop {
+                media.advance(at).unwrap();
+                let jump = media.take_jump();
+                if jump == Some(Jump::Landed) {
+                    assert!(
+                        arrow
+                            .observe(media.command_generation(), jump)
+                            .unwrap()
+                            .landed
+                    );
+                    break;
+                }
+                assert!(Instant::now() < limit, "audio worker did not land");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(media.current.as_ref().unwrap().pts(), 0);
+        };
+        wait_for_landing(&mut media, next, arrow);
+        let landed = stable_seek_position(&media, None).unwrap();
+        let duration_us = (media.duration().unwrap().as_secs_f64() * 1e6).round() as i64;
+        assert_eq!(landed, duration_us);
+        assert_eq!(arrow.landed_delta(landed), 6);
+
+        media.seek(0.6).unwrap();
+        let from_us = stable_seek_position(&media, None).unwrap();
+        media.seek_async(-4.4).unwrap();
+        let arrow = ArrowSeek {
+            generation: media.command_generation(),
+            from_us,
+            landed: false,
+        };
+        wait_for_landing(&mut media, 0.0, arrow);
+        let landed = stable_seek_position(&media, None).unwrap();
+        assert_eq!(landed, 0);
+        assert_eq!(arrow.landed_delta(landed), -1);
+    }
+
+    #[test]
+    fn arrow_notice_uses_the_displayed_landing_in_both_directions() {
+        let arrow = |from_us| ArrowSeek {
+            generation: 1,
+            from_us,
+            landed: true,
+        };
+        assert_eq!(arrow(8_025_000).landed_delta(16_000_000), 8);
+        assert_eq!(arrow(16_002_000).landed_delta(8_000_000), -8);
+    }
+
+    #[test]
+    fn repeated_arrows_keep_the_origin_but_a_replacement_uses_the_current_picture() {
+        let first = ArrowSeek {
+            generation: 3,
+            from_us: 2_000_000,
+            landed: false,
+        };
+        assert_eq!(
+            ArrowSeek::origin(Some(first), 3, Some(8_000_000)),
+            Some(2_000_000),
+        );
+        assert_eq!(
+            ArrowSeek::origin(Some(first), 4, Some(8_000_000)),
+            Some(8_000_000),
+        );
+        assert_eq!(ArrowSeek::origin(None, 4, None), None);
+    }
+
+    #[test]
+    fn only_the_matching_command_can_mark_an_arrow_as_landed() {
+        use rpv::playback::Jump;
+        let arrow = ArrowSeek {
+            generation: 7,
+            from_us: 1_000_000,
+            landed: false,
+        };
+        assert!(!arrow.observe(7, Some(Jump::Preview)).unwrap().landed);
+        assert!(arrow.observe(8, Some(Jump::Landed)).is_none());
+        assert!(arrow.observe(7, Some(Jump::Landed)).unwrap().landed);
+    }
+
+    #[test]
+    fn changing_audio_preference_only_announces_an_accepted_alternative_after_refusal() {
+        let unsupported = || rpv_core::Error::Unsupported("test audio stream".into());
+        assert!(!choose_preferred_audio(vec![1], |_| Ok(())).unwrap());
+        assert!(!choose_preferred_audio(vec![1], |_| Err(unsupported())).unwrap());
+        let mut attempted = Vec::new();
+        assert!(
+            choose_preferred_audio(vec![1, 2, 3], |index| {
+                attempted.push(index);
+                if index == 1 {
+                    Err(unsupported())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap()
+        );
+        assert_eq!(attempted, [1, 2]);
+    }
+
+    #[test]
+    fn audio_fallback_stays_pending_until_the_calibration_and_return_are_over() {
+        let start = Instant::now();
+        let mut ui = rpv::ui::UiState::default();
+        let mut pending = true;
+        notify_audio_fallback(&mut pending, &mut ui, Some(2), start, false);
+        assert!(pending);
+        assert_eq!(ui.notice_at(start), None);
+
+        let returned = start + Duration::from_secs(6);
+        notify_audio_fallback(&mut pending, &mut ui, Some(2), returned, true);
+        assert!(!pending);
+        assert_eq!(ui.notice_at(returned), Some(Notice::AudioFallback));
+    }
+
+    #[test]
+    fn audio_fallback_waits_for_other_notices_and_is_shown_once_with_a_track() {
+        let start = Instant::now();
+        let mut ui = rpv::ui::UiState::default();
+        let mut pending = true;
+        ui.notify(Notice::CannotOpen, start);
+        notify_audio_fallback(&mut pending, &mut ui, Some(2), start, true);
+        assert!(pending);
+        assert_eq!(ui.notice_at(start), Some(Notice::CannotOpen));
+
+        let expired = start + rpv::ui::data::NOTICE;
+        notify_audio_fallback(&mut pending, &mut ui, Some(2), expired, true);
+        assert!(!pending);
+        assert_eq!(ui.notice_at(expired), Some(Notice::AudioFallback));
+
+        let expired = expired + rpv::ui::data::NOTICE;
+        notify_audio_fallback(&mut pending, &mut ui, Some(2), expired, true);
+        assert_eq!(ui.notice_at(expired), None);
+
+        pending = true;
+        notify_audio_fallback(&mut pending, &mut ui, None, expired, true);
+        assert!(!pending);
+        assert_eq!(ui.notice_at(expired), None);
     }
 }
 

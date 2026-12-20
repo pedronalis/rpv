@@ -837,6 +837,10 @@ impl Playback {
     pub fn seeking(&self) -> Option<f64> {
         self.seeking
     }
+    /// Token identifying the current seek or track change, excluding live subtitle updates.
+    pub fn command_generation(&self) -> u64 {
+        self.generation
+    }
     /// True while an asynchronous live subtitle switch is waiting on the worker.
     pub fn subtitle_switching(&self) -> bool {
         self.subtitle_switching

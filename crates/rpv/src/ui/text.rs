@@ -244,6 +244,7 @@ messages! {
     Interpolation => ["Interpolação", "Interpolation", "插帧", "フレーム補間"],
     Unavailable => ["Indisponível", "Unavailable", "不可用", "利用不可"],
     Audio => ["Áudio", "Audio", "音频", "音声"],
+    AudioFallback => ["Áudio alternativo", "Alternate audio", "备用音频", "代替音声"],
     NoAudio => ["Sem áudio", "No audio", "无音频", "音声なし"],
     NoSubtitles => ["Sem legenda", "No subtitles", "无字幕", "字幕なし"],
     FitTitle => ["Ajustando à sua placa", "Fitting to your graphics card", "正在适配你的显卡", "グラフィックカードに合わせています"],

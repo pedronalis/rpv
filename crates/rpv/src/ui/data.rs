@@ -176,6 +176,8 @@ pub struct UiData {
     pub maximized: bool,
     /// Audio streams for the tracks panel and the audio notice.
     pub audio: Vec<TrackItem>,
+    /// Codec and speaker layout of the selected stream, for the fallback notice.
+    pub audio_fallback_detail: Option<String>,
     /// Subtitle streams and the closing "Sem legenda" entry.
     pub subtitles: Vec<TrackItem>,
     /// The stats overlay; filled only while it is open.
@@ -418,6 +420,8 @@ pub enum Notice {
     Volume,
     /// The audio track now playing (`#`).
     Audio,
+    /// The compatible track now playing after a preferred track could not be used.
+    AudioFallback,
     /// The subtitle now shown, or "Sem legenda" (`j`, `v`).
     Subtitle,
     /// A jump of this many seconds (the arrows).
@@ -784,6 +788,19 @@ pub fn channels_text(channels: u16, lang: UiLang) -> Option<String> {
         8 => "7.1".to_owned(),
         n => Msg::Channels.fill(lang, n),
     })
+}
+
+/// The fallback notice's codec and speaker layout, such as "AC3 2.0".
+pub fn audio_codec_detail(stream: &rpv_core::StreamInfo, lang: UiLang) -> String {
+    let codec = if stream.codec == rpv_core::Codec::Ac3 {
+        "AC3".to_owned()
+    } else {
+        codec_name(&stream.codec)
+    };
+    match channels_text(stream.channels, lang) {
+        Some(layout) => format!("{codec} {layout}"),
+        None => codec,
+    }
 }
 
 /// The entries of the tracks panel for the streams of `kind`, with `active` marked.
