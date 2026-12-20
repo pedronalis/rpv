@@ -1403,18 +1403,37 @@ impl Plan {
             .zip(&forms.fin)
             .map(|(v, f)| *v && !f)
             .collect();
-        let small_grid: Vec<u8> = (0..model.nodes.len())
-            .map(|i| {
-                let area = u64::from(layout.shapes[i + 1][1]) * u64::from(layout.shapes[i + 1][2]);
-                if area <= 8500 { 1 } else { 3 }
-            })
-            .collect();
         let coop_conv: Vec<u32> = (0..model.nodes.len())
             .map(|i| {
                 if forms.variant[i] && coop_tile > 0 && coop_spv::eligible(forms.key(model, i)) {
                     coop_tile
                 } else {
                     0
+                }
+            })
+            .collect();
+        let small_grid: Vec<u8> = (0..model.nodes.len())
+            .map(|i| {
+                let [_, oh, ow] = layout.shapes[i + 1];
+                let area = u64::from(oh) * u64::from(ow);
+                if area <= 8500 {
+                    1
+                } else if coop_conv[i] > 0 {
+                    let key = forms.key(model, i);
+                    if key.stride == 1 {
+                        let [gx, gy, gz] = coop_spv::dispatch_groups(key, coop_conv[i], ow, oh, 3);
+                        if (!ow.is_multiple_of(32) && ow.is_multiple_of(16) && gz <= 2)
+                            || u64::from(gx) * u64::from(gy) * u64::from(gz) < 320
+                        {
+                            4
+                        } else {
+                            3
+                        }
+                    } else {
+                        3
+                    }
+                } else {
+                    3
                 }
             })
             .collect();

@@ -117,17 +117,40 @@ fn upload_regions(frame: &Frame, previous: &Frame) -> Vec<vk::BufferCopy> {
     regions
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SubtitleQuad {
+    color: [f32; 4],
+    origin: [f32; 2],
+    display: [f32; 2],
+    size: [f32; 2],
+    rgba: u32,
+    offset: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SubtitleGlobal {
+    screen: [f32; 2],
+    primaries: u32,
+    pad: u32,
+}
+const SUBTITLE_QUAD_BUFFER_SIZE: u64 =
+    (rpv_assrender::MAX_IMAGES * std::mem::size_of::<SubtitleQuad>()) as u64;
+
 pub(super) struct Subtitles {
     device: ash::Device,
     staging: [Option<super::video::Buffer>; FRAMES_IN_FLIGHT],
     storage: Option<super::video::Buffer>,
+    instances: [Option<super::video::Buffer>; FRAMES_IN_FLIGHT],
+    instances_mapped: [*mut u8; FRAMES_IN_FLIGHT],
     capacity: u64,
     mapped: [*mut u8; FRAMES_IN_FLIGHT],
     upload_len: u64,
+    upload_frame: usize,
     uploads: Vec<vk::BufferCopy>,
     resident: Option<Arc<PackedMasks>>,
     pending_resident: Option<Arc<PackedMasks>>,
-    set: vk::DescriptorSet,
+    sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -147,6 +170,10 @@ impl Drop for Subtitles {
                     self.device
                         .unmap_memory(self.staging[s].as_ref().unwrap().memory);
                 }
+                if !self.instances_mapped[s].is_null() {
+                    self.device
+                        .unmap_memory(self.instances[s].as_ref().unwrap().memory);
+                }
             }
             self.device.destroy_pipeline(self.pipeline, None);
             for (_, spare) in &self.spare {
@@ -159,6 +186,7 @@ impl Drop for Subtitles {
             for buffer in self
                 .staging
                 .iter()
+                .chain(self.instances.iter())
                 .chain(std::iter::once(&self.storage))
                 .flatten()
             {
@@ -177,20 +205,20 @@ fn pipeline(
     format: vk::Format,
 ) -> Res<vk::Pipeline> {
     unsafe {
-        let shaders = super::resources::Shaders::new(
+        let shaders = super::resources::Shaders::new_compressed(
             device,
             &[
                 if linear {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex-linear.spv"))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex-linear.spv.z"))
                         .as_slice()
                 } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv.z")).as_slice()
                 },
                 if linear {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment-linear.spv"))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment-linear.spv.z"))
                         .as_slice()
                 } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv")).as_slice()
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv.z")).as_slice()
                 },
             ],
         )?;
@@ -310,13 +338,16 @@ impl Gpu {
                 device: self.device.clone(),
                 staging: Default::default(),
                 storage: None,
+                instances: Default::default(),
+                instances_mapped: [std::ptr::null_mut(); FRAMES_IN_FLIGHT],
                 capacity: 0,
                 mapped: [std::ptr::null_mut(); FRAMES_IN_FLIGHT],
                 upload_len: 0,
+                upload_frame: 0,
                 uploads: vec![],
                 resident: None,
                 pending_resident: None,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); FRAMES_IN_FLIGHT],
                 pool: vk::DescriptorPool::null(),
                 descriptor_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
@@ -327,11 +358,18 @@ impl Gpu {
                 uploaded_bytes: 0,
                 frame: Frame::default(),
             };
-            let bindings = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            ];
             out.descriptor_layout = self.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
@@ -339,7 +377,7 @@ impl Gpu {
             let layouts = [out.descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(64)];
+                .size(std::mem::size_of::<SubtitleGlobal>() as u32)];
             out.layout = self.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -348,20 +386,22 @@ impl Gpu {
             )?;
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 1,
+                descriptor_count: (FRAMES_IN_FLIGHT * 2) as u32,
             }];
             out.pool = self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(FRAMES_IN_FLIGHT as u32)
                     .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                     .pool_sizes(&sizes),
                 None,
             )?;
-            out.set = self.device.allocate_descriptor_sets(
+            let set_layouts = [out.descriptor_layout; FRAMES_IN_FLIGHT];
+            let allocated = self.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(out.pool)
-                    .set_layouts(&[out.descriptor_layout]),
-            )?[0];
+                    .set_layouts(&set_layouts),
+            )?;
+            out.sets.copy_from_slice(&allocated);
             // Storage and staging buffers stay unallocated (0 B) until the first subtitle frame
             // arrives, then grow geometrically from 4 MiB up to `LIMIT` (128 MiB).
             self.with_pipeline_cache(|cache| -> Res<()> {
@@ -390,7 +430,13 @@ impl Gpu {
 
     pub(super) fn prepare_subtitles(&mut self) {
         if !self.subtitle_dirty {
-            return;
+            let unsubmitted_other_slot = self
+                .subtitles
+                .as_ref()
+                .is_some_and(|s| s.pending_resident.is_some() && s.upload_frame != self.frame);
+            if !unsubmitted_other_slot {
+                return;
+            }
         }
         if let Some(s) = &mut self.subtitles {
             if s.pending_resident.take().is_some() {
@@ -443,14 +489,15 @@ impl Gpu {
         let Some(s) = self.subtitles.as_ref() else {
             return Err("subtitle renderer unavailable".into());
         };
+        let need_instances = s.instances[0].is_none();
         let Some(new_cap) = subtitle_buffer_capacity(s.capacity, required) else {
             return Err("subtitle batch exceeds mask limit".into());
         };
-        if new_cap == s.capacity {
+        if new_cap == 0 || (new_cap == s.capacity && !need_instances) {
             return Ok(());
         }
         if s.capacity > 0 {
-            self.wait_idle()?;
+            self.wait_all_fences()?;
         }
         let storage = super::resources::buffer(
             &self.device,
@@ -460,66 +507,122 @@ impl Gpu {
         )?;
         let mut stagings: [Option<super::video::Buffer>; FRAMES_IN_FLIGHT] = Default::default();
         let mut mappeds = [std::ptr::null_mut::<u8>(); FRAMES_IN_FLIGHT];
-        for i in 0..FRAMES_IN_FLIGHT {
-            let st = match self.buffer(new_cap, vk::BufferUsageFlags::TRANSFER_SRC) {
-                Ok(b) => b,
-                Err(e) => {
-                    unsafe {
-                        for j in 0..i {
-                            if !mappeds[j].is_null() {
-                                self.device
-                                    .unmap_memory(stagings[j].as_ref().unwrap().memory);
-                            }
-                            let b = stagings[j].take().unwrap();
-                            self.device.destroy_buffer(b.handle, None);
-                            self.device.free_memory(b.memory, None);
+        let mut instances: [Option<super::video::Buffer>; FRAMES_IN_FLIGHT] = Default::default();
+        let mut instances_mapped = [std::ptr::null_mut::<u8>(); FRAMES_IN_FLIGHT];
+        let alloc_host = |device: &ash::Device,
+                          size: u64,
+                          usage: vk::BufferUsageFlags,
+                          bufs: &mut [Option<super::video::Buffer>; FRAMES_IN_FLIGHT],
+                          ptrs: &mut [*mut u8; FRAMES_IN_FLIGHT]|
+         -> Res<()> {
+            for i in 0..FRAMES_IN_FLIGHT {
+                let b = self.buffer(size, usage)?;
+                let mp = match unsafe {
+                    device.map_memory(b.memory, 0, size, vk::MemoryMapFlags::empty())
+                } {
+                    Ok(p) => p.cast::<u8>(),
+                    Err(e) => {
+                        unsafe {
+                            device.destroy_buffer(b.handle, None);
+                            device.free_memory(b.memory, None);
                         }
-                        self.device.destroy_buffer(storage.handle, None);
-                        self.device.free_memory(storage.memory, None);
+                        return Err(e.into());
                     }
-                    return Err(e);
-                }
-            };
-            let mp = match unsafe {
-                self.device
-                    .map_memory(st.memory, 0, new_cap, vk::MemoryMapFlags::empty())
-            } {
-                Ok(p) => p.cast::<u8>(),
-                Err(e) => {
-                    unsafe {
-                        self.device.destroy_buffer(st.handle, None);
-                        self.device.free_memory(st.memory, None);
-                        for j in 0..i {
-                            if !mappeds[j].is_null() {
-                                self.device
-                                    .unmap_memory(stagings[j].as_ref().unwrap().memory);
-                            }
-                            let b = stagings[j].take().unwrap();
-                            self.device.destroy_buffer(b.handle, None);
-                            self.device.free_memory(b.memory, None);
-                        }
-                        self.device.destroy_buffer(storage.handle, None);
-                        self.device.free_memory(storage.memory, None);
+                };
+                bufs[i] = Some(b);
+                ptrs[i] = mp;
+            }
+            Ok(())
+        };
+        let rollback = |stagings: &mut [Option<super::video::Buffer>; FRAMES_IN_FLIGHT],
+                        mappeds: &mut [*mut u8; FRAMES_IN_FLIGHT],
+                        instances: &mut [Option<super::video::Buffer>; FRAMES_IN_FLIGHT],
+                        instances_mapped: &mut [*mut u8; FRAMES_IN_FLIGHT]| unsafe {
+            for j in 0..FRAMES_IN_FLIGHT {
+                if let Some(b) = stagings[j].take() {
+                    if !mappeds[j].is_null() {
+                        self.device.unmap_memory(b.memory);
                     }
-                    return Err(e.into());
+                    self.device.destroy_buffer(b.handle, None);
+                    self.device.free_memory(b.memory, None);
                 }
-            };
-            stagings[i] = Some(st);
-            mappeds[i] = mp;
+                if let Some(b) = instances[j].take() {
+                    if !instances_mapped[j].is_null() {
+                        self.device.unmap_memory(b.memory);
+                    }
+                    self.device.destroy_buffer(b.handle, None);
+                    self.device.free_memory(b.memory, None);
+                }
+            }
+            self.device.destroy_buffer(storage.handle, None);
+            self.device.free_memory(storage.memory, None);
+        };
+        if let Err(e) = alloc_host(
+            &self.device,
+            new_cap,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            &mut stagings,
+            &mut mappeds,
+        ) {
+            rollback(
+                &mut stagings,
+                &mut mappeds,
+                &mut instances,
+                &mut instances_mapped,
+            );
+            return Err(e);
+        }
+        if need_instances
+            && let Err(e) = alloc_host(
+                &self.device,
+                SUBTITLE_QUAD_BUFFER_SIZE,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                &mut instances,
+                &mut instances_mapped,
+            )
+        {
+            rollback(
+                &mut stagings,
+                &mut mappeds,
+                &mut instances,
+                &mut instances_mapped,
+            );
+            return Err(e);
         }
         let s = self.subtitles.as_mut().unwrap();
-        let buffers = [vk::DescriptorBufferInfo::default()
+        let bitmap_info = [vk::DescriptorBufferInfo::default()
             .buffer(storage.handle)
             .range(new_cap)];
-        unsafe {
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(s.set)
+        let quad_infos: [vk::DescriptorBufferInfo; FRAMES_IN_FLIGHT] = std::array::from_fn(|i| {
+            if let Some(buf) = instances[i].as_ref() {
+                vk::DescriptorBufferInfo::default()
+                    .buffer(buf.handle)
+                    .range(SUBTITLE_QUAD_BUFFER_SIZE)
+            } else {
+                vk::DescriptorBufferInfo::default()
+            }
+        });
+        let mut writes = Vec::with_capacity(FRAMES_IN_FLIGHT * 2);
+        for (i, quad_info) in quad_infos.iter().enumerate() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(s.sets[i])
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buffers)],
-                &[],
+                    .buffer_info(&bitmap_info),
             );
+            if need_instances {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(s.sets[i])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(quad_info)),
+                );
+            }
+        }
+        unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
             for i in 0..FRAMES_IN_FLIGHT {
                 if !s.mapped[i].is_null() {
                     self.device
@@ -538,6 +641,10 @@ impl Gpu {
         s.storage = Some(storage);
         s.staging = stagings;
         s.mapped = mappeds;
+        if need_instances {
+            s.instances = instances;
+            s.instances_mapped = instances_mapped;
+        }
         s.capacity = new_cap;
         s.resident = None;
         s.pending_resident = None;
@@ -599,6 +706,7 @@ impl Gpu {
                 s.uploaded_bytes += region.size;
                 s.upload_len = s.upload_len.max(region.dst_offset + region.size);
             }
+            s.upload_frame = self.frame;
             s.pending_resident = Some(packed.clone());
         }
         s.frame = frame.clone();
@@ -648,10 +756,42 @@ impl Gpu {
         let Some(packed) = &s.frame.packed else {
             return;
         };
-        if s.storage.is_none() || s.frame.images.is_empty() {
+        if s.storage.is_none() || s.instances[self.frame].is_none() || s.frame.images.is_empty() {
+            return;
+        }
+        let count = s
+            .frame
+            .images
+            .len()
+            .min(rpv_assrender::MAX_IMAGES)
+            .min(packed.offsets.len());
+        if count == 0 {
             return;
         }
         unsafe {
+            let quads = s.instances_mapped[self.frame].cast::<SubtitleQuad>();
+            for (idx, (i, &offset)) in s
+                .frame
+                .images
+                .iter()
+                .zip(&packed.offsets)
+                .take(count)
+                .enumerate()
+            {
+                quads.add(idx).write(SubtitleQuad {
+                    color: [
+                        ((i.color >> 24) & 255) as f32 / 255.0,
+                        ((i.color >> 16) & 255) as f32 / 255.0,
+                        ((i.color >> 8) & 255) as f32 / 255.0,
+                        1.0 - (i.color & 255) as f32 / 255.0,
+                    ],
+                    origin: [i.x as f32, i.y as f32],
+                    display: [i.display[0] as f32, i.display[1] as f32],
+                    size: [i.width as f32, i.height as f32],
+                    rgba: u32::from(i.format == Format::Rgba),
+                    offset,
+                });
+            }
             self.device
                 .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, s.pipeline);
             self.device.cmd_bind_descriptor_sets(
@@ -659,37 +799,25 @@ impl Gpu {
                 vk::PipelineBindPoint::GRAPHICS,
                 s.layout,
                 0,
-                &[s.set],
+                &[s.sets[self.frame]],
                 &[],
             );
-            for (i, &offset) in s.frame.images.iter().zip(&packed.offsets) {
-                let p = [
-                    self.sc.extent.width as f32,
-                    self.sc.extent.height as f32,
-                    i.x as f32,
-                    i.y as f32,
-                    i.display[0] as f32,
-                    i.display[1] as f32,
-                    i.width as f32,
-                    i.height as f32,
-                    ((i.color >> 24) & 255) as f32 / 255.0,
-                    ((i.color >> 16) & 255) as f32 / 255.0,
-                    ((i.color >> 8) & 255) as f32 / 255.0,
-                    1.0 - (i.color & 255) as f32 / 255.0,
-                    f32::from_bits(u32::from(i.format == Format::Rgba)),
-                    f32::from_bits(offset),
-                    f32::from_bits(u32::from(self.quality_options.target.primaries)),
-                    0.0,
-                ];
-                self.device.cmd_push_constants(
-                    cb,
-                    s.layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), 64),
-                );
-                self.device.cmd_draw(cb, 6, 1, 0, 0);
-            }
+            let global = SubtitleGlobal {
+                screen: [self.sc.extent.width as f32, self.sc.extent.height as f32],
+                primaries: u32::from(self.quality_options.target.primaries),
+                pad: 0,
+            };
+            self.device.cmd_push_constants(
+                cb,
+                s.layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                std::slice::from_raw_parts(
+                    (&raw const global).cast::<u8>(),
+                    std::mem::size_of::<SubtitleGlobal>(),
+                ),
+            );
+            self.device.cmd_draw(cb, 6, count as u32, 0, 0);
         }
     }
     pub fn subtitle_uploaded_bytes(&self) -> u64 {
@@ -740,7 +868,7 @@ mod tests {
             height: 1,
             stride: 1,
             display: [1, 1],
-            bytes: Arc::from([255]),
+            bytes: Arc::new(vec![255]),
             color: 0xffffff00,
             format: Format::R8,
         };
@@ -755,7 +883,7 @@ mod tests {
         let mut before = masks(2);
         before.prepare(&Frame::default());
         let mut after = before.clone();
-        Arc::make_mut(&mut after.images)[1].bytes = Arc::from([42]);
+        Arc::make_mut(&mut after.images)[1].bytes = Arc::new(vec![42]);
         after.prepare(&before);
         let regions = upload_regions(&after, &before);
         assert_eq!(regions.len(), 1);
@@ -779,7 +907,7 @@ mod tests {
     #[test]
     fn resident_masks_are_not_copied_when_only_position_or_color_changes() {
         let mut frame = masks(1);
-        Arc::make_mut(&mut frame.images)[0].bytes = Arc::from(vec![255; 1024 * 1024]);
+        Arc::make_mut(&mut frame.images)[0].bytes = Arc::new(vec![255; 1024 * 1024]);
         let image = &mut Arc::make_mut(&mut frame.images)[0];
         image.width = 1024;
         image.height = 1024;
@@ -1009,7 +1137,7 @@ mod tests {
                             height: 65,
                             stride: 129,
                             display: [129, 65],
-                            bytes: Arc::from(vec![(n % 255) as u8; 129 * 65]),
+                            bytes: Arc::new(vec![(n % 255) as u8; 129 * 65]),
                             ..masks(1).images[0].clone()
                         })
                         .collect();
@@ -1098,7 +1226,7 @@ mod tests {
                 if self.presented == 2 {
                     let previous = gpu.subtitles.as_ref().unwrap().frame.clone();
                     let mut changed = previous.clone();
-                    Arc::make_mut(&mut changed.images)[0].bytes = Arc::from(vec![42; 129 * 65]);
+                    Arc::make_mut(&mut changed.images)[0].bytes = Arc::new(vec![42; 129 * 65]);
                     changed.prepare(&previous);
                     gpu.set_subtitles(changed);
                 }
@@ -1168,5 +1296,526 @@ mod tests {
         let mut probe = Probe::default();
         event.run_app(&mut probe).unwrap();
         assert_eq!(probe.presented, 4);
+    }
+
+    #[test]
+    #[ignore = "requires GPU/Vulkan; run under scripts/phase7-offscreen-guard.py with RPV_NN_VALIDATE=1"]
+    fn instanced_subtitle_shader_and_descriptor_pass_vulkan_validation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert_eq!(std::mem::size_of::<SubtitleQuad>(), 48);
+        assert_eq!(std::mem::size_of::<SubtitleGlobal>(), 16);
+        assert_eq!(std::mem::offset_of!(SubtitleQuad, origin), 16);
+        assert_eq!(std::mem::offset_of!(SubtitleQuad, display), 24);
+        assert_eq!(std::mem::offset_of!(SubtitleQuad, size), 32);
+        assert_eq!(std::mem::offset_of!(SubtitleQuad, rgba), 40);
+        assert_eq!(std::mem::offset_of!(SubtitleQuad, offset), 44);
+
+        unsafe extern "system" fn debug_cb(
+            severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+            _types: vk::DebugUtilsMessageTypeFlagsEXT,
+            data: *const vk::DebugUtilsMessengerCallbackDataEXT,
+            user_data: *mut std::ffi::c_void,
+        ) -> vk::Bool32 {
+            if severity.intersects(
+                vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+            ) {
+                let count = unsafe { &*(user_data as *const AtomicUsize) };
+                count.fetch_add(1, Ordering::Relaxed);
+                if !data.is_null() && unsafe { !(*data).p_message.is_null() } {
+                    let msg = unsafe { std::ffi::CStr::from_ptr((*data).p_message) };
+                    eprintln!("VK_VALIDATION: {}", msg.to_string_lossy());
+                }
+            }
+            vk::FALSE
+        }
+
+        let validate = std::env::var_os("RPV_NN_VALIDATE").is_some_and(|v| v == "1");
+        let findings = Box::new(AtomicUsize::new(0));
+        let findings_ptr: *const AtomicUsize = &*findings;
+
+        unsafe {
+            let entry = ash::Entry::load().expect("load vulkan");
+            let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+            let extensions = [
+                ash::ext::debug_utils::NAME.as_ptr(),
+                ash::ext::validation_features::NAME.as_ptr(),
+            ];
+            let enabled = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+            let mut val_features =
+                vk::ValidationFeaturesEXT::default().enabled_validation_features(&enabled);
+            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+            let mut inst_info = vk::InstanceCreateInfo::default().application_info(&app);
+            if validate {
+                inst_info = inst_info
+                    .enabled_layer_names(&layers)
+                    .enabled_extension_names(&extensions)
+                    .push(&mut val_features);
+            }
+            let instance = entry.create_instance(&inst_info, None).expect("instance");
+            let (debug_utils, messenger) = if validate {
+                let du = ash::ext::debug_utils::Instance::load(&entry, &instance);
+                let msg = du
+                    .create_debug_utils_messenger(
+                        &vk::DebugUtilsMessengerCreateInfoEXT::default()
+                            .message_severity(
+                                vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                                    | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                            )
+                            .message_type(
+                                vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                                    | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                            )
+                            .pfn_user_callback(Some(debug_cb))
+                            .user_data(findings_ptr.cast_mut().cast()),
+                        None,
+                    )
+                    .expect("debug messenger");
+                (Some(du), msg)
+            } else {
+                (None, vk::DebugUtilsMessengerEXT::null())
+            };
+
+            let physical = instance
+                .enumerate_physical_devices()
+                .expect("physicals")
+                .into_iter()
+                .find(|p| {
+                    instance.get_physical_device_properties(*p).device_type
+                        == vk::PhysicalDeviceType::DISCRETE_GPU
+                })
+                .expect("gpu");
+            let families = instance.get_physical_device_queue_family_properties(physical);
+            let family = families
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                .expect("graphics queue") as u32;
+            let mem_props = instance.get_physical_device_memory_properties(physical);
+            let mem_type = |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+                (0..mem_props.memory_type_count)
+                    .find(|i| {
+                        (bits & (1 << i)) != 0
+                            && mem_props.memory_types[*i as usize]
+                                .property_flags
+                                .contains(flags)
+                    })
+                    .ok_or_else(|| "no memory type".into())
+            };
+
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                .dynamic_rendering(true)
+                .synchronization2(true);
+            let q_priorities = [1.0f32];
+            let q_infos = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&q_priorities)];
+            let device = instance
+                .create_device(
+                    physical,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&q_infos)
+                        .push(&mut f13),
+                    None,
+                )
+                .expect("device");
+            let queue = device.get_device_queue(family, 0);
+
+            let bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            ];
+            let dlayout = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .unwrap();
+            let layouts = [dlayout];
+            let ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+                .size(std::mem::size_of::<SubtitleGlobal>() as u32)];
+            let playout = device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&layouts)
+                        .push_constant_ranges(&ranges),
+                    None,
+                )
+                .unwrap();
+            let pipe_sdr = pipeline(
+                &device,
+                vk::PipelineCache::null(),
+                playout,
+                false,
+                vk::Format::B8G8R8A8_UNORM,
+            )
+            .unwrap();
+            let pipe_linear = pipeline(
+                &device,
+                vk::PipelineCache::null(),
+                playout,
+                true,
+                vk::Format::R16G16B16A16_SFLOAT,
+            )
+            .unwrap();
+
+            let host_flags =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let bmp_buf = super::super::resources::buffer(
+                &device,
+                16,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                |b| mem_type(b, host_flags),
+            )
+            .unwrap();
+            let quad_buf = super::super::resources::buffer(
+                &device,
+                (2 * std::mem::size_of::<SubtitleQuad>()) as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                |b| mem_type(b, host_flags),
+            )
+            .unwrap();
+            let readback_buf = super::super::resources::buffer(
+                &device,
+                4 * 2 * 4,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                |b| mem_type(b, host_flags),
+            )
+            .unwrap();
+
+            let bmp_ptr = device
+                .map_memory(bmp_buf.memory, 0, 16, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<u8>();
+            std::ptr::copy_nonoverlapping(
+                [255u8, 0, 0, 0, 0x20, 0x40, 0x80, 0xff].as_ptr(),
+                bmp_ptr,
+                8,
+            );
+            device.unmap_memory(bmp_buf.memory);
+
+            let quad_ptr = device
+                .map_memory(
+                    quad_buf.memory,
+                    0,
+                    (2 * std::mem::size_of::<SubtitleQuad>()) as u64,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .unwrap()
+                .cast::<SubtitleQuad>();
+            quad_ptr.add(0).write(SubtitleQuad {
+                color: [1.0, 0.0, 0.0, 1.0],
+                origin: [0.0, 0.0],
+                display: [2.0, 2.0],
+                size: [1.0, 1.0],
+                rgba: 0,
+                offset: 0,
+            });
+            quad_ptr.add(1).write(SubtitleQuad {
+                color: [0.0; 4],
+                origin: [2.0, 0.0],
+                display: [2.0, 2.0],
+                size: [1.0, 1.0],
+                rgba: 1,
+                offset: 4,
+            });
+            device.unmap_memory(quad_buf.memory);
+
+            let dpool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&[vk::DescriptorPoolSize {
+                            ty: vk::DescriptorType::STORAGE_BUFFER,
+                            descriptor_count: 2,
+                        }]),
+                    None,
+                )
+                .unwrap();
+            let dset = device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(dpool)
+                        .set_layouts(&[dlayout]),
+                )
+                .unwrap()[0];
+            let bi0 = [vk::DescriptorBufferInfo::default()
+                .buffer(bmp_buf.handle)
+                .range(16)];
+            let bi1 = [vk::DescriptorBufferInfo::default()
+                .buffer(quad_buf.handle)
+                .range((2 * std::mem::size_of::<SubtitleQuad>()) as u64)];
+            device.update_descriptor_sets(
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(dset)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&bi0),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(dset)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&bi1),
+                ],
+                &[],
+            );
+
+            let img = device
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .extent(vk::Extent3D {
+                            width: 4,
+                            height: 2,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                                | vk::ImageUsageFlags::TRANSFER_SRC,
+                        )
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )
+                .unwrap();
+            let ireq = device.get_image_memory_requirements(img);
+            let imem = device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(ireq.size)
+                        .memory_type_index(
+                            mem_type(ireq.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                                .unwrap(),
+                        ),
+                    None,
+                )
+                .unwrap();
+            device.bind_image_memory(img, imem, 0).unwrap();
+            let iview = device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+                .unwrap();
+
+            let cpool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                    None,
+                )
+                .unwrap();
+            let cb = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(cpool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .unwrap()[0];
+
+            device
+                .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+            let subrange = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let to_color = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image(img)
+                .subresource_range(subrange)];
+            device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_color),
+            );
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(iview)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0.0; 4] },
+                })];
+            device.cmd_begin_rendering(
+                cb,
+                &vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: 4,
+                            height: 2,
+                        },
+                    })
+                    .layer_count(1)
+                    .color_attachments(&att),
+            );
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe_sdr);
+            device.cmd_set_viewport(
+                cb,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 4.0,
+                    height: 2.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            device.cmd_set_scissor(
+                cb,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: 4,
+                        height: 2,
+                    },
+                }],
+            );
+            device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                playout,
+                0,
+                &[dset],
+                &[],
+            );
+            let global = SubtitleGlobal {
+                screen: [4.0, 2.0],
+                primaries: 1,
+                pad: 0,
+            };
+            device.cmd_push_constants(
+                cb,
+                playout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                std::slice::from_raw_parts(
+                    (&raw const global).cast::<u8>(),
+                    std::mem::size_of::<SubtitleGlobal>(),
+                ),
+            );
+            device.cmd_draw(cb, 6, 2, 0, 0);
+            device.cmd_end_rendering(cb);
+
+            let to_copy = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(img)
+                .subresource_range(subrange)];
+            device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_copy),
+            );
+            device.cmd_copy_image_to_buffer(
+                cb,
+                img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback_buf.handle,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: 4,
+                        height: 2,
+                        depth: 1,
+                    })],
+            );
+            device.end_command_buffer(cb).unwrap();
+
+            let fence = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .unwrap();
+            let cbs = [cb];
+            device
+                .queue_submit(
+                    queue,
+                    &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                    fence,
+                )
+                .unwrap();
+            device.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+
+            let rb_ptr = device
+                .map_memory(
+                    readback_buf.memory,
+                    0,
+                    4 * 2 * 4,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .unwrap()
+                .cast::<u8>();
+            let pixels = std::slice::from_raw_parts(rb_ptr, 4 * 2 * 4).to_vec();
+            device.unmap_memory(readback_buf.memory);
+
+            // Pixel (0,0) = R8 red (BGRA: 0, 0, 255, 255); pixel (2,0) = RGBA (BGRA: 0x80, 0x40, 0x20, 0xff)
+            assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
+            assert_eq!(&pixels[8..12], &[0x80, 0x40, 0x20, 0xff]);
+
+            device.destroy_fence(fence, None);
+            device.destroy_command_pool(cpool, None);
+            device.destroy_image_view(iview, None);
+            device.destroy_image(img, None);
+            device.free_memory(imem, None);
+            for b in [bmp_buf, quad_buf, readback_buf] {
+                device.destroy_buffer(b.handle, None);
+                device.free_memory(b.memory, None);
+            }
+            device.destroy_descriptor_pool(dpool, None);
+            device.destroy_pipeline(pipe_linear, None);
+            device.destroy_pipeline(pipe_sdr, None);
+            device.destroy_pipeline_layout(playout, None);
+            device.destroy_descriptor_set_layout(dlayout, None);
+            device.destroy_device(None);
+            if let Some(du) = debug_utils {
+                du.destroy_debug_utils_messenger(messenger, None);
+            }
+            instance.destroy_instance(None);
+        }
+        assert_eq!(
+            findings.load(Ordering::Relaxed),
+            0,
+            "Vulkan validation findings"
+        );
     }
 }

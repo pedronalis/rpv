@@ -56,3 +56,50 @@ g about 8 px).
   3-8 px from the letters, on the soft rim where the still stroke blends with the moving scenery, so
   neither side stands still there. Letting a torn sample within 3 px of a lock yield too made the
   offscreen fast pan worse (worst 9 to 11): a wider rim needs another test than stillness.
+
+## A moving outline could borrow a nearby caption lock
+
+In the .hack hand pan, the camera advances roughly 10.5 source pixels at 480p. A lock
+near the fingertip in the previous pair was enough to pin a different piece of the drawing.
+Compare the displacement plus both 1.5 px rims with the continuous width of the protected
+band. Outside that width, require evidence at the same position and stronger contrast.
+Round only the texture footprint. Rounding the decision itself made the lock flip twice
+as the pan sped up.
+
+Compressed fixed lines have a different failure. Alternating values on a narrow stroke
+can lose the stationary mark on the first pair or during a redraw. Check the background
+in both camera directions and require a run of three supported positions. Reuse the
+pack pass's luminance storage after a barrier. The zone checks a varying line only with
+three full marks and contrast across the line. The synthesis pass is unchanged.
+
+## Matching source frames across replays
+
+In both seasons of Kaiji, the asynchronous cadence scan switched deduplication on
+after playback started. The anchor could move by 8 or 17 ms between passes.
+Reject such passes, including cached ones. Replay with the verdict the player
+saved in that build's isolated cache before freezing source times. Check both
+endpoints of all three fractions and compare the two decoded sources byte for
+byte. A wider time tolerance can pair different pictures.
+
+For display decisions, use half-open source intervals at the precision of the
+timing log. Moving both boundaries 1 ms earlier counted the last interpolation
+of the previous pair as activity in a held pair. Hikaru at 1009.174343 s
+reproduced this against the very same binary. When a blend rounds up to
+`alpha_q12=4096`, its logged time matches the next source PTS. Assign that
+sample to the ending pair and phase zero to the starting one.
+
+## Regression scenes
+
+Every Camera, CamFlow or Completa change runs all of these with `python3 scripts/camflow-regression.py check` (scenes in `scripts/camflow-scenes.toml`; engine dumps in the isolated Hyprland at 165 Hz, compared pair by pair with a copy of the installed build) before install. A new complaint adds its row here and its scene to the manifest.
+
+| Episode | Time | What breaks there | Scene in the manifest |
+|---|---|---|---|
+| Orb S01E01 (1080p H.264, path in `motion_gpu.rs`) | 0:46.2-0:53.6 | Opening credits over a slow pan (46.25-49.8 s, ~2.7 px a frame, up to the cut at 49.8 s), the fast diagonal pan right after the cut (credits fading in from 50.63 s) and a fast one (53.0 s, ~8 px): letters flicker, or the scenery by them sticks at 24 Hz (16/12) | `orb_opening_slow_pan` (46.2-49.75 s) and `orb_opening_after_cut` (49.78-51.4 s), judged like the Codex's `credits_hold`; `orb_opening_credits` (50.34-53.55 s) |
+| Orb S01E01 | 1:52 | Hand and face over a still wall: CamFlow takes the character for the camera and cuts hand and collar (17/12) | `orb_wall_hand` |
+| Orb S01E01 | 23:32.4-25:02.0 | End credits rolling at (0, -6), card at 24:55.95: letters blink (18/12) | `orb_end_credits_entry`, `orb_end_credits_roll`, `orb_end_credits_card`; whole ending in `full` |
+| .hack//SIGN EP1 (DVD) | 1:42-1:46 | The protection repeats frames (66 of 70 pairs): judder (18/12) | `hack_dunes` |
+| .hack//SIGN EP1 | 2:03.290 | A nearby stationary mark pins the moving fingertip during a pan. All seven required pairs must run CamFlow in plain playback and all three dumped phases. | `hack_hand` and its `full_profiles` in the full suite |
+| .hack//SIGN EP1 | 2:03.478 | Finger contours break (18/12; the build before had it too) | `hack_hand` |
+| .hack//SIGN EP1 | 1:25.75 | Noise band already in the DVD: control, not a defect | `hack_noise_band` |
+| GNOSIA S01E01 | 677 s, 1136 s | Hair and face lines by false locks; error against the skipped frame (16/12) | `gnosia_677`, `gnosia_1136` |
+| GNOSIA 920 s, Hikaru 1010 s and 1271 s, Solo Leveling 173 s | - | Control, nothing may change. CamFlow runs on about half of Hikaru 1271's pairs since 18/12: once dumps mark CamFlow pairs, those are judged by the motion metrics | `gnosia_920`, `hikaru_1010`, `hikaru_1271`, `solo_173` |

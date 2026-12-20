@@ -1,7 +1,7 @@
 //! VP9 software decoder built on the `rpv-vp9` header parser.
 use crate::block::{Cfg, Tile, TileState};
 use crate::bool::RangeDecoder;
-use crate::frame::Frame;
+use crate::frame::{Frame, RefFrame, RowBuf};
 use crate::loopfilter;
 use crate::probs::{Counts, Probs};
 use crate::tables;
@@ -13,9 +13,14 @@ use rpv_vp9::{Event, Parser, Picture};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-enum RowMsg {
-    Row(usize, Box<crate::frame::Stripe>),
-    Failed(Error),
+struct FrameJob {
+    handle: rpv_core::pool::TaskHandle<Result<(Frame, TileState)>>,
+}
+
+struct PendingOutput {
+    frame: Arc<RefFrame>,
+    pts: i64,
+    color: ColorInfo,
 }
 
 pub struct Decoder {
@@ -23,28 +28,39 @@ pub struct Decoder {
     // The parser hands out physical slots from a pool of 16; frames that
     // stay alive for long stretches (show-existing-frame vectors) use them
     // all, so the store must cover the whole pool.
-    frames: [Option<Arc<Frame>>; 16],
+    frames: [Option<Arc<RefFrame>>; 16],
     colors: [Option<ColorInfo>; 16],
     ctx: [Probs; 4],
-    last_frame: Option<Arc<Frame>>,
+    last_frame: Option<Arc<RefFrame>>,
     // Section 7.3.4: the segmentation map only advances on frames where
     // segmentation is enabled; otherwise the previous map stays current.
     last_segmap: Option<(usize, usize, Arc<Vec<u8>>)>,
     last_key: bool,
-    /// Worker count for independent tile columns; output is identical for any
-    /// value.
+    /// Worker count for frame-parallel and tile-parallel decoding; output is
+    /// identical for any value.
     threads: usize,
+    /// Persistent pool for concurrent `frame_parallel_decoding_mode` frames.
+    frame_pool_workers: Option<rpv_core::pool::WorkerPool>,
     /// Persistent pool for tile column workers and row-pipeline filter task.
     tile_pool: Option<rpv_core::pool::WorkerPool>,
     /// Separate persistent pool for plane-parallel loop filtering so nested
     /// work never shares threads with the tile/filter pool.
     lf_pool: Option<Arc<rpv_core::pool::WorkerPool>>,
     out: VecDeque<VideoFrame>,
+    pending_outputs: VecDeque<PendingOutput>,
+    jobs: VecDeque<FrameJob>,
     /// Frames whose last `Arc` was dropped. Their buffers are reused as-is;
     /// reconstruction overwrites every sample it later reads.
     frame_pool: Vec<Frame>,
     /// Scratch frames for independent tile-column workers.
     part_pool: Vec<Frame>,
+    /// Reusable per-frame decode state buffers (`above_*`, coefs, eob).
+    tile_state_pool: Vec<TileState>,
+    /// Reusable `RowBuf` staging buffers for single-tile row pipelining.
+    rowbuf_pool: Vec<RowBuf>,
+    seek_target: Option<i64>,
+    shown: bool,
+    held: Option<PendingOutput>,
 }
 
 impl Default for Decoder {
@@ -64,12 +80,74 @@ impl Decoder {
             last_segmap: None,
             last_key: false,
             threads: 1,
+            frame_pool_workers: None,
             tile_pool: None,
             lf_pool: None,
             out: VecDeque::new(),
+            pending_outputs: VecDeque::new(),
+            jobs: VecDeque::new(),
             frame_pool: Vec::new(),
             part_pool: Vec::new(),
+            tile_state_pool: Vec::new(),
+            rowbuf_pool: Vec::new(),
+            seek_target: None,
+            shown: false,
+            held: None,
         }
+    }
+
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        self.seek_target = target;
+        if target.is_none()
+            && let Some(held) = self.held.take()
+            && let Ok(output) = held.frame.to_video(held.pts, held.color)
+        {
+            self.out.push_back(output);
+        }
+    }
+
+    fn emit_video(&mut self, p: PendingOutput) -> Result<()> {
+        let Ok(output) = p.frame.to_video(p.pts, p.color) else {
+            return Ok(());
+        };
+        let queued_bytes: usize = self
+            .out
+            .iter()
+            .flat_map(|frame| &frame.planes)
+            .map(|plane| plane.data.len())
+            .sum();
+        let bytes: usize = output.planes.iter().map(|plane| plane.data.len()).sum();
+        if self.out.len() >= 16 || queued_bytes.saturating_add(bytes) > 128 * 1024 * 1024 {
+            return Err(Error::Invalid("VP9 output queue limit".into()));
+        }
+        self.out.push_back(output);
+        Ok(())
+    }
+
+    fn filter_and_emit(&mut self, p: PendingOutput) -> Result<()> {
+        let Some(target) = self.seek_target else {
+            if let Some(held) = self.held.take() {
+                self.emit_video(held)?;
+            }
+            self.shown = true;
+            return self.emit_video(p);
+        };
+        if !self.shown {
+            self.shown = true;
+            return self.emit_video(p);
+        }
+        if p.pts < target {
+            self.held = Some(p);
+            return Ok(());
+        }
+        if p.pts > target
+            && let Some(held) = self.held.take()
+        {
+            self.emit_video(held)?;
+        } else {
+            self.held = None;
+        }
+        self.emit_video(p)
     }
 
     fn take_frame(&mut self, width: usize, height: usize, depth: u8, ss_x: u8, ss_y: u8) -> Frame {
@@ -100,23 +178,70 @@ impl Decoder {
         Frame::new(width, height, depth, ss_x, ss_y)
     }
 
-    fn reclaim(&mut self, frame: Arc<Frame>) {
+    fn take_tile_state(&mut self, cfg: &Cfg, frame: &Frame) -> TileState {
+        if let Some(mut state) = self.tile_state_pool.pop() {
+            state.reset(cfg, frame);
+            return state;
+        }
+        TileState::new(cfg, frame)
+    }
+
+    fn reclaim_tile_state(&mut self, state: TileState) {
+        if self.tile_state_pool.len() < 8 {
+            self.tile_state_pool.push(state);
+        }
+    }
+
+    fn take_rowbuf(&mut self, frame: &Frame) -> RowBuf {
+        if let Some(i) = self.rowbuf_pool.iter().position(|b| b.matches(frame)) {
+            return self.rowbuf_pool.swap_remove(i);
+        }
+        RowBuf::new(frame)
+    }
+
+    fn reclaim_rowbuf(&mut self, buf: RowBuf) {
+        if self.rowbuf_pool.len() < 4 {
+            self.rowbuf_pool.push(buf);
+        }
+    }
+
+    fn reclaim(&mut self, frame: Arc<RefFrame>) {
         if self.frame_pool.len() >= 8 {
             return;
         }
-        if let Ok(frame) = Arc::try_unwrap(frame) {
+        if let Ok(rf) = Arc::try_unwrap(frame)
+            && let Some(frame) = rf.into_frame()
+        {
             self.frame_pool.push(frame);
         }
     }
 
-    /// Sets the number of workers used for independent tile columns. Zero is
-    /// treated as one; values above `MAX_WORKERS` are clamped.
+    /// Sets the number of workers used for parallel decoding. Zero is treated as
+    /// one; values above `MAX_WORKERS` are clamped.
     pub fn set_threads(&mut self, threads: usize) {
+        while !self.jobs.is_empty() {
+            let _ = self.join_oldest();
+        }
         self.threads = threads.clamp(1, rpv_core::pool::MAX_WORKERS);
         if self.threads == 1 {
+            self.frame_pool_workers = None;
             self.tile_pool = None;
             self.lf_pool = None;
         }
+    }
+
+    fn ensure_frame_pool(&mut self) -> Result<()> {
+        let need = self.threads;
+        match &mut self.frame_pool_workers {
+            Some(pool) if pool.len() < need => {
+                pool.resize(need)?;
+            }
+            Some(_) => {}
+            None => {
+                self.frame_pool_workers = Some(rpv_core::pool::WorkerPool::new("vp9-frame", need)?);
+            }
+        }
+        Ok(())
     }
 
     fn ensure_pools(&mut self, tile_workers: usize, need_lf: bool) -> Result<()> {
@@ -188,27 +313,34 @@ impl Decoder {
         }
         let tile_cols = 1usize << h.data.tile_cols_log2;
         let tile_rows = 1usize << h.data.tile_rows_log2;
-        let threads = if tile_cols > 1 && tile_rows == 1 {
-            self.threads
-                .min(tile_cols)
-                .min(rpv_core::pool::MAX_WORKERS - 1)
-        } else {
-            1
-        };
-        let chunk = tile_cols.div_ceil(threads);
-        let workers = tile_cols.div_ceil(chunk);
-        if threads > 1 {
-            self.ensure_pools(workers + 1, true)?;
-        } else if tile_rows > 1 && self.threads > 1 {
-            self.ensure_pools(0, true)?;
-        } else if self.threads > 1 {
-            self.ensure_pools(1, true)?;
-        }
         let keyframe = h.data.frame_type == 0;
         let intra = keyframe || h.data.flags.intra_only() != 0;
         let errorres = h.data.flags.error_resilient_mode() != 0;
         let refreshctx = h.data.flags.refresh_frame_context() != 0;
         let parallel = h.data.flags.frame_parallel_decoding_mode() != 0;
+        let seg_enabled = h.data.flags.segmentation_enabled() != 0;
+        let frame_parallel = parallel && self.threads > 1 && !seg_enabled;
+        let col_threads = if !frame_parallel && tile_cols > 1 && self.threads > 1 {
+            self.threads.min(tile_cols)
+        } else {
+            1
+        };
+        let chunk = tile_cols.div_ceil(col_threads);
+        let workers = tile_cols.div_ceil(chunk);
+        // Ensure worker pools before draining jobs or mutating reference/context
+        // state so seccomp EAGAIN leaves prior frames intact.
+        if frame_parallel {
+            self.ensure_frame_pool()?;
+        } else if col_threads > 1 {
+            self.ensure_pools(workers, true)?;
+        } else if tile_rows > 1 && self.threads > 1 {
+            self.ensure_pools(0, true)?;
+        } else if self.threads > 1 {
+            self.ensure_pools(1, true)?;
+        }
+        if !frame_parallel {
+            self.drain_jobs()?;
+        }
         // Section 7.2: every intra-only (or error-resilient) frame resets the
         // working probabilities to the defaults and forces context 0.
         let mut ctx_idx = h.data.frame_context_idx as usize;
@@ -348,128 +480,164 @@ impl Decoder {
         if refreshctx && parallel {
             self.ctx[ctx_idx] = probs.clone();
         }
-        let mut frame = self.take_frame(width, height, depth, ss_x, ss_y);
-        frame.quantizer = h.quantizer();
         let refs = self.frames.clone();
         let prev = self.last_frame.clone();
-        let mut counts = Counts::default();
-        let mi_cols = frame.mi_cols;
-        let mi_rows = frame.mi_rows;
-        let mut parts: Vec<Frame> = if threads > 1 {
-            (0..workers)
-                .map(|_| self.take_part(width, height, depth, ss_x, ss_y))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut pipeline_scratch = if threads == 1 && tile_rows == 1 && self.threads > 1 {
-            Some(self.take_frame(width, height, depth, ss_x, ss_y))
-        } else {
-            None
-        };
+        let mi_cols = width.div_ceil(8);
+        let mi_rows = height.div_ceil(8);
         let segmap_arc = self
             .last_segmap
             .as_ref()
             .filter(|(cols, rows, _)| *cols == mi_cols && *rows == mi_rows)
             .map(|(_, _, map)| Arc::clone(map));
-        let segmap = segmap_arc.as_deref().map(Vec::as_slice);
-        if threads > 1 {
-            // Row pipeline over tile columns: every worker reconstructs one
-            // superblock row of its stripe and the filter task stitches and
-            // filters the row while the workers advance to the next one.
-            let sb_rows = mi_rows.div_ceil(8);
-            frame.shadow_valid = false;
-            let shared_bitstream: Arc<[u8]> = Arc::from(pic.bitstream.as_slice());
-            let offsets = &pic.offsets;
-            let sizes = &pic.sizes;
-            let log2 = h.data.tile_cols_log2;
-            let (row_tx, row_rx) =
-                std::sync::mpsc::sync_channel::<(usize, Vec<(usize, crate::frame::Stripe)>)>(2);
-            let (stripe_tx, stripe_rx) = std::sync::mpsc::channel::<RowMsg>();
-            let mut back_txs = Vec::new();
-            let mut back_rxs: Vec<Option<std::sync::mpsc::Receiver<crate::frame::Stripe>>> =
-                Vec::new();
-            for _ in 0..workers {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<crate::frame::Stripe>(2);
-                back_txs.push(tx);
-                back_rxs.push(Some(rx));
+
+        if frame_parallel {
+            if self.jobs.len() >= self.threads {
+                self.join_oldest()?;
             }
+            let mut frame = self.take_frame(width, height, depth, ss_x, ss_y);
+            frame.quantizer = h.quantizer();
+            let mut state = self.take_tile_state(&cfg, &frame);
+            state.reset(&cfg, &frame);
+            let shared = Arc::new(RefFrame::new_pending(
+                width,
+                height,
+                depth,
+                h.quantizer(),
+                ss_x,
+                ss_y,
+            ));
+            let w_shared = Arc::clone(&shared);
+            let w_cfg = Arc::new(cfg);
+            let w_probs = Arc::new(probs);
+            let w_refs = Arc::new(refs);
+            let w_prev = prev;
+            let w_segmap = segmap_arc;
+            let w_bitstream: Arc<[u8]> = Arc::from(pic.bitstream.as_slice());
+            let w_offsets: Arc<[u32]> = Arc::from(pic.offsets.as_slice());
+            let w_sizes: Arc<[u32]> = Arc::from(pic.sizes.as_slice());
+            let tile_cols_log2 = h.data.tile_cols_log2;
+            let tile_rows_log2 = h.data.tile_rows_log2;
+            let pool = self.frame_pool_workers.as_ref().expect("VP9 frame pool");
+            let handle = pool.submit(move || -> Result<(Frame, TileState)> {
+                struct FailOnDrop(Arc<RefFrame>, bool);
+                impl Drop for FailOnDrop {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.fail();
+                        }
+                    }
+                }
+                let mut fail_guard = FailOnDrop(Arc::clone(&w_shared), true);
+                let mut w_counts = Counts::default();
+                let sb_rows = mi_rows.div_ceil(8);
+                let mut published_last = false;
+                for tr in 0..tile_rows {
+                    let row_start = tile_offset(tr, mi_rows, tile_rows_log2);
+                    let row_end = tile_offset(tr + 1, mi_rows, tile_rows_log2);
+                    let mut decs = Vec::with_capacity(tile_cols);
+                    for tc in 0..tile_cols {
+                        let idx = tr * tile_cols + tc;
+                        let off = w_offsets[idx] as usize;
+                        let size = w_sizes[idx] as usize;
+                        if off + size > w_bitstream.len() {
+                            return Err(Error::Invalid("VP9 tile outside frame".into()));
+                        }
+                        let mut d = RangeDecoder::new(&w_bitstream[off..off + size])?;
+                        if d.bit(128) {
+                            return Err(Error::Invalid("VP9 tile marker".into()));
+                        }
+                        decs.push(d);
+                    }
+                    if row_start >= row_end {
+                        continue;
+                    }
+                    for sb_row in (row_start / 8)..row_end.div_ceil(8) {
+                        {
+                            let mut tile = Tile::new(
+                                &w_cfg,
+                                &w_probs,
+                                &mut w_counts,
+                                &mut frame,
+                                &w_refs,
+                                w_prev.as_deref(),
+                                w_segmap.as_deref().map(Vec::as_slice),
+                                &mut state,
+                            );
+                            for (tc, d) in decs.iter_mut().enumerate() {
+                                let cs = tile_offset(tc, mi_cols, tile_cols_log2);
+                                let ce = tile_offset(tc + 1, mi_cols, tile_cols_log2);
+                                tile.decode_row(d, sb_row * 8, cs, ce)?;
+                            }
+                            tile.save_shadow(sb_row);
+                        }
+                        loopfilter::apply_row(&mut frame, &w_cfg, sb_row, None)?;
+                        let is_last = sb_row + 1 == sb_rows;
+                        w_shared.publish_sb_row(&frame, sb_row, is_last);
+                        if is_last {
+                            published_last = true;
+                        }
+                    }
+                }
+                if !published_last {
+                    w_shared.publish_all(&frame);
+                }
+                fail_guard.1 = false;
+                Ok((frame, state))
+            });
+            self.last_key = keyframe;
+            if let Some(old) = self.frames[pic.slot as usize].replace(Arc::clone(&shared)) {
+                self.reclaim(old);
+            }
+            self.colors[pic.slot as usize] = Some(color_info(&h.color));
+            if let Some(old) = self.last_frame.replace(shared) {
+                self.reclaim(old);
+            }
+            self.jobs.push_back(FrameJob { handle });
+            return Ok(());
+        }
+
+        let mut frame = self.take_frame(width, height, depth, ss_x, ss_y);
+        frame.quantizer = h.quantizer();
+        let mut counts = Counts::default();
+        let segmap = segmap_arc.as_deref().map(Vec::as_slice);
+        if col_threads > 1 {
+            let sb_rows = mi_rows.div_ceil(8);
+            let mut parts: Vec<Frame> = (0..workers)
+                .map(|_| self.take_part(width, height, depth, ss_x, ss_y))
+                .collect();
+            let mut states: Vec<TileState> = (0..workers)
+                .map(|w| self.take_tile_state(&cfg, &parts[w]))
+                .collect();
+            let shared_bitstream: Arc<[u8]> = Arc::from(pic.bitstream.as_slice());
+            let shared_offsets: Arc<[u32]> = Arc::from(pic.offsets.as_slice());
+            let shared_sizes: Arc<[u32]> = Arc::from(pic.sizes.as_slice());
             let shared_cfg = Arc::new(cfg.clone());
             let shared_probs = Arc::new(probs.clone());
-            let shared_refs = Arc::new(refs);
+            let shared_refs = Arc::new(refs.clone());
+            let tile_cols_log2 = h.data.tile_cols_log2;
+            let tile_rows_log2 = h.data.tile_rows_log2;
             let tile_pool = self.tile_pool.as_ref().expect("VP9 tile pool");
-            let lf_pool = self.lf_pool.clone();
-            let filter_cfg = Arc::clone(&shared_cfg);
-            let filter = tile_pool.submit(move || -> Result<Frame> {
-                while let Ok((row, stripes)) = row_rx.recv() {
-                    for (w, s) in stripes {
-                        frame.merge_stripe(&s);
-                        let _ = back_txs[w].send(s);
-                    }
-                    loopfilter::apply_row(&mut frame, &filter_cfg, row, lf_pool.as_deref())?;
-                }
-                Ok(frame)
-            });
             let mut handles = Vec::with_capacity(workers);
             for w in 0..workers {
                 let tc0 = w * chunk;
                 let tc1 = (tc0 + chunk).min(tile_cols);
-                let col_start = tile_offset(tc0, mi_cols, log2);
-                let col_end = tile_offset(tc1, mi_cols, log2);
-                let tile_spans: Vec<(usize, usize)> = (tc0..tc1)
-                    .map(|tc| (offsets[tc] as usize, sizes[tc] as usize))
-                    .collect();
-                let stripe_tx = stripe_tx.clone();
-                let back_rx = back_rxs[w].take().expect("VP9 stripe channel");
+                let col_start = tile_offset(tc0, mi_cols, tile_cols_log2);
+                let col_end = tile_offset(tc1, mi_cols, tile_cols_log2);
                 let mut part = parts.pop().expect("VP9 tile part frame");
+                let mut w_state = states.pop().expect("VP9 tile state");
+                w_state.reset(&shared_cfg, &part);
                 let w_cfg = Arc::clone(&shared_cfg);
                 let w_probs = Arc::clone(&shared_probs);
                 let w_refs = Arc::clone(&shared_refs);
                 let w_prev = prev.clone();
                 let w_segmap = segmap_arc.clone();
                 let w_bitstream = Arc::clone(&shared_bitstream);
-                handles.push(tile_pool.submit(move || -> Result<(Frame, Counts)> {
-                    // Notify the coordinator if this worker unwinds so sibling workers and the
-                    // filter thread are unblocked instead of deadlocking on channel recv.
-                    struct PanicNotify<'a> {
-                        tx: &'a std::sync::mpsc::Sender<RowMsg>,
-                        armed: bool,
-                    }
-                    impl Drop for PanicNotify<'_> {
-                        fn drop(&mut self) {
-                            if self.armed {
-                                let _ = self.tx.send(RowMsg::Failed(Error::Invalid(
-                                    "VP9 tile worker panicked".into(),
-                                )));
-                            }
-                        }
-                    }
-                    let mut panic_guard = PanicNotify {
-                        tx: &stripe_tx,
-                        armed: true,
-                    };
-                    let mut part_counts = Counts::default();
-                    let miw = col_end - col_start;
-                    let wpx = miw * 8;
-                    let uw = wpx >> ss_x;
-                    let mut bufs = [
-                        Some(crate::frame::Stripe::new(wpx, uw, miw)),
-                        Some(crate::frame::Stripe::new(wpx, uw, miw)),
-                    ];
-                    let result = (|| -> Result<()> {
-                        let mut decs = Vec::with_capacity(tile_spans.len());
-                        for &(off, size) in &tile_spans {
-                            if off + size > w_bitstream.len() {
-                                return Err(Error::Invalid("VP9 tile outside frame".into()));
-                            }
-                            let mut d = RangeDecoder::new(&w_bitstream[off..off + size])?;
-                            if d.bit(128) {
-                                return Err(Error::Invalid("VP9 tile marker".into()));
-                            }
-                            decs.push(d);
-                        }
+                let w_offsets = Arc::clone(&shared_offsets);
+                let w_sizes = Arc::clone(&shared_sizes);
+                handles.push(tile_pool.submit(
+                    move || -> Result<(Frame, TileState, Counts, usize, usize)> {
+                        let mut part_counts = Counts::default();
                         {
-                            let mut state = TileState::new(&w_cfg, &part);
                             let mut tile = Tile::new(
                                 &w_cfg,
                                 &w_probs,
@@ -478,82 +646,46 @@ impl Decoder {
                                 &w_refs,
                                 w_prev.as_deref(),
                                 w_segmap.as_deref().map(Vec::as_slice),
-                                &mut state,
+                                &mut w_state,
                             );
-                            for row in 0..sb_rows {
-                                let slot = row % 2;
-                                if row >= 2 {
-                                    match back_rx.recv() {
-                                        Ok(s) => bufs[slot] = Some(s),
-                                        Err(_) => return Ok(()),
+                            for tr in 0..tile_rows {
+                                let row_start = tile_offset(tr, mi_rows, tile_rows_log2);
+                                let row_end = tile_offset(tr + 1, mi_rows, tile_rows_log2);
+                                for tc in tc0..tc1 {
+                                    let idx = tr * tile_cols + tc;
+                                    let off = w_offsets[idx] as usize;
+                                    let size = w_sizes[idx] as usize;
+                                    if off + size > w_bitstream.len() {
+                                        return Err(Error::Invalid(
+                                            "VP9 tile outside frame".into(),
+                                        ));
                                     }
-                                }
-                                for (j, tc) in (tc0..tc1).enumerate() {
-                                    let cs = tile_offset(tc, mi_cols, log2);
-                                    let ce = tile_offset(tc + 1, mi_cols, log2);
-                                    tile.decode_row(&mut decs[j], row * 8, cs, ce)?;
-                                }
-                                tile.save_shadow(row);
-                                let mut buf = bufs[slot].take().expect("VP9 stripe buffer");
-                                tile.copy_stripe(&mut buf, row, col_start, col_end);
-                                if stripe_tx.send(RowMsg::Row(w, Box::new(buf))).is_err() {
-                                    return Ok(());
+                                    let mut d = RangeDecoder::new(&w_bitstream[off..off + size])?;
+                                    if d.bit(128) {
+                                        return Err(Error::Invalid("VP9 tile marker".into()));
+                                    }
+                                    let cs = tile_offset(tc, mi_cols, tile_cols_log2);
+                                    let ce = tile_offset(tc + 1, mi_cols, tile_cols_log2);
+                                    tile.decode_tile(&mut d, row_start, row_end, cs, ce)?;
                                 }
                             }
                         }
-                        Ok(())
-                    })();
-                    panic_guard.armed = false;
-                    if let Err(e) = result {
-                        let _ = stripe_tx.send(RowMsg::Failed(e));
-                    }
-                    Ok((part, part_counts))
-                }));
+                        Ok((part, w_state, part_counts, col_start, col_end))
+                    },
+                ));
             }
-            drop(stripe_tx);
-            let mut failure: Option<Error> = None;
-            let mut pending: Vec<Vec<Option<crate::frame::Stripe>>> = (0..sb_rows)
-                .map(|_| (0..workers).map(|_| None).collect())
-                .collect();
-            let mut next = 0usize;
-            while next < sb_rows && failure.is_none() {
-                match stripe_rx.recv() {
-                    Ok(RowMsg::Row(w, buf)) => {
-                        let row = buf.row;
-                        pending[row][w] = Some(*buf);
-                    }
-                    Ok(RowMsg::Failed(e)) => {
-                        failure = Some(e);
-                        break;
-                    }
-                    Err(_) => break,
-                }
-                while next < sb_rows
-                    && pending[next].iter().all(|slot| slot.is_some())
-                    && failure.is_none()
-                {
-                    let mut stripes = Vec::with_capacity(workers);
-                    for w in 0..workers {
-                        stripes.push((w, pending[next][w].take().expect("VP9 stripe")));
-                    }
-                    if row_tx.send((next, stripes)).is_err() {
-                        failure = Some(Error::Invalid("VP9 filter thread gone".into()));
-                        break;
-                    }
-                    next += 1;
-                }
-            }
-            drop(stripe_rx);
-            drop(row_tx);
-            let filter_res = filter.join();
             let mut worker_err: Option<Error> = None;
             for handle in handles {
                 match handle.join() {
-                    Ok(Ok((part, part_counts))) => {
+                    Ok(Ok((part, w_state, part_counts, col_start, col_end))) => {
                         counts.merge(&part_counts);
+                        for sb_row in 0..sb_rows {
+                            frame.copy_cols_from(&part, sb_row, col_start, col_end);
+                        }
                         if self.part_pool.len() < 8 {
                             self.part_pool.push(part);
                         }
+                        self.reclaim_tile_state(w_state);
                     }
                     Ok(Err(e)) => {
                         if worker_err.is_none() {
@@ -568,61 +700,70 @@ impl Decoder {
                     }
                 }
             }
-            let filtered = match filter_res {
-                Ok(res) => res?,
-                Err(msg) => {
-                    return Err(Error::Invalid(format!(
-                        "VP9 loop-filter worker panicked: {msg}"
-                    )));
-                }
-            };
-            if let Some(e) = failure.or(worker_err) {
+            if let Some(e) = worker_err {
                 return Err(e);
             }
-            frame = filtered;
+            loopfilter::apply(&mut frame, &cfg, self.threads, self.lf_pool.as_deref())?;
         } else if tile_rows > 1 || self.threads == 1 {
-            // Multi-row tiles keep the whole-frame path.
-            let mut state = TileState::new(&cfg, &frame);
-            let mut tile = Tile::new(
-                &cfg,
-                &probs,
-                &mut counts,
-                &mut frame,
-                &refs,
-                prev.as_deref(),
-                segmap,
-                &mut state,
-            );
-            for tr in 0..tile_rows {
-                let row_start = tile_offset(tr, mi_rows, h.data.tile_rows_log2);
-                let row_end = tile_offset(tr + 1, mi_rows, h.data.tile_rows_log2);
-                let mut decs = Vec::with_capacity(tile_cols);
-                for tc in 0..tile_cols {
-                    let idx = tr * tile_cols + tc;
-                    let off = pic.offsets[idx] as usize;
-                    let size = pic.sizes[idx] as usize;
-                    if off + size > pic.bitstream.len() {
-                        return Err(Error::Invalid("VP9 tile outside frame".into()));
+            // Multi-row single-column tiles or single-thread decode keep the
+            // whole-frame path.
+            let mut state = self.take_tile_state(&cfg, &frame);
+            {
+                let mut tile = Tile::new(
+                    &cfg,
+                    &probs,
+                    &mut counts,
+                    &mut frame,
+                    &refs,
+                    prev.as_deref(),
+                    segmap,
+                    &mut state,
+                );
+                for tr in 0..tile_rows {
+                    let row_start = tile_offset(tr, mi_rows, h.data.tile_rows_log2);
+                    let row_end = tile_offset(tr + 1, mi_rows, h.data.tile_rows_log2);
+                    let mut decs = Vec::with_capacity(tile_cols);
+                    for tc in 0..tile_cols {
+                        let idx = tr * tile_cols + tc;
+                        let off = pic.offsets[idx] as usize;
+                        let size = pic.sizes[idx] as usize;
+                        if off + size > pic.bitstream.len() {
+                            self.reclaim_tile_state(state);
+                            return Err(Error::Invalid("VP9 tile outside frame".into()));
+                        }
+                        let mut d = match RangeDecoder::new(&pic.bitstream[off..off + size]) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                self.reclaim_tile_state(state);
+                                return Err(e);
+                            }
+                        };
+                        if d.bit(128) {
+                            self.reclaim_tile_state(state);
+                            return Err(Error::Invalid("VP9 tile marker".into()));
+                        }
+                        decs.push(d);
                     }
-                    let mut d = RangeDecoder::new(&pic.bitstream[off..off + size])?;
-                    if d.bit(128) {
-                        return Err(Error::Invalid("VP9 tile marker".into()));
+                    for tc in 0..tile_cols {
+                        let col_start = tile_offset(tc, mi_cols, h.data.tile_cols_log2);
+                        let col_end = tile_offset(tc + 1, mi_cols, h.data.tile_cols_log2);
+                        if let Err(e) =
+                            tile.decode_tile(&mut decs[tc], row_start, row_end, col_start, col_end)
+                        {
+                            self.reclaim_tile_state(state);
+                            return Err(e);
+                        }
                     }
-                    decs.push(d);
-                }
-                for tc in 0..tile_cols {
-                    let col_start = tile_offset(tc, mi_cols, h.data.tile_cols_log2);
-                    let col_end = tile_offset(tc + 1, mi_cols, h.data.tile_cols_log2);
-                    tile.decode_tile(&mut decs[tc], row_start, row_end, col_start, col_end)?;
                 }
             }
+            self.reclaim_tile_state(state);
             loopfilter::apply(&mut frame, &cfg, self.threads, self.lf_pool.as_deref())?;
         } else {
             // One tile: reconstruct one superblock row and hand it to the
             // filter task while the next row is decoded. Intra prediction of
             // the next row reads the saved pre-filter boundary row.
             let sb_rows = mi_rows.div_ceil(8);
-            let mut scratch = pipeline_scratch.take().expect("pipeline scratch frame");
+            let mut scratch = self.take_frame(width, height, depth, ss_x, ss_y);
             scratch.shadow_valid = false;
             frame.shadow_valid = false;
             let mut decs = Vec::with_capacity(tile_cols);
@@ -638,13 +779,12 @@ impl Decoder {
                 }
                 decs.push(d);
             }
-            let mut rowbufs: [Option<crate::frame::RowBuf>; 2] = [
-                Some(crate::frame::RowBuf::new(&frame)),
-                Some(crate::frame::RowBuf::new(&frame)),
+            let mut rowbufs: [Option<RowBuf>; 2] = [
+                Some(self.take_rowbuf(&frame)),
+                Some(self.take_rowbuf(&frame)),
             ];
-            let (job_tx, job_rx) =
-                std::sync::mpsc::sync_channel::<(crate::frame::RowBuf, usize)>(2);
-            let (back_tx, back_rx) = std::sync::mpsc::sync_channel::<crate::frame::RowBuf>(2);
+            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(RowBuf, usize)>(2);
+            let (back_tx, back_rx) = std::sync::mpsc::sync_channel::<RowBuf>(2);
             let tile_pool = self.tile_pool.as_ref().expect("VP9 tile pool");
             let lf_pool = self.lf_pool.clone();
             let filter_cfg = Arc::new(cfg.clone());
@@ -656,8 +796,8 @@ impl Decoder {
                 }
                 Ok(frame)
             });
+            let mut state = self.take_tile_state(&cfg, &scratch);
             let decode_res = (|| -> Result<()> {
-                let mut state = TileState::new(&cfg, &scratch);
                 let mut tile = Tile::new(
                     &cfg,
                     &probs,
@@ -693,9 +833,13 @@ impl Decoder {
             })();
             drop(job_tx);
             let filter_res = filter.join();
-            if self.frame_pool.len() < 8 {
-                self.frame_pool.push(scratch);
+            for buf in rowbufs.into_iter().flatten() {
+                self.reclaim_rowbuf(buf);
             }
+            while let Ok(buf) = back_rx.recv() {
+                self.reclaim_rowbuf(buf);
+            }
+            self.reclaim_tile_state(state);
             let filtered = match filter_res {
                 Ok(res) => res?,
                 Err(msg) => {
@@ -705,6 +849,9 @@ impl Decoder {
                 }
             };
             decode_res?;
+            if self.frame_pool.len() < 8 {
+                self.frame_pool.push(scratch);
+            }
             frame = filtered;
         }
 
@@ -739,7 +886,7 @@ impl Decoder {
         if cfg.seg_enabled {
             self.last_segmap = Some((mi_cols, mi_rows, Arc::new(frame.segmap.clone())));
         }
-        let frame = Arc::new(frame);
+        let frame = Arc::new(RefFrame::from_frame(frame));
         if let Some(old) = self.frames[pic.slot as usize].take() {
             self.reclaim(old);
         }
@@ -747,6 +894,64 @@ impl Decoder {
         self.colors[pic.slot as usize] = Some(color_info(&h.color));
         if let Some(old) = self.last_frame.replace(frame) {
             self.reclaim(old);
+        }
+        Ok(())
+    }
+
+    fn join_oldest(&mut self) -> Result<()> {
+        let Some(job) = self.jobs.pop_front() else {
+            return Ok(());
+        };
+        match job.handle.join() {
+            Ok(Ok((frame, state))) => {
+                if self.frame_pool.len() < 8 {
+                    self.frame_pool.push(frame);
+                }
+                self.reclaim_tile_state(state);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                if matches!(e, Error::Unsupported(_) | Error::Io(_)) {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(msg) => Err(Error::Invalid(format!("VP9 frame worker panicked: {msg}"))),
+        }
+    }
+
+    fn join_jobs(&mut self, blocking: bool) -> Result<()> {
+        while let Some(front) = self.jobs.front() {
+            if !blocking && !front.handle.is_finished() {
+                break;
+            }
+            self.join_oldest()?;
+        }
+        Ok(())
+    }
+
+    fn drain_jobs(&mut self) -> Result<()> {
+        self.join_jobs(true)
+    }
+
+    fn collect(&mut self, blocking: bool) -> Result<()> {
+        self.join_jobs(blocking)?;
+        while let Some(front) = self.pending_outputs.front() {
+            if !blocking && !front.frame.is_done() {
+                break;
+            }
+            let pending = self.pending_outputs.pop_front().expect("VP9 pending");
+            self.filter_and_emit(pending)?;
+        }
+        Ok(())
+    }
+
+    /// Drains all in-flight asynchronous frame jobs into the output queue.
+    pub fn drain(&mut self) -> Result<()> {
+        self.collect(true)?;
+        if let Some(held) = self.held.take() {
+            self.emit_video(held)?;
         }
         Ok(())
     }
@@ -759,18 +964,39 @@ impl Decoder {
                 transfer: 2,
                 full_range: false,
             });
-            let output = frame.to_video(pts, color);
             let queued_bytes: usize = self
                 .out
                 .iter()
                 .flat_map(|frame| &frame.planes)
                 .map(|plane| plane.data.len())
                 .sum();
-            let bytes: usize = output.planes.iter().map(|plane| plane.data.len()).sum();
-            if self.out.len() >= 16 || queued_bytes.saturating_add(bytes) > 128 * 1024 * 1024 {
+            let pending_bytes: usize = self
+                .pending_outputs
+                .iter()
+                .map(|p| p.frame.video_byte_len())
+                .sum();
+            let bytes = frame.video_byte_len();
+            if self.out.len() + self.pending_outputs.len() >= 16
+                || queued_bytes
+                    .saturating_add(pending_bytes)
+                    .saturating_add(bytes)
+                    > 128 * 1024 * 1024
+            {
                 return Err(Error::Invalid("VP9 output queue limit".into()));
             }
-            self.out.push_back(output);
+            if self.pending_outputs.is_empty() && frame.is_done() {
+                self.filter_and_emit(PendingOutput {
+                    frame: Arc::clone(frame),
+                    pts,
+                    color,
+                })?;
+            } else {
+                self.pending_outputs.push_back(PendingOutput {
+                    frame: Arc::clone(frame),
+                    pts,
+                    color,
+                });
+            }
         }
         Ok(())
     }
@@ -1412,10 +1638,18 @@ fn adapt_probs(ctx: &mut Probs, counts: &Counts, cfg: &Cfg, last_key: bool) {
 }
 
 impl Decoder {
-    fn send_packet(&mut self, pkt: &Packet) -> Result<()> {
-        if self.out.len() >= 16 {
+    fn prepare_queue(&mut self) -> Result<()> {
+        self.collect(false)?;
+        if self.out.len() + self.pending_outputs.len() >= 16 {
+            self.collect(true)?;
+        }
+        if self.out.len() + self.pending_outputs.len() >= 16 {
             return Err(Error::Invalid("VP9 packet or output queue limit".into()));
         }
+        Ok(())
+    }
+
+    fn send_packet(&mut self, pkt: &Packet) -> Result<()> {
         let events = self.parser().push(pkt)?;
         for event in events {
             match event {
@@ -1423,10 +1657,10 @@ impl Decoder {
                 // aborting the stream; keep the same behaviour, but still
                 // report unsupported profiles so callers can tell them apart.
                 Event::Decode(pic) => {
-                    if let Err(e) = self.decode_picture(&pic) {
-                        if matches!(e, Error::Unsupported(_) | Error::Io(_)) {
-                            return Err(e);
-                        }
+                    if let Err(e) = self.decode_picture(&pic)
+                        && matches!(e, Error::Unsupported(_) | Error::Io(_))
+                    {
+                        return Err(e);
                     }
                 }
                 Event::Output { slot, pts } => self.output(slot, pts)?,
@@ -1439,19 +1673,30 @@ impl Decoder {
                 Event::Params(_) => {}
             }
         }
-        Ok(())
+        self.collect(self.threads <= 1)
     }
 }
 
 impl VideoDecoder for Decoder {
     fn send(&mut self, pkt: &Packet) -> Result<()> {
+        if let Err(error) = self.prepare_queue() {
+            let output = std::mem::take(&mut self.out);
+            self.flush();
+            self.out = output;
+            return Err(error);
+        }
         let queued = self.out.len();
+        let queued_pending = self.pending_outputs.len();
         match self.send_packet(pkt) {
             Ok(()) => Ok(()),
             Err(error) => {
                 // Parser state covers the whole superframe; reset all reference
                 // state together while retaining only previously queued output.
                 self.out.truncate(queued);
+                self.pending_outputs.truncate(queued_pending);
+                if queued_pending > 0 {
+                    let _ = self.collect(true);
+                }
                 let output = std::mem::take(&mut self.out);
                 self.flush();
                 self.out = output;
@@ -1461,17 +1706,36 @@ impl VideoDecoder for Decoder {
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        if let Some(frame) = self.out.pop_front() {
+            return Ok(Some(frame));
+        }
+        self.collect(false)?;
         Ok(self.out.pop_front())
     }
 
     fn flush(&mut self) {
+        while !self.jobs.is_empty() {
+            let _ = self.join_oldest();
+        }
         let threads = self.threads;
+        let frame_pool_workers = self.frame_pool_workers.take();
         let tile_pool = self.tile_pool.take();
         let lf_pool = self.lf_pool.take();
+        let frame_pool = std::mem::take(&mut self.frame_pool);
+        let part_pool = std::mem::take(&mut self.part_pool);
+        let tile_state_pool = std::mem::take(&mut self.tile_state_pool);
+        let rowbuf_pool = std::mem::take(&mut self.rowbuf_pool);
+        let seek_target = self.seek_target;
         *self = Self::new();
         self.threads = threads;
+        self.frame_pool_workers = frame_pool_workers;
         self.tile_pool = tile_pool;
         self.lf_pool = lf_pool;
+        self.frame_pool = frame_pool;
+        self.part_pool = part_pool;
+        self.tile_state_pool = tile_state_pool;
+        self.rowbuf_pool = rowbuf_pool;
+        self.seek_target = seek_target;
     }
 }
 
@@ -1565,5 +1829,145 @@ mod queue_tests {
             ),
             (1, 1, 1, true)
         );
+    }
+
+    #[test]
+    fn poisoned_pooled_frame_reuse_stays_bit_identical() {
+        use rpv_core::Demuxer;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.webm");
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let mut packets = Vec::new();
+        while let Some(pkt) = demux.read_packet().unwrap() {
+            if pkt.stream == 0 {
+                packets.push(pkt);
+            }
+        }
+        for threads in [1usize, 4] {
+            let mut clean = Decoder::new();
+            clean.set_threads(threads);
+            for pkt in &packets {
+                clean.send(pkt).unwrap();
+            }
+            clean.drain().unwrap();
+            let mut expected = Vec::new();
+            while let Some(vf) = clean.receive().unwrap() {
+                expected.push(vf.planes);
+            }
+
+            let mut poisoned = Decoder::new();
+            poisoned.set_threads(threads);
+            poisoned.send(&packets[0]).unwrap();
+            poisoned.drain().unwrap();
+            while poisoned.receive().unwrap().is_some() {}
+            poisoned.flush();
+            for frame in &mut poisoned.frame_pool {
+                frame.poison();
+            }
+            for pkt in &packets {
+                poisoned.send(pkt).unwrap();
+            }
+            poisoned.drain().unwrap();
+            let mut actual = Vec::new();
+            while let Some(vf) = poisoned.receive().unwrap() {
+                actual.push(vf.planes);
+            }
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, b)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(a.len(), b.len(), "frame {i} plane count mismatch");
+                for (p, (pa, pb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(pa.stride, pb.stride, "frame {i} plane {p} stride mismatch");
+                    assert_eq!(
+                        pa.data, pb.data,
+                        "threads={threads} frame {i} plane {p} poison mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vp9_seek_target_skips_superseded_and_matches_exact_frames() {
+        use rpv_core::Demuxer;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.webm");
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let mut packets = Vec::new();
+        while let Some(pkt) = demux.read_packet().unwrap() {
+            if pkt.stream == 0 {
+                packets.push(pkt);
+            }
+        }
+        let mut base = Decoder::new();
+        for pkt in &packets {
+            base.send(pkt).unwrap();
+        }
+        base.drain().unwrap();
+        let mut all = Vec::new();
+        while let Some(f) = base.receive().unwrap() {
+            all.push((
+                f.pts,
+                f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert!(all.len() >= 3);
+        let target = all[2].0;
+
+        for threads in [1usize, 4] {
+            let mut dec = Decoder::new();
+            dec.set_threads(threads);
+            dec.set_seek_target(Some(target));
+            for pkt in &packets {
+                dec.send(pkt).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut got = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                got.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(got[0], all[0], "preview threads={threads}");
+            assert_eq!(got[1], all[2], "target threads={threads}");
+            assert_eq!(got.len(), all.len() - 1);
+
+            dec.flush();
+            dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+            for pkt in &packets {
+                dec.send(pkt).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut held_out = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                held_out.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(held_out, vec![all[0].clone(), all.last().unwrap().clone()]);
+        }
+
+        // Under 1 thread, set_seek_target(None) without drain() releases a held frame.
+        let mut dec = Decoder::new();
+        dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+        for pkt in &packets {
+            dec.send(pkt).unwrap();
+        }
+        assert!(dec.held.is_some());
+        let mut pre_release = Vec::new();
+        while let Some(f) = dec.receive().unwrap() {
+            pre_release.push((
+                f.pts,
+                f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(pre_release, vec![all[0].clone()]);
+        dec.set_seek_target(None);
+        let released = dec.receive().unwrap().unwrap();
+        let released_planes = released
+            .planes
+            .into_iter()
+            .map(|p| p.data)
+            .collect::<Vec<_>>();
+        assert_eq!((released.pts, released_planes), all.last().unwrap().clone());
     }
 }

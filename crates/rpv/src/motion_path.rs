@@ -363,6 +363,16 @@ impl CameraPath {
         };
         [o[0] as f32, o[1] as f32]
     }
+    /// Two measured repeats between the drawings, with at most 1 ms of timestamp rounding.
+    pub(crate) fn on_threes(&self, a: i64, b: i64) -> bool {
+        let mut frames = self.frames.iter().filter(|f| a < f.pts && f.pts < b);
+        let (Some(first), Some(second), None) = (frames.next(), frames.next(), frames.next())
+        else {
+            return false;
+        };
+        let steps = [first.pts - a, second.pts - first.pts, b - second.pts];
+        !first.kept && !second.kept && steps.iter().all(|&s| s.abs_diff((b - a) / 3) <= 1_000_000)
+    }
     /// Whether the shot of the picture at `a_pts` is known to have ended with fewer than [`BRIEF`]
     /// pictures (drawings swapped every few pictures over a moving camera): gliding between some of
     /// them and not others would stutter, so the caller shows them as drawn.

@@ -16,6 +16,7 @@ pub struct Metadata {
     attachments: Vec<Attachment>,
     shared_attachments: Arc<[(String, Arc<[u8]>)]>,
     streams: Vec<StreamInfo>,
+    audio_params: Vec<(u32, Option<AudioTrim>, AudioCoding)>,
     chapters: Vec<Chapter>,
     dolby_vision_profiles: Vec<(u32, u8)>,
     default_frame_step_ns: Option<u64>,
@@ -245,6 +246,8 @@ pub struct Playback {
     pub eof: bool,
     /// The main video stream; `u32::MAX` for audio alone.
     pub video_index: u32,
+    pub alternate_video: bool,
+    pub audio_fallback: bool,
     pub audio_index: Option<u32>,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
@@ -264,6 +267,8 @@ pub struct Playback {
     /// What the seek in flight has shown since the window last asked.
     jump: Option<Jump>,
     sidecar: Option<crate::subtitle::SidecarTrack>,
+    sidecar_paths: Vec<std::path::PathBuf>,
+    sidecar_index: usize,
     sidecar_version: u64,
     /// The `.srt` beside the video shows instead of any embedded track; on from the start
     /// when there is one.
@@ -315,11 +320,33 @@ impl Playback {
                         .demux
                         .attachments()
                         .iter()
-                        .map(|a| (a.name.clone(), Arc::<[u8]>::from(a.data.as_slice())))
+                        .map(|a| (a.name.clone(), Arc::clone(&a.data)))
                         .collect::<Vec<_>>(),
                 ),
                 attachments: media.demux.attachments().to_vec(),
-                streams: media.demux.streams().to_vec(),
+                // An untouched alternate track must not construct a decoder at startup.
+                audio_params: media
+                    .demux
+                    .streams()
+                    .iter()
+                    .filter(|s| s.kind == StreamKind::Audio)
+                    .map(|s| {
+                        (
+                            s.index,
+                            media.demux.audio_trim(s.index),
+                            media.demux.audio_coding(s.index),
+                        )
+                    })
+                    .collect(),
+                streams: media
+                    .demux
+                    .streams()
+                    .iter()
+                    .filter(|s| {
+                        s.kind != StreamKind::Audio || !media.refused_audio.contains(&s.index)
+                    })
+                    .cloned()
+                    .collect(),
                 chapters: media.demux.chapters().to_vec(),
                 dolby_vision_profiles: media
                     .demux
@@ -344,7 +371,7 @@ impl Playback {
                 keyframes: media
                     .video
                     .as_ref()
-                    .filter(|v| v.backend() != "vulkan")
+                    .filter(|v| !media.alternate_video && v.backend() != "vulkan")
                     .and_then(|_| media.demux.keyframe_times())
                     .map(|times| times.iter().map(Duration::as_secs_f64).collect()),
                 supports_live_subtitle: media.subtitle_source.is_some()
@@ -356,6 +383,8 @@ impl Playback {
             time_base: media.time_base,
             eof: media.eof,
             video_index: media.video_index,
+            alternate_video: media.alternate_video,
+            audio_fallback: !media.refused_audio.is_empty(),
             audio_index: media.audio_index,
             subtitle_index: media.subtitle_index,
             subtitles_visible: media.subtitles_visible,
@@ -372,7 +401,9 @@ impl Playback {
             cue_slot: None,
             sidecar_shown: media.sidecar.is_some(),
             sidecar_version: u64::from(media.sidecar.is_some()),
-            sidecar: media.sidecar.clone(),
+            sidecar: media.sidecar.take(),
+            sidecar_paths: std::mem::take(&mut media.sidecar_paths),
+            sidecar_index: 0,
             direct: Some(media),
             worker: None,
         }
@@ -386,7 +417,7 @@ impl Playback {
         self.upscaled_master = false;
         self.content = crate::neural::Content::Unknown;
         self.anime_shelf = crate::neural::on_anime_shelf(path);
-        if self.video_index == u32::MAX {
+        if self.alternate_video || self.video_index == u32::MAX {
             self.scan_over = true;
             return;
         }
@@ -836,7 +867,8 @@ impl Playback {
             .streams
             .iter()
             .find(|s| s.index as i32 == saved.audio_idx && s.kind == StreamKind::Audio)
-            .map(|s| s.index);
+            .map(|s| s.index)
+            .filter(|&index| self.check_audio(index).is_ok());
         let subtitle = self
             .demux
             .streams
@@ -870,11 +902,17 @@ impl Playback {
             .audio_index
             .and_then(|id| indices.iter().position(|i| *i == id))
             .map_or(0, |i| (i + 1) % indices.len());
-        if self.audio_index == Some(indices[next]) {
-            // One track: nothing to change, nothing to reposition.
-            return Ok(());
+        for offset in 0..indices.len() {
+            let index = indices[(next + offset) % indices.len()];
+            if self.audio_index == Some(index) {
+                return Ok(());
+            }
+            match self.select_audio(index) {
+                Err(Error::Unsupported(_)) => continue,
+                other => return other,
+            }
         }
-        self.select_audio(indices[next])
+        Ok(())
     }
     /// The worker may have changed tracks on its own (a chained stream): the cycle starts
     /// from what it plays.
@@ -912,6 +950,11 @@ impl Playback {
             return self.select_subtitle(next);
         }
         if self.sidecar_shown {
+            for i in self.sidecar_index + 1..self.sidecar_paths.len() {
+                if self.activate_sidecar(i) {
+                    return Ok(());
+                }
+            }
             if self.subtitle_index.is_none() {
                 // Nothing decodes under the file: hiding it needs no seek.
                 self.sidecar_shown = false;
@@ -928,8 +971,82 @@ impl Playback {
         };
         match next {
             Some(index) => self.select_subtitle(Some(index)),
-            None => self.show_sidecar(),
+            None => {
+                for i in 0..self.sidecar_paths.len() {
+                    if self.activate_sidecar(i) {
+                        break;
+                    }
+                }
+                self.show_sidecar()
+            }
         }
+    }
+    fn activate_sidecar(&mut self, i: usize) -> bool {
+        if self.sidecar_index != i {
+            let Ok(mut track) = crate::subtitle::load_sidecar(&self.sidecar_paths[i]) else {
+                return false;
+            };
+            if track.cues.is_empty() {
+                return false;
+            }
+            self.sidecar_version = self.sidecar_version.wrapping_add(1).max(1);
+            track.version = self.sidecar_version;
+            self.sidecar = Some(track);
+            self.sidecar_index = i;
+        }
+        self.sidecar_shown = true;
+        true
+    }
+
+    // Legacy rows use -1 or a nonnegative stream index. Use negative values
+    // for explicit off, hidden tracks and external names. Never open a path
+    // from history: match its stable FNV-1a key against discovered files.
+    fn external_key(&self, path: &Path) -> i32 {
+        let hash = path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .fold(2166136261u32, |h, b| {
+                (h ^ u32::from(*b)).wrapping_mul(16777619)
+            });
+        i32::MIN | (hash as i32 & 0x1fff_ffff)
+    }
+    pub fn saved_subtitle(&self) -> i32 {
+        if self.sidecar_shown
+            && let Some(path) = self.sidecar_paths.get(self.sidecar_index)
+        {
+            return self.external_key(path)
+                | if self.subtitles_visible {
+                    0
+                } else {
+                    0x2000_0000
+                };
+        }
+        match (self.subtitle_index, self.subtitles_visible) {
+            (Some(index), true) => index as i32,
+            (Some(index), false) => -4 - (index.min(0x3fff_fffb) as i32),
+            (None, true) => -2,
+            (None, false) => -3,
+        }
+    }
+    pub fn restore_subtitle(&mut self, code: i32) -> i32 {
+        if code == -1 {
+            return -1;
+        }
+        if code < -0x3fff_ffff {
+            if let Some(i) = self
+                .sidecar_paths
+                .iter()
+                .position(|p| self.external_key(p) == (code & !0x2000_0000))
+            {
+                self.activate_sidecar(i);
+            }
+            self.subtitles_visible = code & 0x2000_0000 == 0;
+            return -1;
+        }
+        self.sidecar_shown = false;
+        self.subtitles_visible = code >= -2;
+        if code <= -4 { -code - 4 } else { code.max(-1) }
     }
     /// The external subtitle beside or dropped onto the video exists.
     pub fn has_sidecar(&self) -> bool {
@@ -952,6 +1069,9 @@ impl Playback {
         if track.cues.is_empty() {
             return Err(Error::Invalid("subtitle file has no cues".into()));
         }
+        self.sidecar_paths.retain(|p| p != path);
+        self.sidecar_paths.insert(0, path.to_owned());
+        self.sidecar_index = 0;
         self.sidecar_version = self.sidecar_version.wrapping_add(1).max(1);
         track.version = self.sidecar_version;
         self.sidecar = Some(track);
@@ -962,13 +1082,30 @@ impl Playback {
         }
         Ok(())
     }
+    // A rejected change must leave the command queue, video and clock intact.
+    fn check_audio(&self, index: u32) -> Result<()> {
+        if self.audio_index == Some(index) {
+            return Ok(());
+        }
+        let info = self
+            .demux
+            .streams
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio && s.index == index)
+            .ok_or_else(|| Error::Invalid("audio stream index".into()))?;
+        let &(_, trim, coding) = self
+            .demux
+            .audio_params
+            .iter()
+            .find(|v| v.0 == index)
+            .ok_or_else(|| Error::Invalid("audio stream parameters".into()))?;
+        AudioDecoder::with_coding(info, trim, false, coding).map(drop)
+    }
     /// Plays the audio stream `index`, as `#` does when it reaches it. With the read-ahead
     /// worker it returns at once: the picture on screen holds until the new track lands
     /// (`take_jump`), and `audio_index` already names it.
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
-        if !self.stream_indices(StreamKind::Audio).any(|i| i == index) {
-            return Err(Error::Invalid("audio stream index".into()));
-        }
+        self.check_audio(index)?;
         let time = self.track_change_time();
         self.command_async(Command::SelectAudio(index, time), time)?;
         self.audio_index = Some(index);

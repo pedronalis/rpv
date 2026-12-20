@@ -107,6 +107,7 @@ pub struct Decoder {
     last: Option<Arc<Frame>>,
     golden: Option<Arc<Frame>>,
     altref: Option<Arc<Frame>>,
+    frame_pool: Vec<Frame>,
     sign_bias: [bool; 4],
     color: (u8, bool),
     out: VecDeque<VideoFrame>,
@@ -838,6 +839,7 @@ impl Decoder {
             last: None,
             golden: None,
             altref: None,
+            frame_pool: Vec::new(),
             sign_bias: [false; 4],
             color: (5, false),
             out: VecDeque::new(),
@@ -943,7 +945,10 @@ impl Decoder {
         let gstride = mbw + 1;
         let mut grid = vec![Mb::default(); (mbh + 1) * gstride];
         let mut above_ctx = vec![[0u8; 9]; mbw];
-        let mut frame = Frame::new(mbw * 16, mbh * 16);
+        let fw = mbw * 16;
+        let fh = mbh * 16;
+        self.frame_pool.retain(|f| f.width == fw && f.height == fh);
+        let mut frame = self.frame_pool.pop().unwrap_or_else(|| Frame::new(fw, fh));
         let bilinear = profile != 0;
         let refs = [
             None,
@@ -1013,7 +1018,12 @@ impl Decoder {
             }
         }
 
-        if std::env::var("RPV_VP8_NOFILTER").is_err() && self.loop_filter.level != 0 {
+        drop(refs);
+
+        static NO_FILTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*NO_FILTER.get_or_init(|| std::env::var("RPV_VP8_NOFILTER").is_ok())
+            && self.loop_filter.level != 0
+        {
             for row in 0..mbh {
                 for col in 0..mbw {
                     let mb = grid[(row + 1) * gstride + col + 1];
@@ -1083,6 +1093,13 @@ impl Decoder {
         self.last = new_last;
         self.golden = new_golden;
         self.altref = new_altref;
+        for old in [old_last, old_golden, old_altref].into_iter().flatten() {
+            if let Ok(reclaimed) = Arc::try_unwrap(old)
+                && self.frame_pool.len() < 4
+            {
+                self.frame_pool.push(reclaimed);
+            }
+        }
 
         if !references.refresh_entropy {
             self.probs = saved;
@@ -1104,5 +1121,56 @@ impl Decoder {
             self.out.push_back(vf);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn ivf_packets() -> Vec<(Vec<u8>, i64)> {
+        let raw = include_bytes!("../tests/data/tiny.ivf");
+        let mut at = 32usize;
+        let mut out = Vec::new();
+        while at + 12 <= raw.len() {
+            let len = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
+            let pts = i64::from_le_bytes(raw[at + 4..at + 12].try_into().unwrap());
+            at += 12;
+            out.push((raw[at..at + len].to_vec(), pts));
+            at += len;
+        }
+        out
+    }
+
+    #[test]
+    fn recycled_poisoned_frame_matches_fresh_and_drops_mismatched_size() {
+        let frames = ivf_packets();
+        let mut fresh = Decoder::new();
+        let mut pooled = Decoder::new();
+
+        let mut wrong = Frame::new(16, 16);
+        wrong.y.fill(0x55);
+        let mut poisoned = Frame::new(80, 64);
+        poisoned.y.fill(0xAA);
+        poisoned.u.fill(0xAA);
+        poisoned.v.fill(0xAA);
+        pooled.frame_pool.push(wrong);
+        pooled.frame_pool.push(poisoned);
+
+        for (i, (pkt, pts)) in frames.iter().enumerate() {
+            fresh.decode(pkt, *pts).unwrap();
+            pooled.decode(pkt, *pts).unwrap();
+            if i == 0 {
+                assert!(pooled.frame_pool.is_empty());
+            }
+            let a = fresh.receive().unwrap();
+            let b = pooled.receive().unwrap();
+            assert_eq!(a.width, b.width);
+            assert_eq!(a.height, b.height);
+            assert_eq!(a.planes.len(), b.planes.len());
+            for (pa, pb) in a.planes.iter().zip(&b.planes) {
+                assert_eq!(pa.data, pb.data);
+            }
+        }
     }
 }

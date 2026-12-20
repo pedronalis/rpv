@@ -9,7 +9,7 @@
 24 24 3 prelu p2 l
 16 3 3
 24 3 3 add addy p2 l
-32 12 3 shuffle2xadd
+32 12 3 shuffle2xadd p2 l
 40 40 3
 40 40 1 attn
 160 40 1
@@ -19,38 +19,38 @@
 12 40 3 f
 3 16 3 f prelu
 3 24 3 f prelu p2
-3 32 3 f prelu
+3 32 3 f prelu p2
 3 16 3 f s2 lrelu
 16 16 2
-16 96 3 s2 x1 lrelu
-96 192 3 s2 x1 lrelu
-192 192 3 x1 res lrelu
-192 208 2 x1
+16 96 3 s2 x1 lrelu p4
+96 192 3 s2 x1 lrelu p4
+192 192 3 x1 res lrelu p2 l
+192 208 2 x1 p4
 28 64 3 s2 x1 lrelu
-64 128 3 s2 x4 lrelu
-128 128 3 x4 res lrelu
-128 208 2 x4
+64 128 3 s2 x4 lrelu p2
+128 128 3 x4 res lrelu p2 l
+128 208 2 x4 p2
 28 48 3 s2 x1 lrelu
-48 96 3 s2 x1 lrelu
-96 96 3 x4 res lrelu
-96 208 2 x4
-28 32 3 s2 lrelu
-32 64 3 s2 x4 lrelu
-64 64 3 x4 res lrelu
-64 208 2 x4
+48 96 3 s2 x1 lrelu p4
+96 96 3 x4 res lrelu p2 l
+96 208 2 x4 p2
+28 32 3 s2 lrelu p2
+32 64 3 s2 x4 lrelu p2
+64 64 3 x4 res lrelu p2 l
+64 208 2 x4 p2
 28 16 3 s2 lrelu
 16 32 3 s2 lrelu
-32 208 2 x4
+32 208 2 x4 p2
 16 96 3 f s2 x1
 28 64 3 f s2 x1
 28 48 3 f s2 x1
 28 32 3 f s2
 28 16 3 f s2
-32 80 2 x4
-20 48 3 s2 x1 lrelu
+32 80 2 x4 p2
+20 48 3 s2 x1 lrelu p4
 20 48 3 f s2 x1
-32 32 3 s2 lrelu
-32 96 2 x4
+32 32 3 s2 lrelu p2
+32 96 2 x4 p2
 3 64 3 f prelu p2 n
-64 64 3 prelu x4 n
-64 12 3 shuffle2xadd n
+64 64 3 prelu x4 p2 l n
+64 12 3 shuffle2xadd p2 l n

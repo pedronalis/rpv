@@ -546,6 +546,7 @@ struct Run {
     /// `step` calls: a card that cannot keep up loses draws (the first slice's fence is waited for and
     /// the next present sits behind the previous slice), so refreshes pass with no `step`.
     began_ns: u64,
+    proof_dump_ns: u64,
 }
 
 /// One run at a time, for the frame that follows the one on screen.
@@ -733,7 +734,15 @@ impl Scheduler {
             next: 0,
             flying: false,
             began_ns: now_ns,
+            proof_dump_ns: 0,
         });
+    }
+    /// Dumps are synchronous on this scheduler's drawing thread. Only a run
+    /// already in flight can overlap one.
+    pub fn proof_dump(&mut self, ns: u64) {
+        if let Some(run) = &mut self.run {
+            run.proof_dump_ns = run.proof_dump_ns.saturating_add(ns);
+        }
     }
     /// The slice to record in this refresh, if a run is in flight and has any left.
     pub fn step(&mut self) -> Option<Step> {
@@ -784,20 +793,23 @@ impl Scheduler {
             // for (an invented one, or a frame decoded too late to start) says nothing of the
             // network's speed, and counting it gave the network up on every pan over 48 pictures.
             let own = self.run.as_ref().filter(|r| r.id == id);
-            if !fresh && own.is_some() {
+            if let Some(run) = own.filter(|_| !fresh) {
                 // Fair: this frame's own run began at least one refresh period per slice before
                 // now (a run of N slices begun while frame k is shown is ready for frame k+1 shown
                 // N refreshes later) and still missed. Any other late frame is the presentation
                 // catching up.
                 let needed = (self.slices.len() as u64).saturating_mul(refresh_ns);
-                let fair = refresh_ns > 0
-                    && own.is_some_and(|r| now_ns.saturating_sub(r.began_ns) >= needed);
-                self.late += 1;
-                self.late_in_a_row += 1;
-                if fair {
-                    self.fair_late_in_a_row += 1;
+                let elapsed = now_ns.saturating_sub(run.began_ns);
+                let fair = refresh_ns > 0 && elapsed.saturating_sub(run.proof_dump_ns) >= needed;
+                // A dump must neither hide real lateness nor retire a fast network.
+                if run.proof_dump_ns == 0 || fair {
+                    self.late += 1;
+                    self.late_in_a_row += 1;
+                    if fair {
+                        self.fair_late_in_a_row += 1;
+                    }
+                    self.late_frame = Some(id);
                 }
-                self.late_frame = Some(id);
             }
             // A run for any other frame is stale by now (the one ahead starts after this call);
             // so is a finished output nobody showed. Not the frame still offered next: the same
@@ -3031,6 +3043,21 @@ mod tests {
             late(&mut s);
             assert_eq!(s.settled_late(), n == 3, "after {n} more");
         }
+    }
+
+    #[test]
+    fn proof_dump_only_discounts_time_spent_in_the_dump() {
+        let mut s = Scheduler::new(vec![0..1, 1..2]);
+        s.show(1, false, 0, R, None);
+        for i in 2..=51 {
+            s.begin(i, 0);
+            s.proof_dump(5 * R);
+            let now = if i < 51 { 7 * R - 1 } else { 7 * R };
+            s.show(i, false, now, R, None);
+            assert!(!s.settled_late());
+        }
+        assert_eq!((s.late_in_a_row, s.fair_late_in_a_row), (1, 1));
+        assert_eq!(s.counts(), (0, 1));
     }
 
     #[test]

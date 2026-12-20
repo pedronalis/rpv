@@ -242,7 +242,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
     for (name, source) in rife_wgsl::passes() {
         let label = format!("nn-rife-{name}.spv.z");
-        let (spv, hash) = compile(&source, &label, (1, 0));
+        let spv_ver = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+            (1, 6)
+        } else {
+            (1, 0)
+        };
+        let (spv, hash) = compile(&source, &label, spv_ver);
         push_hash(&mut rife_acc, &label, &hash);
         std::fs::write(out.join(&label), spv).unwrap();
     }
@@ -257,20 +262,6 @@ fn main() {
         let (spv, hash) = compile(&source, &label, spv_ver);
         push_hash(&mut rife_acc, &label, &hash);
         std::fs::write(out.join(&label), spv).unwrap();
-    }
-    for file in [
-        "camflow-v1.json",
-        "cam_head.rpvnn",
-        "cam_block0.rpvnn",
-        "cam_block1.rpvnn",
-        "cam_block2.rpvnn",
-        "cam_block3.rpvnn",
-    ] {
-        let src = format!("../../lab/nn/camflow/bundle/{file}");
-        println!("cargo:rerun-if-changed={src}");
-        let raw = std::fs::read(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
-        let comp = miniz_oxide::deflate::compress_to_vec(&raw, 6);
-        std::fs::write(out.join(format!("{file}.z")), comp).unwrap();
     }
     println!("cargo:rerun-if-changed=src/coop_spv.rs");
     let coop_hash = sha256::sha256(&std::fs::read("src/coop_spv.rs").unwrap());

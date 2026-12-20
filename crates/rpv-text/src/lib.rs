@@ -122,19 +122,20 @@ fn rasterize(path: &Path) -> Bitmap {
             alpha: vec![],
         };
     }
-    let points = || path.edges.iter().flat_map(|&(a, b)| [a, b]);
-    let left = points().map(|p| p.0).fold(f32::INFINITY, f32::min).floor() as i32 - 2;
-    let top = points().map(|p| p.1).fold(f32::INFINITY, f32::min).floor() as i32 - 2;
-    let right = points()
-        .map(|p| p.0)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil() as i32
-        + 2;
-    let bottom = points()
-        .map(|p| p.1)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil() as i32
-        + 2;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(a, b) in &path.edges {
+        min_x = min_x.min(a.0).min(b.0);
+        max_x = max_x.max(a.0).max(b.0);
+        min_y = min_y.min(a.1).min(b.1);
+        max_y = max_y.max(a.1).max(b.1);
+    }
+    let left = min_x.floor() as i32 - 2;
+    let top = min_y.floor() as i32 - 2;
+    let right = max_x.ceil() as i32 + 2;
+    let bottom = max_y.ceil() as i32 + 2;
     let width = (right - left).max(0) as u32;
     let height = (bottom - top).max(0) as u32;
     if width > 8192 || height > 8192 {
@@ -146,18 +147,37 @@ fn rasterize(path: &Path) -> Bitmap {
             alpha: vec![],
         };
     }
+    type RowEdge = ((f32, f32), (f32, f32), f32, i32);
     let mut coverage = vec![0.0f32; (width * height) as usize];
     let mut intersections = Vec::new();
+    let mut row_edges: Vec<RowEdge> = Vec::new();
     for row in 0..height {
+        let row_top = top as f32 + row as f32;
+        let row_min_sub = row_top + 0.5 / 8.0;
+        let row_max_sub = row_top + 7.5 / 8.0;
+        row_edges.clear();
+        for &(a, b) in &path.edges {
+            let (e_min, e_max, dir) = if b.1 > a.1 {
+                (a.1, b.1, 1)
+            } else if a.1 > b.1 {
+                (b.1, a.1, -1)
+            } else {
+                continue;
+            };
+            if e_min <= row_max_sub && e_max > row_min_sub {
+                row_edges.push((a, b, (b.0 - a.0) / (b.1 - a.1), dir));
+            }
+        }
+        if row_edges.is_empty() {
+            continue;
+        }
+        let row_base = (row * width) as usize;
         for sub in 0..8 {
-            let y = top as f32 + row as f32 + (sub as f32 + 0.5) / 8.0;
+            let y = row_top + (sub as f32 + 0.5) / 8.0;
             intersections.clear();
-            for &(a, b) in &path.edges {
+            for &(a, b, dx_dy, dir) in &row_edges {
                 if (a.1 <= y && b.1 > y) || (b.1 <= y && a.1 > y) {
-                    intersections.push((
-                        a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1),
-                        if b.1 > a.1 { 1 } else { -1 },
-                    ));
+                    intersections.push((a.0 + (y - a.1) * dx_dy, dir));
                 }
             }
             intersections.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -173,7 +193,7 @@ fn rasterize(path: &Path) -> Bitmap {
                     let a = (start - left as f32).max(0.0);
                     let b = (x - left as f32).min(width as f32);
                     for col in a.floor() as u32..(b.ceil() as u32).min(width) {
-                        coverage[(row * width + col) as usize] +=
+                        coverage[row_base + col as usize] +=
                             (b.min(col as f32 + 1.0) - a.max(col as f32)).clamp(0.0, 1.0) / 8.0;
                     }
                 }
@@ -231,6 +251,10 @@ pub struct Font {
     /// Font bytes, shared between instances of one file.
     data: std::sync::Arc<[u8]>,
     face: u32,
+    shaper_data: harfrust::ShaperData,
+    shaper_instance: Option<harfrust::ShaperInstance>,
+    unicode_buffer: Option<harfrust::UnicodeBuffer>,
+    shaped_scratch: Vec<(u32, i32, i32, i32)>,
     /// Variation axis values (`wght`, `opsz`, ...); empty means the font's default instance.
     variations: Vec<(String, f32)>,
     /// OpenType features applied to the whole run (for example `tnum`).
@@ -247,9 +271,15 @@ impl Font {
     pub fn new_face(data: impl Into<std::sync::Arc<[u8]>>, face: u32) -> Result<Self> {
         let data = data.into();
         FontRef::from_index(&data, face).map_err(|e| e.to_string())?;
+        let hf_face = harfrust::FontRef::from_index(&data, face).map_err(|e| e.to_string())?;
+        let shaper_data = harfrust::ShaperData::new(&hf_face);
         Ok(Self {
             data,
             face,
+            shaper_data,
+            shaper_instance: None,
+            unicode_buffer: None,
+            shaped_scratch: Vec::new(),
             variations: Vec::new(),
             features: Vec::new(),
             lossy: false,
@@ -280,18 +310,12 @@ impl Font {
         }
         let face =
             harfrust::FontRef::from_index(&self.data, self.face).map_err(|e| e.to_string())?;
-        let data = harfrust::ShaperData::new(&face);
-        let instance = harfrust::ShaperInstance::from_variations(
-            &face,
-            self.variations
-                .iter()
-                .map(|(tag, value)| (tag.as_str(), *value)),
-        );
-        let shaper = data
+        let shaper = self
+            .shaper_data
             .shaper(&face)
-            .instance((!self.variations.is_empty()).then_some(&instance))
+            .instance(self.shaper_instance.as_ref())
             .build();
-        let mut buffer = harfrust::UnicodeBuffer::new();
+        let mut buffer = self.unicode_buffer.take().unwrap_or_default();
         buffer.push_str(text);
         buffer.guess_segment_properties();
         let glyphs = shaper.shape(
@@ -300,23 +324,34 @@ impl Font {
                 .scale(Some((size * 64.0) as i32))
                 .features(&self.features),
         );
-        let shaped: Vec<_> = glyphs
-            .glyph_infos()
-            .iter()
-            .zip(glyphs.glyph_positions())
-            .map(|(i, p)| (i.glyph_id, p.x_advance, p.x_offset, p.y_offset))
-            .collect();
+        self.shaped_scratch.clear();
+        self.shaped_scratch.extend(
+            glyphs
+                .glyph_infos()
+                .iter()
+                .zip(glyphs.glyph_positions())
+                .map(|(i, p)| (i.glyph_id, p.x_advance, p.x_offset, p.y_offset)),
+        );
+        self.unicode_buffer = Some(glyphs.clear());
         let mut x = 0.0;
         let mut quads = Vec::new();
-        for (id, advance, dx, dy) in shaped {
+        let shaped = std::mem::take(&mut self.shaped_scratch);
+        for &(id, advance, dx, dy) in &shaped {
             if id == 0 {
                 if self.lossy {
                     x += advance as f32 / 64.0;
                     continue;
                 }
+                self.shaped_scratch = shaped;
                 return Err("font has a missing glyph".into());
             }
-            let glyph = self.glyph(id, size)?;
+            let glyph = match self.glyph(id, size) {
+                Ok(glyph) => glyph,
+                Err(err) => {
+                    self.shaped_scratch = shaped;
+                    return Err(err);
+                }
+            };
             if glyph.width > 0 {
                 quads.push(Quad {
                     x: (x + dx as f32 / 64.0).round() as i32 + glyph.left,
@@ -331,6 +366,7 @@ impl Font {
             }
             x += advance as f32 / 64.0;
         }
+        self.shaped_scratch = shaped;
         Ok(Layout {
             quads,
             advance: x,
@@ -472,6 +508,20 @@ impl Font {
         let axes: Vec<(String, f32)> = axes.iter().map(|&(t, v)| (t.to_owned(), v)).collect();
         if self.variations != axes {
             self.variations = axes;
+            self.shaper_instance = if self.variations.is_empty() {
+                None
+            } else {
+                harfrust::FontRef::from_index(&self.data, self.face)
+                    .ok()
+                    .map(|face| {
+                        harfrust::ShaperInstance::from_variations(
+                            &face,
+                            self.variations
+                                .iter()
+                                .map(|(tag, value)| (tag.as_str(), *value)),
+                        )
+                    })
+            };
             self.cache.clear();
             self.atlas.alpha.fill(0);
             self.atlas.x = 0;

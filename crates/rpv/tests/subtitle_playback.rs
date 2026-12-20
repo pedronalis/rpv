@@ -216,7 +216,7 @@ fn seek_preserves_a_future_cue_stored_before_the_video_seek_cluster() {
         media
             .subtitle_cues()
             .iter()
-            .any(|c| c.start == 14.0 && c.text.contains("Legenda")),
+            .any(|c| c.start == 14.0 && c.plain_text().contains("Legenda")),
         "the future cue was before the physical video seek point"
     );
     std::fs::remove_file(path).unwrap();

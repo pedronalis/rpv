@@ -249,6 +249,7 @@ pub struct Decoder {
     draining: bool,
     decoded_pictures: usize,
     h263: bool,
+    spark: bool,
 }
 
 impl Default for Decoder {
@@ -274,6 +275,15 @@ impl Decoder {
             draining: false,
             decoded_pictures: 0,
             h263: false,
+            spark: false,
+        }
+    }
+
+    /// FLV tags each contain one complete Sorenson Spark picture.
+    pub fn spark() -> Self {
+        Self {
+            spark: true,
+            ..Self::new()
         }
     }
 
@@ -376,16 +386,20 @@ impl Decoder {
 
     fn parse_buffer(&mut self) -> Result<()> {
         let data = std::mem::take(&mut self.buffer);
+        self.parse_buffer_data(&data)
+    }
+
+    fn parse_buffer_data(&mut self, data: &[u8]) -> Result<()> {
         let mut pos = 0usize;
-        while let Some((at, code)) = find_start_code(&data, pos) {
+        while let Some((at, code)) = find_start_code(data, pos) {
             match code {
                 0x20 => {
-                    let end = find_next_marker(&data, at + 4).unwrap_or(data.len());
+                    let end = find_next_marker(data, at + 4).unwrap_or(data.len());
                     self.parse_vol(&data[at + 4..end])?;
                     pos = end;
                 }
                 0xb6 => {
-                    let end = find_next_marker(&data, at + 4).unwrap_or(data.len());
+                    let end = find_next_marker(data, at + 4).unwrap_or(data.len());
                     self.decode_vop(&data[at + 4..end], self.buffer_pts)?;
                     pos = end;
                 }
@@ -418,7 +432,11 @@ impl Decoder {
 
     fn decode_h263_frame(&mut self, data: &[u8]) -> Result<()> {
         let mut br = Bits::new(data);
-        let header = parse_h263_header(&mut br)?;
+        let (header, disposable, extended) = if self.spark {
+            parse_spark_header(&mut br)?
+        } else {
+            (parse_h263_header(&mut br)?, false, false)
+        };
         let width = header.width;
         let height = header.height;
         let resized = self
@@ -458,10 +476,13 @@ impl Decoder {
             sprite: None,
         };
         let mut picture = Picture::new(&seq, time, self.buffer_pts);
-        picture.decode_h263(&vop, &mut br, forward)?;
+        picture.decode_h263(&vop, &mut br, forward, extended)?;
+        if self.spark && br.position() > data.len() * 8 {
+            return Err(Error::Invalid("truncated Spark picture".into()));
+        }
         let frame = Arc::new(picture.finish());
         self.queue_frame(frame.clone())?;
-        if header.pict_type != 3 {
+        if !disposable && header.pict_type != 3 {
             self.ref_a = self.ref_b.take().or(self.ref_a.take());
             self.ref_b = Some(frame);
         }
@@ -527,7 +548,8 @@ impl VideoDecoder for Decoder {
         // References and queued pictures are Arc-backed; rollback copies no pixels.
         let mut next = self.clone();
         next.flushed = false;
-        if !next.h263
+        if !next.spark
+            && !next.h263
             && next.seq.is_none()
             && pkt.data.len() >= 4
             && pkt.data[0] == 0
@@ -544,8 +566,12 @@ impl VideoDecoder for Decoder {
             next.packet_dts = Some(dts);
             next.output_dts = Some(dts);
         }
-        if next.h263 {
+        if next.spark {
+            next.decode_h263_frame(&pkt.data)?;
+        } else if next.h263 {
             next.parse_h263_buffer(&pkt.data)?;
+        } else if next.buffer.is_empty() {
+            next.parse_buffer_data(&pkt.data)?;
         } else {
             next.buffer.extend_from_slice(&pkt.data);
             next.parse_buffer()?;
@@ -590,7 +616,11 @@ impl VideoDecoder for Decoder {
     }
 
     fn flush(&mut self) {
-        *self = Self::new();
+        *self = if self.spark {
+            Self::spark()
+        } else {
+            Self::new()
+        };
     }
 }
 
@@ -612,7 +642,9 @@ impl Decoder {
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, u8)> {
     let mut i = from;
     while i + 4 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+        let rel = data[i..data.len() - 3].iter().position(|&b| b == 0)?;
+        i += rel;
+        if data[i + 1] == 0 && data[i + 2] == 1 {
             return Some((i, data[i + 3]));
         }
         i += 1;
@@ -641,6 +673,55 @@ fn h263_format(format: u32) -> Option<(usize, usize)> {
         5 => Some((1408, 1152)),
         _ => None,
     }
+}
+
+/// SWF File Format, Sorenson H.263 picture layer. A disposable P frame
+/// displays normally but must not replace the last prediction reference.
+fn parse_spark_header(br: &mut Bits<'_>) -> Result<(H263Header, bool, bool)> {
+    if br.bits(17) != 1 {
+        return Err(Error::Invalid("bad Spark start code".into()));
+    }
+    let version = br.bits(5);
+    if version > 1 {
+        return Err(Error::Unsupported("Spark version".into()));
+    }
+    br.skip(8); // temporal reference
+    let (width, height) = match br.bits(3) {
+        0 => (br.bits(8), br.bits(8)),
+        1 => (br.bits(16), br.bits(16)),
+        2 => (352, 288),
+        3 => (176, 144),
+        4 => (128, 96),
+        5 => (320, 240),
+        6 => (160, 120),
+        _ => return Err(Error::Invalid("bad Spark size code".into())),
+    };
+    let kind = br.bits(2);
+    br.skip(1); // advisory deblocking flag
+    let qscale = br.bits(5) as u8;
+    for i in 0..=1024 {
+        if br.bit() == 0 {
+            break;
+        }
+        if i == 1024 {
+            return Err(Error::Invalid("runaway Spark PEI".into()));
+        }
+        br.skip(8);
+    }
+    if width == 0 || height == 0 || kind == 3 || qscale == 0 || br.position() >= br.byte_len() * 8 {
+        return Err(Error::Invalid("invalid Spark picture header".into()));
+    }
+    Ok((
+        H263Header {
+            width: width as usize,
+            height: height as usize,
+            pict_type: if kind == 0 { 1 } else { 2 },
+            qscale,
+            no_rounding: false,
+        },
+        kind == 2,
+        version == 1,
+    ))
 }
 
 /// H.263 short header picture layer (ITU-T Recommendation H.263, 5.1).

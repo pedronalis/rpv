@@ -10,6 +10,32 @@
 
 pub use crate::simd::{chroma_block, luma_block};
 
+/// Borrowed row or band slice of a reference picture: 8-bit pictures store packed `u8`,
+/// while 10-bit pictures store `u16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleSlice<'a> {
+    U8(&'a [u8]),
+    U16(&'a [u16]),
+}
+
+impl<'a> SampleSlice<'a> {
+    #[inline(always)]
+    pub fn get(&self, idx: usize) -> u16 {
+        match self {
+            SampleSlice::U8(s) => u16::from(s[idx]),
+            SampleSlice::U16(s) => s[idx],
+        }
+    }
+
+    #[cfg(test)]
+    pub fn to_u16_vec(self) -> Vec<u16> {
+        match self {
+            SampleSlice::U8(s) => s.iter().copied().map(u16::from).collect(),
+            SampleSlice::U16(s) => s.to_vec(),
+        }
+    }
+}
+
 /// Where the samples of a reference picture live.
 pub enum Planes<'a> {
     /// Contiguous planes (`stride` and `chroma_stride` samples per row).
@@ -41,7 +67,7 @@ pub struct RefPic<'a> {
 /// Largest source window: a 16 sample partition plus the six-tap halo.
 pub(crate) const TILE: usize = 21;
 /// Row capacity of the scratch tile (window width, rounded up).
-pub(crate) const TILE_W: usize = 24;
+pub(crate) const TILE_W: usize = 32;
 
 impl<'a> RefPic<'a> {
     /// The chroma sample that the partition at luma `(x, y)` with luma vector `mv` starts from,
@@ -65,9 +91,15 @@ impl<'a> RefPic<'a> {
         (1i32 << self.depth) - 1
     }
 
+    /// Whether this reference stores 8-bit packed `u8` planes.
+    #[inline(always)]
+    pub(crate) fn is_u8(&self) -> bool {
+        matches!(self.planes, Planes::Banded(d) if d.is_u8())
+    }
+
     /// Row `y` of plane `p` (0 luma, 1 Cb, 2 Cr), starting at column 0.
     #[inline]
-    pub fn row(&self, p: usize, y: usize) -> &'a [u16] {
+    pub fn row(&self, p: usize, y: usize) -> SampleSlice<'a> {
         match self.planes {
             Planes::Flat { luma, cb, cr } => {
                 let (data, stride) = match p {
@@ -75,7 +107,7 @@ impl<'a> RefPic<'a> {
                     1 => (cb, self.chroma_stride),
                     _ => (cr, self.chroma_stride),
                 };
-                &data[y * stride..]
+                SampleSlice::U16(&data[y * stride..])
             }
             Planes::Banded(decoded) => decoded.row(p, y),
         }
@@ -116,7 +148,7 @@ impl<'a> RefPic<'a> {
     /// 8-240 and 8-229), each `len` samples from column `xs`, which the caller has checked lie
     /// inside the plane. A banded picture is resolved once per band, not once per row.
     #[inline(always)]
-    pub(crate) fn rows(
+    pub(crate) fn rows_u16(
         &self,
         p: usize,
         height: usize,
@@ -125,16 +157,13 @@ impl<'a> RefPic<'a> {
         n: usize,
         out: &mut [&'a [u16]; TILE],
     ) {
-        let last = height as i32 - 1;
-        let out = &mut out[..n];
-        let (data, shift, stride, decoded) = match self.planes {
+        let (flat, shift, stride, decoded) = match self.planes {
             Planes::Flat { luma, cb, cr } => {
                 let (data, stride) = match p {
                     0 => (luma, self.stride),
                     1 => (cb, self.chroma_stride),
                     _ => (cr, self.chroma_stride),
                 };
-                // One band holding the whole plane.
                 (data, usize::BITS - 1, stride, None)
             }
             Planes::Banded(decoded) => {
@@ -142,37 +171,59 @@ impl<'a> RefPic<'a> {
                 (&[][..], shift, stride, Some(decoded))
             }
         };
-        let mask = (1usize << shift) - 1;
-        let mut i = 0;
-        while i < n {
-            let yi = ys + i as i32;
-            let y = yi.clamp(0, last) as usize;
-            let band = y >> shift;
-            let data = match decoded {
-                Some(decoded) => decoded.band_plane(p, band),
-                None => data,
-            };
-            // Rows outside the plane repeat its edge row one at a time; rows inside run to the
-            // end of the band or of the plane.
-            let end = if yi != y as i32 {
-                i + 1
-            } else {
-                let band_end = ((band + 1) << shift).min(height);
-                n.min(i + (band_end - y))
-            };
-            let mut at = (y & mask) * stride + xs;
-            for r in &mut out[i..end] {
-                *r = &data[at..at + len];
-                at += stride;
-            }
-            i = end;
-        }
+        fill_plane_rows(
+            decoded,
+            flat,
+            p,
+            height,
+            shift,
+            stride,
+            (xs, len),
+            ys,
+            n,
+            out,
+            |d, pl, band| match d.band_plane(pl, band) {
+                SampleSlice::U16(s) => s,
+                SampleSlice::U8(_) => unreachable!("rows_u16 called on u8 picture"),
+            },
+        );
+    }
+
+    #[inline(always)]
+    pub(crate) fn rows_u8(
+        &self,
+        p: usize,
+        height: usize,
+        (xs, len): (usize, usize),
+        ys: i32,
+        n: usize,
+        out: &mut [&'a [u8]; TILE],
+    ) {
+        let Planes::Banded(decoded) = self.planes else {
+            unreachable!("rows_u8 called on non-banded picture");
+        };
+        let (shift, stride) = decoded.band_geometry(p);
+        fill_plane_rows(
+            Some(decoded),
+            &[],
+            p,
+            height,
+            shift,
+            stride,
+            (xs, len),
+            ys,
+            n,
+            out,
+            |d, pl, band| match d.band_plane(pl, band) {
+                SampleSlice::U8(s) => s,
+                SampleSlice::U16(_) => unreachable!("rows_u8 called on u16 picture"),
+            },
+        );
     }
 
     /// The `th` rows of `tw` samples of plane `p` whose top-left sample
     /// is `(x, y)`, with samples outside the `width`x`height` plane edge
-    /// replicated (equations 8-239, 8-240, 8-228 and 8-229). Whole tile rows are copied where the
-    /// picture has them: a fixed length costs less than a variable one.
+    /// replicated (equations 8-239, 8-240, 8-228 and 8-229).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(crate) fn window(
@@ -185,12 +236,22 @@ impl<'a> RefPic<'a> {
         th: usize,
         scratch: &mut [[u16; TILE_W]; TILE],
     ) {
-        let inside = x >= 0 && x as usize + TILE_W <= width;
+        let inside = x >= 0 && x as usize + tw <= width;
         if inside {
-            let mut rows: [&[u16]; TILE] = [&[]; TILE];
-            self.rows(p, height, (x as usize, TILE_W), y, th, &mut rows);
-            for (dst, src) in scratch.iter_mut().zip(&rows[..th]) {
-                dst.copy_from_slice(src);
+            if self.is_u8() {
+                let mut rows: [&[u8]; TILE] = [&[]; TILE];
+                self.rows_u8(p, height, (x as usize, tw), y, th, &mut rows);
+                for (dst, src) in scratch.iter_mut().zip(&rows[..th]) {
+                    for (d, &s) in dst[..tw].iter_mut().zip(*src) {
+                        *d = u16::from(s);
+                    }
+                }
+            } else {
+                let mut rows: [&[u16]; TILE] = [&[]; TILE];
+                self.rows_u16(p, height, (x as usize, tw), y, th, &mut rows);
+                for (dst, src) in scratch.iter_mut().zip(&rows[..th]) {
+                    dst[..tw].copy_from_slice(src);
+                }
             }
             return;
         }
@@ -230,9 +291,19 @@ impl<'a> RefPic<'a> {
             };
             let end = (((band + 1) << shift) - 1).min(y1);
             let mut at = (y & mask) * stride;
-            for _ in y..=end {
-                crate::simd::prefetch(&data[at + x0..=at + x1]);
-                at += stride;
+            match data {
+                SampleSlice::U8(data) => {
+                    for _ in y..=end {
+                        crate::simd::prefetch(&data[at + x0..=at + x1]);
+                        at += stride;
+                    }
+                }
+                SampleSlice::U16(data) => {
+                    for _ in y..=end {
+                        crate::simd::prefetch(&data[at + x0..=at + x1]);
+                        at += stride;
+                    }
+                }
             }
             y = end + 1;
         }
@@ -252,11 +323,61 @@ impl<'a> RefPic<'a> {
     ) {
         let clamp_y = |i: usize| (y + i as i32).clamp(0, height as i32 - 1) as usize;
         for (i, dst) in scratch.iter_mut().enumerate().take(th) {
-            let src = self.row(p, clamp_y(i));
-            for (t, d) in dst.iter_mut().enumerate().take(tw) {
-                *d = src[(x + t as i32).clamp(0, width as i32 - 1) as usize];
+            match self.row(p, clamp_y(i)) {
+                SampleSlice::U8(src) => {
+                    for (t, d) in dst.iter_mut().enumerate().take(tw) {
+                        *d = u16::from(src[(x + t as i32).clamp(0, width as i32 - 1) as usize]);
+                    }
+                }
+                SampleSlice::U16(src) => {
+                    for (t, d) in dst.iter_mut().enumerate().take(tw) {
+                        *d = src[(x + t as i32).clamp(0, width as i32 - 1) as usize];
+                    }
+                }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fill_plane_rows<'a, T>(
+    decoded: Option<&'a crate::Decoded>,
+    flat: &'a [T],
+    p: usize,
+    height: usize,
+    shift: u32,
+    stride: usize,
+    (xs, len): (usize, usize),
+    ys: i32,
+    n: usize,
+    out: &mut [&'a [T]; TILE],
+    get_band: impl Fn(&'a crate::Decoded, usize, usize) -> &'a [T],
+) {
+    let last = height as i32 - 1;
+    let out = &mut out[..n];
+    let mask = (1usize << shift) - 1;
+    let mut i = 0;
+    while i < n {
+        let yi = ys + i as i32;
+        let y = yi.clamp(0, last) as usize;
+        let band = y >> shift;
+        let data = match decoded {
+            Some(decoded) => get_band(decoded, p, band),
+            None => flat,
+        };
+        let end = if yi != y as i32 {
+            i + 1
+        } else {
+            let band_end = ((band + 1) << shift).min(height);
+            n.min(i + (band_end - y))
+        };
+        let mut at = (y & mask) * stride + xs;
+        for r in &mut out[i..end] {
+            *r = &data[at..at + len];
+            at += stride;
+        }
+        i = end;
     }
 }
 
@@ -281,7 +402,7 @@ fn pred_luma(pic: &RefPic, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
             cx.clamp(0, pic.width as i32 - 1),
             cy.clamp(0, pic.height as i32 - 1),
         );
-        i32::from(pic.row(0, cy as usize)[cx as usize])
+        i32::from(pic.row(0, cy as usize).get(cx as usize))
     };
     match (fx, fy) {
         (0, 0) => at(x, y),

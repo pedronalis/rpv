@@ -327,68 +327,84 @@ fn flush_text(literal: &mut String, spans: &mut Vec<Span>) {
     }
 }
 
-/// Tag names in libass's matching order. The boolean is `true` for tags whose arguments must be
-/// parenthesized; those do not consume the text up to the next backslash.
-const TAG_NAMES: &[(&str, bool)] = &[
-    ("xbord", false),
-    ("ybord", false),
-    ("xshad", false),
-    ("yshad", false),
-    ("fax", false),
-    ("fay", false),
-    ("iclip", true),
-    ("blur", false),
-    ("fscx", false),
-    ("fscy", false),
-    ("fsc", false),
-    ("fsp", false),
-    ("fs", false),
-    ("bord", false),
-    ("move", true),
-    ("frx", false),
-    ("fry", false),
-    ("frz", false),
-    ("fr", false),
-    ("fn", false),
-    ("alpha", false),
-    ("an", false),
-    ("a", false),
-    ("pos", true),
-    ("fade", true),
-    ("fad", true),
-    ("org", true),
-    ("t", true),
-    ("clip", true),
-    ("c", false),
-    ("1c", false),
-    ("2c", false),
-    ("3c", false),
-    ("4c", false),
-    ("1a", false),
-    ("2a", false),
-    ("3a", false),
-    ("4a", false),
-    ("r", false),
-    ("be", false),
-    ("b", false),
-    ("i", false),
-    ("kt", false),
-    ("kf", false),
-    ("K", false),
-    ("ko", false),
-    ("k", false),
-    ("shad", false),
-    ("s", false),
-    ("u", false),
-    ("pbo", false),
-    ("p", false),
-    ("q", false),
-    ("fe", false),
-];
+// First-byte dispatch matching canonical ASS tag order (longest prefix first per byte).
 
 const MAX_VALID_ARGS: usize = 7;
 /// `\t(...)` nests through `parse_tags`; a crafted script must not recurse without bound.
 const MAX_TAG_DEPTH: usize = 32;
+
+struct TagArgs {
+    items: [(usize, usize); MAX_VALID_ARGS + 1],
+    len: usize,
+}
+
+impl TagArgs {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            items: [(0, 0); MAX_VALID_ARGS + 1],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        &self.items[..self.len]
+    }
+}
+
+#[inline]
+fn find_tag(tail: &str) -> Option<(&'static str, bool)> {
+    let candidates: &[(&str, bool)] = match *tail.as_bytes().first()? {
+        b'1' => &[("1c", false), ("1a", false)],
+        b'2' => &[("2c", false), ("2a", false)],
+        b'3' => &[("3c", false), ("3a", false)],
+        b'4' => &[("4c", false), ("4a", false)],
+        b'a' => &[("alpha", false), ("an", false), ("a", false)],
+        b'b' => &[
+            ("blur", false),
+            ("bord", false),
+            ("be", false),
+            ("b", false),
+        ],
+        b'c' => &[("clip", true), ("c", false)],
+        b'f' => &[
+            ("fax", false),
+            ("fay", false),
+            ("fscx", false),
+            ("fscy", false),
+            ("fsc", false),
+            ("fsp", false),
+            ("fs", false),
+            ("frx", false),
+            ("fry", false),
+            ("frz", false),
+            ("fr", false),
+            ("fn", false),
+            ("fade", true),
+            ("fad", true),
+            ("fe", false),
+        ],
+        b'i' => &[("iclip", true), ("i", false)],
+        b'k' => &[("kt", false), ("kf", false), ("ko", false), ("k", false)],
+        b'K' => &[("K", false)],
+        b'm' => &[("move", true)],
+        b'o' => &[("org", true)],
+        b'p' => &[("pos", true), ("pbo", false), ("p", false)],
+        b'q' => &[("q", false)],
+        b'r' => &[("r", false)],
+        b's' => &[("shad", false), ("s", false)],
+        b't' => &[("t", true)],
+        b'u' => &[("u", false)],
+        b'x' => &[("xbord", false), ("xshad", false)],
+        b'y' => &[("ybord", false), ("yshad", false)],
+        _ => return None,
+    };
+    candidates
+        .iter()
+        .find(|&&(name, _)| tail.starts_with(name))
+        .copied()
+}
 
 fn parse_tags(body: &str, out: &mut Vec<Tag>) {
     parse_tags_at(body, out, 0);
@@ -420,7 +436,7 @@ fn parse_tags_at(body: &str, out: &mut Vec<Tag>, depth: usize) {
         }
         let name_end = q;
 
-        let mut args: Vec<(usize, usize)> = Vec::new();
+        let mut args = TagArgs::new();
         let mut backslash_arg = false;
         if q < bytes.len() && bytes[q] == b'(' {
             q += 1;
@@ -454,8 +470,7 @@ fn parse_tags_at(body: &str, out: &mut Vec<Tag>, depth: usize) {
         }
 
         let tail = &body[name_at..name_end];
-        let Some(&(name, complex)) = TAG_NAMES.iter().find(|&&(name, _)| tail.starts_with(name))
-        else {
+        let Some((name, complex)) = find_tag(tail) else {
             p = q;
             continue;
         };
@@ -463,13 +478,13 @@ fn parse_tags_at(body: &str, out: &mut Vec<Tag>, depth: usize) {
         if !complex {
             push_arg(body, &mut args, after_name, name_end);
         }
-        apply_tag(name, body, &args, backslash_arg, out, depth);
+        apply_tag(name, body, args.as_slice(), backslash_arg, out, depth);
         p = q;
     }
 }
 
-fn push_arg(body: &str, args: &mut Vec<(usize, usize)>, start: usize, end: usize) {
-    if args.len() > MAX_VALID_ARGS {
+fn push_arg(body: &str, args: &mut TagArgs, start: usize, end: usize) {
+    if args.len > MAX_VALID_ARGS {
         return;
     }
     let mut end = end;
@@ -477,7 +492,8 @@ fn push_arg(body: &str, args: &mut Vec<(usize, usize)>, start: usize, end: usize
         end -= 1;
     }
     if end > start {
-        args.push((start, end));
+        args.items[args.len] = (start, end);
+        args.len += 1;
     }
 }
 
@@ -931,4 +947,132 @@ pub(crate) fn parse_int_radix(value: &str, radix: u32) -> i32 {
         magnitude as i128
     };
     signed.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_tag;
+
+    const CANONICAL_TAG_NAMES: &[(&str, bool)] = &[
+        ("xbord", false),
+        ("ybord", false),
+        ("xshad", false),
+        ("yshad", false),
+        ("fax", false),
+        ("fay", false),
+        ("iclip", true),
+        ("blur", false),
+        ("fscx", false),
+        ("fscy", false),
+        ("fsc", false),
+        ("fsp", false),
+        ("fs", false),
+        ("bord", false),
+        ("move", true),
+        ("frx", false),
+        ("fry", false),
+        ("frz", false),
+        ("fr", false),
+        ("fn", false),
+        ("alpha", false),
+        ("an", false),
+        ("a", false),
+        ("pos", true),
+        ("fade", true),
+        ("fad", true),
+        ("org", true),
+        ("t", true),
+        ("clip", true),
+        ("c", false),
+        ("1c", false),
+        ("2c", false),
+        ("3c", false),
+        ("4c", false),
+        ("1a", false),
+        ("2a", false),
+        ("3a", false),
+        ("4a", false),
+        ("r", false),
+        ("be", false),
+        ("b", false),
+        ("i", false),
+        ("kt", false),
+        ("kf", false),
+        ("K", false),
+        ("ko", false),
+        ("k", false),
+        ("shad", false),
+        ("s", false),
+        ("u", false),
+        ("pbo", false),
+        ("p", false),
+        ("q", false),
+        ("fe", false),
+    ];
+
+    fn linear_find_tag(tail: &str) -> Option<(&'static str, bool)> {
+        CANONICAL_TAG_NAMES
+            .iter()
+            .find(|&&(name, _)| tail.starts_with(name))
+            .copied()
+    }
+
+    #[test]
+    fn first_byte_tag_dispatch_matches_canonical_order() {
+        let samples = [
+            "",
+            "unknown",
+            "fad(10,20)",
+            "fade(1,2,3,4,5,6,7)",
+            "fax0.1",
+            "fay-0.2",
+            "fa",
+            "fscx100",
+            "fscy100",
+            "fsc100",
+            "fsp2",
+            "fs20",
+            "frx10",
+            "fry10",
+            "frz10",
+            "fr10",
+            "fnArial",
+            "fe1",
+            "blur2",
+            "bord3",
+            "be1",
+            "b1",
+            "b700",
+            "clip(0,0,10,10)",
+            "c&HFFFFFF&",
+            "iclip(0,0,10,10)",
+            "i1",
+            "kt10",
+            "kf20",
+            "ko30",
+            "k40",
+            "K50",
+            "pos(10,20)",
+            "pbo5",
+            "p1",
+            "s1",
+            "shad2",
+            "xbord1",
+            "xshad1",
+            "ybord1",
+            "yshad1",
+            "alpha&H80&",
+            "an8",
+            "a2",
+            "1c&H00&",
+            "1a&H80&",
+            "t(0,100,\\blur2)",
+        ];
+        for sample in samples {
+            assert_eq!(find_tag(sample), linear_find_tag(sample), "sample={sample}");
+        }
+        for &(name, _) in CANONICAL_TAG_NAMES {
+            assert_eq!(find_tag(name), linear_find_tag(name), "tag={name}");
+        }
+    }
 }

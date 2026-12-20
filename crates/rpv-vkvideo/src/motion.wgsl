@@ -14,7 +14,7 @@ struct Params {
  hold_above: f32,            // synth: hold the pair whose camera-compensated difference exceeds this (8-bit levels; 0 off)
  flags: u32,                 // classify bit 0: skip match_bits; bit 1: skip hold_cell
  nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight;
-                             // synth: nb[0].xy, the camera correction at a (where a held pair shows a)
+                             // synth: nb[0].xy, the camera correction at a, .z verified rigid pair
 }
 var<immediate> pc: Params;
 @group(0) @binding(0) var a_y: texture_2d<f32>;
@@ -32,8 +32,8 @@ var<immediate> pc: Params;
 
 // The pair's mean luma difference that neither the camera nor a fixed drawing explains, in 8-bit
 // levels: [0] the sum of each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255),
-// [1] the cells counted, [2] the shot was held before this pair, [3] the camera moves in this pair
-// (a hold shows); [4..8] the same four words of the pair before it in the shot, else zero.
+// [1] cells counted, [2] nonzero while held (CamFlow recovery countdown), [3] warp, camera motion
+// and local mismatch bits; [4..8] the same four words of the pair before it in the shot, else zero.
 @group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 8>;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(22) var target_flow0: texture_storage_2d<rg16sint, write>;
@@ -98,7 +98,8 @@ fn luma(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // stats: [0] consistent textured points, [1] histogram samples, [2] textured points,
 // [3] sum of |a-b| in 1/1020, [4] largest 8x8 block mean |a-b| in 1/1020, [5] points,
-// [6] estimator camera S10.5 word, [7] near_x count (native), [8] near_y count (native), [9] spare,
+// [6] estimator camera S10.5 word, [7] near_x count (native), [8] near_y count (native),
+// [9] native: exact difference until dup_gate, then verified rigid motion; NVOF: camera y,
 // [10..] flow histograms of consistent textured points: x then y, BINS bins of 1/8 flow pixel.
 // Flat areas carry no motion evidence (the accelerator reports zero there), so they do not vote.
 const BINS: u32 = 2048u;
@@ -647,6 +648,74 @@ fn camflow_uv_meta(q_src: vec2<f32>) -> vec2<f32> {
 // texels; two locked texels of four are enough, one alone is noise. The gate is a separable max
 // over the workgroup's tile of locks: a few reads per texel whatever the camera step.
 // shortcut: the gate stops at 28 px@1080 (and 20 texels, ~40 source px, from 8K up), so in pans faster than ~32 px/frame a credit's tip can drag again; grow the cap and ZONE_R if credits flicker on such a pan
+
+// A new fixed stroke has no history yet. Look for a contrast against
+// both motion samples, or a sharp edge present in both pictures when a
+// wide stroke covers one of the motion samples.
+fn new_stroke(q: vec2<f32>, step: vec2<f32>) -> bool {
+ let da = vec2<f32>(textureDimensions(n1_y));
+ let db = vec2<f32>(textureDimensions(n2_y));
+ let a = textureGather(0, n1_y, lin_sampler, q / da);
+ let b = textureGather(0, n2_y, lin_sampler, q / db);
+ let f = a - textureGather(0, n2_y, lin_sampler, (q + step) / db);
+ let r = b - textureGather(0, n1_y, lin_sampler, (q - step) / da);
+ let both = max(min(f, r), min(-f, -r));
+ let dx = min(abs(a - a.wzyx), abs(b - b.wzyx));
+ let dy = min(abs(a - a.yxwz), abs(b - b.yxwz));
+ let sharp = max(dx, dy) > vec4<f32>(64.0 / 255.0);
+ let edge = sharp & (max(abs(f), abs(r)) > vec4<f32>(32.0 / 255.0));
+ let same = abs(a - b) < vec4<f32>(12.0 / 255.0);
+ if ((pc.flags & 64u) == 0u) {
+  return any(same & (edge | (both > vec4<f32>(40.0 / 255.0))));
+ }
+ // During a redraw two outlines can intersect, even in the preceding
+ // lock map. Confirm a stationary run along the stroke, in both sources.
+ let contrast = same & (edge | (both > vec4<f32>(20.0 / 255.0)));
+ if (!any(contrast)) { return false; }
+ let axes = array<vec2<f32>, 4>(vec2<f32>(1, 0), vec2<f32>(0, 1), vec2<f32>(1, 1), vec2<f32>(1, -1));
+ for (var i = 0; i < 4; i++) {
+  let axis = axes[i];
+  let before_a = textureGather(0, n1_y, lin_sampler, (q - axis) / da);
+  let before_b = textureGather(0, n2_y, lin_sampler, (q - axis) / db);
+  let after_a = textureGather(0, n1_y, lin_sampler, (q + axis) / da);
+  let after_b = textureGather(0, n2_y, lin_sampler, (q + axis) / db);
+  let lo = min(min(a, b), min(min(before_a, before_b), min(after_a, after_b)));
+  let hi = max(max(a, b), max(max(before_a, before_b), max(after_a, after_b)));
+  // A short line may vary in brightness along its length. Compare the
+  // two drawings point by point before allowing that extra variation.
+  let change = max(abs(a - b), max(abs(before_a - before_b), abs(after_a - after_b)));
+  let tolerance = select(vec4<f32>(7.5), vec4<f32>(23.5), change < vec4<f32>(4.5 / 255.0));
+  let run = contrast & (hi - lo < tolerance / 255.0);
+  if (any(run & edge)) { return true; }
+  // A compressed line can vary along its length. In that case require
+  // three full locks at the same positions as well as two exposed sides.
+  var line = run;
+  let shimmer = (both > vec4<f32>(20.0 / 255.0)) & (change < vec4<f32>(12.0 / 255.0)) & !run;
+  if (any(shimmer) && (pc.flags & 32u) == 0u) {
+   let size = vec2<f32>(textureDimensions(cam_meta_tex));
+   let c = textureGather(3, cam_meta_tex, lin_sampler, q / size);
+   let l = textureGather(3, cam_meta_tex, lin_sampler, (q - axis) / size);
+   let r = textureGather(3, cam_meta_tex, lin_sampler, (q + axis) / size);
+   line |= shimmer & (min(c, min(l, r)) == vec4<f32>(1.0));
+  }
+  if (!any(line)) { continue; }
+  // A flat area shared by two poses has no stroke across the run.
+  let n = vec2<f32>(-axis.y, axis.x) * 5.0;
+  let l = a - textureGather(0, n1_y, lin_sampler, (q + n) / da);
+  let r0 = b - textureGather(0, n2_y, lin_sampler, (q + n) / db);
+  let u = a - textureGather(0, n1_y, lin_sampler, (q - n) / da);
+  let v = b - textureGather(0, n2_y, lin_sampler, (q - n) / db);
+  let across = max(min(min(l, r0), min(u, v)), -max(max(l, r0), max(u, v)));
+  if (any(line & (across > vec4<f32>(12.0 / 255.0)))) { return true; }
+ }
+ return false;
+}
+
+// A moving outline can match itself for one pair. Binding 27 in this pass
+// is the preceding pair's raw meta. A persistent mark anywhere in the
+// expanded tile protects the whole tile, including the gaps between strokes.
+var<workgroup> zone_marks: atomic<u32>;
+var<workgroup> zone_error: array<atomic<u32>, 3>;
 const ZONE_R: i32 = 20;
 var<workgroup> zone_lock: array<f32, 2304>; // (8 + 2 * ZONE_R)^2
 var<workgroup> zone_row: array<f32, 384>; // (8 + 2 * ZONE_R) * 8
@@ -661,17 +730,95 @@ fn camflow_zone(
  let px = f32(pc.h) / 1080.0;
  // The camera step from the push constants: the band never reads the stats buffer, unbound here.
  let step = vec2<f32>(pc.glob_x, pc.glob_y) * f32(pc.scale);
- let r = min(min(i32(ceil((6.0 * px + 0.25 * length(step)) * inv_s)), i32(ceil(14.0 * px * inv_s))), ZONE_R);
+ let radius = min(6.0 * px + 0.25 * length(step), min(14.0 * px, f32(ZONE_R) / inv_s));
+ let r = i32(ceil(radius * inv_s));
  let meta_size = vec2<f32>(textureDimensions(cam_meta_tex));
  let t = 8 + 2 * r;
  let origin = vec2<i32>(wg.xy) * 8 - r;
  let li = i32(lid.y * 8u + lid.x);
+ if (li == 0) {
+  atomicStore(&zone_marks, 0u);
+  for (var j = 0; j < 3; j++) { atomicStore(&zone_error[j], 0u); }
+ }
+ workgroupBarrier();
+ let changing_pose = (pc.flags & 64u) != 0u;
+ var marks = 0u;
  // The lock at each tile texel's centre, then its max along x over 2r + 1 texels, then along y.
  for (var k = li; k < t * t; k += 64) {
   let q = 2.0 * vec2<f32>(origin + vec2<i32>(k % t, k / t)) + 1.0;
-  zone_lock[k] = textureSampleLevel(cam_meta_tex, lin_sampler, q / meta_size, 0.0).w;
+  let lock = textureSampleLevel(cam_meta_tex, lin_sampler, q / meta_size, 0.0).w;
+  zone_lock[k] = lock;
+  if (pc.count != 0u && lock > 0.0) {
+   // A cropped picture can have a dark outer row or column in both
+   // drawings. A clamped 2x2 gather there cannot confirm a caption.
+   let margin = min(q, meta_size - q);
+   if (changing_pose && any(margin <= vec2<f32>(1.0))) { continue; }
+   marks |= 1u;
+   if (changing_pose && (pc.flags & 128u) != 0u && lock >= 0.5) {
+    marks |= 2u;
+    continue;
+   }
+   if (lock >= select(0.125, 0.0625, changing_pose) && (lock < 0.5 || marks != 3u)) {
+    // At half resolution a lock spans four 2x2 gathers in the source.
+    let side = i32(1.0 / inv_s);
+    for (var y = 1 - side; y < side; y += 2) {
+     for (var x = 1 - side; x < side; x += 2) {
+      let centre = q / inv_s + vec2<f32>(f32(x), f32(y));
+      // Cover the seams between gathers as well as their interiors.
+      if (new_stroke(centre, round(step)) || new_stroke(centre + 1.0, round(step))) {
+       // A one-pixel line can have a weak 2x2 mean even when both
+       // pictures agree. Give the confirmed line the full gate.
+       zone_lock[k] = max(lock, 0.5);
+       marks |= 2u;
+      }
+     }
+    }
+   }
+   // On a changing pose the previous outline alone cannot prove a caption.
+   if (changing_pose || marks == 3u || lock < 0.125) { continue; }
+   // A stroke and its 1.5 px rim on each side must fit inside the
+   // protected band. Beyond it, a nearby lock can be the trailing edge
+   // of a moving drawing. Require the same position and full contrast.
+   let fits = length(step) + 3.0 <= 2.0 * radius;
+   var prior = textureSampleLevel(cam_zone_tex, lin_sampler, q / meta_size, 0.0).w >= 0.125;
+   if (fits && !prior) {
+    for (var j = -1; j <= 1; j++) {
+     for (var i = -1; i <= 1; i++) {
+      let prev_q = q + 2.0 * vec2<f32>(f32(i), f32(j));
+      let prev = textureSampleLevel(cam_zone_tex, lin_sampler, prev_q / meta_size, 0.0).w;
+      prior = prior || prev >= 0.125;
+     }
+    }
+   }
+   if (prior) {
+    let p = q / inv_s;
+    let contrast = select(12.0, 6.0, fits) / 255.0;
+    if (lock >= 0.5 || abs(bilinear(n1_y, p) - bilinear(n2_y, p + step)) > contrast
+        || abs(bilinear(n2_y, p) - bilinear(n1_y, p - step)) > contrast) { marks |= 2u; }
+   }
+  }
  }
+ if (marks != 0u) { atomicOr(&zone_marks, marks); }
  workgroupBarrier();
+ // Compare stationary and camera-aligned luma in both directions. Sample
+ // the tile and its halo once per pair, never extrapolate across a border.
+ let evidence = atomicLoad(&zone_marks);
+ let redraw = changing_pose && (evidence & 2u) == 0u;
+ let check_motion = pc.count != 0u && (evidence & 2u) == 0u && !redraw;
+ if (check_motion) {
+  let dims = vec2<f32>(f32(pc.w), f32(pc.h));
+  let q = (vec2<f32>(origin) + (vec2<f32>(lid.xy) + 0.5) * (f32(t) / 8.0)) * (2.0 / inv_s);
+  if (all(q >= abs(step) + 0.5) && all(q <= dims - abs(step) - 0.5)) {
+   let a = bilinear(n1_y, q);
+   let b = bilinear(n2_y, q);
+   let f = bilinear(n2_y, q + step);
+   let bwd = bilinear(n1_y, q - step);
+   let err = vec3<u32>(round(255.0 * abs(vec3<f32>(a - b, a - f, b - bwd))));
+   atomicAdd(&zone_error[0], err.x);
+   atomicAdd(&zone_error[1], err.y);
+   atomicAdd(&zone_error[2], err.z);
+  }
+ }
  for (var k = li; k < t * 8; k += 64) {
   let row = (k / 8) * t + k % 8;
   var m = 0.0;
@@ -683,7 +830,14 @@ fn camflow_zone(
  for (var j = 0; j <= 2 * r; j++) { gate = max(gate, zone_row[(i32(lid.y) + j) * 8 + i32(lid.x)]); }
  if (id.x < size.x && id.y < size.y) {
   let centre = 2.0 * vec2<f32>(id.xy) + 1.0;
-  textureStore(cam_zone_img, vec2<i32>(id.xy), vec4<f32>(stroke_halo(centre / inv_s), clamp(2.0 * gate, 0.0, 1.0), 0.0, 0.0));
+  let still = atomicLoad(&zone_error[0]);
+  let moved = max(atomicLoad(&zone_error[1]), atomicLoad(&zone_error[2]));
+  let aligned = still > 64u * 6u && 5u * moved < 4u * still;
+  let release = gate > 0.0 && aligned;
+  // On an unmarked tile the local flow can still bend a thin outline.
+  // Follow the pan only if both projections explain the tile and its halo.
+  let rigid = redraw || (release && length(step) <= 28.0 * px) || (aligned && 6u * moved < still);
+  textureStore(cam_zone_img, vec2<i32>(id.xy), vec4<f32>(stroke_halo(centre / inv_s), clamp(2.0 * gate, 0.0, 1.0), f32(release), f32(rigid)));
  }
 }
 
@@ -693,11 +847,11 @@ fn still_luma(d: f32) -> f32 {
 }
 
 // `camflow_zone`'s band at source point q: x the stroke's rim, y the gate. Normalised by the band's
-// own storage.
-fn stroke_zone(q: vec2<f32>) -> vec2<f32> {
+// own storage. The last two channels flag an unconfirmed moving contour and a rigid fit.
+fn stroke_zone(q: vec2<f32>) -> vec4<f32> {
  let meta_size = vec2<f32>(textureDimensions(cam_meta_tex));
  let uv = camflow_uv_meta(q) * meta_size / (2.0 * vec2<f32>(textureDimensions(cam_zone_tex)));
- return textureSampleLevel(cam_zone_tex, lin_sampler, uv, 0.0).xy;
+ return textureSampleLevel(cam_zone_tex, lin_sampler, uv, 0.0);
 }
 
 fn stroke_lock(q: vec2<f32>) -> f32 {
@@ -786,13 +940,33 @@ fn behind_stroke(w0: f32, k0: f32, k1: f32) -> f32 {
  return w0 + (1.0 - w0) * k1 * (1.0 - k0) - w0 * k0 * (1.0 - k1);
 }
 
+// A verified translation carries the complete stroke. At the leading and
+// trailing edges the nearer frame may not contain it yet (or any more).
+fn rigid_frame(p: vec2<f32>, t: f32, shift: vec2<f32>, has_b: bool, scale: vec2<f32>) -> u32 {
+ if (!has_b) { return 0u; }
+ let near = select(1u, 0u, t < 0.5);
+ let q = p + (f32(near) - t) * camera_step() - shift;
+ let size = vec2<f32>(f32(pc.w), f32(pc.h));
+ let margin = min(q, size - q);
+ let visible = all(margin >= vec2<f32>(0.5) / scale);
+ // Do not carry a cropped outer texel into the picture if the other
+ // drawing covers the whole filter footprint, including at corners.
+ let other = q + (1.0 - 2.0 * f32(near)) * camera_step();
+ let handoff = any(margin < vec2<f32>(1.5)) && all(min(other, size - other) >= vec2<f32>(1.5));
+ return select(1u - near, near, visible && !handoff);
+}
+
 fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
  let t = clamp(pc.alpha, 0.0, 1.0);
- let cs = camflow_eval(p_src, t);
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ let zone = stroke_zone(p_src);
+ if (pc.nb[0].z > 0.5 || zone.w > 0.5) {
+  let frame = rigid_frame(p_src, t, shift, true, vec2<f32>(1.0));
+  return sample_ar(frame, plane, p_src + (f32(frame) - t) * camera_step() - shift);
+ }
+ let cs = camflow_eval(p_src, t);
  let near_frame = select(1u, 0u, t < 0.5);
  let near_shift = select((1.0 - t) * camera_step() - shift, -(t * camera_step() + shift), t < 0.5);
- let zone = stroke_zone(p_src);
  var out_v = vec2<f32>(0.0);
  if (zone.y < 1.0 && cs.r_pm <= 0.151) {
   out_v = sample_ar(near_frame, plane, p_src + near_shift);
@@ -835,6 +1009,7 @@ fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
    cam = mix(sample_ar(1u, plane, qb), sample_ar(0u, plane, qa), wa);
   }
   out_v = mix(out_v, cam, zone.y);
+  if (zone.z > 0.5) { return out_v; }
   // The band's 2x2 stillness would hold moving pixels beside still ones: this pixel decides its own.
   let rim = stroke_halo(p_src);
   let held = max(rim, zone.y * still_at(p_src));
@@ -1163,15 +1338,36 @@ fn classify(
    let hcn = atomicLoad(&hold_cnt_wg);
    if (hs > 0u) { atomicAdd(&hold[0], hs); }
    if (hcn > 0u) { atomicAdd(&hold[1], hcn); }
+   // A drawing animated on twos can disappear in a low frame mean. Veto
+   // recovery on a strong local mismatch, ignoring mostly clipped tiles.
+   if ((pc.flags & 64u) != 0u && hcn >= 32u && camera_moves() &&
+       f32(hs) > 5.0 * pc.hold_above * HOLD_UNIT * f32(hcn)) {
+    atomicOr(&hold[3], 4u);
+    // The first workgroup can finish before this tile. Keep the veto
+    // on the release pair itself, without starting a hold on a free pan.
+    if (atomicLoad(&hold[6]) != 0u) { atomicOr(&hold[2], 3u); }
+   }
   }
  }
  if (all(id.xy == vec2<u32>(0u))) {
   let warp_on = (pc.flags & 65u) == 0u && camera_moves();
   let hold_on = (pc.flags & 1u) == 0u && camera_moves();
-  atomicStore(&hold[3], select(0u, 1u, warp_on) | select(0u, 2u, hold_on));
+  atomicOr(&hold[3], select(0u, 1u, warp_on) | select(0u, 2u, hold_on));
   let n = atomicLoad(&hold[5]);
-  let over = n > 0u && f32(atomicLoad(&hold[4])) > pc.hold_above * HOLD_UNIT * f32(n);
-  atomicStore(&hold[2], select(0u, 1u, atomicLoad(&hold[6]) != 0u || (over && atomicLoad(&hold[7]) != 0u)));
+  let limit = pc.hold_above * HOLD_UNIT * f32(n);
+  let residual = f32(atomicLoad(&hold[4]));
+  let previous = atomicLoad(&hold[7]);
+  let moving = (previous & 3u) != 0u;
+  let over = n > 0u && residual > limit && moving;
+  let carry = atomicLoad(&hold[6]);
+  var pending = select(0u, 1u, carry != 0u || over);
+  // CamFlow can restart from a cold pair. Require three consecutive, clearly
+  // reliable pans first. A single dip below the cutoff would alternate cadence.
+  if ((pc.flags & 64u) != 0u && pending != 0u) {
+   let clean = moving && (previous & 4u) == 0u && n > 0u && residual < 0.85 * limit;
+   pending = select(3u, carry - 1u, clean);
+  }
+  atomicOr(&hold[2], pending);
  }
 }
 // The cell's seeds. Not-camera evidence is a unit with no match within a unit of it (the
@@ -1368,8 +1564,8 @@ fn warp_weight(p: vec2<f32>, d: vec2<f32>) -> f32 {
  return 1.0 - (1.0 - w) * (store / over);
 }
 // The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
-// compression swamp it): every in-between picture is a, never a torn guess. A shot held once stays
-// held to its end: smooth and held pairs taking turns read worse than either.
+// compression swamp it): every in-between picture is a, never a torn guess. The classifier carries
+// the hold across pairs so borderline measurements do not change cadence every frame.
 fn held_pair() -> bool {
  if (pc.hold_above <= 0.0 || pc.alpha <= 0.0) { return false; }
  let n = atomicLoad(&hold[1]);
@@ -3039,11 +3235,16 @@ fn camflow_synth_rgb(
  has_b: bool,
 ) -> vec3<f32> {
  let t = clamp(pc.alpha, 0.0, 1.0);
- let cs = camflow_eval(p_src, t);
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ let zone = stroke_zone(p_src);
+ if (pc.nb[0].z > 0.5 || zone.w > 0.5) {
+  let frame = rigid_frame(p_src, t, shift, has_b, to_out);
+  let delta = ((f32(frame) - t) * camera_step() - shift) * to_out;
+  return camflow_sample_rgb(frame, delta, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+ }
+ let cs = camflow_eval(p_src, t);
  let near_frame = select(1u, 0u, !has_b || t < 0.5);
  let near_shift = select(((1.0 - t) * camera_step() - shift) * to_out, -(t * camera_step() + shift) * to_out, near_frame == 0u);
- let zone = stroke_zone(p_src);
  var rigid_out = vec3<f32>(0.0);
  if (zone.y < 1.0 && cs.r_pm <= 0.151) {
   rigid_out = camflow_sample_rgb(near_frame, near_shift, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
@@ -3096,6 +3297,7 @@ fn camflow_synth_rgb(
    }
   }
   rigid_out = mix(rigid_out, cam, zone.y);
+  if (zone.z > 0.5) { return rigid_out; }
   let rim = stroke_halo(p_src);
   let src0 = fetch_rgb(0u, local_px, origin, out_size);
   var held: f32;
@@ -3461,21 +3663,32 @@ fn est_sad(s: u32, origin: vec2<i32>, v: vec2<i32>) -> f32 {
  }
  return select(1e9, sum * 64.0 / n, n >= 16.0);
 }
-fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec2<f32> {
+fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec4<f32> {
  let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
  var sum_m = 0.0;
  var n_m = 0.0;
  var sum_s = 0.0;
  var n_s = 0.0;
+ var peak = 0.0;
+ var low = vec2<f32>(1.0);
+ var high = vec2<f32>(0.0);
  for (var j = -2; j < 6; j++) {
   for (var i = -2; i < 6; i++) {
    let p = origin + vec2<i32>(i, j);
    if (est_inside(p, size)) {
     let va = est_at(0u, 0u, p, size, 0u);
-    sum_s += abs(va - est_at(1u, 0u, p, size, 0u));
+    let fixed_error = abs(va - est_at(1u, 0u, p, size, 0u));
+    sum_s += fixed_error;
     n_s += 1.0;
     if (est_inside(p + v, size)) {
-     sum_m += abs(va - est_at(1u, 0u, p + v, size, 0u));
+     let vb = est_at(1u, 0u, p + v, size, 0u);
+     let d = abs(va - vb);
+     low = min(low, vec2<f32>(va, vb));
+     high = max(high, vec2<f32>(va, vb));
+     sum_m += d;
+     // Even one stationary mark can share its block with a strong pan.
+     let fixed_mark = d > 7.0 / 255.0 && fixed_error <= 7.0 / 255.0;
+     peak = max(peak, select(d, 1.0, fixed_mark));
      n_m += 1.0;
     }
    }
@@ -3483,7 +3696,21 @@ fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec2<f32> {
  }
  let moved = select(1e9, sum_m * 64.0 / n_m, n_m >= 16.0);
  let stays = select(1e9, sum_s * 64.0 / n_s, n_s >= 16.0);
- return vec2<f32>(moved, stays);
+ // Include the top and left seams in the contrast check only. Otherwise
+ // a glyph aligned with the 8x8 grid is a collection of flat blocks.
+ if (pc.nb[2].z > 0.5 && n_m > 0.0) {
+  let corner = max(origin - 2, -v);
+  for (var k = 0; k < 2; k++) {
+   let q = corner - vec2<i32>(k, 1 - k);
+   if (est_inside(q, size) && est_inside(q + v, size)) {
+    let pair = vec2<f32>(est_at(0u, 0u, q, size, 0u), est_at(1u, 0u, q + v, size, 0u));
+    low = min(low, pair);
+    high = max(high, pair);
+   }
+  }
+ }
+ let contrast = high - low;
+ return vec4<f32>(moved, stays, peak, min(contrast.x, contrast.y));
 }
 fn est_inside(p: vec2<i32>, size: vec2<i32>) -> bool {
  return all(p >= vec2<i32>(0)) && all(p < size);
@@ -4326,8 +4553,13 @@ fn est_upsample_l2(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // The camera by the whole picture, as a viewer judges it: spatial 16x16 tiles × 16-candidate chunks
 // accumulate into fixed-point u32 sums in `out[sums..]`.
-var<workgroup> global_tile_b: array<f32, 1296>;
+var<workgroup> global_tile_b: array<f32, 3844>;
 var<workgroup> global_sums4: array<vec4<f32>, 32>;
+// CamFlow's first search spans +/-64 source pixels with 4 px spacing near
+// zero and 8 px outside. Tile width is at most 30 + 2 * 16 = 62.
+fn est_offset(q: i32) -> i32 {
+ return select(q, q + sign(q) * max(abs(q) - 4, 0), pc.count == 2u);
+}
 fn est_centre(level: u32) -> vec2<i32> {
  if (pc.nb[2].z > 0.5) { return vec2<i32>(0); } // the first search starts from no motion
  return vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[1].y)]))) / 32.0 / f32(1u << level)));
@@ -4362,12 +4594,23 @@ fn est_global(
  let ly = li / 16u;
  let gx = i32(wg.x * 16u + lx);
  let gy = i32(wg.y * 16u + ly);
- let in_bounds = gx < cols && gy < rows;
- let p = lo + vec2<i32>(gx, gy) * step;
+ // Use the entire overlap for CamFlow. A central window or gaps between
+ // tiles can hide a whole credit line. Stagger the sampling phase across
+ // rows and columns so a periodic stroke cannot fall between all samples.
+ let wide = pc.nb[0].z > 0.5;
+ let span = select(15 * step + 1, select(16 * step, 30, step == 2), wide);
+ let tile = select(lo, vec2<i32>(0), wide) + vec2<i32>(wg.xy) * 16 * step;
+ let local = vec2<i32>(i32(lx), i32(ly));
+ var offset = local * step;
+ if (wide) { offset = min(offset + local.yx % vec2<i32>(step), vec2<i32>(span - 1)); }
+ let p = tile + offset;
+ var in_bounds = gx < cols && gy < rows;
+ if (wide) { in_bounds = est_inside(p, size) && est_inside(p + centre, size); }
  let a_val = select(0.0, est_at(0u, pc.count, p, size, off), in_bounds);
 
- let b_origin = lo + vec2<i32>(i32(wg.x) * 16, i32(wg.y) * 16) * step + centre - r;
- let bw = 15 * step + 2 * r + 1;
+ let halo = est_offset(r);
+ let b_origin = tile + centre - halo;
+ let bw = span + 2 * halo;
  let b_total = u32(bw * bw);
  for (var idx = li; idx < b_total; idx += 256u) {
   let bx = i32(idx) % bw;
@@ -4390,7 +4633,7 @@ fn est_global(
     let is_still = base_c == still_cand;
     let ox = select(i32(base_c) % side - r, 0, is_still);
     let oy = select(i32(base_c) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v0 = min(abs(a_val - b_val), clip);
    }
    let c1 = base_c + 1u;
@@ -4398,7 +4641,7 @@ fn est_global(
     let is_still = c1 == still_cand;
     let ox = select(i32(c1) % side - r, 0, is_still);
     let oy = select(i32(c1) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v1 = min(abs(a_val - b_val), clip);
    }
    let c2 = base_c + 2u;
@@ -4406,7 +4649,7 @@ fn est_global(
     let is_still = c2 == still_cand;
     let ox = select(i32(c2) % side - r, 0, is_still);
     let oy = select(i32(c2) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v2 = min(abs(a_val - b_val), clip);
    }
    let c3 = base_c + 3u;
@@ -4414,7 +4657,7 @@ fn est_global(
     let is_still = c3 == still_cand;
     let ox = select(i32(c3) % side - r, 0, is_still);
     let oy = select(i32(c3) / side - r, 0, is_still);
-    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    let b_val = global_tile_b[(offset.y + est_offset(oy) + halo) * bw + (offset.x + est_offset(ox) + halo)];
     v3 = min(abs(a_val - b_val), clip);
    }
   }
@@ -4446,7 +4689,8 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
  let sums = u32(pc.nb[1].z);
  let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
  let step = i32(pc.nb[2].y);
- let n = f32(max(size.x / 2 / step, 1) * max(size.y / 2 / step, 1));
+ let divisor = select(2, 1, pc.nb[0].z > 0.5);
+ let n = f32(max(size.x / divisor / step, 1) * max(size.y / divisor / step, 1));
  var my_val = 0xffffffffu;
  var my_idx = 0u;
  for (var i = li; i < total; i += 64u) {
@@ -4468,7 +4712,8 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
   workgroupBarrier();
  }
  if (li == 0u) {
-  let best_i = i32(ep_idx[0]);
+  // A flat match must not bias every refinement towards the top left.
+  let best_i = select(i32(ep_idx[0]), i32(total / 2u), atomicLoad(&out[sums + total / 2u]) == ep_val[0]);
   let best = vec2<i32>(best_i % side, best_i / side);
   let lowest = f32(ep_val[0]) / (4096.0 * n);
   var f = vec2<f32>(best - r);
@@ -4478,12 +4723,15 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
   if (best.y > 0 && best.y < side - 1) {
    f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1), n), lowest, est_mean(sums, side, best + vec2<i32>(0, 1), n));
   }
+  if (pc.count == 2u) {
+   f += sign(f) * max(abs(f) - 4.0, vec2<f32>(0.0));
+  }
   var camera = (vec2<f32>(est_centre(pc.count)) + f) * f32(1u << pc.count);
   // Drawings animated over a still camera leave a shallow best match elsewhere: on the first,
   // coarsest search (grain smoothed away there, so a real pan wins by far) a camera off standing
   // still must beat it by a clear margin.
   let moved = any(est_centre(pc.count) + best - r != vec2<i32>(0));
-  if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
+  if (pc.nb[2].z > 0.5 && moved && lowest >= EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
    camera = vec2<f32>(0.0);
   }
   let word = vec2<i32>(round(camera * 32.0));
@@ -4498,20 +4746,29 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
 }
 const EST_STILL_GAIN: f32 = 0.9;
 // After the camera search: 64 parallel workgroups vote on standing still vs camera-moved.
-var<workgroup> settle_votes: array<atomic<u32>, 2>;
+var<workgroup> settle_votes: array<atomic<u32>, 5>;
+fn settle_grid() -> vec2<u32> {
+ let stride = select(3u, 2u, pc.nb[2].z > 0.5);
+ return (vec2<u32>(pc.nb[2].xy) + stride - 1u) / stride;
+}
 @compute @workgroup_size(256)
 fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  let at = u32(pc.nb[1].y);
  let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
  if (all(camera == vec2<i32>(0))) { return; }
- if (li < 2u) { atomicStore(&settle_votes[li], 0u); }
+ if (li < 5u) { atomicStore(&settle_votes[li], 0u); }
  workgroupBarrier();
- let grid = vec2<u32>(u32(pc.nb[2].x) + 2u, u32(pc.nb[2].y) + 2u) / 3u;
+ let grid = settle_grid();
  var follow = 0u;
  var still = 0u;
+ var dim_follow = 0u;
+ var dim_still = 0u;
+ var residual = 0u;
  let total = grid.x * grid.y;
  for (var i = wg.x * 256u + li; i < total; i += 64u * 256u) {
-  let origin = vec2<i32>(vec2<u32>(i % grid.x, i / grid.x) * 12u);
+  // A 12-pixel stride leaves 4-pixel gaps where a fine fixed caption can hide.
+  let tile = vec2<u32>(i % grid.x, i / grid.x);
+  let origin = vec2<i32>(select(tile * 12u, tile * 8u + 2u, pc.nb[2].z > 0.5));
   let pair_sad = est_sad_pair(origin, camera);
   let moved = pair_sad.x;
   let stays = pair_sad.y;
@@ -4520,16 +4777,38 @@ fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let counts = max(moved, stays) < 1e8;
   follow += select(0u, 1u, counts && stays > 1.5 * clear && moved < stays);
   still += select(0u, 1u, counts && moved > 1.5 * clear && stays < moved);
+  // CamFlow: a bright moving subject can outvote a dim wall. Count the
+  // same matches down to half a luma level as a separate coverage check.
+  if (pc.nb[2].z > 0.5) {
+   // Displacing a fading title out of view can match black perfectly.
+   // Require detail in at least one common block of the two pictures.
+   if (pair_sad.w > 2.0 / 255.0) { residual |= 4u; }
+   // Check every overlapping pixel at the integer shift. Compression at a
+   // keyframe can change a handful of edge samples. Allow that only where
+   // the same block matches the camera at least four times better than still.
+   if (pair_sad.z > 0.0) {
+    let quiet = pair_sad.z <= 7.0 / 255.0 && (!counts || moved <= 64.0 / 255.0);
+    let aligned = counts && 4.0 * moved < stays && moved <= 64.0 * 3.0 / 255.0 && pair_sad.z <= 0.2;
+    residual |= select(2u, 1u, quiet || aligned);
+   }
+   if (!counts) { continue; }
+   let dim = 1.5 * max(min(moved, stays), EST_FLAT * 0.25);
+   dim_follow += select(0u, 1u, stays > dim && moved < stays);
+   dim_still += select(0u, 1u, moved > dim && stays < moved);
+  }
  }
  atomicAdd(&settle_votes[0], follow);
  atomicAdd(&settle_votes[1], still);
+ if (dim_follow > 0u) { atomicAdd(&settle_votes[2], dim_follow); }
+ if (dim_still > 0u) { atomicAdd(&settle_votes[3], dim_still); }
+ // Bit 0: small residual. Bit 1: unexplained tile. Bit 2: shared detail.
+ if (residual != 0u) { atomicOr(&settle_votes[4], residual); }
  workgroupBarrier();
- if (li == 0u) {
+ if (li < 5u) {
   let sums = u32(pc.nb[1].z);
-  let f_wg = atomicLoad(&settle_votes[0]);
-  let s_wg = atomicLoad(&settle_votes[1]);
-  if (f_wg > 0u) { atomicAdd(&out[sums], f_wg); }
-  if (s_wg > 0u) { atomicAdd(&out[sums + 1u], s_wg); }
+  let votes = atomicLoad(&settle_votes[li]);
+  if (li == 4u) { atomicOr(&out[sums + li], votes); }
+  else if (votes > 0u) { atomicAdd(&out[sums + li], votes); }
  }
 }
 @compute @workgroup_size(1)
@@ -4540,13 +4819,31 @@ fn est_settle_finish() {
  if (any(camera != vec2<i32>(0))) {
   let follow = atomicLoad(&out[sums]);
   let still = atomicLoad(&out[sums + 1u]);
-  if (still > 2u * follow) {
+  let dim_follow = atomicLoad(&out[sums + 2u]);
+  let dim_still = atomicLoad(&out[sums + 3u]);
+  let grid = settle_grid();
+  let fitted = vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0;
+  let near_integer = all(abs(fitted - vec2<f32>(camera)) <= vec2<f32>(0.125));
+  let evidence = atomicLoad(&out[sums + 4u]);
+  let residual = evidence & 3u;
+  let no_overlap_detail = pc.nb[2].z > 0.5 && (evidence & 4u) == 0u;
+  // A fixed caption alone cannot veto a pan. Both votes must favor stillness
+  // and the lower-contrast matches must cover at least a fifth of the frame.
+  let fixed_scenery = still > follow && dim_still > dim_follow && dim_still * 5u >= grid.x * grid.y;
+  if (no_overlap_detail || still > 2u * follow || fixed_scenery) {
    atomicStore(&out[at], 0u);
    atomicStore(&out[at + 1u], 0u);
+  } else if (pc.nb[2].z > 0.5 && follow >= 3u && still == 0u && (residual == 0u || (near_integer && residual == 1u))) {
+   atomicStore(&out[at], est_pack(camera * 32));
+   atomicStore(&out[at + 1u], est_pack(-camera * 32));
+   atomicStore(&stats[9], 1u);
   }
  }
  atomicStore(&out[sums], 0u);
  atomicStore(&out[sums + 1u], 0u);
+ atomicStore(&out[sums + 2u], 0u);
+ atomicStore(&out[sums + 3u], 0u);
+ atomicStore(&out[sums + 4u], 0u);
 }
 fn est_mean(sums: u32, side: i32, q: vec2<i32>, n: f32) -> f32 {
  return f32(atomicLoad(&out[sums + u32(q.y * side + q.x)])) / (4096.0 * n);

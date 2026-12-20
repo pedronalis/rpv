@@ -819,15 +819,7 @@ impl Fd {
             let yy = if flip_ud { h - i - 1 } else { i };
             let row = &mut p.data[(y + yy) * p.stride + x..][..w];
             let res = &residual[i * w..(i + 1) * w];
-            if flip_lr {
-                for (o, &r) in row.iter_mut().rev().zip(res) {
-                    *o = (*o as i32 + r).clamp(0, max) as u16;
-                }
-            } else {
-                for (o, &r) in row.iter_mut().zip(res) {
-                    *o = (*o as i32 + r).clamp(0, max) as u16;
-                }
-            }
+            crate::simd::add_residual_row(row, res, max, flip_lr);
         }
         self.dequant = dequant;
         self.residual_buf = residual;

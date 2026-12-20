@@ -75,20 +75,18 @@ impl Frame {
                 let base = (row + b) * stride + b;
                 let first = data[base];
                 let last = data[base + pw - 1];
-                for x in 0..b {
-                    data[base - 1 - x] = first;
-                    data[base + pw + x] = last;
-                }
+                data[base - b..base].fill(first);
+                data[base + pw..base + pw + b].fill(last);
             }
+            let top_src = b * stride;
             for y in 0..b {
-                let src = b * stride;
                 let dst = y * stride;
-                let row = data[src..src + stride].to_vec();
-                data[dst..dst + stride].copy_from_slice(&row);
-                let src = (ph - 1 + b) * stride;
+                data.copy_within(top_src..top_src + stride, dst);
+            }
+            let bot_src = (ph - 1 + b) * stride;
+            for y in 0..b {
                 let dst = (ph + b + y) * stride;
-                let row = data[src..src + stride].to_vec();
-                data[dst..dst + stride].copy_from_slice(&row);
+                data.copy_within(bot_src..bot_src + stride, dst);
             }
         }
     }

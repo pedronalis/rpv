@@ -49,9 +49,9 @@ fi
 test -s "$work/out/rpv-inno.exe"
 [ "${3:-}" = inno ] && exit 0
 
-RPV_SETUP_PAYLOAD=$work/out/rpv-inno.exe RPV_SETUP_VERSION=$version cargo build --release --locked --target x86_64-pc-windows-gnu -p rpv-setup
-# The CPU guard gives each checkout its own target folder; the release profile keeps debug info.
-x86_64-w64-mingw32-strip -o "$work/rpv-setup.exe" "${CARGO_TARGET_DIR:-$root/target}/x86_64-pc-windows-gnu/release/rpv-setup.exe"
+RPV_SETUP_PAYLOAD=$work/out/rpv-inno.exe RPV_SETUP_VERSION=$version cargo build --profile dist --locked --target x86_64-pc-windows-gnu -p rpv-setup
+# The CPU guard gives each checkout its own target folder; the dist profile strips symbols directly.
+x86_64-w64-mingw32-strip -o "$work/rpv-setup.exe" "${CARGO_TARGET_DIR:-$root/target}/x86_64-pc-windows-gnu/dist/rpv-setup.exe"
 if "$objdump_bin" -p "$work/rpv-setup.exe" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)' >/dev/null; then
     echo "error: rpv-setup.exe links an FFmpeg DLL" >&2
     exit 1

@@ -145,7 +145,14 @@ fn floor1(
     let range = RANGE[floor.multiplier - 1];
     let value_bits = ilog((range - 1) as u32);
     let values = floor.x.len();
-    let mut y = vec![0i32; values];
+    let mut y_stack = [0i32; 256];
+    let mut y_heap = Vec::new();
+    let y = if values <= y_stack.len() {
+        &mut y_stack[..values]
+    } else {
+        y_heap.resize(values, 0);
+        &mut y_heap[..]
+    };
     y[0] = bits.read(value_bits)? as i32;
     y[1] = bits.read(value_bits)? as i32;
 
@@ -170,7 +177,14 @@ fn floor1(
         }
     }
 
-    let mut active = vec![false; values];
+    let mut active_stack = [false; 256];
+    let mut active_heap = Vec::new();
+    let active = if values <= active_stack.len() {
+        &mut active_stack[..values]
+    } else {
+        active_heap.resize(values, false);
+        &mut active_heap[..]
+    };
     active[0] = true;
     active[1] = true;
     for point in 2..values {

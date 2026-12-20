@@ -336,3 +336,113 @@ fn raw_aac_cannot_override_asc_with_a_fake_adts_header() {
         (48000, 2)
     );
 }
+
+fn amf_num(n: f64) -> Vec<u8> {
+    let mut out = vec![0];
+    out.extend_from_slice(&n.to_be_bytes());
+    out
+}
+
+fn amf_str(s: &str) -> Vec<u8> {
+    let mut out = vec![2];
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+
+fn onmetadata_script_body(duration: f64, times: &[f64], positions: &[f64]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&amf_str("onMetaData"));
+    body.push(8); // ECMAArray
+    body.extend_from_slice(&2u32.to_be_bytes());
+    let push_key = |buf: &mut Vec<u8>, k: &str| {
+        buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        buf.extend_from_slice(k.as_bytes());
+    };
+    push_key(&mut body, "duration");
+    body.extend_from_slice(&amf_num(duration));
+    push_key(&mut body, "keyframes");
+    body.push(3); // Object
+    push_key(&mut body, "times");
+    body.push(10); // StrictArray
+    body.extend_from_slice(&(times.len() as u32).to_be_bytes());
+    for &t in times {
+        body.extend_from_slice(&amf_num(t));
+    }
+    push_key(&mut body, "filepositions");
+    body.push(10);
+    body.extend_from_slice(&(positions.len() as u32).to_be_bytes());
+    for &p in positions {
+        body.extend_from_slice(&amf_num(p));
+    }
+    body.extend_from_slice(&[0, 0, 9]); // Object end
+    body.extend_from_slice(&[0, 0, 9]); // ECMAArray end
+    body
+}
+
+#[test]
+fn onmetadata_valid_keyframes_marks_scanned_and_seeks() {
+    let k0_payload = [FRAME_KEY | 2, 1];
+    let k1_payload = [FRAME_KEY | 2, 2];
+    let header_len = 13u64;
+    let dummy_script = tag(
+        TAG_SCRIPT,
+        0,
+        &onmetadata_script_body(2.0, &[0.0, 1.0], &[0.0, 0.0]),
+    );
+    let pos0 = header_len + dummy_script.len() as u64;
+    let t0 = tag(TAG_VIDEO, 0, &k0_payload);
+    let pos1 = pos0 + t0.len() as u64;
+    let script = tag(
+        TAG_SCRIPT,
+        0,
+        &onmetadata_script_body(2.0, &[0.0, 1000.0], &[pos0 as f64, pos1 as f64]),
+    );
+    assert_eq!(script.len(), dummy_script.len());
+    let data = file(0x01, &[script, t0, tag(TAG_VIDEO, 1000, &k1_payload)]);
+    let mut demux = open(data);
+    while !demux.scanned_keyframes {
+        if demux.read_packet().unwrap().is_none() {
+            break;
+        }
+    }
+    assert!(
+        demux.scanned_keyframes,
+        "valid onMetaData keyframes should skip full rescan"
+    );
+    assert!(demux.keyframes.iter().any(|k| k.position == pos1));
+    demux
+        .seek(Duration::from_millis(1000), SeekMode::Keyframe)
+        .unwrap();
+    let pkt = demux.read_packet().unwrap().unwrap();
+    assert_eq!(pkt.data, vec![2]);
+}
+
+#[test]
+fn onmetadata_invalid_keyframes_falls_back_to_scan() {
+    let bad_script = tag(
+        TAG_SCRIPT,
+        0,
+        &onmetadata_script_body(2.0, &[0.0, 1.0], &[1.0, 2.0]),
+    );
+    let data = file(
+        0x01,
+        &[
+            bad_script,
+            tag(TAG_VIDEO, 0, &[FRAME_KEY | 2, 10]),
+            tag(TAG_VIDEO, 500, &[FRAME_KEY | 2, 20]),
+        ],
+    );
+    let mut demux = open(data);
+    let _ = demux.read_packet().unwrap().unwrap();
+    assert!(
+        !demux.scanned_keyframes,
+        "invalid onMetaData filepositions must be rejected"
+    );
+    demux
+        .seek(Duration::from_millis(500), SeekMode::Keyframe)
+        .unwrap();
+    assert!(demux.scanned_keyframes);
+    let pkt = demux.read_packet().unwrap().unwrap();
+    assert_eq!(pkt.pts, Some(500));
+}

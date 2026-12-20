@@ -1,6 +1,6 @@
 //! VP9 tile, mode-info, coefficient and block reconstruction.
 use crate::bool::RangeDecoder;
-use crate::frame::{Frame, Mv};
+use crate::frame::{Frame, Mv, RefFrame};
 use crate::inter;
 use crate::intra;
 use crate::probs::{Counts, Probs, coef_count_index, coef_index, eob_count_index};
@@ -319,6 +319,13 @@ pub(crate) struct TileState {
     /// Dequantized transform scratch, reused across blocks instead of a
     /// zero-filled 4 KiB stack array per call.
     tx_scratch: Vec<i32>,
+    /// Reused block coefficient and EOB buffers across decode_plane -> reconstruct.
+    y_coefs: Vec<i32>,
+    u_coefs: Vec<i32>,
+    v_coefs: Vec<i32>,
+    y_eob: Vec<u8>,
+    u_eob: Vec<u8>,
+    v_eob: Vec<u8>,
 }
 
 impl TileState {
@@ -371,7 +378,63 @@ impl TileState {
             pred: vec![0; 64 * 64],
             pred2: vec![0; 64 * 64],
             tx_scratch: vec![0; 1024],
+            y_coefs: vec![0; 64 * 64],
+            u_coefs: vec![0; 64 * 64],
+            v_coefs: vec![0; 64 * 64],
+            y_eob: vec![0; 256],
+            u_eob: vec![0; 256],
+            v_eob: vec![0; 256],
         }
+    }
+
+    pub(crate) fn reset(&mut self, cfg: &Cfg, frame: &Frame) {
+        let sb8 = frame.sb_cols * 8;
+        let sb16 = frame.sb_cols * 16;
+        let sb8u = sb8 * 2;
+        let mode_fill = if cfg.keyframe || cfg.intra {
+            intra::DC
+        } else {
+            10
+        };
+        let reset_vec = |v: &mut Vec<u8>, len: usize, val: u8| {
+            v.resize(len, val);
+            v[..len].fill(val);
+        };
+        reset_vec(&mut self.above_part, sb8, 0);
+        reset_vec(&mut self.above_skip, sb8, 0);
+        reset_vec(&mut self.above_tx, sb8, 0);
+        reset_vec(&mut self.above_mode, sb16, mode_fill);
+        reset_vec(&mut self.above_intra, sb8, 0);
+        reset_vec(&mut self.above_comp, sb8, 0);
+        reset_vec(&mut self.above_ref, sb8, 0);
+        reset_vec(&mut self.above_filter, sb8, 0);
+        reset_vec(&mut self.above_segpred, sb8, 0);
+        reset_vec(&mut self.above_y_nnz, sb16, 0);
+        reset_vec(&mut self.above_uv_nnz[0], sb8u, 0);
+        reset_vec(&mut self.above_uv_nnz[1], sb8u, 0);
+        self.above_mv.resize(sb16, [Mv::default(); 2]);
+        self.above_mv[..sb16].fill([Mv::default(); 2]);
+        self.left_part = [0; 8];
+        self.left_skip = [0; 8];
+        self.left_tx = [0; 8];
+        self.left_mode = [0; 16];
+        self.left_intra = [0; 8];
+        self.left_comp = [0; 8];
+        self.left_ref = [0; 8];
+        self.left_filter = [0; 8];
+        self.left_segpred = [0; 8];
+        self.left_y_nnz = [0; 16];
+        self.left_uv_nnz = [[0; 32]; 2];
+        self.left_mv = [[Mv::default(); 2]; 16];
+        self.tile_col_start = 0;
+        self.bs = 0;
+        self.cur_refs = [1, 1];
+        self.row = 0;
+        self.col = 0;
+        self.row7 = 0;
+        self.col7 = 0;
+        self.min_mv = (0, 0);
+        self.max_mv = (0, 0);
     }
 }
 
@@ -380,8 +443,8 @@ pub(crate) struct Tile<'a> {
     probs: &'a Probs,
     counts: &'a mut Counts,
     frame: &'a mut Frame,
-    refs: &'a [Option<Arc<Frame>>; 16],
-    prev: Option<&'a Frame>,
+    refs: &'a [Option<Arc<RefFrame>>; 16],
+    prev: Option<&'a RefFrame>,
     segmap: Option<&'a [u8]>,
     state: &'a mut TileState,
 }
@@ -471,9 +534,10 @@ fn decode_tokens(
     bands: &[u16; 6],
     bpp: u8,
     _dbg: bool,
-) -> (usize, Vec<i32>) {
+    coef: &mut [i32],
+) -> usize {
     let n = 1usize << (2 * tx + 4);
-    let mut coef = vec![0i32; n];
+    coef[..n].fill(0);
     let mut cache = [0u8; 1024];
     let mut i = 0usize;
     let mut band = 0usize;
@@ -512,7 +576,7 @@ fn decode_tokens(
                 if i == n || last {
                     // `band` is 6 after the last band: there is no
                     // coefficient probability left to index.
-                    return (i, coef);
+                    return i;
                 }
                 tp = &probs.coef[coef_index(tx, plane, intra, band, nnz)..][..11];
                 continue;
@@ -629,7 +693,7 @@ fn decode_tokens(
             break;
         }
     }
-    (i, coef)
+    i
 }
 
 impl<'a> Tile<'a> {
@@ -639,8 +703,8 @@ impl<'a> Tile<'a> {
         probs: &'a Probs,
         counts: &'a mut Counts,
         frame: &'a mut Frame,
-        refs: &'a [Option<Arc<Frame>>; 16],
-        prev: Option<&'a Frame>,
+        refs: &'a [Option<Arc<RefFrame>>; 16],
+        prev: Option<&'a RefFrame>,
         segmap: Option<&'a [u8]>,
         state: &'a mut TileState,
     ) -> Self {
@@ -722,55 +786,6 @@ impl<'a> Tile<'a> {
         buf.copy_from(self.frame, sb_row);
     }
 
-    /// Copies this worker's column stripe of one superblock row.
-    pub(crate) fn copy_stripe(
-        &self,
-        stripe: &mut crate::frame::Stripe,
-        sb_row: usize,
-        col0: usize,
-        col1: usize,
-    ) {
-        let x0 = col0 * 8;
-        let x1 = (col1 * 8).min(self.frame.mi_cols * 8);
-        let y0 = sb_row * 64;
-        let y1 = (y0 + 64).min(self.frame.mi_rows * 8);
-        let stride = self.frame.stride;
-        let rows = y1 - y0;
-        for row in 0..rows {
-            stripe.y[row * stripe.w..row * stripe.w + stripe.w]
-                .copy_from_slice(&self.frame.y[(y0 + row) * stride + x0..][..stripe.w]);
-        }
-        let (ux0, ux1) = (x0 >> self.frame.ss_x, x1 >> self.frame.ss_x);
-        let cy0 = y0 >> self.frame.ss_y;
-        let cy1 = y1 >> self.frame.ss_y;
-        let uv_stride = self.frame.uv_stride;
-        for row in 0..(cy1 - cy0) {
-            let atu = (cy0 + row) * uv_stride + ux0;
-            stripe.u[row * stripe.uw..row * stripe.uw + stripe.uw]
-                .copy_from_slice(&self.frame.u[atu..atu + stripe.uw]);
-            stripe.v[row * stripe.uw..row * stripe.uw + stripe.uw]
-                .copy_from_slice(&self.frame.v[atu..atu + stripe.uw]);
-        }
-        let _ = ux1;
-        let miw = col1 - col0;
-        let m0 = sb_row * 8;
-        let m1 = (m0 + 8).min(self.frame.mi_rows);
-        for row in 0..(m1 - m0) {
-            let at = (m0 + row) * self.frame.mi_cols + col0;
-            stripe.mi[row * miw..row * miw + miw].copy_from_slice(&self.frame.mi[at..at + miw]);
-            stripe.segmap[row * miw..row * miw + miw]
-                .copy_from_slice(&self.frame.segmap[at..at + miw]);
-            stripe.mv[row * miw..row * miw + miw].copy_from_slice(&self.frame.mv[at..at + miw]);
-            stripe.sub_mv[row * miw..row * miw + miw]
-                .copy_from_slice(&self.frame.sub_mv[at..at + miw]);
-            stripe.sub_mode[row * miw..row * miw + miw]
-                .copy_from_slice(&self.frame.sub_mode[at..at + miw]);
-        }
-        stripe.row = sb_row;
-        stripe.col0 = col0;
-        stripe.col1 = col1;
-    }
-
     fn decode_sb(&mut self, dec: &mut RangeDecoder, row: usize, col: usize, bl: u8) -> Result<()> {
         let c = usize::from(
             ((self.state.above_part[col] >> (3 - bl)) & 1)
@@ -784,12 +799,12 @@ impl<'a> Tile<'a> {
         let hbs = 4usize >> bl;
         let bp;
         if bl == 3 {
-            let t = dec.tree(&flatten2(&PARTITION_TREE), p);
+            let t = dec.tree(&PARTITION_TREE, p);
             bp = t;
             self.decode_block(dec, row, col, bl, bp)?;
         } else if col + hbs < self.frame.mi_cols {
             if row + hbs < self.frame.mi_rows {
-                let t = dec.tree(&flatten2(&PARTITION_TREE), p);
+                let t = dec.tree(&PARTITION_TREE, p);
                 bp = t;
                 match bp {
                     0 => self.decode_block(dec, row, col, bl, 0)?,
@@ -865,24 +880,12 @@ impl<'a> Tile<'a> {
             (self.frame.ss_x == 1 && w4 * 2 == (1usize << b.tx))
                 || (self.frame.ss_y == 1 && h4 * 2 == (1usize << b.tx)),
         ));
-        let mut luma = Vec::new();
-        let mut luma_eob = Vec::new();
-        let mut u = Vec::new();
-        let mut v = Vec::new();
-        let mut ue = Vec::new();
-        let mut ve = Vec::new();
         let mut has = false;
         if !b.skip {
-            (luma, luma_eob) = self.decode_plane(dec, &b, 0)?;
-            let (uu, uu_e) = self.decode_plane(dec, &b, 1)?;
-            let (vv, vv_e) = self.decode_plane(dec, &b, 2)?;
-            u = uu;
-            ue = uu_e;
-            v = vv;
-            ve = vv_e;
-            has = luma_eob.iter().any(|&e| e != 0)
-                || ue.iter().any(|&e| e != 0)
-                || ve.iter().any(|&e| e != 0);
+            let yh = self.decode_plane(dec, &b, 0)?;
+            let uh = self.decode_plane(dec, &b, 1)?;
+            let vh = self.decode_plane(dec, &b, 2)?;
+            has = yh || uh || vh;
         }
         if !has && !b.intra && bs <= BS_8X8 {
             b.skip = true;
@@ -890,7 +893,7 @@ impl<'a> Tile<'a> {
         if b.skip {
             self.zero_nnz(w4, h4);
         }
-        self.reconstruct(&b, &luma, &luma_eob, &u, &ue, &v, &ve)?;
+        self.reconstruct(&b)?;
         self.update_contexts(&b, w4, h4);
         Ok(())
     }
@@ -1044,7 +1047,7 @@ impl<'a> Tile<'a> {
                 copy_map(&mut self.frame.segmap, src, mi_cols);
                 return 0;
             }
-            seg = dec.tree(&flatten2(&SEG_TREE), &self.cfg.seg_tree);
+            seg = dec.tree(&SEG_TREE, &self.cfg.seg_tree);
         } else {
             let pred = if self.cfg.errorres {
                 0
@@ -1072,7 +1075,7 @@ impl<'a> Tile<'a> {
                 }
                 seg = pred;
             } else {
-                seg = dec.tree(&flatten2(&SEG_TREE), &self.cfg.seg_tree);
+                seg = dec.tree(&SEG_TREE, &self.cfg.seg_tree);
                 for i in 0..w4 {
                     self.state.above_segpred[col + i] = 0;
                 }
@@ -1200,13 +1203,13 @@ impl<'a> Tile<'a> {
                     self.state.left_mode[self.state.row7 * 2 + 1],
                 ];
                 b.mode[0] = dec.tree(
-                    &flatten2(&INTRA_TREE),
+                    &INTRA_TREE,
                     &tables::KF_YMODE_PROBS[a[0] as usize][l[0] as usize][..9],
                 );
                 a[0] = b.mode[0];
                 if bs != 10 {
                     b.mode[1] = dec.tree(
-                        &flatten2(&INTRA_TREE),
+                        &INTRA_TREE,
                         &tables::KF_YMODE_PROBS[a[1] as usize][b.mode[0] as usize][..9],
                     );
                     l[0] = b.mode[1];
@@ -1218,13 +1221,13 @@ impl<'a> Tile<'a> {
                 }
                 if bs != 11 {
                     b.mode[2] = dec.tree(
-                        &flatten2(&INTRA_TREE),
+                        &INTRA_TREE,
                         &tables::KF_YMODE_PROBS[a[0] as usize][l[1] as usize][..9],
                     );
                     a[0] = b.mode[2];
                     if bs != 10 {
                         b.mode[3] = dec.tree(
-                            &flatten2(&INTRA_TREE),
+                            &INTRA_TREE,
                             &tables::KF_YMODE_PROBS[a[1] as usize][b.mode[2] as usize][..9],
                         );
                         l[1] = b.mode[3];
@@ -1248,7 +1251,7 @@ impl<'a> Tile<'a> {
                 let a = self.state.above_mode[self.state.col * 2];
                 let l = self.state.left_mode[self.state.row7 * 2];
                 b.mode[0] = dec.tree(
-                    &flatten2(&INTRA_TREE),
+                    &INTRA_TREE,
                     &tables::KF_YMODE_PROBS[a as usize][l as usize][..9],
                 );
                 b.mode[1] = b.mode[0];
@@ -1262,7 +1265,7 @@ impl<'a> Tile<'a> {
                 }
             }
             b.uvmode = dec.tree(
-                &flatten2(&INTRA_TREE),
+                &INTRA_TREE,
                 &tables::KF_UVMODE_PROBS[b.mode[3] as usize][..9],
             );
         } else if b.intra {
@@ -1284,21 +1287,18 @@ impl<'a> Tile<'a> {
                         b.mode[3] = b.mode[2];
                         continue;
                     }
-                    b.mode[i] = dec.tree(&flatten2(&INTRA_TREE), &self.probs.y_mode[0]);
+                    b.mode[i] = dec.tree(&INTRA_TREE, &self.probs.y_mode[0]);
                     self.counts.y_mode[0][b.mode[i] as usize] += 1;
                 }
             } else {
                 let sz = SIZE_GROUP[bs as usize];
-                b.mode[0] = dec.tree(&flatten2(&INTRA_TREE), &self.probs.y_mode[sz]);
+                b.mode[0] = dec.tree(&INTRA_TREE, &self.probs.y_mode[sz]);
                 b.mode[1] = b.mode[0];
                 b.mode[2] = b.mode[0];
                 b.mode[3] = b.mode[0];
                 self.counts.y_mode[sz][b.mode[3] as usize] += 1;
             }
-            b.uvmode = dec.tree(
-                &flatten2(&INTRA_TREE),
-                &self.probs.uv_mode[b.mode[3] as usize],
-            );
+            b.uvmode = dec.tree(&INTRA_TREE, &self.probs.uv_mode[b.mode[3] as usize]);
             self.counts.uv_mode[b.mode[3] as usize][b.uvmode as usize] += 1;
         } else {
             self.decode_inter(dec, &mut b, bs, have_a, have_l)?;
@@ -1309,17 +1309,8 @@ impl<'a> Tile<'a> {
     // The remaining functions are implemented below.
 }
 
-fn flatten2(a: &[[i8; 2]]) -> Vec<i8> {
-    a.iter().flatten().copied().collect()
-}
-
 impl<'a> Tile<'a> {
-    fn decode_plane(
-        &mut self,
-        dec: &mut RangeDecoder,
-        b: &Block,
-        plane: usize,
-    ) -> Result<(Vec<i32>, Vec<u8>)> {
+    fn decode_plane(&mut self, dec: &mut RangeDecoder, b: &Block, plane: usize) -> Result<bool> {
         let (tx, w4, h4, end_x, end_y, base_col, base_row);
         if plane == 0 {
             tx = b.tx as usize;
@@ -1344,34 +1335,58 @@ impl<'a> Tile<'a> {
         let step = 1usize << tx;
         let nblocks = end_y.div_ceil(step) * end_x.div_ceil(step);
         let area = 1usize << (2 * tx + 4);
-        let mut coefs = Vec::with_capacity(nblocks * area);
-        let mut eobs = Vec::with_capacity(nblocks);
         let bands = &scan::BAND_COUNTS[tx];
         let intra = b.intra;
+        let lossless = self.cfg.lossless;
         let qmul = self.cfg.qmul[b.seg as usize][usize::from(plane > 0)];
-        let mut a_buf;
-        let mut l_buf;
+        let depth = self.frame.depth;
+        let origin_block = plane == 0 && self.state.row == 0 && self.state.col == 0;
+        let mut a_buf = [0u8; 32];
+        let mut l_buf = [0u8; 32];
+        let (a_len, l_len);
         {
-            if plane == 0 {
-                a_buf = self.state.above_y_nnz.clone();
-                l_buf = self.state.left_y_nnz.to_vec();
+            let (a_src, l_src): (&[u8], &[u8]) = if plane == 0 {
+                (
+                    &self.state.above_y_nnz[base_col..],
+                    &self.state.left_y_nnz[base_row..],
+                )
             } else {
-                a_buf = self.state.above_uv_nnz[plane - 1][..].to_vec();
-                l_buf = self.state.left_uv_nnz[plane - 1][..].to_vec();
-            }
+                let p = plane - 1;
+                (
+                    &self.state.above_uv_nnz[p][base_col..],
+                    &self.state.left_uv_nnz[p][base_row..],
+                )
+            };
+            a_len = end_x.min(a_src.len());
+            l_len = end_y.min(l_src.len());
+            a_buf[..a_len].copy_from_slice(&a_src[..a_len]);
+            l_buf[..l_len].copy_from_slice(&l_src[..l_len]);
         }
         if tx != 0 {
-            merge_ctx(&mut a_buf[base_col..], end_x, step);
-            merge_ctx(&mut l_buf[base_row..], end_y, step);
+            merge_ctx(&mut a_buf, end_x, step);
+            merge_ctx(&mut l_buf, end_y, step);
         }
+        let (probs, counts, state) = (self.probs, &mut *self.counts, &mut *self.state);
+        let (coefs, eobs) = match plane {
+            0 => (&mut state.y_coefs, &mut state.y_eob),
+            1 => (&mut state.u_coefs, &mut state.u_eob),
+            _ => (&mut state.v_coefs, &mut state.v_eob),
+        };
+        if coefs.len() < nblocks * area {
+            coefs.resize(nblocks * area, 0);
+        }
+        if eobs.len() < nblocks {
+            eobs.resize(nblocks, 0);
+        }
+        let mut has = false;
+        let mut n = 0usize;
         let mut y = 0;
         while y < end_y {
             let mut x = 0;
             while x < end_x {
-                let n = (y / step) * end_x.div_ceil(step) + x / step;
                 let ttype = if plane == 0 {
                     if tx == 0 {
-                        if self.cfg.lossless || !intra {
+                        if lossless || !intra {
                             0
                         } else if b.bs > BS_8X8 {
                             scan::intra_type(b.mode[y * 2 + x])
@@ -1388,12 +1403,12 @@ impl<'a> Tile<'a> {
                 };
                 let sc = scan::scan(tx, ttype);
                 let nb = scan::neighbors(tx, ttype);
-                let nnz = a_buf[base_col + x] + l_buf[base_row + y];
+                let nnz = a_buf[x] + l_buf[y];
                 let ptype = usize::from(plane > 0);
-                let (eob, block) = decode_tokens(
+                let eob = decode_tokens(
                     dec,
-                    self.probs,
-                    self.counts,
+                    probs,
+                    counts,
                     tx,
                     ptype,
                     intra,
@@ -1402,54 +1417,46 @@ impl<'a> Tile<'a> {
                     sc,
                     nb,
                     bands,
-                    self.frame.depth,
-                    plane == 0 && self.state.row == 0 && self.state.col == 0 && n == 0,
+                    depth,
+                    origin_block && n == 0,
+                    &mut coefs[n * area..(n + 1) * area],
                 );
-                a_buf[base_col + x] = u8::from(eob != 0);
-                l_buf[base_row + y] = u8::from(eob != 0);
-                coefs.extend_from_slice(&block);
-                eobs.push(u8::from(eob != 0));
+                a_buf[x] = u8::from(eob != 0);
+                l_buf[y] = u8::from(eob != 0);
+                eobs[n] = eob.min(255) as u8;
+                has |= eob != 0;
+                n += 1;
                 x += step;
             }
             y += step;
         }
         if tx != 0 {
-            splat_ctx(&mut a_buf[base_col..], end_x, step, end_x == w4);
-            splat_ctx(&mut l_buf[base_row..], end_y, step, end_y == h4);
+            splat_ctx(&mut a_buf, end_x, step, end_x == w4);
+            splat_ctx(&mut l_buf, end_y, step, end_y == h4);
         }
         if plane == 0 {
-            self.state.above_y_nnz[base_col..base_col + end_x.min(a_buf.len() - base_col)]
-                .copy_from_slice(&a_buf[base_col..base_col + end_x.min(a_buf.len() - base_col)]);
-            self.state.left_y_nnz[base_row..base_row + end_y.min(16 - base_row)]
-                .copy_from_slice(&l_buf[base_row..base_row + end_y.min(16 - base_row)]);
+            self.state.above_y_nnz[base_col..base_col + a_len].copy_from_slice(&a_buf[..a_len]);
+            self.state.left_y_nnz[base_row..base_row + l_len].copy_from_slice(&l_buf[..l_len]);
         } else {
             let p = plane - 1;
-            self.state.above_uv_nnz[p][base_col..base_col + end_x.min(a_buf.len() - base_col)]
-                .copy_from_slice(&a_buf[base_col..base_col + end_x.min(a_buf.len() - base_col)]);
-            self.state.left_uv_nnz[p][base_row..base_row + end_y.min(32 - base_row)]
-                .copy_from_slice(&l_buf[base_row..base_row + end_y.min(32 - base_row)]);
+            self.state.above_uv_nnz[p][base_col..base_col + a_len].copy_from_slice(&a_buf[..a_len]);
+            self.state.left_uv_nnz[p][base_row..base_row + l_len].copy_from_slice(&l_buf[..l_len]);
         }
-        Ok((coefs, eobs))
+        Ok(has)
     }
 
-    fn reconstruct(
-        &mut self,
-        b: &Block,
-        luma: &[i32],
-        luma_eob: &[u8],
-        u: &[i32],
-        ue: &[u8],
-        v: &[i32],
-        ve: &[u8],
-    ) -> Result<()> {
-        let _ = (ue, ve);
-        let base_x = self.state.col * 8;
-        let base_y = self.state.row * 8;
+    fn reconstruct(&mut self, b: &Block) -> Result<()> {
+        let base_col = self.state.col;
+        let base_row = self.state.row;
+        let tile_col_start = self.state.tile_col_start;
+        let base_x = base_col * 8;
+        let base_y = base_row * 8;
         let max = self.frame.max;
         let w4 = BWH4[b.bs as usize][0] * 2;
         let h4 = BWH4[b.bs as usize][1] * 2;
-        let end_x = (2 * (self.frame.mi_cols - self.state.col)).min(w4);
-        let end_y = (2 * (self.frame.mi_rows - self.state.row)).min(h4);
+        let end_x = (2 * (self.frame.mi_cols - base_col)).min(w4);
+        let end_y = (2 * (self.frame.mi_rows - base_row)).min(h4);
+        let lossless = self.cfg.lossless;
         if b.intra {
             let step = 1usize << b.tx;
             let area = 1usize << (2 * b.tx as usize + 4);
@@ -1463,8 +1470,8 @@ impl<'a> Tile<'a> {
                     } else {
                         b.mode[0]
                     };
-                    let have_left = self.state.col > self.state.tile_col_start || x > 0;
-                    let have_above = self.state.row > 0 || y > 0;
+                    let have_left = base_col > tile_col_start || x > 0;
+                    let have_above = base_row > 0 || y > 0;
                     let not_right = x + step < end_x;
                     let block_y = base_y + 4 * y;
                     let above_shadow = block_y.is_multiple_of(64) && block_y > 0;
@@ -1482,20 +1489,32 @@ impl<'a> Tile<'a> {
                         above_shadow,
                     );
                     if !b.skip {
-                        let block = &luma[n * area..(n + 1) * area];
-                        if luma_eob.get(n).copied().unwrap_or(0) != 0 {
+                        let eob = self.state.y_eob.get(n).copied().unwrap_or(0);
+                        if eob != 0 {
+                            let block = &self.state.y_coefs[n * area..(n + 1) * area];
                             let stride = self.frame.stride;
                             let off = (base_y + 4 * y) * stride + base_x + 4 * x;
-                            transform::add_block(
-                                &mut self.frame.y[off..],
-                                stride,
-                                block,
-                                b.tx as u32 + 2,
-                                if b.tx == 3 { 0 } else { scan::intra_type(mode) },
-                                self.cfg.lossless,
-                                max,
-                                &mut self.state.tx_scratch,
-                            );
+                            let tx_type = if b.tx == 3 { 0 } else { scan::intra_type(mode) };
+                            if eob == 1 && !lossless && tx_type == 0 {
+                                transform::add_block_dc(
+                                    &mut self.frame.y[off..],
+                                    stride,
+                                    1 << (b.tx + 2),
+                                    block[0],
+                                    max,
+                                );
+                            } else {
+                                transform::add_block(
+                                    &mut self.frame.y[off..],
+                                    stride,
+                                    block,
+                                    b.tx as u32 + 2,
+                                    tx_type,
+                                    lossless,
+                                    max,
+                                    &mut self.state.tx_scratch,
+                                );
+                            }
                         }
                     }
                     n += 1;
@@ -1508,28 +1527,27 @@ impl<'a> Tile<'a> {
             let area = 1usize << (2 * uvtx as usize + 4);
             let (ssx, ssy) = (usize::from(self.frame.ss_x), usize::from(self.frame.ss_y));
             let end_x =
-                (2 * (self.frame.mi_cols - self.state.col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
+                (2 * (self.frame.mi_cols - base_col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
             let end_y =
-                (2 * (self.frame.mi_rows - self.state.row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
-            let base_x = (self.state.col * 8) >> ssx;
-            let base_y = (self.state.row * 8) >> ssy;
+                (2 * (self.frame.mi_rows - base_row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
+            let uv_base_x = (base_col * 8) >> ssx;
+            let uv_base_y = (base_row * 8) >> ssy;
             for plane in 1..3 {
-                let coefs = if plane == 1 { u } else { v };
                 let mut n = 0;
                 let mut y = 0;
                 while y < end_y {
                     let mut x = 0;
                     while x < end_x {
-                        let have_left = self.state.col > self.state.tile_col_start || x > 0;
-                        let have_above = self.state.row > 0 || y > 0;
+                        let have_left = base_col > tile_col_start || x > 0;
+                        let have_above = base_row > 0 || y > 0;
                         let csb = 64usize >> ssy;
-                        let block_y = base_y + 4 * y;
+                        let block_y = uv_base_y + 4 * y;
                         let above_shadow = block_y.is_multiple_of(csb) && block_y > 0;
                         intra::predict(
                             self.frame,
                             plane,
-                            base_x + 4 * x,
-                            base_y + 4 * y,
+                            uv_base_x + 4 * x,
+                            uv_base_y + 4 * y,
                             1 << (uvtx + 2),
                             uvtx,
                             b.uvmode,
@@ -1539,22 +1557,36 @@ impl<'a> Tile<'a> {
                             above_shadow,
                         );
                         if !b.skip {
-                            let block = &coefs[n * area..(n + 1) * area];
-                            if !block.iter().all(|&c| c == 0) {
+                            let (coefs, eobs) = if plane == 1 {
+                                (&self.state.u_coefs, &self.state.u_eob)
+                            } else {
+                                (&self.state.v_coefs, &self.state.v_eob)
+                            };
+                            let eob = eobs.get(n).copied().unwrap_or(0);
+                            if eob != 0 {
+                                let block = &coefs[n * area..(n + 1) * area];
                                 let stride = self.frame.pstride(plane);
-                                let off = (((self.state.row * 8) >> ssy) + 4 * y) * stride
-                                    + ((self.state.col * 8) >> ssx)
-                                    + 4 * x;
-                                transform::add_block(
-                                    &mut self.frame.plane_mut(plane)[off..],
-                                    stride,
-                                    block,
-                                    uvtx as u32 + 2,
-                                    0,
-                                    self.cfg.lossless,
-                                    max,
-                                    &mut self.state.tx_scratch,
-                                );
+                                let off = (uv_base_y + 4 * y) * stride + uv_base_x + 4 * x;
+                                if eob == 1 && !lossless {
+                                    transform::add_block_dc(
+                                        &mut self.frame.plane_mut(plane)[off..],
+                                        stride,
+                                        1 << (uvtx + 2),
+                                        block[0],
+                                        max,
+                                    );
+                                } else {
+                                    transform::add_block(
+                                        &mut self.frame.plane_mut(plane)[off..],
+                                        stride,
+                                        block,
+                                        uvtx as u32 + 2,
+                                        0,
+                                        lossless,
+                                        max,
+                                        &mut self.state.tx_scratch,
+                                    );
+                                }
                             }
                         }
                         n += 1;
@@ -1573,20 +1605,31 @@ impl<'a> Tile<'a> {
                 while y < end_y {
                     let mut x = 0;
                     while x < end_x {
-                        if luma_eob.get(n).copied().unwrap_or(0) != 0 {
-                            let block = &luma[n * area..(n + 1) * area];
+                        let eob = self.state.y_eob.get(n).copied().unwrap_or(0);
+                        if eob != 0 {
+                            let block = &self.state.y_coefs[n * area..(n + 1) * area];
                             let stride = self.frame.stride;
                             let off = (base_y + 4 * y) * stride + base_x + 4 * x;
-                            transform::add_block(
-                                &mut self.frame.y[off..],
-                                stride,
-                                block,
-                                b.tx as u32 + 2,
-                                0,
-                                self.cfg.lossless,
-                                max,
-                                &mut self.state.tx_scratch,
-                            );
+                            if eob == 1 && !lossless {
+                                transform::add_block_dc(
+                                    &mut self.frame.y[off..],
+                                    stride,
+                                    1 << (b.tx + 2),
+                                    block[0],
+                                    max,
+                                );
+                            } else {
+                                transform::add_block(
+                                    &mut self.frame.y[off..],
+                                    stride,
+                                    block,
+                                    b.tx as u32 + 2,
+                                    0,
+                                    lossless,
+                                    max,
+                                    &mut self.state.tx_scratch,
+                                );
+                            }
                         }
                         n += 1;
                         x += step;
@@ -1597,36 +1640,48 @@ impl<'a> Tile<'a> {
                 let step = 1usize << uvtx;
                 let area = 1usize << (2 * uvtx as usize + 4);
                 let (ssx, ssy) = (usize::from(self.frame.ss_x), usize::from(self.frame.ss_y));
-                let end_x = (2 * (self.frame.mi_cols - self.state.col))
-                    .min(BWH4[b.bs as usize][0] * 2)
-                    >> ssx;
-                let end_y = (2 * (self.frame.mi_rows - self.state.row))
-                    .min(BWH4[b.bs as usize][1] * 2)
-                    >> ssy;
+                let end_x =
+                    (2 * (self.frame.mi_cols - base_col)).min(BWH4[b.bs as usize][0] * 2) >> ssx;
+                let end_y =
+                    (2 * (self.frame.mi_rows - base_row)).min(BWH4[b.bs as usize][1] * 2) >> ssy;
+                let uv_base_x = (base_col * 8) >> ssx;
+                let uv_base_y = (base_row * 8) >> ssy;
                 for plane in 1..3 {
-                    let coefs = if plane == 1 { u } else { v };
-                    let eobs = if plane == 1 { ue } else { ve };
+                    let (coefs, eobs) = if plane == 1 {
+                        (&self.state.u_coefs, &self.state.u_eob)
+                    } else {
+                        (&self.state.v_coefs, &self.state.v_eob)
+                    };
                     let mut n = 0;
                     let mut y = 0;
                     while y < end_y {
                         let mut x = 0;
                         while x < end_x {
-                            if eobs.get(n).copied().unwrap_or(0) != 0 {
+                            let eob = eobs.get(n).copied().unwrap_or(0);
+                            if eob != 0 {
                                 let block = &coefs[n * area..(n + 1) * area];
                                 let stride = self.frame.pstride(plane);
-                                let off = (((self.state.row * 8) >> ssy) + 4 * y) * stride
-                                    + ((self.state.col * 8) >> ssx)
-                                    + 4 * x;
-                                transform::add_block(
-                                    &mut self.frame.plane_mut(plane)[off..],
-                                    stride,
-                                    block,
-                                    uvtx as u32 + 2,
-                                    0,
-                                    self.cfg.lossless,
-                                    max,
-                                    &mut self.state.tx_scratch,
-                                );
+                                let off = (uv_base_y + 4 * y) * stride + uv_base_x + 4 * x;
+                                if eob == 1 && !lossless {
+                                    transform::add_block_dc(
+                                        &mut self.frame.plane_mut(plane)[off..],
+                                        stride,
+                                        1 << (uvtx + 2),
+                                        block[0],
+                                        max,
+                                    );
+                                } else {
+                                    transform::add_block(
+                                        &mut self.frame.plane_mut(plane)[off..],
+                                        stride,
+                                        block,
+                                        uvtx as u32 + 2,
+                                        0,
+                                        lossless,
+                                        max,
+                                        &mut self.state.tx_scratch,
+                                    );
+                                }
                             }
                             n += 1;
                             x += step;
@@ -1674,7 +1729,7 @@ impl<'a> Tile<'a> {
                     self.state.above_mode[self.state.col + OFF[bs as usize]],
                     self.state.left_mode[self.state.row7 + OFF[bs as usize]],
                 );
-                b.mode[0] = dec.tree(&flatten2(&INTER_MODE_TREE), &self.probs.mv_mode[c as usize]);
+                b.mode[0] = dec.tree(&INTER_MODE_TREE, &self.probs.mv_mode[c as usize]);
                 b.mode[1] = b.mode[0];
                 b.mode[2] = b.mode[0];
                 b.mode[3] = b.mode[0];
@@ -1699,7 +1754,7 @@ impl<'a> Tile<'a> {
             } else {
                 3
             };
-            let id = dec.tree(&flatten2(&FILTER_TREE), &self.probs.filter[c as usize]);
+            let id = dec.tree(&FILTER_TREE, &self.probs.filter[c as usize]);
             self.counts.filter[c as usize][id as usize] += 1;
             b.filter = id;
         } else {
@@ -1734,7 +1789,7 @@ impl<'a> Tile<'a> {
                     b.mv[3] = b.mv[2];
                     continue;
                 }
-                let mode = dec.tree(&flatten2(&INTER_MODE_TREE), &self.probs.mv_mode[c as usize]);
+                let mode = dec.tree(&INTER_MODE_TREE, &self.probs.mv_mode[c as usize]);
                 self.counts.mv_mode[c as usize][mode as usize - 10] += 1;
                 b.mode[i] = mode;
                 self.fill_mv(dec, b, i, mode, i as i32)?;
@@ -2057,7 +2112,7 @@ impl<'a> Tile<'a> {
             // NEWMV always predicts from the regular spatial candidate list;
             // NEAREST/NEAR use the sub-8x8 specific list of coded neighbours.
             let search = if mode == 13 { -1 } else { sb };
-            let mut mv = self.find_ref_mvs(refs[j], j, mode == 11, search, &bmv);
+            let mut mv = self.find_ref_mvs(refs[j], j, mode == 11, search, &bmv)?;
             let hp;
             if (mode == 13 || sb == -1)
                 && !(self.cfg.allow_hp && mv.x.abs() < 64 && mv.y.abs() < 64)
@@ -2073,7 +2128,7 @@ impl<'a> Tile<'a> {
                 hp = self.cfg.allow_hp && mv.x.abs() < 64 && mv.y.abs() < 64;
             }
             if mode == 13 {
-                let joint = dec.tree(&flatten2(&MV_JOINT_TREE), &self.probs.mv_joint);
+                let joint = dec.tree(&MV_JOINT_TREE, &self.probs.mv_joint);
                 self.counts.mv_joint[joint as usize] += 1;
                 if joint >= 2 {
                     mv.y += self.read_mv_component(dec, 0, hp);
@@ -2091,7 +2146,7 @@ impl<'a> Tile<'a> {
         let p = &self.probs.mv_comp[idx];
         let sign = dec.bit(p.sign);
         self.counts.mv_comp[idx].sign[usize::from(sign)] += 1;
-        let c = dec.tree(&flatten2(&MV_CLASS_TREE), &p.classes);
+        let c = dec.tree(&MV_CLASS_TREE, &p.classes);
         self.counts.mv_comp[idx].classes[c as usize] += 1;
         let n: i32;
         if c != 0 {
@@ -2102,7 +2157,7 @@ impl<'a> Tile<'a> {
                 self.counts.mv_comp[idx].bits[m][usize::from(bit)] += 1;
             }
             v <<= 3;
-            let bit = dec.tree(&flatten2(&MV_FP_TREE), &p.fp);
+            let bit = dec.tree(&MV_FP_TREE, &p.fp);
             self.counts.mv_comp[idx].fp[bit as usize] += 1;
             v |= i32::from(bit) << 1;
             if hp {
@@ -2117,7 +2172,7 @@ impl<'a> Tile<'a> {
         } else {
             let b0 = dec.bit(p.class0);
             self.counts.mv_comp[idx].class0[usize::from(b0)] += 1;
-            let bit = dec.tree(&flatten2(&MV_FP_TREE), &p.class0_fp[usize::from(b0)]);
+            let bit = dec.tree(&MV_FP_TREE, &p.class0_fp[usize::from(b0)]);
             self.counts.mv_comp[idx].class0_fp[usize::from(b0)][bit as usize] += 1;
             let mut v = (i32::from(b0) << 3) | (i32::from(bit) << 1);
             if hp {
@@ -2133,7 +2188,14 @@ impl<'a> Tile<'a> {
         if sign { -(n + 1) } else { n + 1 }
     }
 
-    fn find_ref_mvs(&self, ref_frame: i8, z: usize, idx: bool, sb: i32, bmv: &[[Mv; 2]; 4]) -> Mv {
+    fn find_ref_mvs(
+        &self,
+        ref_frame: i8,
+        z: usize,
+        idx: bool,
+        sb: i32,
+        bmv: &[[Mv; 2]; 4],
+    ) -> Result<Mv> {
         let mut mem: Option<Mv> = None;
         let mut mem_sub: Option<Mv> = None;
         let return_direct = |mv: Mv, mem: &mut Option<Mv>| -> Option<Mv> {
@@ -2176,17 +2238,17 @@ impl<'a> Tile<'a> {
         if sb >= 0 {
             if sb == 2 || sb == 1 {
                 if let Some(r) = return_direct(bmv[0][z], &mut mem) {
-                    return r;
+                    return Ok(r);
                 }
             } else if sb == 3 {
                 if let Some(r) = return_direct(bmv[2][z], &mut mem) {
-                    return r;
+                    return Ok(r);
                 }
                 if let Some(r) = return_direct(bmv[1][z], &mut mem) {
-                    return r;
+                    return Ok(r);
                 }
                 if let Some(r) = return_direct(bmv[0][z], &mut mem) {
-                    return r;
+                    return Ok(r);
                 }
             }
             if self.state.row > 0 {
@@ -2198,7 +2260,7 @@ impl<'a> Tile<'a> {
                         &mut mem,
                         &mut mem_sub,
                     ) {
-                        return r;
+                        return Ok(r);
                     }
                 } else if rf[1] == ref_frame {
                     if let Some(r) = return_mv(
@@ -2206,7 +2268,7 @@ impl<'a> Tile<'a> {
                         &mut mem,
                         &mut mem_sub,
                     ) {
-                        return r;
+                        return Ok(r);
                     }
                 }
             }
@@ -2219,7 +2281,7 @@ impl<'a> Tile<'a> {
                         &mut mem,
                         &mut mem_sub,
                     ) {
-                        return r;
+                        return Ok(r);
                     }
                 } else if rf[1] == ref_frame {
                     if let Some(r) = return_mv(
@@ -2227,7 +2289,7 @@ impl<'a> Tile<'a> {
                         &mut mem,
                         &mut mem_sub,
                     ) {
-                        return r;
+                        return Ok(r);
                     }
                 }
             }
@@ -2251,7 +2313,7 @@ impl<'a> Tile<'a> {
                         &mut mem,
                         &mut mem_sub,
                     ) {
-                        return v;
+                        return Ok(v);
                     }
                 } else if mi.refs[1] == ref_frame {
                     if let Some(v) = return_mv(
@@ -2259,23 +2321,23 @@ impl<'a> Tile<'a> {
                         &mut mem,
                         &mut mem_sub,
                     ) {
-                        return v;
+                        return Ok(v);
                     }
                 }
             }
         }
         if self.cfg.use_prev_mvs {
             if let Some(prev) = self.prev {
-                let i = self.state.row * prev.mi_cols + self.state.col;
-                if i < prev.mi.len() {
-                    let rf = prev.mi[i].refs;
+                prev.wait_mi_row(self.state.row)?;
+                if let Some((mi, mvs)) = prev.mi_mv_at(self.state.row, self.state.col) {
+                    let rf = mi.refs;
                     if rf[0] == ref_frame {
-                        if let Some(v) = return_mv(prev.mv[i][0], &mut mem, &mut mem_sub) {
-                            return v;
+                        if let Some(v) = return_mv(mvs[0], &mut mem, &mut mem_sub) {
+                            return Ok(v);
                         }
                     } else if rf[1] == ref_frame {
-                        if let Some(v) = return_mv(prev.mv[i][1], &mut mem, &mut mem_sub) {
-                            return v;
+                        if let Some(v) = return_mv(mvs[1], &mut mem, &mut mem_sub) {
+                            return Ok(v);
                         }
                     }
                 }
@@ -2303,51 +2365,50 @@ impl<'a> Tile<'a> {
                 if rf[0] != ref_frame && rf[0] >= 0 {
                     if bias(rf[0]) != cur_bias {
                         if let Some(v) = return_scale(mvs[0], &mut mem, &mut mem_sub) {
-                            return v;
+                            return Ok(v);
                         }
                     } else if let Some(v) = return_mv(mvs[0], &mut mem, &mut mem_sub) {
-                        return v;
+                        return Ok(v);
                     }
                 }
                 if rf[1] != ref_frame && rf[1] >= 0 && mvs[0] != mvs[1] {
                     if bias(rf[1]) != cur_bias {
                         if let Some(v) = return_scale(mvs[1], &mut mem, &mut mem_sub) {
-                            return v;
+                            return Ok(v);
                         }
                     } else if let Some(v) = return_mv(mvs[1], &mut mem, &mut mem_sub) {
-                        return v;
+                        return Ok(v);
                     }
                 }
             }
         }
         if self.cfg.use_prev_mvs {
             if let Some(prev) = self.prev {
-                let i = self.state.row * prev.mi_cols + self.state.col;
-                if i < prev.mi.len() {
-                    let rf = prev.mi[i].refs;
-                    let mvs = prev.mv[i];
+                prev.wait_mi_row(self.state.row)?;
+                if let Some((mi, mvs)) = prev.mi_mv_at(self.state.row, self.state.col) {
+                    let rf = mi.refs;
                     if rf[0] != ref_frame && rf[0] >= 0 {
                         if bias(rf[0]) != cur_bias {
                             if let Some(v) = return_scale(mvs[0], &mut mem, &mut mem_sub) {
-                                return v;
+                                return Ok(v);
                             }
                         } else if let Some(v) = return_mv(mvs[0], &mut mem, &mut mem_sub) {
-                            return v;
+                            return Ok(v);
                         }
                     }
                     if rf[1] != ref_frame && rf[1] >= 0 && mvs[0] != mvs[1] {
                         if bias(rf[1]) != cur_bias {
                             if let Some(v) = return_scale(mvs[1], &mut mem, &mut mem_sub) {
-                                return v;
+                                return Ok(v);
                             }
                         } else if let Some(v) = return_mv(mvs[1], &mut mem, &mut mem_sub) {
-                            return v;
+                            return Ok(v);
                         }
                     }
                 }
             }
         }
-        self.clamp_mv(Mv::default())
+        Ok(self.clamp_mv(Mv::default()))
     }
 
     fn predict_inter(
@@ -2563,7 +2624,6 @@ impl<'a> Tile<'a> {
             out,
             &mut self.state.scratch,
             [self.frame.mi_cols, self.frame.mi_rows],
-        );
-        Ok(())
+        )
     }
 }

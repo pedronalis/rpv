@@ -1013,27 +1013,15 @@ pub fn decode_intra_frame_slices_state(
             let c0 = start_row * 8;
             let c1 = end_row.min(geometry.height) * 8;
             let cw = width / 2;
-            let mut sy = y[y0 * width..y1 * width].to_vec();
-            let mut su = u[c0 * cw..c1 * cw].to_vec();
-            let mut sv = v[c0 * cw..c1 * cw].to_vec();
+            let sy = &mut y[y0 * width..y1 * width];
+            let su = &mut u[c0 * cw..c1 * cw];
+            let sv = &mut v[c0 * cw..c1 * cw];
             if interlaced {
-                let flags =
-                    fieldtx_map[start_row * geometry.width..end_row * geometry.width].to_vec();
-                loop_filter_frame_interlaced(
-                    &mut sy,
-                    &mut su,
-                    &mut sv,
-                    width,
-                    y1 - y0,
-                    header.pq as i32,
-                    &flags,
-                );
+                let flags = &fieldtx_map[start_row * geometry.width..end_row * geometry.width];
+                loop_filter_frame_interlaced(sy, su, sv, width, y1 - y0, header.pq as i32, flags);
             } else {
-                loop_filter_frame(&mut sy, &mut su, &mut sv, width, y1 - y0, header.pq as i32);
+                loop_filter_frame(sy, su, sv, width, y1 - y0, header.pq as i32);
             }
-            y[y0 * width..y1 * width].copy_from_slice(&sy);
-            u[c0 * cw..c1 * cw].copy_from_slice(&su);
-            v[c0 * cw..c1 * cw].copy_from_slice(&sv);
         }
     }
     let mut planes = Planes {

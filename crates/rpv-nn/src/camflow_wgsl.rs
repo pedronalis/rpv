@@ -187,8 +187,8 @@ fn preload_block(
         "{{
 let lx = u32(clamp(i32(floor((f32({px_lo}) + 0.5) / {s}.0 - 0.5)), 0, i32({w} - 1u)));
 let ly = u32(clamp(i32(floor((f32({py_lo}) + 0.5) / {s}.0 - 0.5)), 0, i32({h} - 1u)));
-let hx = u32(min(max(i32(floor((f32({px_hi}) + 0.5) / {s}.0 - 0.5)) + 1, 0), i32({w} - 1u)));
-let hy = u32(min(max(i32(floor((f32({py_hi}) + 0.5) / {s}.0 - 0.5)) + 1, 0), i32({h} - 1u)));
+let hx = u32(min(max(i32(floor((f32({px_hi}) + 0.5) / {s}.0 - 0.5)), 0) + 1, i32({w} - 1u)));
+let hy = u32(min(max(i32(floor((f32({py_hi}) + 0.5) / {s}.0 - 0.5)), 0) + 1, i32({h} - 1u)));
 let ew = hx - lx + 1u;
 let cnt = ew * (hy - ly + 1u);
 if (li == 0u) {{ sm_box{j} = vec3<u32>(lx, ly, ew); }}
@@ -903,6 +903,45 @@ var<workgroup> sm_still_w: array<f32, 960>;
 var<workgroup> sm_m: array<f32, 180>;
 var<workgroup> sm_r: array<f32, 180>;
 var<workgroup> sm_ev: array<f32, 612>;
+// A thin stroke can change colour enough to lose the pack's RGB support.
+// Keep it only where both projections miss the ink but correctly transport
+// the background on each side. Bits 0 and 1 follow the two ridge normals.
+fn stationary_ridge(x: vec2<i32>, step: vec2<i32>, a: f32, b: f32) -> u32 {{
+ let reach = abs(step) + vec2<i32>(3);
+ if (any(x < reach) || any(x + reach >= vec2<i32>(i32(p.w), i32(p.h)))) {{ return 0u; }}
+ let f = a - textureLoad(pic1_tex, x + step, 0).w;
+ let r = b - textureLoad(pic0_tex, x - step, 0).w;
+ let sign_ink = sign(f);
+ if (min(abs(f), sign_ink * r) <= 20.0 / 219.0) {{ return 0u; }}
+ var bits = 0u;
+ for (var axis = 0u; axis < 2u; axis++) {{
+  let normal = select(vec2<i32>(0, 3), vec2<i32>(3, 0), axis == 1u);
+  var fits = true;
+  for (var side = -1; side <= 1; side += 2) {{
+   let u = x + normal * side;
+   let la = textureLoad(pic0_tex, u, 0).w;
+   let lb = textureLoad(pic1_tex, u, 0).w;
+   if (min(sign_ink * (a - la), sign_ink * (b - lb)) <= 12.0 / 219.0) {{
+    fits = false;
+    break;
+   }}
+   let df = la - textureLoad(pic1_tex, u + step, 0).w;
+   let dr = lb - textureLoad(pic0_tex, u - step, 0).w;
+   if (max(abs(df), abs(dr)) >= 12.0 / 219.0) {{
+    fits = false;
+    break;
+   }}
+  }}
+  if (fits) {{ bits |= 1u << axis; }}
+ }}
+ return bits;
+}}
+fn on_run(i: u32, d: u32, axis: u32) -> bool {{
+ let m = u32(sm_luma0[i]) & axis;
+ let left = m & u32(sm_luma0[i - d]);
+ let right = m & u32(sm_luma0[i + d]);
+ return ((left & right) | (left & u32(sm_luma0[i - 2u * d])) | (right & u32(sm_luma0[i + 2u * d]))) != 0u;
+}}
 fn at3(x: u32, y: u32) -> vec2<u32> {{
 let a = (y >> 1u) & 1u;
 let b = (x >> 1u) & 1u;
@@ -963,6 +1002,20 @@ for (var k = li; k < 612u; k += 256u) {{
  sm_ev[k] = sm_still_w[idx] * conn * hp;
 }}
 workgroupBarrier();
+// Every luma neighbourhood has been read. Reuse that tile for the run
+// directions to keep the workgroup below 16 KiB, including on mobile GPUs.
+let step = vec2<i32>(round(vec2<f32>(p.scale, p.unit)));
+for (var k = li; k < 960u; k += 256u) {{
+ let a = sm_luma0[k];
+ let b = sm_luma1[k];
+ var ridge = 0u;
+ if (p.has_cam != 0u && any(step != vec2<i32>(0)) && abs(a - b) < 12.0 / 219.0) {{
+  let x = vec2<i32>(wg.xy * vec2<u32>(32, 16) + vec2<u32>(k % 40u, k / 40u)) - 4;
+  ridge = stationary_ridge(x, step, a, b);
+ }}
+ sm_luma0[k] = f32(ridge);
+}}
+workgroupBarrier();
 let py_y = wg.y * 16u + lid.y;
 if (py_y >= p.h) {{ return; }}
 let flow_w = (p.w + 1u) / 2u;
@@ -989,8 +1042,11 @@ for (var col = 0u; col < 2u; col++) {{
   let ub = (clamp(pf - cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
   let df_v = abs(a0 - textureSampleLevel(pic1_tex, lin_samp, uf, 0.0).xyz);
   let db_v = abs(b0 - textureSampleLevel(pic0_tex, lin_samp, ub, 0.0).xyz);
-  let e_fwd = max(df_v.x, max(df_v.y, df_v.z));
-  let e_bwd = max(db_v.x, max(db_v.y, db_v.z));
+  // A clipped sample beyond the visible picture is not evidence of a fixed stroke.
+  let valid_fwd = all(pf + cam_step >= vec2<f32>(0.0)) && all(pf + cam_step <= lim);
+  let valid_bwd = all(pf - cam_step >= vec2<f32>(0.0)) && all(pf - cam_step <= lim);
+  let e_fwd = select(0.0, max(df_v.x, max(df_v.y, df_v.z)), valid_fwd);
+  let e_bwd = select(0.0, max(db_v.x, max(db_v.y, db_v.z)), valid_bwd);
   // Either direction the camera fails to explain marks the stroke: inside a stroke wider than the
   // step one of the two lands on the same stroke, so `min` missed 5-8 px credits.
   let e_move = max(e_fwd, e_bwd);
@@ -999,6 +1055,11 @@ for (var col = 0u; col < 2u; col++) {{
   let d_c = abs(a0 - b0);
   let still_rel = clamp((0.25 * e_move - max(d_c.x, max(d_c.y, d_c.z))) / (0.125 * e_move + 1e-6), 0.0, 1.0);
   fixed_stroke = ev_max * max(still_c, still_rel) * clamp((e_move - 0.030) / 0.030, 0.0, 1.0);
+ }}
+ let centre = (lid.y + 4u) * 40u + lx_p + 4u;
+ if (sm_luma0[centre] != 0.0 && (on_run(centre, 1u, 1u) || on_run(centre, 40u, 2u)
+     || on_run(centre, 39u, 3u) || on_run(centre, 41u, 3u))) {{
+  fixed_stroke = 1.0;
  }}
  {corners_str}let lx0 = u32(i32(x0) - base_hx);
  let lx1 = u32(i32(x1) - base_hx);

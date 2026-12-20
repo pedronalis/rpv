@@ -931,6 +931,7 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
     for (size, coded, crop, ten, expect_fused_out) in [
         ([1920, 1080], [1920, 1080], [0, 0], false, true),
         ([1920, 1080], [1920, 1088], [0, 8], true, true),
+        ([1918, 1080], [1920, 1088], [2, 8], true, false),
         ([854, 480], [854, 480], [0, 0], false, false),
     ] {
         let p0 = make_planes(coded, ten, false);
@@ -952,6 +953,7 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
             },
         )
         .unwrap();
+        let unfused_has_head0 = r_unfused.step_names().iter().any(|s| s == "head.0");
         assert!(!r_unfused.fused_frame_in());
         assert!(!r_unfused.fused_frame_out());
         let mut frame_out = FrameOut::new(owner.clone(), size, r_unfused.output()).unwrap();
@@ -1000,6 +1002,12 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
         )
         .unwrap();
         assert!(r_fused.fused_frame_in());
+        if unfused_has_head0 {
+            assert!(
+                !r_fused.step_names().iter().any(|s| s == "head.0"),
+                "expected colour_yuv_head0 to fuse head.0"
+            );
+        }
         assert_eq!(r_fused.fused_frame_out(), expect_fused_out);
         let mut fallback_out = if r_fused.fused_frame_out() {
             None

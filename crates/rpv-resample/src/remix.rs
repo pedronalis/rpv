@@ -325,17 +325,112 @@ impl Remix {
         }
         let frames = input.len() / from;
         output.reserve(frames * to);
-        for frame in input.chunks_exact(from) {
-            for row in 0..to {
-                let coefficients = &self.matrix[row * from..row * from + from];
-                let mut sum = 0.0f32;
-                for (sample, coefficient) in frame.iter().zip(coefficients.iter()) {
-                    sum += sample * coefficient;
+        if from == to && self.is_identity() {
+            output.extend_from_slice(input);
+            return Ok(frames);
+        }
+        match (from, to) {
+            (1, 2) => {
+                let (c0, c1) = (self.matrix[0], self.matrix[1]);
+                for &sample in input {
+                    output.push(sample * c0);
+                    output.push(sample * c1);
                 }
-                output.push(sum);
+            }
+            (2, 1) => {
+                let (c0, c1) = (self.matrix[0], self.matrix[1]);
+                for &[l, r] in input.as_chunks::<2>().0 {
+                    output.push(l * c0 + r * c1);
+                }
+            }
+            (6, 2) => {
+                let ml = &self.matrix[0..6];
+                let mr = &self.matrix[6..12];
+                for f in input.as_chunks::<6>().0 {
+                    let l = f[0] * ml[0]
+                        + f[1] * ml[1]
+                        + f[2] * ml[2]
+                        + f[3] * ml[3]
+                        + f[4] * ml[4]
+                        + f[5] * ml[5];
+                    let r = f[0] * mr[0]
+                        + f[1] * mr[1]
+                        + f[2] * mr[2]
+                        + f[3] * mr[3]
+                        + f[4] * mr[4]
+                        + f[5] * mr[5];
+                    output.push(l);
+                    output.push(r);
+                }
+            }
+            (8, 2) => {
+                let ml = &self.matrix[0..8];
+                let mr = &self.matrix[8..16];
+                for f in input.as_chunks::<8>().0 {
+                    let l = f[0] * ml[0]
+                        + f[1] * ml[1]
+                        + f[2] * ml[2]
+                        + f[3] * ml[3]
+                        + f[4] * ml[4]
+                        + f[5] * ml[5]
+                        + f[6] * ml[6]
+                        + f[7] * ml[7];
+                    let r = f[0] * mr[0]
+                        + f[1] * mr[1]
+                        + f[2] * mr[2]
+                        + f[3] * mr[3]
+                        + f[4] * mr[4]
+                        + f[5] * mr[5]
+                        + f[6] * mr[6]
+                        + f[7] * mr[7];
+                    output.push(l);
+                    output.push(r);
+                }
+            }
+            (_, 2) => {
+                let ml = &self.matrix[0..from];
+                let mr = &self.matrix[from..2 * from];
+                for frame in input.chunks_exact(from) {
+                    let mut l = 0.0f32;
+                    let mut r = 0.0f32;
+                    for ((&s, &cl), &cr) in frame.iter().zip(ml).zip(mr) {
+                        l += s * cl;
+                        r += s * cr;
+                    }
+                    output.push(l);
+                    output.push(r);
+                }
+            }
+            _ => {
+                for frame in input.chunks_exact(from) {
+                    for row in 0..to {
+                        let coefficients = &self.matrix[row * from..row * from + from];
+                        let mut sum = 0.0f32;
+                        for (sample, coefficient) in frame.iter().zip(coefficients.iter()) {
+                            sum += sample * coefficient;
+                        }
+                        output.push(sum);
+                    }
+                }
             }
         }
         Ok(frames)
+    }
+
+    fn is_identity(&self) -> bool {
+        if self.in_channels != self.out_channels {
+            return false;
+        }
+        let n = self.in_channels;
+        for row in 0..n {
+            for col in 0..n {
+                let expected = if row == col { 1.0 } else { 0.0 };
+                if self.matrix[row * n + col] != expected {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 

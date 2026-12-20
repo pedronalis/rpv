@@ -2,8 +2,9 @@
 //!
 //! The LC/SBR/PS path is used daily and passed a timing proof; new object
 //! types must not move a single bit of it. Each entry is the FNV-1a hash of
-//! the decoded f32 sample bits plus the sample count, pinned from the decoder
-//! before the AAC Main/LTP work (integration/next 70bf154).
+//! the decoded f32 sample bits plus the sample count. `PINNED_FIXTURES` were
+//! re-pinned after Wave 4 replaced `rpv_dsp::HalfImdct` with a folded `n/2`
+//! FFT (verified `< 2e-6` peak / `< 2e-7` RMS against FFmpeg in `oracle.rs`).
 
 use rpv_aac::Decoder;
 use rpv_core::{AudioDecoder, Codec, Demuxer, Packet, Rational, StreamInfo, StreamKind};
@@ -125,11 +126,13 @@ fn fate_lc_and_he_vectors_are_bit_identical() {
 }
 
 const PINNED_FIXTURES: [(&str, (usize, u64)); 3] = [
-    ("mono.m4a", (6_144, 0x47dc_ef29_f770_03e1)),
-    ("stereo.m4a", (12_288, 0x5d24_dff2_e35b_f569)),
-    ("mono.aac", (6_144, 0x47dc_ef29_f770_03e1)),
+    ("mono.m4a", (6_144, 0xcea7_0ade_7caa_1740)),
+    ("stereo.m4a", (12_288, 0xe021_ce11_54a9_396a)),
+    ("mono.aac", (6_144, 0xcea7_0ade_7caa_1740)),
 ];
 
+// External ignored FATE hashes below were captured on the pre-Wave-4 `HalfImdct`
+// and must be refreshed when `target/fate/aac` is present locally.
 const PINNED_FATE: [(&str, (usize, u64)); 15] = [
     ("al04_44.mp4", (363_520, 0xf2c5_b337_e02d_2275)),
     ("al04sf_48.mp4", (370_560, 0x52f2_12e6_2d0d_daeb)),

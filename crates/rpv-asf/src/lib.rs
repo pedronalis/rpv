@@ -94,19 +94,12 @@ const GUID_LANGUAGE: [u8; 16] = [
 /// length field taken from the file cannot ask for an unbounded allocation.
 struct Reader {
     input: Input,
-    buffer: Vec<u8>,
-    at: usize,
-    base: u64,
+    pos: u64,
 }
 
 impl Reader {
     fn new(input: Input) -> Self {
-        Self {
-            input,
-            buffer: Vec::new(),
-            at: 0,
-            base: 0,
-        }
+        Self { input, pos: 0 }
     }
 
     fn length(&self) -> u64 {
@@ -114,53 +107,35 @@ impl Reader {
     }
 
     fn position(&self) -> u64 {
-        self.base + self.at as u64
+        self.pos
     }
 
     fn seek(&mut self, position: u64) {
-        if position >= self.base && position <= self.base + self.buffer.len() as u64 {
-            self.at = (position - self.base) as usize;
-        } else {
-            self.base = position;
-            self.buffer.clear();
-            self.at = 0;
-        }
-    }
-
-    fn ensure(&mut self, len: usize) -> Result<()> {
-        if len as u64 > MAX_OBJECT {
-            return Err(invalid("ASF read exceeds allocation limit"));
-        }
-        if self.at.saturating_add(len) <= self.buffer.len() {
-            return Ok(());
-        }
-        let position = self.position();
-        let want = (len.max(64 * 1024) as u64).min(self.input.len.saturating_sub(position));
-        if want < len as u64 {
-            return Err(Error::Eof);
-        }
-        self.buffer = self.input.read(position, want)?;
-        self.base = position;
-        self.at = 0;
-        Ok(())
+        self.pos = position;
     }
 
     fn take(&mut self, len: usize) -> Result<&[u8]> {
-        self.ensure(len)?;
-        let start = self.at;
-        self.at += len;
-        Ok(&self.buffer[start..start + len])
+        if len as u64 > MAX_OBJECT {
+            return Err(invalid("ASF read exceeds allocation limit"));
+        }
+        let end = self
+            .pos
+            .checked_add(len as u64)
+            .ok_or_else(|| invalid("ASF read overflow"))?;
+        if end > self.input.len {
+            return Err(Error::Eof);
+        }
+        let slice = self.input.read_slice(self.pos, len)?;
+        self.pos = end;
+        Ok(slice)
     }
 
     fn skip(&mut self, len: u64) -> Result<()> {
-        let end = self.position().saturating_add(len);
-        if end <= self.base + self.buffer.len() as u64 {
-            self.at = (end - self.base) as usize;
-            Ok(())
-        } else if end > self.input.len {
+        let end = self.pos.saturating_add(len);
+        if end > self.input.len {
             Err(Error::Eof)
         } else {
-            self.seek(end);
+            self.pos = end;
             Ok(())
         }
     }
@@ -187,6 +162,22 @@ impl Reader {
 
     fn vector(&mut self, len: usize) -> Result<Vec<u8>> {
         Ok(self.take(len)?.to_vec())
+    }
+
+    fn take_into(&mut self, dst: &mut [u8]) -> Result<()> {
+        if dst.len() as u64 > MAX_OBJECT {
+            return Err(invalid("ASF read exceeds allocation limit"));
+        }
+        let end = self
+            .pos
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| invalid("ASF read overflow"))?;
+        if end > self.input.len {
+            return Err(Error::Eof);
+        }
+        self.input.read_into(self.pos, dst)?;
+        self.pos = end;
+        Ok(())
     }
 
     fn utf16(&mut self, len: usize) -> Result<String> {
@@ -1158,21 +1149,19 @@ impl AsfDemuxer {
                 pending.data[track.frag_offset..].fill(0);
                 track.clean = true;
             }
-            let read = match self.reader.take(frag_size) {
-                Ok(bytes) => bytes.to_vec(),
-                Err(Error::Eof) => {
-                    let available = self
-                        .reader
-                        .length()
-                        .saturating_sub(self.reader.position())
-                        .min(frag_size as u64) as usize;
-                    self.reader.take(available)?.to_vec()
-                }
-                Err(e) => return Err(e),
-            };
             let offset = self.packet_frag_offset as usize;
-            let copied = read.len().min(pending.data.len().saturating_sub(offset));
-            pending.data[offset..offset + copied].copy_from_slice(&read[..copied]);
+            let avail = self
+                .reader
+                .length()
+                .saturating_sub(self.reader.position())
+                .min(frag_size as u64) as usize;
+            let copied = avail.min(pending.data.len().saturating_sub(offset));
+            self.reader
+                .take_into(&mut pending.data[offset..offset + copied])?;
+            let skip_extra = avail.saturating_sub(copied);
+            if skip_extra > 0 {
+                self.reader.skip(skip_extra as u64)?;
+            }
             let mut read_len = copied;
             if copied != frag_size {
                 if offset + copied == 0 {

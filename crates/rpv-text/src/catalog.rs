@@ -524,6 +524,23 @@ static FILES: Mutex<FontStore> = Mutex::new(FontStore {
     files: BTreeMap::new(),
 });
 
+static FILE_BYTES: Mutex<BTreeMap<PathBuf, std::sync::Weak<[u8]>>> = Mutex::new(BTreeMap::new());
+
+fn shared_font_file(path: &FilePath) -> std::io::Result<Arc<[u8]>> {
+    if let Ok(guard) = FILE_BYTES.lock()
+        && let Some(weak) = guard.get(path)
+        && let Some(arc) = weak.upgrade()
+    {
+        return Ok(arc);
+    }
+    let bytes: Arc<[u8]> = Arc::from(std::fs::read(path)?);
+    if let Ok(mut guard) = FILE_BYTES.lock() {
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.insert(path.to_path_buf(), Arc::downgrade(&bytes));
+    }
+    Ok(bytes)
+}
+
 const DISK_CACHE_MAGIC: &[u8; 8] = b"RPVFNT01";
 const DISK_CACHE_VERSION: u32 = 2;
 
@@ -1248,7 +1265,7 @@ impl Catalog {
             return None;
         }
         match &entry.face.source {
-            Source::File(path) => std::fs::read(path).ok().map(Arc::from),
+            Source::File(path) => shared_font_file(path).ok(),
             Source::Attached(data) => Some(data.clone()),
         }
     }
@@ -1393,8 +1410,8 @@ impl Catalog {
                 let face = &self.entries[index].face;
                 if !self.loaded.contains_key(&index) {
                     let data = match &face.source {
-                        Source::File(path) => std::fs::read(path).map_err(|e| e.to_string())?,
-                        Source::Attached(data) => data.to_vec(),
+                        Source::File(path) => shared_font_file(path).map_err(|e| e.to_string())?,
+                        Source::Attached(data) => data.clone(),
                     };
                     let mut font = Font::new_face(data, face.index)?;
                     if face.variable {

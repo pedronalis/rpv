@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 /// Default ceiling decoders apply to their own thread counts.
@@ -26,24 +26,62 @@ struct Queue {
     closed: bool,
 }
 
+struct TaskSlot<T> {
+    done: AtomicBool,
+    state: Mutex<Option<Result<T, String>>>,
+    cv: Condvar,
+}
+
+impl<T> TaskSlot<T> {
+    fn complete(&self, result: Result<T, String>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_none() {
+            *state = Some(result);
+            self.done.store(true, Ordering::Release);
+            self.cv.notify_all();
+        }
+    }
+}
+
+struct TaskGuard<T>(Option<Arc<TaskSlot<T>>>);
+
+impl<T> TaskGuard<T> {
+    fn finish(mut self, result: Result<T, String>) {
+        if let Some(slot) = self.0.take() {
+            slot.complete(result);
+        }
+    }
+}
+
+impl<T> Drop for TaskGuard<T> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            slot.complete(Err("worker pool stopped before task completed".into()));
+        }
+    }
+}
+
 /// Completion handle returned by [`WorkerPool::submit`].
 pub struct TaskHandle<T> {
-    done: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Result<T, String>>,
+    slot: Arc<TaskSlot<T>>,
 }
 
 impl<T> TaskHandle<T> {
     /// Non-blocking check whether the submitted closure has finished.
     pub fn is_finished(&self) -> bool {
-        self.done.load(Ordering::Acquire)
+        self.slot.done.load(Ordering::Acquire)
     }
 
     /// Blocks until the submitted closure completes and returns its value, or an error string if
     /// the worker panicked or the pool shut down before executing it.
     pub fn join(self) -> Result<T, String> {
-        self.rx
-            .recv()
-            .unwrap_or_else(|_| Err("worker pool stopped before task completed".into()))
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(res) = state.take() {
+                return res;
+            }
+            state = self.slot.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -132,20 +170,25 @@ impl WorkerPool {
         &self,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> TaskHandle<T> {
-        let (tx, rx) = mpsc::channel();
-        let done = Arc::new(AtomicBool::new(false));
-        let done_worker = Arc::clone(&done);
+        let slot = Arc::new(TaskSlot {
+            done: AtomicBool::new(false),
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        let guard = TaskGuard(Some(Arc::clone(&slot)));
         let task: Task = Box::new(move || {
             let result = catch_unwind(AssertUnwindSafe(f)).map_err(panic_message);
-            let _ = tx.send(result);
-            done_worker.store(true, Ordering::Release);
+            guard.finish(result);
         });
         {
             let mut q = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                return TaskHandle { slot };
+            }
             q.tasks.push_back(task);
         }
         self.shared.1.notify_one();
-        TaskHandle { done, rx }
+        TaskHandle { slot }
     }
 
     fn spawn_range(&mut self, range: std::ops::Range<usize>) -> io::Result<()> {

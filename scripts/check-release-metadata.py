@@ -210,13 +210,20 @@ def check_all(root: Path) -> list[str]:
         "image-grain-guard": "yes",
         "image-neural": "auto",
         "interp": "camera",
+        "pacing": "nearest",
+        "cadence-dedup": "off",
         "auto-update": "yes",
     }
     for key, want in required_conf.items():
         if conf_map.get(key) != want:
             errors.append(f"packaging/rpv.conf {key}={conf_map.get(key)!r} (expected {want!r})")
+    for key in ("interp", "pacing", "cadence-dedup"):
+        if f"{key}={required_conf[key]}" not in pkgbuild.splitlines():
+            errors.append(f"AUR fallback must set {key}={required_conf[key]}")
+    if r'Source: "{#Stage}\rpv.conf"; DestDir: "{app}\share\rpv"; Flags: ignoreversion' not in rpv_iss:
+        errors.append("Windows Setup must install the same base config as the portable ZIP")
 
-    # 5. Video extensions alignment across rpv.iss, Winget, and controls.rs::PLAYABLE
+    # 5. Playable extensions alignment across rpv.iss, Winget, and controls.rs::PLAYABLE
     iss_exts = set(re.findall(r'Ext\("\.([a-z0-9]+)"\)', rpv_iss))
     wg_exts_block = re.search(r"(?ms)^FileExtensions:\n((?:  - [a-z0-9]+\n)+)", wg_inst)
     wg_exts = set(re.findall(r"  - ([a-z0-9]+)", wg_exts_block.group(1))) if wg_exts_block else set()
@@ -229,6 +236,10 @@ def check_all(root: Path) -> list[str]:
     missing_playable = sorted(iss_exts - playable_exts)
     if missing_playable:
         errors.append(f"controls.rs::PLAYABLE missing installer extensions: {missing_playable}")
+
+    missing_installer = sorted(playable_exts - iss_exts)
+    if missing_installer:
+        errors.append(f"Windows installer missing playable extensions: {missing_installer}")
 
     # 6. Pinned Ed25519 signing public key sanity (non-zero 32 bytes, synced across docs when present)
     m_pk = re.search(

@@ -62,6 +62,7 @@
 #![forbid(unsafe_code)]
 
 use rpv_core::{Error, Result};
+use std::sync::Arc;
 
 mod kernel;
 pub mod remix;
@@ -86,7 +87,7 @@ pub struct Resampler {
     in_rate: u32,
     out_rate: u32,
     channels: usize,
-    kernel: Kernel,
+    kernel: Arc<Kernel>,
     history: Vec<Vec<f32>>,
     /// Absolute input frame index of `history[channel][0]`; negative for the initial silence.
     base: i64,
@@ -94,12 +95,19 @@ pub struct Resampler {
     whole: i64,
     /// Exact fractional position in units of `1 / out_rate`, while the scale is nominal.
     numerator: u64,
+    /// Rational step/phase in the exact table when `nominal()` and aligned to `1 / exact_len`.
+    exact_gcd: u64,
+    exact_step: usize,
+    exact_len: usize,
+    exact_phase: usize,
+    exact_aligned: bool,
     /// Fractional position in `[0, 1)`, while a rate scale other than 1.0 is active.
     fraction: f64,
     step: f64,
     scale: f64,
     emitted: u64,
     finished: bool,
+    interp_scratch: Vec<f32>,
 }
 
 impl Resampler {
@@ -124,22 +132,32 @@ impl Resampler {
                 "resampler channel count {channels} outside 1..={MAX_CHANNELS}"
             )));
         }
-        let kernel = Kernel::design(in_rate, out_rate);
+        let kernel = Kernel::cached(in_rate, out_rate);
         let radius = kernel.radius();
+        let taps = kernel.taps();
+        let g = kernel.gcd();
+        let exact_len = kernel.exact_phases();
+        let exact_step = ((in_rate / g) as usize) % exact_len;
         Ok(Self {
             in_rate,
             out_rate,
             channels,
             history: vec![vec![0.0; radius]; channels],
             base: -(radius as i64),
-            kernel,
             whole: 0,
             numerator: 0,
+            exact_gcd: u64::from(g),
+            exact_step,
+            exact_len,
+            exact_phase: 0,
+            exact_aligned: true,
             fraction: 0.0,
             step: f64::from(in_rate) / f64::from(out_rate),
             scale: 1.0,
             emitted: 0,
             finished: false,
+            kernel,
+            interp_scratch: vec![0.0; taps],
         })
     }
 
@@ -160,10 +178,22 @@ impl Resampler {
         }
         let frames = input.len() / self.channels;
         if frames > 0 {
-            for (channel, buffer) in self.history.iter_mut().enumerate() {
-                buffer.reserve(frames);
-                for frame in 0..frames {
-                    buffer.push(input[frame * self.channels + channel]);
+            if self.channels == 1 {
+                self.history[0].extend_from_slice(input);
+            } else if self.channels == 2 {
+                let (h0, h1) = self.history.split_at_mut(1);
+                h0[0].reserve(frames);
+                h1[0].reserve(frames);
+                for &[l, r] in input.as_chunks::<2>().0 {
+                    h0[0].push(l);
+                    h1[0].push(r);
+                }
+            } else {
+                for (channel, buffer) in self.history.iter_mut().enumerate() {
+                    buffer.reserve(frames);
+                    for frame in 0..frames {
+                        buffer.push(input[frame * self.channels + channel]);
+                    }
                 }
             }
         }
@@ -219,8 +249,15 @@ impl Resampler {
                 self.whole += 1;
                 self.numerator = 0;
             }
+            self.exact_aligned = self.numerator.is_multiple_of(self.exact_gcd);
+            self.exact_phase = if self.exact_aligned {
+                (self.numerator / self.exact_gcd) as usize
+            } else {
+                0
+            };
         } else {
             self.fraction = fraction;
+            self.exact_aligned = false;
         }
         Ok(())
     }
@@ -237,6 +274,8 @@ impl Resampler {
         self.base = -(radius as i64);
         self.whole = 0;
         self.numerator = 0;
+        self.exact_phase = 0;
+        self.exact_aligned = true;
         self.fraction = 0.0;
         self.scale = 1.0;
         self.step = self.nominal_step();
@@ -344,6 +383,62 @@ impl Resampler {
         let taps = self.kernel.taps();
         let first_tap = -(radius - 1);
         let mut produced = 0;
+        if self.nominal()
+            && self.exact_aligned
+            && let Some(table) = self.kernel.exact_table()
+        {
+            let out_rate = u64::from(self.out_rate);
+            let in_rate = u64::from(self.in_rate);
+            let last = self.base + self.history[0].len() as i64;
+            if self.channels == 2 {
+                let h0 = &self.history[0];
+                let h1 = &self.history[1];
+                while self.whole < limit {
+                    let center = self.whole;
+                    if center + radius >= last {
+                        break;
+                    }
+                    let offset = (center + first_tap - self.base) as usize;
+                    let row_start = self.exact_phase * taps;
+                    let row = &table[row_start..row_start + taps];
+                    output.push(dot_channel(&h0[offset..offset + taps], row));
+                    output.push(dot_channel(&h1[offset..offset + taps], row));
+                    self.numerator += in_rate;
+                    self.whole += (self.numerator / out_rate) as i64;
+                    self.numerator %= out_rate;
+                    self.exact_phase += self.exact_step;
+                    if self.exact_phase >= self.exact_len {
+                        self.exact_phase -= self.exact_len;
+                    }
+                    self.emitted += 1;
+                    produced += 1;
+                }
+            } else {
+                while self.whole < limit {
+                    let center = self.whole;
+                    if center + radius >= last {
+                        break;
+                    }
+                    let offset = (center + first_tap - self.base) as usize;
+                    let row_start = self.exact_phase * taps;
+                    let row = &table[row_start..row_start + taps];
+                    for channel in 0..self.channels {
+                        let window = &self.history[channel][offset..offset + taps];
+                        output.push(dot_channel(window, row));
+                    }
+                    self.numerator += in_rate;
+                    self.whole += (self.numerator / out_rate) as i64;
+                    self.numerator %= out_rate;
+                    self.exact_phase += self.exact_step;
+                    if self.exact_phase >= self.exact_len {
+                        self.exact_phase -= self.exact_len;
+                    }
+                    self.emitted += 1;
+                    produced += 1;
+                }
+            }
+            return produced;
+        }
         while self.whole < limit {
             let center = self.whole;
             let last = self.base + self.history[0].len() as i64;
@@ -354,8 +449,14 @@ impl Resampler {
             let offset = (first - self.base) as usize;
             let fraction = self.current_fraction();
             let (low, high, delta) = self.kernel.phase_taps(fraction);
-            for channel in 0..self.channels {
-                let window = &self.history[channel][offset..offset + taps];
+            if self.channels >= 2 {
+                pre_interpolate(low, high, delta, &mut self.interp_scratch);
+                for channel in 0..self.channels {
+                    let window = &self.history[channel][offset..offset + taps];
+                    output.push(dot_channel(window, &self.interp_scratch));
+                }
+            } else {
+                let window = &self.history[0][offset..offset + taps];
                 output.push(filter_channel(window, low, high, delta));
             }
             self.advance();
@@ -373,6 +474,12 @@ impl Resampler {
             self.numerator += u64::from(self.in_rate);
             self.whole += (self.numerator / out_rate) as i64;
             self.numerator %= out_rate;
+            if self.exact_aligned {
+                self.exact_phase += self.exact_step;
+                if self.exact_phase >= self.exact_len {
+                    self.exact_phase -= self.exact_len;
+                }
+            }
         } else {
             let next = self.fraction + self.step;
             let carry = next.floor();
@@ -396,7 +503,36 @@ impl Resampler {
     }
 }
 
-/// Interpolates the two table rows and accumulates a window in one pass.
+/// Accumulates a channel window against pre-selected or pre-interpolated taps.
+fn dot_channel(samples: &[f32], taps: &[f32]) -> f32 {
+    let mut accumulators = [0.0f32; 8];
+    let (sample_chunks, _) = samples.as_chunks::<8>();
+    let (tap_chunks, _) = taps.as_chunks::<8>();
+    for (samples, taps) in sample_chunks.iter().zip(tap_chunks.iter()) {
+        for index in 0..8 {
+            accumulators[index] += taps[index] * samples[index];
+        }
+    }
+    sum_accumulators(&accumulators)
+}
+
+/// Linearly interpolates two adjacent phase rows once per frame for multi-channel audio.
+fn pre_interpolate(low: &[f32], high: &[f32], delta: f32, out: &mut [f32]) {
+    let (low_chunks, _) = low.as_chunks::<8>();
+    let (high_chunks, _) = high.as_chunks::<8>();
+    let (out_chunks, _) = out.as_chunks_mut::<8>();
+    for ((low, high), out) in low_chunks
+        .iter()
+        .zip(high_chunks.iter())
+        .zip(out_chunks.iter_mut())
+    {
+        for index in 0..8 {
+            out[index] = low[index] + (high[index] - low[index]) * delta;
+        }
+    }
+}
+
+/// Interpolates the two table rows and accumulates a window in one pass (mono path).
 ///
 /// Eight independent accumulators let the compiler vectorize the loop and keep the rounding
 /// error far below the filter's stop band. The tap count is always a multiple of eight.
@@ -518,5 +654,48 @@ mod tests {
         resampler.finish(&mut output).unwrap();
         assert_eq!(resampler.finish(&mut output).unwrap(), 0);
         assert!(resampler.process(&[0.0; 2], &mut output).is_err());
+    }
+
+    #[test]
+    fn rate_scale_switch_across_nominal_is_click_free() {
+        // Verify exact_table (at 1.0) vs interp_table parity across 1.0 -> 1.005 -> 1.0 -> 0.997 -> 1.0
+        // switches so the exact nominal fast-path stays within -110 dB of the interpolated table.
+        let in_rate = 44_100u32;
+        let out_rate = 48_000u32;
+        let freq = 1_000.0f64;
+        let frames = 44_100usize * 2;
+        let mut input = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let phase = std::f64::consts::TAU * freq * i as f64 / f64::from(in_rate);
+            input.push(phase.sin() as f32);
+            input.push(phase.cos() as f32);
+        }
+        let mut exact_path = Resampler::new(in_rate, out_rate, 2).unwrap();
+        let mut interp_only = Resampler::new(in_rate, out_rate, 2).unwrap();
+        interp_only.exact_aligned = false;
+        let mut out_a = Vec::with_capacity(frames * 3);
+        let mut out_b = Vec::with_capacity(frames * 3);
+        let scales = [1.0, 1.005, 1.0, 0.997, 1.0];
+        let block = (frames / scales.len()) * 2;
+        for (idx, chunk) in input.chunks(block).enumerate() {
+            let scale = scales[idx.min(scales.len() - 1)];
+            exact_path.set_rate_scale(scale).unwrap();
+            interp_only.set_rate_scale(scale).unwrap();
+            interp_only.exact_aligned = false;
+            exact_path.process(chunk, &mut out_a).unwrap();
+            interp_only.process(chunk, &mut out_b).unwrap();
+        }
+        exact_path.finish(&mut out_a).unwrap();
+        interp_only.finish(&mut out_b).unwrap();
+        assert_eq!(out_a.len(), out_b.len());
+        let max_diff = out_a
+            .iter()
+            .zip(&out_b)
+            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_diff < 3.16e-6,
+            "exact nominal path diverged from interpolated table by {max_diff:.3e} (> -110 dB)"
+        );
     }
 }

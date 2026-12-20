@@ -368,13 +368,13 @@ fn find_core_sync(data: &[u8]) -> Option<usize> {
         .position(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]) == CORE_SYNC)
 }
 
-fn normalize_from(data: &[u8]) -> Option<Vec<u8>> {
+fn normalize_from(data: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     for offset in 0..data.len().saturating_sub(3).min(4096) {
-        if let Some(buf) = normalize(&data[offset..]) {
+        if let Some(buf) = decode::normalize_cow(&data[offset..]) {
             return Some(buf);
         }
         if find_core_sync(&data[offset..]) == Some(0) {
-            return normalize(&data[offset..]);
+            return decode::normalize_cow(&data[offset..]);
         }
     }
     None

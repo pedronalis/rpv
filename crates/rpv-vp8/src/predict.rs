@@ -262,6 +262,9 @@ pub(crate) fn inter_block(
     let my = (mv.1 & 7) as usize;
     let b = frame.border as isize;
     let rows = src.len() / stride;
+    let in_bounds = |x0: isize, x1: isize, y0: isize, y1: isize| -> bool {
+        x0 + b >= 0 && x1 + b <= stride as isize && y0 + b >= 0 && y1 + b <= rows as isize
+    };
     let at = |xx: isize, yy: isize| -> u8 {
         let px = (xx + b).clamp(0, stride as isize - 1) as usize;
         let py = (yy + b).clamp(0, rows as isize - 1) as usize;
@@ -269,9 +272,18 @@ pub(crate) fn inter_block(
     };
     if bilinear {
         if mx == 0 && my == 0 {
-            for r in 0..h {
-                for c in 0..w {
-                    dst[r * dstride + c] = at(sx + c as isize, sy + r as isize);
+            if in_bounds(sx, sx + w as isize, sy, sy + h as isize) {
+                let bx = (sx + b) as usize;
+                let by = (sy + b) as usize;
+                for r in 0..h {
+                    let row_off = (by + r) * stride + bx;
+                    dst[r * dstride..r * dstride + w].copy_from_slice(&src[row_off..row_off + w]);
+                }
+            } else {
+                for r in 0..h {
+                    for c in 0..w {
+                        dst[r * dstride + c] = at(sx + c as isize, sy + r as isize);
+                    }
                 }
             }
             return;
@@ -303,6 +315,77 @@ pub(crate) fn inter_block(
         [1, -8, 36, 108, -11, 2],
         [0, -1, 12, 123, -6, 0],
     ];
+    let interior = in_bounds(sx - 2, sx + w as isize + 3, sy - 2, sy + h as isize + 3);
+    if interior {
+        let bx = (sx + b) as usize;
+        let by = (sy + b) as usize;
+        if my == 0 {
+            let fx = F[mx];
+            for r in 0..h {
+                let row_off = (by + r) * stride + bx - 2;
+                let s = &src[row_off..row_off + w + 5];
+                for c in 0..w {
+                    let v = 64
+                        + i32::from(s[c]) * fx[0]
+                        + i32::from(s[c + 1]) * fx[1]
+                        + i32::from(s[c + 2]) * fx[2]
+                        + i32::from(s[c + 3]) * fx[3]
+                        + i32::from(s[c + 4]) * fx[4]
+                        + i32::from(s[c + 5]) * fx[5];
+                    dst[r * dstride + c] = clamp(v >> 7);
+                }
+            }
+            return;
+        }
+        if mx == 0 {
+            let fy = F[my];
+            for r in 0..h {
+                let base = (by + r - 2) * stride + bx;
+                for c in 0..w {
+                    let idx = base + c;
+                    let v = 64
+                        + i32::from(src[idx]) * fy[0]
+                        + i32::from(src[idx + stride]) * fy[1]
+                        + i32::from(src[idx + 2 * stride]) * fy[2]
+                        + i32::from(src[idx + 3 * stride]) * fy[3]
+                        + i32::from(src[idx + 4 * stride]) * fy[4]
+                        + i32::from(src[idx + 5 * stride]) * fy[5];
+                    dst[r * dstride + c] = clamp(v >> 7);
+                }
+            }
+            return;
+        }
+        let fx = F[mx];
+        let fy = F[my];
+        let mut tmp = [[0u8; 16]; 21];
+        for r in 0..h + 5 {
+            let row_off = (by + r - 2) * stride + bx - 2;
+            let s = &src[row_off..row_off + w + 5];
+            for c in 0..w {
+                let v = 64
+                    + i32::from(s[c]) * fx[0]
+                    + i32::from(s[c + 1]) * fx[1]
+                    + i32::from(s[c + 2]) * fx[2]
+                    + i32::from(s[c + 3]) * fx[3]
+                    + i32::from(s[c + 4]) * fx[4]
+                    + i32::from(s[c + 5]) * fx[5];
+                tmp[r][c] = clamp(v >> 7);
+            }
+        }
+        for r in 0..h {
+            for c in 0..w {
+                let v = 64
+                    + i32::from(tmp[r][c]) * fy[0]
+                    + i32::from(tmp[r + 1][c]) * fy[1]
+                    + i32::from(tmp[r + 2][c]) * fy[2]
+                    + i32::from(tmp[r + 3][c]) * fy[3]
+                    + i32::from(tmp[r + 4][c]) * fy[4]
+                    + i32::from(tmp[r + 5][c]) * fy[5];
+                dst[r * dstride + c] = clamp(v >> 7);
+            }
+        }
+        return;
+    }
     let mut tmp = [[0u8; 16]; 21];
     for r in 0..h + 5 {
         for c in 0..w {

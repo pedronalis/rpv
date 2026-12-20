@@ -5,7 +5,7 @@
 //! when it is outside the picture or in a different slice;
 //! `constrained_intra_pred_flag` additionally excludes inter macroblocks.
 
-use crate::picture::Picture;
+use crate::picture::{MbAvailability, Picture};
 
 /// `luma4x4BlkIdx` to block origin `(x, y)` per Figure 6-10.
 pub const LUMA_BLOCK_POS: [(usize, usize); 16] = [
@@ -33,108 +33,69 @@ pub fn luma_block_idx(x: usize, y: usize) -> usize {
     BY_ORIGIN[y / 4][x / 4] as usize
 }
 
-/// The 4x4 luma prediction of one block; `mode` is `Intra4x4PredMode`.
-pub fn predict_4x4(
+/// The 4x4 luma prediction of one block using precomputed macroblock neighbour availability.
+pub fn predict_4x4_with_avail(
     pic: &Picture,
     plane: usize,
     mb_x: usize,
     mb_y: usize,
     blk: usize,
     mode: u8,
+    avail: MbAvailability,
 ) -> [[u16; 4]; 4] {
     let samples = pic.plane(plane);
+    let stride = pic.stride;
     let (bx, by) = LUMA_BLOCK_POS[blk];
-    let x0 = mb_x * 16;
-    let y0 = mb_y * 16;
-    let idx = blk;
-    let avail = pic.availability(mb_x, mb_y);
-    // Sample accessor for positions relative to the block (clause 6.4.12
-    // with Table 6-3): macroblock-relative coordinates select the neighbour,
-    // picture-absolute coordinates read the sample.
-    let sample = |x: isize, y: isize| -> Option<u16> {
-        let (rx, ry) = (bx as isize + x, by as isize + y);
-        // CurrMbAddr.
-        if (0..16).contains(&rx) && (0..16).contains(&ry) {
-            let at = (y0 + ry as usize) * pic.stride + x0 + rx as usize;
-            return Some(samples[at]);
-        }
-        // mbAddrD, above-left.
-        if rx < 0 && ry < 0 {
-            return avail
-                .topleft
-                .then(|| samples[(y0 - 1) * pic.stride + x0 - 1]);
-        }
-        // mbAddrA, left.
-        if rx < 0 {
-            return avail
-                .left
-                .then(|| samples[(y0 + ry as usize) * pic.stride + x0 - 1]);
-        }
-        // mbAddrB, above (macroblock columns 0..15).
-        if ry < 0 && rx < 16 {
-            return avail
-                .top
-                .then(|| samples[(y0 - 1) * pic.stride + x0 + rx as usize]);
-        }
-        // mbAddrC, above-right; only reachable for the top-right block.
-        if ry < 0 {
-            debug_assert!(idx == 5);
-            return avail
-                .top_right
-                .then(|| samples[(y0 - 1) * pic.stride + x0 + rx as usize]);
-        }
-        // Right and below neighbours are never available (Table 6-3).
-        None
+    let (gx, gy) = (mb_x * 16 + bx, mb_y * 16 + by);
+
+    let top4 = by > 0 || avail.top;
+    // Blocks 3, 7, 11, 13 and 15 never use real top-right samples (clause 8.3.1.2 / 6.4.12);
+    // block 5 reads them from the macroblock above-right.
+    let topright_real = match blk {
+        3 | 7 | 11 | 13 | 15 => false,
+        5 => avail.top_right,
+        _ => by > 0 || avail.top,
     };
-    // Top samples p[0..7, -1] with the top-right substitution rule.
-    let mut top = [0u16; 8];
-    let mut top_ok = [false; 8];
-    for i in 0..4 {
-        if let Some(v) = sample(i as isize, -1) {
-            top[i] = v;
-            top_ok[i] = true;
+    let mut t = [0u32; 8];
+    if top4 {
+        let row = &samples[(gy - 1) * stride + gx..];
+        for i in 0..4 {
+            t[i] = u32::from(row[i]);
+        }
+        if topright_real {
+            for i in 4..8 {
+                t[i] = u32::from(row[i]);
+            }
+        } else {
+            let edge = t[3];
+            t[4..8].fill(edge);
         }
     }
-    for i in 4..8 {
-        // Blocks 3, 7, 11, 13 and 15 never use real top-right samples
-        // (clause 8.3.1.2 last marking rule; blocks 7, 11 and 15 have none by
-        // clause 6.4.12); block 5 reads them from the macroblock above-right.
-        if ![3usize, 7, 11, 13, 15].contains(&idx)
-            && let Some(v) = sample(i as isize, -1)
-        {
-            top[i] = v;
-            top_ok[i] = true;
+    let top8 = top4;
+
+    let left4 = bx > 0 || avail.left;
+    let mut l = [0u32; 4];
+    if left4 {
+        let base = gy * stride + gx - 1;
+        for (i, slot) in l.iter_mut().enumerate() {
+            *slot = u32::from(samples[base + i * stride]);
         }
     }
-    if top_ok[4..8].iter().all(|ok| !ok) && top_ok[3] {
-        for i in 4..8 {
-            top[i] = top[3];
-            top_ok[i] = true;
-        }
-    }
-    let mut left = [0u16; 4];
-    let mut left_ok = [false; 4];
-    for (i, slot) in left.iter_mut().enumerate() {
-        if let Some(v) = sample(-1, i as isize) {
-            *slot = v;
-            left_ok[i] = true;
-        }
-    }
-    let topleft = sample(-1, -1);
-    let p = |x: isize, y: isize| -> u32 {
-        match (x, y) {
-            (x, -1) if (0..8).contains(&x) => u32::from(top[x as usize]),
-            (-1, y) if (0..4).contains(&y) => u32::from(left[y as usize]),
-            (-1, -1) => u32::from(topleft.unwrap_or(0)),
-            _ => unreachable!("validated modes only read gathered samples"),
-        }
+
+    let tl_ok = match (bx > 0, by > 0) {
+        (true, true) => true,
+        (false, false) => avail.topleft,
+        (false, true) => avail.left,
+        (true, false) => avail.top,
     };
-    let top4 = top_ok[..4].iter().all(|ok| *ok);
-    let top8 = top_ok.iter().all(|ok| *ok);
-    let left4 = left_ok.iter().all(|ok| *ok);
-    let diag = top4 && left4 && topleft.is_some();
-    // Mode validity per the "shall be used only when" clauses; the reference
-    // decoder falls back to DC for invalid combinations.
+    let tl = if tl_ok {
+        u32::from(samples[(gy - 1) * stride + gx - 1])
+    } else {
+        0
+    };
+    let diag = top4 && left4 && tl_ok;
+
+    // Mode validity per the "shall be used only when" clauses; fallback to DC.
     let mode = match mode {
         0 if !top4 => 2,
         1 | 8 if !left4 => 2,
@@ -142,216 +103,211 @@ pub fn predict_4x4(
         4..=6 if !diag => 2,
         _ => mode,
     };
+
     let mut out = [[0u16; 4]; 4];
-    for y in 0..4usize {
-        for x in 0..4usize {
-            let (x, y) = (x as isize, y as isize);
-            out[y as usize][x as usize] = match mode {
-                // Vertical, 8-46.
-                0 => p(x, -1) as u16,
-                // Horizontal, 8-47.
-                1 => p(-1, y) as u16,
-                // DC, 8-48 to 8-51.
-                2 => {
-                    if top4 && left4 {
-                        ((p(0, -1)
-                            + p(1, -1)
-                            + p(2, -1)
-                            + p(3, -1)
-                            + p(-1, 0)
-                            + p(-1, 1)
-                            + p(-1, 2)
-                            + p(-1, 3)
-                            + 4)
-                            >> 3) as u16
-                    } else if left4 {
-                        ((p(-1, 0) + p(-1, 1) + p(-1, 2) + p(-1, 3) + 2) >> 2) as u16
-                    } else if top4 {
-                        ((p(0, -1) + p(1, -1) + p(2, -1) + p(3, -1) + 2) >> 2) as u16
-                    } else {
-                        (1u32 << (pic.depth - 1)) as u16
-                    }
-                }
-                // Diagonal down-left, 8-52 and 8-53.
-                3 => {
-                    if x == 3 && y == 3 {
-                        ((p(6, -1) + 3 * p(7, -1) + 2) >> 2) as u16
-                    } else {
-                        let k = x + y;
-                        ((p(k, -1) + 2 * p(k + 1, -1) + p(k + 2, -1) + 2) >> 2) as u16
-                    }
-                }
-                // Diagonal down-right, 8-54 to 8-56.
-                4 => {
-                    if x > y {
-                        let k = x - y;
-                        ((p(k - 2, -1) + 2 * p(k - 1, -1) + p(k, -1) + 2) >> 2) as u16
-                    } else if x < y {
-                        let k = y - x;
-                        ((p(-1, k - 2) + 2 * p(-1, k - 1) + p(-1, k) + 2) >> 2) as u16
-                    } else {
-                        ((p(0, -1) + 2 * p(-1, -1) + p(-1, 0) + 2) >> 2) as u16
-                    }
-                }
-                // Vertical-right, 8-57 to 8-60.
-                5 => {
-                    let z = 2 * x - y;
-                    if z == 0 || z == 2 || z == 4 || z == 6 {
-                        let k = x - (y >> 1);
-                        ((p(k - 1, -1) + p(k, -1) + 1) >> 1) as u16
-                    } else if z == 1 || z == 3 || z == 5 {
-                        let k = x - (y >> 1);
-                        ((p(k - 2, -1) + 2 * p(k - 1, -1) + p(k, -1) + 2) >> 2) as u16
-                    } else if z == -1 {
-                        ((p(-1, 0) + 2 * p(-1, -1) + p(0, -1) + 2) >> 2) as u16
-                    } else {
-                        ((p(-1, y - 1) + 2 * p(-1, y - 2) + p(-1, y - 3) + 2) >> 2) as u16
-                    }
-                }
-                // Horizontal-down, 8-61 to 8-64.
-                6 => {
-                    let z = 2 * y - x;
-                    if z == 0 || z == 2 || z == 4 || z == 6 {
-                        let k = y - (x >> 1);
-                        ((p(-1, k - 1) + p(-1, k) + 1) >> 1) as u16
-                    } else if z == 1 || z == 3 || z == 5 {
-                        let k = y - (x >> 1);
-                        ((p(-1, k - 2) + 2 * p(-1, k - 1) + p(-1, k) + 2) >> 2) as u16
-                    } else if z == -1 {
-                        ((p(-1, 0) + 2 * p(-1, -1) + p(0, -1) + 2) >> 2) as u16
-                    } else {
-                        ((p(x - 1, -1) + 2 * p(x - 2, -1) + p(x - 3, -1) + 2) >> 2) as u16
-                    }
-                }
-                // Vertical-left, 8-65 and 8-66.
-                7 => {
-                    let k = x + (y >> 1);
-                    if y == 0 || y == 2 {
-                        ((p(k, -1) + p(k + 1, -1) + 1) >> 1) as u16
-                    } else {
-                        ((p(k, -1) + 2 * p(k + 1, -1) + p(k + 2, -1) + 2) >> 2) as u16
-                    }
-                }
-                // Horizontal-up, 8-67 to 8-70.
-                _ => {
-                    let z = x + 2 * y;
-                    if z == 0 || z == 2 || z == 4 {
-                        let k = y + (x >> 1);
-                        ((p(-1, k) + p(-1, k + 1) + 1) >> 1) as u16
-                    } else if z == 1 || z == 3 {
-                        let k = y + (x >> 1);
-                        ((p(-1, k) + 2 * p(-1, k + 1) + p(-1, k + 2) + 2) >> 2) as u16
-                    } else if z == 5 {
-                        ((p(-1, 2) + 3 * p(-1, 3) + 2) >> 2) as u16
-                    } else {
-                        p(-1, 3) as u16
-                    }
-                }
+    match mode {
+        // Vertical, 8-46.
+        0 => {
+            let row = [t[0] as u16, t[1] as u16, t[2] as u16, t[3] as u16];
+            out = [row; 4];
+        }
+        // Horizontal, 8-47.
+        1 => {
+            for (y, row) in out.iter_mut().enumerate() {
+                row.fill(l[y] as u16);
+            }
+        }
+        // DC, 8-48 to 8-51.
+        2 => {
+            let v = if top4 && left4 {
+                ((t[0] + t[1] + t[2] + t[3] + l[0] + l[1] + l[2] + l[3] + 4) >> 3) as u16
+            } else if left4 {
+                ((l[0] + l[1] + l[2] + l[3] + 2) >> 2) as u16
+            } else if top4 {
+                ((t[0] + t[1] + t[2] + t[3] + 2) >> 2) as u16
+            } else {
+                (1u32 << (pic.depth - 1)) as u16
             };
+            out = [[v; 4]; 4];
+        }
+        // Diagonal down-left, 8-52 and 8-53.
+        3 => {
+            let f = |k: usize| ((t[k] + 2 * t[k + 1] + t[k + 2] + 2) >> 2) as u16;
+            let s = [f(0), f(1), f(2), f(3), f(4), f(5)];
+            let c33 = ((t[6] + 3 * t[7] + 2) >> 2) as u16;
+            out = [
+                [s[0], s[1], s[2], s[3]],
+                [s[1], s[2], s[3], s[4]],
+                [s[2], s[3], s[4], s[5]],
+                [s[3], s[4], s[5], c33],
+            ];
+        }
+        // Diagonal down-right, 8-54 to 8-56.
+        4 => {
+            let f = |a: u32, b: u32, c: u32| ((a + 2 * b + c + 2) >> 2) as u16;
+            let d = [
+                f(l[3], l[2], l[1]),
+                f(l[2], l[1], l[0]),
+                f(l[1], l[0], tl),
+                f(l[0], tl, t[0]),
+                f(tl, t[0], t[1]),
+                f(t[0], t[1], t[2]),
+                f(t[1], t[2], t[3]),
+            ];
+            out = [
+                [d[3], d[4], d[5], d[6]],
+                [d[2], d[3], d[4], d[5]],
+                [d[1], d[2], d[3], d[4]],
+                [d[0], d[1], d[2], d[3]],
+            ];
+        }
+        // Vertical-right, 8-57 to 8-60.
+        5 => {
+            let h = |a: u32, b: u32| ((a + b + 1) >> 1) as u16;
+            let f = |a: u32, b: u32, c: u32| ((a + 2 * b + c + 2) >> 2) as u16;
+            let (e0, e1, e2, e3) = (h(tl, t[0]), h(t[0], t[1]), h(t[1], t[2]), h(t[2], t[3]));
+            let (o0, o1, o2, o3) = (
+                f(l[0], tl, t[0]),
+                f(tl, t[0], t[1]),
+                f(t[0], t[1], t[2]),
+                f(t[1], t[2], t[3]),
+            );
+            let (l1, l2) = (f(l[1], l[0], tl), f(l[2], l[1], l[0]));
+            out = [
+                [e0, e1, e2, e3],
+                [o0, o1, o2, o3],
+                [l1, e0, e1, e2],
+                [l2, o0, o1, o2],
+            ];
+        }
+        // Horizontal-down, 8-61 to 8-64.
+        6 => {
+            let h = |a: u32, b: u32| ((a + b + 1) >> 1) as u16;
+            let f = |a: u32, b: u32, c: u32| ((a + 2 * b + c + 2) >> 2) as u16;
+            let (e0, e1, e2, e3) = (h(tl, l[0]), h(l[0], l[1]), h(l[1], l[2]), h(l[2], l[3]));
+            let (o0, o1, o2, o3) = (
+                f(t[0], tl, l[0]),
+                f(tl, l[0], l[1]),
+                f(l[0], l[1], l[2]),
+                f(l[1], l[2], l[3]),
+            );
+            let (t1, t2) = (f(t[1], t[0], tl), f(t[2], t[1], t[0]));
+            out = [
+                [e0, o0, t1, t2],
+                [e1, o1, e0, o0],
+                [e2, o2, e1, o1],
+                [e3, o3, e2, o2],
+            ];
+        }
+        // Vertical-left, 8-65 and 8-66.
+        7 => {
+            let h = |a: u32, b: u32| ((a + b + 1) >> 1) as u16;
+            let f = |a: u32, b: u32, c: u32| ((a + 2 * b + c + 2) >> 2) as u16;
+            let (e0, e1, e2, e3, e4) = (
+                h(t[0], t[1]),
+                h(t[1], t[2]),
+                h(t[2], t[3]),
+                h(t[3], t[4]),
+                h(t[4], t[5]),
+            );
+            let (o0, o1, o2, o3, o4) = (
+                f(t[0], t[1], t[2]),
+                f(t[1], t[2], t[3]),
+                f(t[2], t[3], t[4]),
+                f(t[3], t[4], t[5]),
+                f(t[4], t[5], t[6]),
+            );
+            out = [
+                [e0, e1, e2, e3],
+                [o0, o1, o2, o3],
+                [e1, e2, e3, e4],
+                [o1, o2, o3, o4],
+            ];
+        }
+        // Horizontal-up, 8-67 to 8-70.
+        _ => {
+            let e0 = ((l[0] + l[1] + 1) >> 1) as u16;
+            let e2 = ((l[1] + l[2] + 1) >> 1) as u16;
+            let e4 = ((l[2] + l[3] + 1) >> 1) as u16;
+            let o1 = ((l[0] + 2 * l[1] + l[2] + 2) >> 2) as u16;
+            let o3 = ((l[1] + 2 * l[2] + l[3] + 2) >> 2) as u16;
+            let c5 = ((l[2] + 3 * l[3] + 2) >> 2) as u16;
+            let l3 = l[3] as u16;
+            out = [
+                [e0, o1, e2, o3],
+                [e2, o3, e4, c5],
+                [e4, c5, l3, l3],
+                [l3, l3, l3, l3],
+            ];
         }
     }
     out
 }
 
-/// The 16x16 luma prediction of an Intra_16x16 macroblock.
-pub fn predict_16x16(
+/// The 16x16 luma prediction of an Intra_16x16 macroblock using precomputed neighbour availability.
+pub fn predict_16x16_with_avail(
     pic: &Picture,
     plane: usize,
     mb_x: usize,
     mb_y: usize,
     mode: u8,
+    avail: MbAvailability,
 ) -> [[u16; 16]; 16] {
     let samples = pic.plane(plane);
+    let stride = pic.stride;
     let x0 = mb_x * 16;
     let y0 = mb_y * 16;
-    let avail = pic.availability(mb_x, mb_y);
-    let sample = |x: isize, y: isize| -> Option<u16> {
-        if (0..16).contains(&x) && (0..16).contains(&y) {
-            return Some(samples[(y0 + y as usize) * pic.stride + x0 + x as usize]);
-        }
-        if x < 0 && y < 0 {
-            return avail
-                .topleft
-                .then(|| samples[(y0 - 1) * pic.stride + x0 - 1]);
-        }
-        if x < 0 {
-            return avail
-                .left
-                .then(|| samples[(y0 + y as usize) * pic.stride + x0 - 1]);
-        }
-        avail
-            .top
-            .then(|| samples[(y0 - 1) * pic.stride + x0 + x as usize])
-    };
     let top_ok = avail.top;
     let left_ok = avail.left;
     let mut out = [[0u16; 16]; 16];
     match mode {
         // Vertical, 8-116.
         0 if top_ok => {
+            let top = &samples[(y0 - 1) * stride + x0..][..16];
             for row in &mut out {
-                for (x, slot) in row.iter_mut().enumerate() {
-                    *slot = sample(x as isize, -1).unwrap();
-                }
+                row.copy_from_slice(top);
             }
         }
         // Horizontal, 8-117.
         1 if left_ok => {
-            for (y, row) in out.iter_mut().enumerate() {
-                for slot in row.iter_mut() {
-                    *slot = sample(-1, y as isize).unwrap();
-                }
+            let mut base = y0 * stride + x0 - 1;
+            for row in &mut out {
+                row.fill(samples[base]);
+                base += stride;
             }
         }
         // Plane, 8-122 to 8-127; requires the full border including the corner.
-        3 if top_ok && left_ok && sample(-1, -1).is_some() => {
-            let a = 16 * (sample(-1, 15).unwrap() as u32 + sample(15, -1).unwrap() as u32);
-            let h: i32 = (0..8)
-                .map(|i| {
-                    (i + 1)
-                        * (sample((8 + i) as isize, -1).unwrap() as i32
-                            - sample((6 - i) as isize, -1).unwrap() as i32)
-                })
-                .sum();
-            let v: i32 = (0..8)
-                .map(|i| {
-                    (i + 1)
-                        * (sample(-1, (8 + i) as isize).unwrap() as i32
-                            - sample(-1, (6 - i) as isize).unwrap() as i32)
-                })
-                .sum();
-            let b = (5 * h + 32) >> 6;
-            let c = (5 * v + 32) >> 6;
-            for y in 0..16isize {
-                for x in 0..16isize {
-                    let value = (a as i32 + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5;
-                    out[y as usize][x as usize] = value.clamp(0, pic.sample_max()) as u16;
-                }
+        3 if top_ok && left_ok && avail.topleft => {
+            let top: [u16; 16] = samples[(y0 - 1) * stride + x0..][..16]
+                .try_into()
+                .expect("top row has 16 samples");
+            let mut left = [0u16; 16];
+            let mut base = y0 * stride + x0 - 1;
+            for slot in &mut left {
+                *slot = samples[base];
+                base += stride;
             }
+            let tl = samples[(y0 - 1) * stride + x0 - 1];
+            crate::simd::intra_16x16_plane(&top, &left, tl, pic.sample_max(), &mut out);
         }
         // DC, 8-118 to 8-121.
         _ => {
+            let sum_top = || crate::simd::intra_16x16_sum(&samples[(y0 - 1) * stride + x0..][..16]);
+            let sum_left = || -> u32 {
+                let mut sum = 0u32;
+                let mut base = y0 * stride + x0 - 1;
+                for _ in 0..16 {
+                    sum += u32::from(samples[base]);
+                    base += stride;
+                }
+                sum
+            };
             let value = if top_ok && left_ok {
-                ((0..16)
-                    .map(|x| sample(x as isize, -1).unwrap() as u32)
-                    .sum::<u32>()
-                    + (0..16)
-                        .map(|y| sample(-1, y as isize).unwrap() as u32)
-                        .sum::<u32>()
-                    + 16)
-                    >> 5
+                (sum_top() + sum_left() + 16) >> 5
             } else if left_ok {
-                ((0..16)
-                    .map(|y| sample(-1, y as isize).unwrap() as u32)
-                    .sum::<u32>()
-                    + 8)
-                    >> 4
+                (sum_left() + 8) >> 4
             } else if top_ok {
-                ((0..16)
-                    .map(|x| sample(x as isize, -1).unwrap() as u32)
-                    .sum::<u32>()
-                    + 8)
-                    >> 4
+                (sum_top() + 8) >> 4
             } else {
                 1u32 << (pic.depth - 1)
             };
@@ -363,141 +319,103 @@ pub fn predict_16x16(
     out
 }
 
-/// The 8x8 chroma prediction of one chroma component.
-pub fn predict_chroma(
+/// The 8x8 chroma prediction of one chroma component using precomputed neighbour availability.
+pub fn predict_chroma_with_avail(
     pic: &Picture,
     mb_x: usize,
     mb_y: usize,
     comp: usize,
     mode: u8,
+    avail: MbAvailability,
 ) -> [[u16; 8]; 16] {
     let x0 = mb_x * 8;
     let height = pic.chroma_mb_height;
     let y0 = mb_y * height;
-    let avail = pic.availability(mb_x, mb_y);
     let plane = if comp == 0 { &pic.cb } else { &pic.cr };
     let stride = pic.stride / 2;
-    let sample = |x: isize, y: isize| -> Option<u16> {
-        if (0..8).contains(&x) && (0..height as isize).contains(&y) {
-            return Some(plane[(y0 + y as usize) * stride + x0 + x as usize]);
-        }
-        if x < 0 && y < 0 {
-            return avail.topleft.then(|| plane[(y0 - 1) * stride + x0 - 1]);
-        }
-        if x < 0 {
-            return avail
-                .left
-                .then(|| plane[(y0 + y as usize) * stride + x0 - 1]);
-        }
-        avail
-            .top
-            .then(|| plane[(y0 - 1) * stride + x0 + x as usize])
-    };
     let top_ok = avail.top;
     let left_ok = avail.left;
     let mut out = [[0u16; 8]; 16];
     match mode {
         // Horizontal, 8-142.
         1 if left_ok => {
-            for (y, row) in out.iter_mut().take(height).enumerate() {
-                for slot in row.iter_mut() {
-                    *slot = sample(-1, y as isize).unwrap();
-                }
+            let mut base = y0 * stride + x0 - 1;
+            for row in out.iter_mut().take(height) {
+                row.fill(plane[base]);
+                base += stride;
             }
         }
         // Vertical, 8-143.
         2 if top_ok => {
+            let top = &plane[(y0 - 1) * stride + x0..][..8];
             for row in out.iter_mut().take(height) {
-                for (x, slot) in row.iter_mut().enumerate() {
-                    *slot = sample(x as isize, -1).unwrap();
-                }
+                row.copy_from_slice(top);
             }
         }
         // Plane, 8-144 to 8-149 (ChromaArrayType 1: xCF = yCF = 0).
-        3 if top_ok && left_ok && sample(-1, -1).is_some() => {
-            let half = height as i32 / 2;
-            let a = 16
-                * (sample(-1, height as isize - 1).unwrap() as u32 + sample(7, -1).unwrap() as u32);
-            let h: i32 = (0..4)
-                .map(|i| {
-                    (i + 1)
-                        * (sample((4 + i) as isize, -1).unwrap() as i32
-                            - sample((2 - i) as isize, -1).unwrap() as i32)
-                })
-                .sum();
-            let v: i32 = (0..half)
-                .map(|i| {
-                    (i + 1)
-                        * (sample(-1, (half + i) as isize).unwrap() as i32
-                            - sample(-1, (half - 2 - i) as isize).unwrap() as i32)
-                })
-                .sum();
-            let b = (34 * h + 32) >> 6;
-            let c = ((if height == 16 { 5 } else { 34 }) * v + 32) >> 6;
-            for y in 0..height as isize {
-                for x in 0..8isize {
-                    let value =
-                        (a as i32 + b * (x as i32 - 3) + c * (y as i32 - half + 1) + 16) >> 5;
-                    out[y as usize][x as usize] = value.clamp(0, pic.sample_max()) as u16;
+        3 if top_ok && left_ok && avail.topleft => {
+            let top: [u16; 8] = plane[(y0 - 1) * stride + x0..][..8]
+                .try_into()
+                .expect("chroma top row has 8 samples");
+            let mut left = [0u16; 16];
+            let mut base = y0 * stride + x0 - 1;
+            for slot in left.iter_mut().take(height) {
+                *slot = plane[base];
+                base += stride;
+            }
+            let tl = plane[(y0 - 1) * stride + x0 - 1];
+            crate::simd::intra_chroma_plane(&top, &left, tl, height, pic.sample_max(), &mut out);
+        }
+        // DC, 8-132 to 8-141, per 4x4 chroma block.
+        _ => {
+            let top_row = top_ok.then(|| &plane[(y0 - 1) * stride + x0..][..8]);
+            let mut left_col = [0u16; 16];
+            if left_ok {
+                let mut base = y0 * stride + x0 - 1;
+                for slot in left_col.iter_mut().take(height) {
+                    *slot = plane[base];
+                    base += stride;
                 }
             }
-        }
-        // DC, 8-132 to 8-141, per 4x4 chroma block. The neighbours are
-        // segments of the macroblock-external border: `p[x + xO, -1]` of the
-        // row above and `p[-1, y + yO]` of the column to the left.
-        _ => {
+            let mid = (1u32 << (pic.depth_chroma - 1)) as u16;
             for blk in 0..height / 2 {
                 let (bx, by) = (if blk % 2 == 0 { 0 } else { 4 }, (blk / 2) * 4);
-                let top = |x: usize| sample(bx as isize + x as isize, -1);
-                let left = |y: usize| sample(-1, by as isize + y as isize);
-                // A neighbour segment counts only when all four samples
-                // exist; the sums below are read only in that case.
-                fn gather(get: impl Fn(usize) -> Option<u16>) -> Option<[u16; 4]> {
-                    Some([get(0)?, get(1)?, get(2)?, get(3)?])
-                }
-                let (tops, lefts) = (gather(top), gather(left));
-                let (top_all, left_all) = (tops.is_some(), lefts.is_some());
-                let tops = tops.unwrap_or_default();
-                let lefts = lefts.unwrap_or_default();
+                let top_sum = top_row.map(|r| {
+                    u32::from(r[bx])
+                        + u32::from(r[bx + 1])
+                        + u32::from(r[bx + 2])
+                        + u32::from(r[bx + 3])
+                });
+                let left_sum = left_ok.then(|| {
+                    u32::from(left_col[by])
+                        + u32::from(left_col[by + 1])
+                        + u32::from(left_col[by + 2])
+                        + u32::from(left_col[by + 3])
+                });
                 let value = if bx == 0 && by == 0 || bx > 0 && by > 0 {
-                    match (top_all, left_all) {
-                        (true, true) => {
-                            ((tops.iter().map(|&s| u32::from(s)).sum::<u32>()
-                                + lefts.iter().map(|&s| u32::from(s)).sum::<u32>()
-                                + 4)
-                                >> 3) as u16
-                        }
-                        (false, true) => {
-                            ((lefts.iter().map(|&s| u32::from(s)).sum::<u32>() + 2) >> 2) as u16
-                        }
-                        (true, false) => {
-                            ((tops.iter().map(|&s| u32::from(s)).sum::<u32>() + 2) >> 2) as u16
-                        }
-                        (false, false) => (1u32 << (pic.depth_chroma - 1)) as u16,
+                    match (top_sum, left_sum) {
+                        (Some(ts), Some(ls)) => ((ts + ls + 4) >> 3) as u16,
+                        (None, Some(ls)) => ((ls + 2) >> 2) as u16,
+                        (Some(ts), None) => ((ts + 2) >> 2) as u16,
+                        (None, None) => mid,
                     }
                 } else if bx > 0 {
-                    // Top row, right column block: prefer the top samples.
-                    if top_all {
-                        ((tops.iter().map(|&s| u32::from(s)).sum::<u32>() + 2) >> 2) as u16
-                    } else if left_all {
-                        ((lefts.iter().map(|&s| u32::from(s)).sum::<u32>() + 2) >> 2) as u16
+                    if let Some(ts) = top_sum {
+                        ((ts + 2) >> 2) as u16
+                    } else if let Some(ls) = left_sum {
+                        ((ls + 2) >> 2) as u16
                     } else {
-                        (1u32 << (pic.depth_chroma - 1)) as u16
+                        mid
                     }
+                } else if let Some(ls) = left_sum {
+                    ((ls + 2) >> 2) as u16
+                } else if let Some(ts) = top_sum {
+                    ((ts + 2) >> 2) as u16
                 } else {
-                    // Left column, bottom row block: prefer the left samples.
-                    if left_all {
-                        ((lefts.iter().map(|&s| u32::from(s)).sum::<u32>() + 2) >> 2) as u16
-                    } else if top_all {
-                        ((tops.iter().map(|&s| u32::from(s)).sum::<u32>() + 2) >> 2) as u16
-                    } else {
-                        (1u32 << (pic.depth - 1)) as u16
-                    }
+                    (1u32 << (pic.depth - 1)) as u16
                 };
                 for y in 0..4 {
-                    for x in 0..4 {
-                        out[by + y][bx + x] = value;
-                    }
+                    out[by + y][bx..bx + 4].fill(value);
                 }
             }
         }
@@ -512,6 +430,7 @@ pub fn predict_chroma(
 /// every mode (DC included) predicts from the filtered samples, like
 /// the software oracle. Modes that would read unavailable samples fall
 /// back to the DC variant of what is available.
+#[cfg(test)]
 pub fn predict_8x8(
     pic: &Picture,
     plane: usize,
@@ -520,43 +439,31 @@ pub fn predict_8x8(
     blk: usize,
     mode: u8,
 ) -> [[u16; 8]; 8] {
+    predict_8x8_with_avail(
+        pic,
+        plane,
+        mb_x,
+        mb_y,
+        blk,
+        mode,
+        pic.availability(mb_x, mb_y),
+    )
+}
+
+/// [`predict_8x8`] with precomputed macroblock neighbour availability.
+pub fn predict_8x8_with_avail(
+    pic: &Picture,
+    plane: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+    avail: MbAvailability,
+) -> [[u16; 8]; 8] {
     let samples = pic.plane(plane);
+    let stride = pic.stride;
     let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
-    let x0 = mb_x * 16;
-    let y0 = mb_y * 16;
-    let avail = pic.availability(mb_x, mb_y);
-    // Sample accessor over macroblock-relative coordinates (clause
-    // 6.4.12): positions outside resolve to the left, above, above-left
-    // and above-right macroblocks; positions inside are always decoded
-    // (the 8x8 blocks decode in index order).
-    let sample = |x: isize, y: isize| -> Option<u16> {
-        if (0..16).contains(&x) && (0..16).contains(&y) {
-            return Some(samples[(y0 + y as usize) * pic.stride + x0 + x as usize]);
-        }
-        if y < 0 && x >= 16 {
-            return avail.top_right.then(|| {
-                let at = (y0 - 1) * pic.stride + x0 + x as usize;
-                samples[at]
-            });
-        }
-        if y < 0 && x < 0 {
-            return avail
-                .topleft
-                .then(|| samples[(y0 - 1) * pic.stride + x0 - 1]);
-        }
-        if x < 0 {
-            return avail
-                .left
-                .then(|| samples[(y0 + y as usize) * pic.stride + x0 - 1]);
-        }
-        avail
-            .top
-            .then(|| samples[(y0 - 1) * pic.stride + x0 + x as usize])
-    };
-    // Region availability of this block: the top row of the lower
-    // blocks and the left column of the right blocks sit inside the
-    // current macroblock and are always decoded; the top-right region
-    // exists for the upper-left block only, in the macroblock above.
+    let (gx, gy) = (mb_x * 16 + bx, mb_y * 16 + by);
     let top_ok = by == 0 && avail.top || by > 0;
     let left_ok = bx == 0 && avail.left || bx > 0;
     let topleft_ok = match (bx, by) {
@@ -571,40 +478,40 @@ pub fn predict_8x8(
         (0, 8) => true,
         _ => false,
     };
-    let raw = |x: isize, y: isize| -> u32 {
-        sample(bx as isize + x, by as isize + y).map_or(0, u32::from)
-    };
-    // The top row: samples 0..7 above the block, 8..15 above its right
-    // half. Without the top-right region the raw sample 7 substitutes
-    // (unfiltered, clause 8.3.2.1).
+
     let mut topv = [0u32; 16];
     if top_ok {
+        let row = &samples[(gy - 1) * stride + gx..];
         for (k, slot) in topv[..8].iter_mut().enumerate() {
-            *slot = raw(k as isize, -1);
+            *slot = u32::from(row[k]);
         }
     }
     if topright_ok {
+        let row = &samples[(gy - 1) * stride + gx + 8..];
         for (k, slot) in topv[8..].iter_mut().enumerate() {
-            *slot = raw(8 + k as isize, -1);
+            *slot = u32::from(row[k]);
         }
     }
     if !topright_ok {
         let last = topv[7];
         topv[8..].fill(last);
     }
-    let leftv = [
-        raw(-1, 0),
-        raw(-1, 1),
-        raw(-1, 2),
-        raw(-1, 3),
-        raw(-1, 4),
-        raw(-1, 5),
-        raw(-1, 6),
-        raw(-1, 7),
-    ];
-    let tl = raw(-1, -1);
-    // Filtered references with the corner substitutions.
-    let tf = [
+
+    let mut leftv = [0u32; 8];
+    if left_ok {
+        let mut base = gy * stride + gx - 1;
+        for slot in &mut leftv {
+            *slot = u32::from(samples[base]);
+            base += stride;
+        }
+    }
+    let tl = if topleft_ok {
+        u32::from(samples[(gy - 1) * stride + gx - 1])
+    } else {
+        0
+    };
+
+    let tf_u32 = [
         ((if topleft_ok { tl } else { topv[0] }) + 2 * topv[0] + topv[1] + 2) >> 2,
         (topv[0] + 2 * topv[1] + topv[2] + 2) >> 2,
         (topv[1] + 2 * topv[2] + topv[3] + 2) >> 2,
@@ -614,7 +521,7 @@ pub fn predict_8x8(
         (topv[5] + 2 * topv[6] + topv[7] + 2) >> 2,
         (topv[6] + 2 * topv[7] + topv[8] + 2) >> 2,
     ];
-    let lf = [
+    let lf_u32 = [
         ((if topleft_ok { tl } else { leftv[0] }) + 2 * leftv[0] + leftv[1] + 2) >> 2,
         (leftv[0] + 2 * leftv[1] + leftv[2] + 2) >> 2,
         (leftv[1] + 2 * leftv[2] + leftv[3] + 2) >> 2,
@@ -624,33 +531,28 @@ pub fn predict_8x8(
         (leftv[5] + 2 * leftv[6] + leftv[7] + 2) >> 2,
         (leftv[6] + 3 * leftv[7] + 2) >> 2,
     ];
-    let mut tr = [0u32; 8];
-    if topright_ok {
-        for k in 0..7 {
-            tr[k] = (topv[7 + k] + 2 * topv[8 + k] + topv[9 + k] + 2) >> 2;
-        }
-        tr[7] = (topv[14] + 3 * topv[15] + 2) >> 2;
+    let tr_u32 = if topright_ok {
+        [
+            (topv[7] + 2 * topv[8] + topv[9] + 2) >> 2,
+            (topv[8] + 2 * topv[9] + topv[10] + 2) >> 2,
+            (topv[9] + 2 * topv[10] + topv[11] + 2) >> 2,
+            (topv[10] + 2 * topv[11] + topv[12] + 2) >> 2,
+            (topv[11] + 2 * topv[12] + topv[13] + 2) >> 2,
+            (topv[12] + 2 * topv[13] + topv[14] + 2) >> 2,
+            (topv[13] + 2 * topv[14] + topv[15] + 2) >> 2,
+            (topv[14] + 3 * topv[15] + 2) >> 2,
+        ]
     } else {
-        tr.fill(topv[7]);
-    }
-    let tl = match (top_ok, left_ok) {
+        [topv[7]; 8]
+    };
+    let tl_f = match (top_ok, left_ok) {
         (true, true) => (topv[0] + 2 * tl + leftv[0] + 2) >> 2,
         (true, false) => (3 * tl + topv[0] + 2) >> 2,
         (false, true) => (3 * tl + leftv[0] + 2) >> 2,
         _ => tl,
     };
-    let t = |k: isize| -> u32 {
-        if k < 0 {
-            tl
-        } else if k < 8 {
-            tf[k as usize]
-        } else {
-            tr[(k - 8) as usize]
-        }
-    };
-    let l = |k: isize| -> u32 { if k < 0 { tl } else { lf[k as usize] } };
-    // Mode validity: the modes that would read unavailable samples fall
-    // back to DC (the reference decoder's check).
+
+    // Mode validity: modes that would read unavailable samples fall back to DC.
     let mode = match mode {
         0 if !top_ok => 2,
         1 if !left_ok => 2,
@@ -658,105 +560,40 @@ pub fn predict_8x8(
         4..=6 if !(top_ok && left_ok && topleft_ok) => 2,
         _ => mode,
     };
-    let mid = 1u32 << (pic.depth - 1);
+    let max = pic.sample_max();
+    let max_u32 = max as u32;
     let mut out = [[0u16; 8]; 8];
-    for (y, row) in out.iter_mut().enumerate() {
-        for (x, slot) in row.iter_mut().enumerate() {
-            let value = match mode {
-                // Vertical, 8-95.
-                0 => t(x as isize),
-                // Horizontal, 8-96.
-                1 => l(y as isize),
-                // DC over the filtered samples, per availability.
-                2 => {
-                    if top_ok && left_ok {
-                        (tf.iter().sum::<u32>() + lf.iter().sum::<u32>() + 8) >> 4
-                    } else if left_ok {
-                        (lf.iter().sum::<u32>() + 4) >> 3
-                    } else if top_ok {
-                        (tf.iter().sum::<u32>() + 4) >> 3
-                    } else {
-                        mid
-                    }
-                }
-                // Diagonal down-left, 8-97 and 8-98.
-                3 => {
-                    if x == 7 && y == 7 {
-                        (t(14) + 3 * t(15) + 2) >> 2
-                    } else {
-                        let k = (x + y) as isize;
-                        (t(k) + 2 * t(k + 1) + t(k + 2) + 2) >> 2
-                    }
-                }
-                // Diagonal down-right, 8-99 to 8-101.
-                4 => {
-                    if x > y {
-                        let k = (x - y) as isize;
-                        (t(k - 2) + 2 * t(k - 1) + t(k) + 2) >> 2
-                    } else if x < y {
-                        let k = (y - x) as isize;
-                        (l(k) + 2 * l(k - 1) + l(k - 2) + 2) >> 2
-                    } else {
-                        (t(0) + 2 * tl + l(0) + 2) >> 2
-                    }
-                }
-                // Vertical-right, 8-102 to 8-105.
-                5 => {
-                    let z = 2 * x as isize - y as isize;
-                    let k = x as isize - (y >> 1) as isize;
-                    if z % 2 == 0 && z >= 0 {
-                        (t(k - 1) + t(k) + 1) >> 1
-                    } else if z % 2 != 0 && z > 0 {
-                        (t(k - 2) + 2 * t(k - 1) + t(k) + 2) >> 2
-                    } else if z == -1 {
-                        (l(0) + 2 * tl + t(0) + 2) >> 2
-                    } else {
-                        // z < -1: the left column below the corner.
-                        let ly = y as isize - 2 * x as isize;
-                        (l(ly - 1) + 2 * l(ly - 2) + l(ly - 3) + 2) >> 2
-                    }
-                }
-                // Horizontal-down, 8-106 to 8-109.
-                6 => {
-                    let z = 2 * y as isize - x as isize;
-                    let k = y as isize - (x >> 1) as isize;
-                    if z % 2 == 0 && z >= 0 {
-                        (l(k - 1) + l(k) + 1) >> 1
-                    } else if z % 2 != 0 && z > 0 {
-                        (l(k - 2) + 2 * l(k - 1) + l(k) + 2) >> 2
-                    } else if z == -1 {
-                        (l(0) + 2 * tl + t(0) + 2) >> 2
-                    } else {
-                        // z < -1: the top row right of the corner.
-                        let tx = x as isize - 2 * y as isize;
-                        (t(tx - 1) + 2 * t(tx - 2) + t(tx - 3) + 2) >> 2
-                    }
-                }
-                // Vertical-left, 8-110 and 8-111.
-                7 => {
-                    let k = (x + (y >> 1)) as isize;
-                    if y % 2 == 0 {
-                        (t(k) + t(k + 1) + 1) >> 1
-                    } else {
-                        (t(k) + 2 * t(k + 1) + t(k + 2) + 2) >> 2
-                    }
-                }
-                // Horizontal-up, 8-112 to 8-115.
-                _ => {
-                    let z = x + 2 * y;
-                    let k = (y + (x >> 1)) as isize;
-                    if z % 2 == 0 && z <= 12 {
-                        (l(k) + l(k + 1) + 1) >> 1
-                    } else if z % 2 == 1 && z <= 11 {
-                        (l(k) + 2 * l(k + 1) + l(k + 2) + 2) >> 2
-                    } else if z == 13 {
-                        (l(6) + 3 * l(7) + 2) >> 2
-                    } else {
-                        l(7)
-                    }
-                }
+    match mode {
+        // Vertical, 8-95.
+        0 => {
+            let row = tf_u32.map(|v| v.clamp(0, max_u32) as u16);
+            out = [row; 8];
+        }
+        // Horizontal, 8-96.
+        1 => {
+            for (row, &l) in out.iter_mut().zip(&lf_u32) {
+                row.fill(l.clamp(0, max_u32) as u16);
+            }
+        }
+        // DC over the filtered samples, per availability.
+        2 => {
+            let value = if top_ok && left_ok {
+                (tf_u32.iter().sum::<u32>() + lf_u32.iter().sum::<u32>() + 8) >> 4
+            } else if left_ok {
+                (lf_u32.iter().sum::<u32>() + 4) >> 3
+            } else if top_ok {
+                (tf_u32.iter().sum::<u32>() + 4) >> 3
+            } else {
+                1u32 << (pic.depth - 1)
             };
-            *slot = value.clamp(0, pic.sample_max() as u32) as u16;
+            out = [[value.clamp(0, max_u32) as u16; 8]; 8];
+        }
+        // Directional modes 3..=8.
+        _ => {
+            let tf = tf_u32.map(|v| v as u16);
+            let tr = tr_u32.map(|v| v as u16);
+            let lf = lf_u32.map(|v| v as u16);
+            crate::simd::intra_8x8_predict(mode, &tf, &tr, &lf, tl_f as u16, max, &mut out);
         }
     }
     out

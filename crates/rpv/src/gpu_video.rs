@@ -8,6 +8,7 @@ pub(super) struct Buffer {
     pub(super) size: u64,
 }
 pub(super) struct VideoGpu {
+    picture: Option<(u64, bool)>,
     composition: Option<Composition>,
     upload: Option<PlanarGpu>,
     latest: Option<rpv_vkvideo::GpuFrame>,
@@ -68,6 +69,12 @@ struct Shifted {
     buffer: Buffer,
     image: vk::Image,
     memory: vk::DeviceMemory,
+}
+
+// Interpolated pictures can share a PTS. CPU pictures and their GPU copies share
+// an identity, but switching between them requires different bindings and waits.
+fn needs_upload(cached: Option<(u64, bool)>, picture: (u64, bool), reset: bool) -> bool {
+    reset || cached != Some(picture)
 }
 
 fn needs_composition(new_frame: bool, dirty: bool, visible: bool, cached: Option<bool>) -> bool {
@@ -323,6 +330,7 @@ impl<'a> VideoBuildGuard<'a> {
     ) -> VideoGpu {
         let output = self.output.take().expect("video output buffer present");
         let video = VideoGpu {
+            picture: None,
             composition: None,
             upload: None,
             latest: None,
@@ -428,12 +436,11 @@ fn create_video_on(
                 .push_constant_ranges(&ranges),
             None,
         )?;
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(concat!(
+        let words =
+            rpv_image_vk::decompress_spv(include_bytes!(concat!(env!("OUT_DIR"), "/video.spv.z")))?;
+        let scaled_words = rpv_image_vk::decompress_spv(include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/video.spv"
-        ))))?;
-        let scaled_words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(
-            concat!(env!("OUT_DIR"), "/video-scaled.spv")
+            "/video-scaled.spv.z"
         )))?;
         guard.shader = device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
@@ -703,7 +710,12 @@ impl Gpu {
             video.rotation = rotation;
             self.video = Some(video);
         }
-        let upload = self.video_pts != Some(pts);
+        let picture = (frame.identity(), matches!(frame, Frame::Gpu(_)));
+        let upload = needs_upload(
+            self.video.as_ref().unwrap().picture,
+            picture,
+            self.video_pts.is_none(),
+        );
         if self
             .video
             .as_ref()
@@ -1263,6 +1275,7 @@ impl Gpu {
         let c = self.video.as_mut().unwrap().composition.as_mut().unwrap();
         c.visible = Some(overlay.is_some());
         c.shift = self.lock_shift;
+        self.video.as_mut().unwrap().picture = Some(picture);
         self.video_pts = Some(pts);
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)
@@ -1381,6 +1394,21 @@ impl Gpu {
             };
         std::fs::write(path, self.read_back(size, source_buffer, source_image)?)?;
         Ok(())
+    }
+    /// Diagnostic readback of the actual interpolation output before subtitles.
+    pub fn interp_picture(&self) -> Res<Option<(Vec<u8>, [u32; 2])>> {
+        if self.quality_enabled && !self.quality_rotated {
+            return self.encoded_picture();
+        }
+        let Some(v) = &self.video else {
+            return Ok(None);
+        };
+        let mut bytes = self.read_back(v.output.size, Some(v.output.handle), None)?;
+        // The direct video shader writes BGRA8. The dump format is RGBA8.
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Ok(Some((bytes, [v.width, v.height])))
     }
     /// The picture last encoded for the screen, as RGBA8 rows of its size, when the
     /// image-quality path is on and encodes RGBA8; the start screen keeps it per file.
@@ -1688,6 +1716,17 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::ffi::{CStr, c_void};
+
+    #[test]
+    fn only_the_same_picture_in_the_same_storage_can_skip_upload() {
+        let cpu = (1, false);
+        let gpu = (1, true);
+        assert!(!needs_upload(Some(gpu), gpu, false));
+        assert!(needs_upload(Some(gpu), (2, true), false));
+        assert!(needs_upload(Some(cpu), gpu, false));
+        assert!(needs_upload(Some(gpu), cpu, false));
+        assert!(needs_upload(Some(cpu), cpu, true));
+    }
 
     #[test]
     fn repeated_frame_and_unchanged_overlay_reuse_composition() {

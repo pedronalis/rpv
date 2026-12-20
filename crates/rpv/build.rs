@@ -78,10 +78,11 @@ fn main() {
             )
             .unwrap();
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let compressed = miniz_oxide::deflate::compress_to_vec(&bytes, 7);
             std::fs::write(
                 std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
-                    .join(format!("{name}.spv")),
-                bytes,
+                    .join(format!("{name}.spv.z")),
+                compressed,
             )
             .unwrap();
         }

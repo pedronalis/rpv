@@ -1933,9 +1933,16 @@ impl Gpu {
     pub fn interp_mode_off(&self) -> Option<&rpv::stats::InterpOff> {
         self.quality_neural.mode_off.as_ref()
     }
-    /// Why the image graph does not draw.
-    pub fn quality_off(&self) -> Option<&rpv::stats::QualityOff> {
-        self.quality_off.as_ref()
+    pub fn interp_target(
+        &self,
+        setting: rpv::interp::Mode,
+    ) -> Result<rpv::interp::Target, &rpv::stats::QualityOff> {
+        rpv::interp::Target::for_image(setting, self.quality_off.as_ref(), self.quality_supported())
+    }
+    pub fn proof_dump(&mut self, elapsed: std::time::Duration) {
+        if let Some(s) = self.quality.as_mut().and_then(|q| q.slicer.as_mut()) {
+            s.proof_dump(elapsed.as_nanos() as u64);
+        }
     }
     /// Slices in the active restoration network plan (0 without one).
     pub fn restoration_slice_count(&self) -> usize {
@@ -3442,6 +3449,10 @@ impl Gpu {
             self.quality_edge_blocked = None;
         }
 
+        // Switching to or from Auto changes the source of the content verdict.
+        if (old_neural == NeuralKey::Auto) != (opts.neural == NeuralKey::Auto) {
+            self.quality_neural.content.reset();
+        }
         if !new_enabled || opts.neural == NeuralKey::Off {
             self.quality_neural.cancel_plan();
             self.quality_neural.plans = None;

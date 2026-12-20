@@ -24,6 +24,21 @@ impl Plane {
             rows: height,
         }
     }
+    pub fn ensure_zeroed(&mut self, width: usize, height: usize) {
+        let len = width * height;
+        self.data.resize(len, 0);
+        self.data.fill(0);
+        self.stride = width;
+        self.rows = height;
+    }
+    pub fn ensure_like(&mut self, other: &Self) {
+        self.ensure_zeroed(other.stride, other.rows);
+    }
+    pub fn clear_storage(&mut self) {
+        self.data.clear();
+        self.stride = 0;
+        self.rows = 0;
+    }
     #[inline(always)]
     pub fn at(&self, x: usize, y: usize) -> u16 {
         self.data[y * self.stride + x]

@@ -48,6 +48,7 @@ pub(crate) struct Picture<'a> {
     first_slice_line: bool,
     last_mv: [[[i16; 2]; 2]; 2],
     h263: bool,
+    spark_extended: bool,
     alternate_scan: bool,
     pred_dir: Vec<u8>,
 }
@@ -75,6 +76,7 @@ impl<'a> Picture<'a> {
             first_slice_line: true,
             last_mv: [[[0; 2]; 2]; 2],
             h263: false,
+            spark_extended: false,
             alternate_scan: false,
             pred_dir: vec![0; seq.mb_width * seq.mb_height],
         }
@@ -95,7 +97,9 @@ impl<'a> Picture<'a> {
         header: &VopHeader,
         br: &mut Bits<'_>,
         forward: Option<&Frame>,
+        spark_extended: bool,
     ) -> Result<()> {
+        self.spark_extended = spark_extended;
         self.h263 = true;
         self.threshold = 99;
         let mut qscale = header.qscale as i32;
@@ -327,7 +331,15 @@ impl<'a> Picture<'a> {
             let idx = vlc::INTER_RL_VLC
                 .decode(br)
                 .ok_or_else(|| Error::Invalid("bad H.263 DCT VLC".into()))?;
-            let (run, level) = if idx == ESCAPE {
+            let (run, level) = if idx == ESCAPE && self.spark_extended {
+                let bits = if br.bit() == 0 { 7 } else { 11 };
+                let run = br.bits(7) as i32 + 1;
+                let level = br.sbits(bits);
+                if level == 0 || level == -(1 << (bits - 1)) {
+                    return Err(Error::Invalid("bad Spark escape level".into()));
+                }
+                (run, level)
+            } else if idx == ESCAPE {
                 let run = br.bits(7) as i32 + 1;
                 let raw = br.bits(8) as i32;
                 let mut level = if raw >= 128 { raw - 256 } else { raw };

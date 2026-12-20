@@ -4802,6 +4802,628 @@ fn camflow_preserves_native_grain_variance() {
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_rolling_credits_keep_their_strokes() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    // Cover the half-resolution flow path as well as the native 720p path.
+    for (w, h, lines) in [
+        (
+            1280usize,
+            720usize,
+            &[
+                (104, 20, 0, -6, true),
+                (606, 43, 0, -6, true),
+                (600, 40, 0, -6, true),
+                (-9, 43, 0, -6, true),
+                (690, 43, 0, 4, false),
+                (690, 43, 0, -6, true),
+                (315, 43, 12, 0, false),
+                (310, 43, 0, -18, true),
+            ][..],
+        ),
+        (3840, 2160, &[(1998, 43, 0, -12, true)][..]),
+    ] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.prepare(false, None).unwrap();
+        // Include strokes crossing the image boundary and others wider than a step.
+        for &(top, height, dx, dy, white) in lines {
+            let ink = |x: i32, y: i32| {
+                // A block-aligned glyph can have perfectly flat 8x8 interiors.
+                if height == 40 {
+                    return (top..top + height).contains(&y)
+                        && ((400..456).contains(&x) || (480..512).contains(&x));
+                }
+                let u = x - 411;
+                let v = y - top;
+                (0..457).contains(&u)
+                    && (0..height).contains(&v)
+                    && (u % 37 < 3
+                        || (u % 37 < 26 && (v < 3 || (16..24).contains(&v)))
+                        || (u % 37 > 22 && u % 37 < 26 && v < 33))
+            };
+            let frame = |t: i32| {
+                picture(
+                    w,
+                    h,
+                    false,
+                    t as i64,
+                    &|x, y| {
+                        if ink(x as i32 - t * dx, y as i32 - t * dy) == white {
+                            235.0
+                        } else {
+                            16.0
+                        }
+                    },
+                    &|_, _, _| 128.0,
+                )
+            };
+            let a = motion.upload(&frame(0)).unwrap();
+            let b = motion.upload(&frame(1)).unwrap();
+            let pair = motion
+                .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+                .unwrap();
+            assert_eq!(
+                pair.stats.global,
+                [dx as f32, dy as f32],
+                "line at {top}: {:?}",
+                pair.stats
+            );
+            assert!(motion.camflow_ran(&pair), "line at {top}: {:?}", pair.stats);
+            for t in [0.125, 0.25, 0.5, 0.75, 0.875] {
+                let mid = motion
+                    .synth(&pair, &a, &b, &a, &b, t, [0.0; 2], [0.0; 2], false)
+                    .unwrap();
+                wait(&ctx, &mid);
+                let mut errors = 0;
+                for (i, &level) in levels(&mid)[0].iter().enumerate() {
+                    let x = (i % w) as f32 - t * dx as f32;
+                    let y = (i / w) as f32 - t * dy as f32;
+                    // A subpixel sample between ink and paper is deliberately grey.
+                    let lit = ink(x.floor() as i32, y.floor() as i32) == white;
+                    if lit == (ink(x.ceil() as i32, y.ceil() as i32) == white)
+                        && lit != (level > 125.0)
+                    {
+                        errors += 1;
+                    }
+                }
+                assert_eq!(errors, 0, "t={t}, line at {top}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
+fn camflow_rolling_credits_survive_compression_at_keyframes() {
+    ensure_camflow_bundle();
+    let orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.\
+               H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.\
+               That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv";
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let path = excerpt("orb01-1437.75-0.32.mkv", orb, "1437.75", "0.32");
+    let frames = decode(&path, &ctx);
+    assert!(frames.len() >= 12);
+    let mut motion = Motion::new(&ctx, 1920, 1080, 41_708_333).unwrap();
+    motion.prepare(false, Some(frames[0].extent())).unwrap();
+    let (w, mut prev) = luma(&frames[0]);
+    for (i, pair) in frames.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        let p = motion
+            .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert_eq!(p.stats.global, [0.0, -6.0], "pair {i}");
+        assert!(motion.camflow_ran(&p));
+        let mid = motion
+            .synth(&p, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        wait(&ctx, &mid);
+        let (_, next) = luma(b);
+        let (_, generated) = luma(&mid);
+        // Only judge strokes or background agreed on by both source pictures.
+        for j in 0..prev.len() - 6 * w {
+            let (x, y, z) = (prev[j + 6 * w], next[j], generated[j + 3 * w]);
+            assert!(
+                !(x.min(y) > 180.0 && z < 100.0 || x.max(y) < 40.0 && z > 120.0),
+                "pair {i}, pixel {j}: {x} -> {z} -> {y}"
+            );
+        }
+        prev = next;
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
+fn camflow_keeps_moving_fingers_whole() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (710, 480);
+    let raw = Command::new("ffmpeg")
+        .args(["-v", "error", "-threads", "2", "-ss", "123.235", "-i"])
+        .arg("/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv")
+        .args([
+            "-frames:v",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout.len(), 12 * w * h * 3 / 2);
+    let check = |caption: bool, diagonal: bool, shimmer: u8| {
+        let stroke = if diagonal { 505..569 } else { 534..540 };
+        let dash = |x: usize, i: usize| {
+            if (diagonal && x % 2 == 1) || (!diagonal && shimmer > 0) {
+                225.0 + if i == 2 { f32::from(shimmer) } else { 0.0 }
+            } else {
+                235.0
+            }
+        };
+        let soft_row = |x: usize| if diagonal { 356 + x - 534 } else { 359 };
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.prepare(false, None).unwrap();
+        let frames: Vec<_> = raw
+            .stdout
+            .chunks_exact(w * h * 3 / 2)
+            .skip(if caption { 4 } else { 0 })
+            .take(if caption { 3 } else { 12 })
+            .enumerate()
+            .map(|(i, data)| {
+                motion
+                    .upload(&picture(
+                        w,
+                        h,
+                        false,
+                        i as i64,
+                        &|x, y| {
+                            if caption && diagonal && x >= w - 26 && (50..106).contains(&y) {
+                                if x == w - 4 && (70..87).contains(&y) {
+                                    return 218.0;
+                                }
+                                return (173 + 20 * (((x - 10 * i) / 10) & 1)) as f32;
+                            }
+                            // A newly appearing caption and a persistent stem on the same pan.
+                            if caption
+                                && ((i > 0 && y == 363 && (402..419).contains(&x))
+                                    || (x == 427 && (356..373).contains(&y))
+                                    || (x == w - 4 && (70..87).contains(&y)))
+                            {
+                                235.0
+                            } else if caption && (487..587).contains(&x) && (309..409).contains(&y)
+                            {
+                                // A faint, persistent dash has only weak support in each 2x2 mean.
+                                if y == 321 && (534..540).contains(&x) {
+                                    return 218.0;
+                                }
+                                // A short dash appears away from the other marks.
+                                if i > 0 && y == 390 && (510..514).contains(&x) {
+                                    // Compression changes the ink, not its position.
+                                    return dash(x, i);
+                                }
+                                // The long diagonal must survive away from both end caps.
+                                if i > 0 {
+                                    let distance = stroke
+                                        .clone()
+                                        .map(|u| x.abs_diff(u).max(y.abs_diff(soft_row(u))))
+                                        .min()
+                                        .unwrap();
+                                    let rim = if diagonal && i == 2 { 231.0 } else { 224.0 };
+                                    if let Some(&v) = [235.0, rim, 202.0].get(distance) {
+                                        return v;
+                                    }
+                                }
+                                (173 + 20 * (((x - 10 * i) / 10) & 1)) as f32
+                            } else {
+                                data[y * w + x] as f32
+                            }
+                        },
+                        &|p, x, y| data[w * h + (p - 1) * w * h / 4 + y * w / 2 + x] as f32,
+                    ))
+                    .unwrap()
+            })
+            .collect();
+        for (i, f) in frames.windows(2).enumerate() {
+            let (a, b) = (&f[0], &f[1]);
+            let p = motion
+                .analyze_with_detail(a, b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+                .unwrap();
+            assert!(motion.camflow_ran(&p));
+            // The pair at 123.290 s can pin the moving fingertip to a mark
+            // beside its previous position, before the crossing at 123.332 s.
+            // At 123.457 s the fingers move once, rest for a frame, then
+            // redraw in four consecutive pairs from 123.540 s to 123.707 s.
+            let pair = if caption { i + 4 } else { i };
+            if !matches!(pair, 1..=3 | 5 | 7..=10) {
+                continue;
+            }
+            assert!((p.stats.global[0] - 10.0).abs() < 0.7);
+            let (left, right) = (luma(a).1, luma(b).1);
+            // The hand changes pose here. The outline in each in-between belongs
+            // to the nearer drawing, translated by the camera, even at the nail.
+            let [gx, gy] = p.stats.global;
+            for (phase, t) in [0.25, 0.5, 0.75].into_iter().enumerate() {
+                // At 123.373 s the playback path lands between samples.
+                let shift = if pair == 3 {
+                    [[-0.087, 0.004], [-0.055, 0.001], [-0.024, -0.004]][phase]
+                } else {
+                    [0.0; 2]
+                };
+                let mid = motion
+                    .synth(&p, a, b, a, b, t, shift, [0.0; 2], false)
+                    .unwrap();
+                wait(&ctx, &mid);
+                let out = luma(&mid).1;
+                let (pose, dt) = if t < 0.5 {
+                    (&left, -t)
+                } else {
+                    (&right, 1.0 - t)
+                };
+                if caption {
+                    for x in 534..540 {
+                        assert!(out[321 * w + x] > 210.0, "dash at {x} at {t}");
+                    }
+                    for x in 510..514 {
+                        assert!(
+                            (out[390 * w + x] - (dash(x, 1) + dash(x, 2)) * 0.5).abs() < 5.0,
+                            "short stroke at {x} at {t}, shimmer={shimmer}, got {}",
+                            out[390 * w + x]
+                        );
+                    }
+                    for x in stroke.clone() {
+                        let v = out[soft_row(x) * w + x];
+                        assert!(
+                            v > 230.0,
+                            "faint stroke at {x} at {t}, diagonal={diagonal}: {v}"
+                        );
+                    }
+                    for k in 0..17 {
+                        assert!(out[(70 + k) * w + w - 4] > 210.0, "edge caption {k} at {t}");
+                        assert!(
+                            out[363 * w + 402 + k] > 210.0,
+                            "horizontal stroke {k} at {t}"
+                        );
+                        assert!(
+                            out[(356 + k) * w + 427] > 210.0,
+                            "vertical stroke {k} at {t}"
+                        );
+                    }
+                }
+                // The DVD's last column is dark padding. When interpolation
+                // would touch it, the same point is intact in the first drawing.
+                let expected_at = |x: usize, y: usize| {
+                    let (src, dt) = if x as f32 + dt * gx - shift[0] > (w - 2) as f32 {
+                        (&left, -t)
+                    } else {
+                        (pose, dt)
+                    };
+                    let u = x as f32 + dt * gx - shift[0];
+                    let v = y as f32 + dt * gy - shift[1];
+                    let j = v as usize * w + u as usize;
+                    let row = |i: usize| src[i] + (src[i + 1] - src[i]) * u.fract();
+                    row(j) + (row(j + w) - row(j)) * v.fract()
+                };
+                if !caption && pair == 5 {
+                    let mut torn = 0;
+                    for y in 275..453 {
+                        for x in w - 64..w {
+                            if (out[y * w + x] - expected_at(x, y)).abs() > 40.0 {
+                                torn += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(torn, 0, "t={t} damaged edge pixels");
+                    // A cropped DVD column must not become a line inside the frame.
+                    for x in w - 12..w - 1 {
+                        let dark = (280..412)
+                            .filter(|y| {
+                                let j = y * w + x;
+                                out[j] + 15.0 < out[j - 1].min(out[j + 1])
+                            })
+                            .count();
+                        assert!(dark < 66, "t={t} dark seam at x={x} in {dark} rows");
+                    }
+                }
+                let mut broken = 0;
+                let mut ghosts = 0;
+                for y in 293..463 {
+                    for x in 70..395 {
+                        let index = y * w + x;
+                        if t == 0.5 {
+                            let (a, b) = (left[index - 5], right[index + 5]);
+                            if (a - b).abs() < 12.0
+                                && (out[index] - a).abs().min((out[index] - b).abs()) > 40.0
+                            {
+                                ghosts += 1;
+                            }
+                        }
+                        // Allow the difference between bilinear and Lanczos sampling.
+                        if (out[index] - expected_at(x, y)).abs() > 40.0 {
+                            broken += 1;
+                        }
+                    }
+                }
+                assert!(
+                    ghosts < 40,
+                    "pair {pair}: {ghosts} stray pixels on the fingers"
+                );
+                assert_eq!(
+                    broken, 0,
+                    "pair {pair}, t={t} caption={caption} damaged contour pixels"
+                );
+            }
+        }
+    };
+    check(false, false, 0);
+    check(true, false, 0);
+    check(true, true, 0);
+    check(true, true, 5);
+    check(true, false, 10);
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_preserves_new_thin_strokes_over_a_pan() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut motion = Motion::new(&ctx, 1280, 720, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let mut prev = None;
+    for i in 0..3 {
+        let b = motion
+            .upload(&picture(
+                1280,
+                720,
+                false,
+                i,
+                &|x, y| {
+                    let u = x as i64 - 8 * i;
+                    if i > 0
+                        && ((y == 343 && ((504..508).contains(&x) || (600..616).contains(&x)))
+                            || ((342..344).contains(&y) && (696..712).contains(&x)))
+                    {
+                        235.0
+                    } else if (336..352).contains(&y) {
+                        (64 + 64 * (u.div_euclid(8) & 1)) as f32
+                    } else {
+                        camflow_bg(u as f64, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            ))
+            .unwrap();
+        if let Some(a) = prev {
+            let p = motion
+                .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+                .unwrap();
+            assert!(motion.camflow_ran(&p));
+            if i == 2 {
+                for t in [0.25, 0.5, 0.75] {
+                    let mid = motion
+                        .synth(&p, &a, &b, &a, &b, t, [0.0; 2], [0.0; 2], false)
+                        .unwrap();
+                    wait(&ctx, &mid);
+                    let (w, y) = luma(&mid);
+                    // The long stroke overlaps itself after either pan offset.
+                    for (row, span) in [
+                        (343, 504..508),
+                        (343, 600..616),
+                        (342, 696..712),
+                        (343, 696..712),
+                    ] {
+                        let line = &y[row * w + span.start..row * w + span.end];
+                        assert!(
+                            line.iter().all(|v| *v > 210.0),
+                            "new stroke at {t}: {line:?}"
+                        );
+                    }
+                }
+            }
+        }
+        prev = Some(b);
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_does_not_pan_from_black_into_a_credit_card() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let frame = |t| {
+        picture(
+            w,
+            h,
+            false,
+            t,
+            &|x, y| {
+                if t == 1 && (390..890).contains(&x) && (666..685).contains(&y) && x % 13 < 5 {
+                    34.0
+                } else if t == 0 && y < 2 && (570..620).contains(&x) {
+                    // The last few dim pixels of the previous line at the opposite edge.
+                    25.0
+                } else {
+                    16.0
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let a = motion.upload(&frame(0)).unwrap();
+    let b = motion.upload(&frame(1)).unwrap();
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let p = motion
+            .analyze_with_detail(from, to, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert_eq!(p.stats.global, [0.0, 0.0]);
+        assert!(!motion.camflow_ran(&p));
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_keeps_subpixel_pans_and_thin_overlays() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    for step in [6.5, 6.0, 8.0] {
+        let frame = |t| {
+            picture(
+                w,
+                h,
+                false,
+                t,
+                &|x, y| {
+                    let u = x as f64 - step * t as f64;
+                    if step == 6.5 {
+                        // Low absolute error at either integer, but neither matches.
+                        (128.0 + 18.0 * (u / 11.0).sin() + 6.0 * (y as f64 / 9.0).cos()) as f32
+                    } else if step == 8.0 && (336..344).contains(&y) {
+                        // A four-pixel dash shares a block with strongly moving scenery.
+                        if y < 343 {
+                            64.0 + 64.0 * ((u as i32).div_euclid(8) & 1) as f32
+                        } else if (504..508).contains(&x) {
+                            224.0
+                        } else {
+                            184.0
+                        }
+                    } else if step == 6.0
+                        && (342..345).contains(&y)
+                        && (501..763).contains(&x)
+                        && x % 13 < 5
+                    {
+                        235.0
+                    } else {
+                        camflow_bg(u, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            )
+        };
+        let a = motion.upload(&frame(0)).unwrap();
+        let b = motion.upload(&frame(1)).unwrap();
+        let pair = motion
+            .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert!(motion.camflow_ran(&pair), "{:?}", pair.stats);
+        assert!(
+            (pair.stats.global[0] - step as f32).abs() < 0.2,
+            "{:?}",
+            pair.stats
+        );
+        if step != 6.5 {
+            let mid = motion
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+                .unwrap();
+            wait(&ctx, &mid);
+            let y = &levels(&mid)[0];
+            if step == 8.0 {
+                let dash = &y[343 * w + 504..343 * w + 508];
+                assert!(dash.iter().all(|v| *v > 204.0), "{dash:?}");
+                continue;
+            }
+            assert!(
+                (501..763)
+                    .filter(|x| x % 13 < 5)
+                    .all(|x| y[343 * w + x] > 200.0)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_keeps_a_pan_with_a_fixed_caption_on_one_edge() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280, 720);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let make = |step: usize| {
+        picture(
+            w,
+            h,
+            false,
+            step as i64,
+            &|x, y| match y {
+                298..346 => camflow_bg((x + step) as f64, y as f64),
+                598..670 => 24.0 + 5.0 * ((x / 24) % 2) as f32,
+                _ => 24.0,
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let a = motion.upload(&make(0)).unwrap();
+    let b = motion.upload(&make(24)).unwrap();
+    let pair = motion
+        .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    let [dx, dy] = pair.stats.global;
+    assert!((dx + 24.0).hypot(dy) < 0.3, "{:?}", pair.stats);
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_rejects_a_bright_foreground_step_over_a_dim_still_wall() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280, 720);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.prepare(false, None).unwrap();
+    let make = |step: usize, pan: bool, sparse: bool| {
+        picture(
+            w,
+            h,
+            false,
+            step as i64,
+            &|x, y| {
+                let subject = if sparse { 552..728 } else { 384..896 };
+                if subject.contains(&x) {
+                    camflow_bg(x as f64, (y + step) as f64)
+                } else {
+                    let wall_y = if pan { y + step } else { y };
+                    if sparse {
+                        // Only a strip of wall has texture, some of it below the flat floor.
+                        let contrast = match x {
+                            0..216 => 5.0,
+                            216..300 => 2.0,
+                            _ => 0.0,
+                        };
+                        24.0 + contrast * (((wall_y + 8) / 24 + x / 80) % 2) as f32
+                    } else {
+                        24.0 + 5.0 * ((wall_y / 24 + x / 80) % 2) as f32
+                    }
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    for (sparse, pan) in [(false, true), (false, false), (true, true), (true, false)] {
+        let a = motion.upload(&make(0, false, sparse)).unwrap();
+        let b = motion.upload(&make(24, pan, sparse)).unwrap();
+        let pair = motion
+            .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        let [dx, dy] = pair.stats.global;
+        let expected = if pan { -24.0 } else { 0.0 };
+        assert_eq!(pair.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
+        assert!(
+            dx.hypot(dy - expected) < 0.3,
+            "sparse={sparse} pan={pan} {:?}",
+            pair.stats
+        );
+        assert_eq!(motion.camflow_ran(&pair), pan);
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
 fn camflow_skips_still_camera_with_moving_character() {
     ensure_camflow_bundle();
     let ctx = Arc::new(DeviceContext::headless().unwrap());
@@ -4880,6 +5502,11 @@ fn camflow_skips_held_shot_pairs() {
             idx as i64,
             &|x, y| {
                 let bg = camflow_bg(x as f64 - STEP * idx as f64, y as f64);
+                // A small foreground drawing changes on twos. Its local error is
+                // large but the whole-picture mean alone would allow recovery.
+                if (6..=9).contains(&idx) && (576..640).contains(&x) && (320..384).contains(&y) {
+                    return if idx <= 7 { 16.0 } else { 235.0 };
+                }
                 if noisy {
                     // Uncorrelated heavy grain (~5.8 luma MAE) exceeds hold_above = 1.8 while preserving Motion pan tracking.
                     let g = ((grain(x as i64, y as i64, 17 + idx as u32) - 127.5) / 255.0) * 24.0;
@@ -4924,7 +5551,7 @@ fn camflow_skips_held_shot_pairs() {
         "held pair did not hold frame a cleanly: {out1_err:?}"
     );
 
-    // Next pair in the same shot has clean pan, so HOLD_CARRY must keep the shot held and skip CamFlow.
+    // The noisy picture still participates. One pair must not release the hold.
     let pair2 = motion
         .analyze_with_detail(&b, &c, rpv_vkvideo::AnalysisDetail::CameraOnly)
         .unwrap();
@@ -4934,6 +5561,25 @@ fn camflow_skips_held_shot_pairs() {
         !motion.camflow_ran(&pair2),
         "CamFlow must skip carried held-shot pair"
     );
+    let mut prev = c;
+    for i in 3..=15 {
+        let next = motion.upload(&make_bad(i, false)).unwrap();
+        let pair = motion
+            .analyze_with_detail(&prev, &next, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert_eq!(pair.stats.verdict(), PairVerdict::Motion);
+        let hold = motion.debug_hold(&pair).unwrap();
+        assert!((hold[0] as f32) < 0.85 * 1.8 * 64.0 * hold[1] as f32);
+        let mid = motion
+            .synth(
+                &pair, &prev, &next, &prev, &next, 0.5, [0.0; 2], [0.0; 2], false,
+            )
+            .unwrap();
+        wait(&ctx, &mid);
+        assert_eq!(motion.camflow_ran(&pair), i >= 14, "recovery at {i}");
+        assert_eq!(luma(&mid).1 != luma(&prev).1, i >= 14, "synthesis at {i}");
+        prev = next;
+    }
 }
 
 #[test]
@@ -5711,4 +6357,79 @@ fn motion_lazy_camflow_zero_vram_and_attach() {
         .synth(&p23, &f2, &f3, &f2, &f3, 0.5, [0.0, 0.0], [0.0; 2], false)
         .unwrap();
     wait(&ctx, &cam_out);
+}
+
+/// Static credits and a moving foreground must not stop a fast background pan.
+/// Report credit damage separately from scenery drift on the synthesized frame.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn fast_pan_under_fixed_credits() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut damaged = Vec::new();
+    for (w, h) in [(1280usize, 720usize), (1920, 1080)] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.prepare(false, None).unwrap();
+        let fixed = |x: usize, y: usize| {
+            let x = x as i32 - w as i32 / 2;
+            let y = y as i32 - h as i32 / 2;
+            (-170..170).contains(&x)
+                && (-27..27).contains(&y)
+                && ((x + 170) % 18 < 3 || (y + 27) % 26 < 3)
+        };
+        let ground = |x: f64, y: f64| 0.6 * smooth_noise(x, y) + 0.32 * waves(x * 0.5, y);
+        for step in [0, 24, 32, 40] {
+            let make = |i: usize| {
+                picture(
+                    w,
+                    h,
+                    false,
+                    i as i64,
+                    &|x, y| {
+                        let actor = w / 2 - 240 + i * 35;
+                        if (actor..actor + 100).contains(&x)
+                            && (h / 2 - 100..h / 2 + 120).contains(&y)
+                        {
+                            48.0
+                        } else if fixed(x, y) {
+                            235.0
+                        } else {
+                            ground(x as f64 - (step * i) as f64, y as f64)
+                        }
+                    },
+                    &|_, _, _| 128.0,
+                )
+            };
+            let a = motion.upload(&make(0)).unwrap();
+            let b = motion.upload(&make(1)).unwrap();
+            let pair = motion.analyze(&a, &b).unwrap();
+            let f = motion
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+                .unwrap();
+            let got = &levels(&f)[0];
+            let credit = |x: usize, y: usize| x > w / 2 - 100 && fixed(x, y);
+            let (letters, n) = mean_error(got, w, h, &|_, _| 235.0, &credit);
+            let torn = (0..w * h)
+                .filter(|&i| credit(i % w, i / w) && (got[i] - 235.0).abs() > 16.0)
+                .count();
+            let (pan, _) = mean_error(
+                got,
+                w,
+                h,
+                &|x, y| ground(x as f64 - step as f64 * 0.5, y as f64),
+                &|x, y| (60..w - 60).contains(&x) && (60..h / 2 - 150).contains(&y),
+            );
+            println!(
+                "pan {h}p step={step} global={:?} letters={letters:.3} torn={torn}/{n} background={pan:.3}",
+                pair.stats.global
+            );
+            if !(n > 0 && letters <= 1.0 && torn * 200 <= n && pan <= 1.0) {
+                damaged.push((h, step));
+            }
+        }
+    }
+    assert!(
+        damaged.is_empty(),
+        "credit or background damage: {damaged:?}"
+    );
 }

@@ -25,28 +25,37 @@ impl<'a> BoolDecoder<'a> {
     }
 
     /// Reads one boolean whose zero probability is `prob` (1..=255).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read(&mut self, prob: u8) -> bool {
         let prob = u32::from(prob);
         let split = 1 + (((self.range - 1) * prob) >> 8);
-        let bit = if self.value >= split << 8 {
+        let big_split = split << 8;
+        let bit = if self.value >= big_split {
             self.range -= split;
-            self.value -= split << 8;
+            self.value -= big_split;
             true
         } else {
             self.range = split;
             false
         };
-        while self.range < 128 {
-            self.range <<= 1;
-            self.value <<= 1;
-            self.count += 1;
-            if self.count == 8 {
-                self.count = 0;
-                if self.pos < self.data.len() {
-                    self.value |= u32::from(self.data[self.pos]);
+        let shift = (self.range as u8).leading_zeros() as i32;
+        if shift > 0 {
+            self.range <<= shift;
+            let new_count = self.count + shift;
+            if new_count < 8 {
+                self.value <<= shift;
+                self.count = new_count;
+            } else {
+                let rem = new_count - 8;
+                let byte = if self.pos < self.data.len() {
+                    let b = u32::from(self.data[self.pos]);
                     self.pos += 1;
-                }
+                    b
+                } else {
+                    0
+                };
+                self.value = (self.value << shift) | (byte << rem);
+                self.count = rem;
             }
         }
         bit

@@ -45,6 +45,31 @@ fn decode(path: &Path, threads: usize, limit: usize) -> Vec<Vec<u8>> {
             }
         }
     }
+    dec.drain().unwrap();
+    while let Some(f) = dec.receive().unwrap() {
+        let (sx, sy, bytes) = match f.format {
+            PixelFormat::Yuv420p => (2, 2, 1),
+            PixelFormat::Yuv420p10 | PixelFormat::Yuv420p12 => (2, 2, 2),
+            other => panic!("unexpected format {other:?}"),
+        };
+        let (w, h) = (f.width as usize, f.height as usize);
+        let mut out = Vec::new();
+        for (i, p) in f.planes.iter().enumerate() {
+            let (pw, ph) = if i == 0 {
+                (w, h)
+            } else {
+                (w.div_ceil(sx), h.div_ceil(sy))
+            };
+            for row in 0..ph {
+                let start = row * p.stride;
+                out.extend_from_slice(&p.data[start..start + pw * bytes]);
+            }
+        }
+        frames.push(out);
+        if frames.len() >= limit {
+            return frames;
+        }
+    }
     frames
 }
 
@@ -97,8 +122,10 @@ fn flush_discards_output_and_reference_state_but_keeps_workers() {
     assert_eq!(decoder.threads(), 4);
     assert!(decoder.receive().unwrap().is_none());
     let _ = decoder.send(&packets[1]);
+    decoder.drain().unwrap();
     assert!(decoder.receive().unwrap().is_none());
     decoder.send(&packets[0]).unwrap();
+    decoder.drain().unwrap();
     assert!(decoder.receive().unwrap().is_some());
 }
 
@@ -270,6 +297,7 @@ fn pipeline_pool_can_be_reused_by_serial_decode_without_stale_shadow_rows() {
     let mut decoder = Decoder::new();
     decoder.set_threads(4);
     decoder.send(&packet).unwrap();
+    decoder.drain().unwrap();
     while decoder.receive().unwrap().is_some() {}
     decoder.set_threads(1);
     decoder.send(&packet).unwrap();
@@ -316,6 +344,8 @@ fn persistent_pools_keep_thread_count_bounded_across_frames_and_flushes() {
         decoder.send(pkt).unwrap();
         while decoder.receive().unwrap().is_some() {}
     }
+    decoder.drain().unwrap();
+    while decoder.receive().unwrap().is_some() {}
     let after_warmup = thread_count();
     for round in 0..8 {
         if round % 2 == 1 {
@@ -325,6 +355,8 @@ fn persistent_pools_keep_thread_count_bounded_across_frames_and_flushes() {
             decoder.send(pkt).unwrap();
             while decoder.receive().unwrap().is_some() {}
         }
+        decoder.drain().unwrap();
+        while decoder.receive().unwrap().is_some() {}
         let now = thread_count();
         assert!(
             now <= after_warmup + 1,

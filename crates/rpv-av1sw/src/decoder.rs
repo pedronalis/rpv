@@ -2,8 +2,9 @@
 //! and output (sections 7.4, 7.18, 7.20 and 7.21).
 use crate::cdf::Cdfs;
 use crate::decode::Fd;
-use crate::frame::{ChunkedPlane, RefFrame, Rows};
+use crate::frame::{ChunkedPlane, Plane, RefFrame, Rows};
 use crate::inter::Refs;
+use crate::post::LrScratch;
 use crate::recon::RowOps;
 use rpv_av1::{Event, Parser, Picture};
 use rpv_core::{
@@ -11,7 +12,7 @@ use rpv_core::{
     VideoFrameParts,
 };
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Largest picture dimension accepted before any allocation.
 const MAX_DIM: u32 = 16384;
@@ -43,10 +44,69 @@ impl Drop for FailGuard<'_> {
     }
 }
 
-fn reconstruct(mut fd: Fd, ops: Vec<RowOps>, refs: Refs, frame: &RefFrame) -> Result<()> {
+#[derive(Default)]
+struct Av1Pool {
+    fds: Vec<Fd>,
+    tile_fds: Vec<Fd>,
+    plane_sets: Vec<[Plane; 3]>,
+    scratches: Vec<LrScratch>,
+}
+
+impl Av1Pool {
+    fn take_fd(&mut self) -> Option<Fd> {
+        self.fds.pop()
+    }
+    fn push_fd(&mut self, fd: Fd) {
+        if self.fds.len() < 8 {
+            self.fds.push(fd);
+        }
+    }
+    fn take_tile_fd(&mut self) -> Option<Fd> {
+        self.tile_fds.pop()
+    }
+    fn push_tile_fd(&mut self, fd: Fd) {
+        if self.tile_fds.len() < 8 {
+            self.tile_fds.push(fd);
+        }
+    }
+    fn take_planes(&mut self) -> [Plane; 3] {
+        self.plane_sets.pop().unwrap_or_default()
+    }
+    fn push_planes(&mut self, planes: [Plane; 3]) {
+        if self.plane_sets.len() < 8 {
+            self.plane_sets.push(planes);
+        }
+    }
+    fn take_scratch(&mut self) -> LrScratch {
+        self.scratches.pop().unwrap_or_default()
+    }
+    fn push_scratch(&mut self, scratch: LrScratch) {
+        if self.scratches.len() < 8 {
+            self.scratches.push(scratch);
+        }
+    }
+}
+
+fn reconstruct(
+    mut fd: Fd,
+    ops: Vec<RowOps>,
+    refs: Refs,
+    frame: &RefFrame,
+    pool: &Arc<Mutex<Av1Pool>>,
+) -> Result<()> {
     let mut guard = FailGuard(frame, false);
-    fd.reconstruct_frame(&ops, &refs, frame)?;
+    let (mut scratch, mut cdef_buf, mut lr_buf) = {
+        let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+        (g.take_scratch(), g.take_planes(), g.take_planes())
+    };
+    fd.reconstruct_frame(&ops, &refs, frame, &mut scratch, &mut cdef_buf, &mut lr_buf)?;
     guard.1 = true;
+    fd.ops = ops;
+    let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+    g.push_scratch(scratch);
+    g.push_planes(cdef_buf);
+    g.push_planes(lr_buf);
+    g.push_fd(fd);
     Ok(())
 }
 
@@ -59,6 +119,11 @@ pub struct Decoder {
     jobs: VecDeque<Job>,
     threads: usize,
     pool: Option<rpv_core::pool::WorkerPool>,
+    tile_pool: Option<rpv_core::pool::WorkerPool>,
+    av1_pool: Arc<Mutex<Av1Pool>>,
+    seek_target: Option<i64>,
+    shown: bool,
+    held: Option<Pending>,
 }
 
 impl Decoder {
@@ -72,7 +137,58 @@ impl Decoder {
             jobs: VecDeque::new(),
             threads: 1,
             pool: None,
+            tile_pool: None,
+            av1_pool: Arc::new(Mutex::new(Av1Pool::default())),
+            seek_target: None,
+            shown: false,
+            held: None,
         })
+    }
+
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        self.seek_target = target;
+        if target.is_none()
+            && let Some(held) = self.held.take()
+        {
+            self.emit_pending(held);
+        }
+    }
+
+    fn emit_pending(&mut self, p: Pending) {
+        // MC_IDENTITY is matrix_coefficients 0.
+        let grained = (p.frame.header.data.flags.apply_grain() != 0)
+            .then(|| crate::grain::apply(&p.frame, p.seq.color.matrix_coefficients as u32 == 0));
+        let video = match &grained {
+            Some(planes) => to_video(&p.frame, planes, p.pts, &p.seq, p.hdr),
+            None => to_video(&p.frame, &p.frame.planes, p.pts, &p.seq, p.hdr),
+        };
+        self.out.push_back(video);
+    }
+
+    fn filter_and_emit(&mut self, p: Pending) {
+        let Some(target) = self.seek_target else {
+            if let Some(held) = self.held.take() {
+                self.emit_pending(held);
+            }
+            self.shown = true;
+            self.emit_pending(p);
+            return;
+        };
+        if !self.shown {
+            self.shown = true;
+            self.emit_pending(p);
+        } else if p.pts < target {
+            self.held = Some(p);
+        } else {
+            if p.pts > target
+                && let Some(held) = self.held.take()
+            {
+                self.emit_pending(held);
+            } else {
+                self.held = None;
+            }
+            self.emit_pending(p);
+        }
     }
 
     /// Worker threads: 1 decodes each frame completely inside `send`; with
@@ -91,6 +207,7 @@ impl Decoder {
         if target <= 1 {
             let _ = self.join_jobs(true);
             self.pool = None;
+            self.tile_pool = None;
         } else if let Some(pool) = &mut self.pool {
             let _ = pool.resize(target);
         }
@@ -146,15 +263,7 @@ impl Decoder {
                 Some(_) => {}
             }
             let p = self.pending.pop_front().expect("pending frame");
-            // MC_IDENTITY is matrix_coefficients 0.
-            let grained = (p.frame.header.data.flags.apply_grain() != 0).then(|| {
-                crate::grain::apply(&p.frame, p.seq.color.matrix_coefficients as u32 == 0)
-            });
-            let video = match &grained {
-                Some(planes) => to_video(&p.frame, planes, p.pts, &p.seq, p.hdr),
-                None => to_video(&p.frame, &p.frame.planes, p.pts, &p.seq, p.hdr),
-            };
-            self.out.push_back(video);
+            self.filter_and_emit(p);
         }
         Ok(())
     }
@@ -186,7 +295,18 @@ impl Decoder {
                 refs.frames[i + 1] = self.frames[slot as usize].clone();
             }
         }
-        let mut fd = Fd::new(h.clone(), seq.clone())?;
+        let pooled_fd = self
+            .av1_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_fd();
+        let mut fd = match pooled_fd {
+            Some(mut existing) => {
+                existing.reset_for_frame(h.clone(), seq.clone(), true, false);
+                existing
+            }
+            None => Fd::new(h.clone(), seq.clone())?,
+        };
         let primary = h.data.primary_ref_frame as usize;
         let mut frame_cdf = if primary == 7 {
             let q = match h.quant.base_q_idx {
@@ -203,10 +323,10 @@ impl Decoder {
             let mut c = prev.cdfs.clone();
             c.reset_counters();
             if fd.seg_enabled && prev.mi_rows == fd.mi_rows && prev.mi_cols == fd.mi_cols {
+                let prev_seg = Arc::make_mut(&mut fd.prev_segment_ids);
                 for r in 0..fd.mi_rows {
                     for col in 0..fd.mi_cols {
-                        fd.prev_segment_ids[r * fd.mi_stride + col] =
-                            prev.segment_ids[r * fd.mi_cols + col];
+                        prev_seg[r * fd.mi_stride + col] = prev.segment_ids[r * fd.mi_cols + col];
                     }
                 }
             }
@@ -217,22 +337,115 @@ impl Decoder {
         }
         let cols = h.tiles.data.TileCols as usize;
         let rows = h.tiles.data.TileRows as usize;
-        if pic.offsets.len() != cols * rows || pic.sizes.len() != cols * rows {
+        let n_tiles = cols * rows;
+        if pic.offsets.len() != n_tiles || pic.sizes.len() != n_tiles {
             return Err(Error::Invalid("AV1 tile count mismatch".into()));
+        }
+        for tile in 0..n_tiles {
+            let start = pic.offsets[tile] as usize;
+            let end = start + pic.sizes[tile] as usize;
+            if pic.bitstream.get(start..end).is_none() {
+                return Err(Error::Invalid("AV1 tile outside bitstream".into()));
+            }
         }
         let update_id = h.tiles.data.context_update_tile_id as usize;
         let mut saved = None;
-        for tile in 0..cols * rows {
-            let start = pic.offsets[tile] as usize;
-            let end = start + pic.sizes[tile] as usize;
-            let data = pic
-                .bitstream
-                .get(start..end)
-                .ok_or_else(|| Error::Invalid("AV1 tile outside bitstream".into()))?;
-            fd.cdf = frame_cdf.clone();
-            fd.decode_tile(data, tile / cols, tile % cols, &refs)?;
-            if tile == update_id {
+        if n_tiles > 1 && self.threads > 1 {
+            let tile_threads = self.threads.saturating_sub(1).max(1);
+            if self.tile_pool.is_none() {
+                let pool = rpv_core::pool::WorkerPool::new("rpv-av1sw-tile", tile_threads)
+                    .map_err(|e| Error::Invalid(format!("AV1 tile pool: {e}")))?;
+                self.tile_pool = Some(pool);
+            } else if let Some(pool) = &mut self.tile_pool
+                && pool.len() != tile_threads
+            {
+                pool.resize(tile_threads)
+                    .map_err(|e| Error::Invalid(format!("AV1 tile pool: {e}")))?;
+            }
+            let cdf_arc = Arc::new(frame_cdf.clone());
+            let prev_seg_arc = fd.prev_segment_ids.clone();
+            let mf_arc = fd.iv.motion_field.clone();
+            let mut handles = Vec::with_capacity(n_tiles - 1);
+            let tile_pool = self.tile_pool.as_ref().unwrap();
+            for tile in 1..n_tiles {
+                let start = pic.offsets[tile] as usize;
+                let end = start + pic.sizes[tile] as usize;
+                let tile_data = pic.bitstream[start..end].to_vec();
+                let h_t = h.clone();
+                let seq_t = seq.clone();
+                let refs_t = refs.clone();
+                let cdf_t = cdf_arc.clone();
+                let prev_t = prev_seg_arc.clone();
+                let mf_t = mf_arc.clone();
+                let pool_ref = self.av1_pool.clone();
+                let tr = tile / cols;
+                let tc = tile % cols;
+                handles.push(tile_pool.submit(move || -> Result<Fd> {
+                    let pooled = {
+                        let mut g = pool_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        g.take_tile_fd()
+                    };
+                    let mut tfd = match pooled {
+                        Some(mut existing) => {
+                            existing.reset_for_frame(h_t, seq_t, false, true);
+                            existing
+                        }
+                        None => Fd::new_with_planes(h_t, seq_t, false, true)?,
+                    };
+                    *tfd.cdf = (**cdf_t).clone();
+                    tfd.prev_segment_ids = prev_t;
+                    tfd.iv.motion_field = mf_t;
+                    tfd.decode_tile(&tile_data, tr, tc, &refs_t)?;
+                    Ok(tfd)
+                }));
+            }
+            let start0 = pic.offsets[0] as usize;
+            let end0 = start0 + pic.sizes[0] as usize;
+            *fd.cdf = (**cdf_arc).clone();
+            fd.decode_tile(&pic.bitstream[start0..end0], 0, 0, &refs)?;
+            if update_id == 0 {
                 saved = Some(std::mem::replace(&mut fd.cdf, Cdfs::new(0)));
+            }
+            let mut tile_err = None;
+            for (idx, handle) in handles.into_iter().enumerate() {
+                let tile = idx + 1;
+                match handle.join() {
+                    Ok(Ok(mut tfd)) => {
+                        if tile_err.is_none() {
+                            fd.merge_tile_from(&mut tfd, tile / cols, tile % cols);
+                            if tile == update_id {
+                                saved = Some(std::mem::replace(&mut tfd.cdf, Cdfs::new(0)));
+                            }
+                        }
+                        let mut g = self.av1_pool.lock().unwrap_or_else(|e| e.into_inner());
+                        g.push_tile_fd(tfd);
+                    }
+                    Ok(Err(e)) => {
+                        if tile_err.is_none() {
+                            tile_err = Some(e);
+                        }
+                    }
+                    Err(msg) => {
+                        if tile_err.is_none() {
+                            tile_err =
+                                Some(Error::Invalid(format!("AV1 tile worker failed: {msg}")));
+                        }
+                    }
+                }
+            }
+            if let Some(e) = tile_err {
+                return Err(e);
+            }
+        } else {
+            for tile in 0..n_tiles {
+                let start = pic.offsets[tile] as usize;
+                let end = start + pic.sizes[tile] as usize;
+                let data = &pic.bitstream[start..end];
+                *fd.cdf = (*frame_cdf).clone();
+                fd.decode_tile(data, tile / cols, tile % cols, &refs)?;
+                if tile == update_id {
+                    saved = Some(std::mem::replace(&mut fd.cdf, Cdfs::new(0)));
+                }
             }
         }
         if h.data.flags.disable_frame_end_update_cdf() == 0 {
@@ -287,7 +500,7 @@ impl Decoder {
         self.frames[pic.slot as usize] = Some(frame.clone());
         let ops = std::mem::take(&mut fd.ops);
         if self.threads <= 1 {
-            return reconstruct(fd, ops, refs, &frame);
+            return reconstruct(fd, ops, refs, &frame, &self.av1_pool);
         }
         while self.jobs.len() >= self.threads {
             self.join_oldest()?;
@@ -302,11 +515,12 @@ impl Decoder {
             pool.resize(self.threads)
                 .map_err(|e| Error::Invalid(format!("AV1 worker pool: {e}")))?;
         }
+        let av1_pool = self.av1_pool.clone();
         let handle = self
             .pool
             .as_ref()
             .unwrap()
-            .submit(move || reconstruct(fd, ops, refs, &frame));
+            .submit(move || reconstruct(fd, ops, refs, &frame, &av1_pool));
         self.jobs.push_back(Job { handle });
         Ok(())
     }
@@ -336,7 +550,11 @@ impl Decoder {
                 self.output(slot, pts, hdr)?;
             }
         }
-        self.collect(true)
+        self.collect(true)?;
+        if let Some(held) = self.held.take() {
+            self.emit_pending(held);
+        }
+        Ok(())
     }
 
     fn send_packet(&mut self, pkt: &Packet) -> Result<()> {
@@ -366,6 +584,8 @@ impl Decoder {
             let _ = self.join_oldest();
         }
         self.pending.clear();
+        self.shown = false;
+        self.held = None;
         self.parser.reset();
         self.frames = std::array::from_fn(|_| None);
     }
@@ -474,13 +694,9 @@ fn pack<R: Rows>(src: &R, w: usize, h: usize, bytes: usize) -> rpv_core::Plane {
         let line = &src.row(row)[..w];
         let out = &mut data[row * w * bytes..(row + 1) * w * bytes];
         if bytes == 1 {
-            for (d, &s) in out.iter_mut().zip(line) {
-                *d = s as u8;
-            }
+            crate::simd::pack_u16_to_u8(line, out);
         } else {
-            for (d, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(line) {
-                d.copy_from_slice(&s.to_le_bytes());
-            }
+            crate::simd::pack_u16_le(line, out);
         }
     }
     rpv_core::Plane {
@@ -567,5 +783,191 @@ mod tests {
             Some(rpv_core::video_metadata::ChromaLocation::TopLeft)
         );
         assert_eq!(m.decoded.light.unwrap().value.max_cll, Some(1000));
+    }
+
+    #[test]
+    fn av1_pool_reuse_ignores_poisoned_0xdead_buffers() {
+        let raw = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.ivf"),
+        )
+        .unwrap();
+        assert_eq!(&raw[0..4], b"DKIF");
+        let w = u16::from_le_bytes([raw[12], raw[13]]) as u32;
+        let h = u16::from_le_bytes([raw[14], raw[15]]) as u32;
+        let mut packets = Vec::new();
+        let mut pos = 32usize;
+        while pos + 12 <= raw.len() {
+            let sz = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            let pts = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap()) as i64;
+            pos += 12;
+            packets.push(Packet {
+                stream: 0,
+                pts: Some(pts),
+                dts: Some(pts),
+                duration: Some(1),
+                keyframe: packets.is_empty(),
+                data: raw[pos..pos + sz].to_vec(),
+            });
+            pos += sz;
+        }
+        let info = StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Video,
+            codec: rpv_core::Codec::Av1,
+            time_base: rpv_core::Rational { num: 1, den: 25 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: Vec::new(),
+            width: w,
+            height: h,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let decode_all = |dec: &mut Decoder| -> Vec<Vec<Vec<u8>>> {
+            let mut frames = Vec::new();
+            for p in &packets {
+                dec.send(p).unwrap();
+                while let Some(f) = dec.receive().unwrap() {
+                    frames.push(f.planes.iter().map(|pl| pl.data.clone()).collect());
+                }
+            }
+            dec.drain().unwrap();
+            while let Some(f) = dec.receive().unwrap() {
+                frames.push(f.planes.iter().map(|pl| pl.data.clone()).collect());
+            }
+            frames
+        };
+
+        let mut fresh = Decoder::new(&info).unwrap();
+        let expected = decode_all(&mut fresh);
+
+        let mut pooled = Decoder::new(&info).unwrap();
+        // Run once to populate the internal pool, then reset and poison every buffer.
+        assert_eq!(decode_all(&mut pooled), expected);
+        pooled.flush();
+        {
+            let mut g = pooled.av1_pool.lock().unwrap();
+            for fd in &mut g.fds {
+                for p in &mut fd.cur {
+                    p.data.fill(0xDEAD);
+                }
+                fd.inter_tx_sizes.fill(0x7F);
+                fd.tx_types.fill(0x7F);
+                for l in &mut fd.lf_tx_sizes {
+                    l.fill(0x7F);
+                }
+                fd.cdef_idx.fill(77);
+                fd.quant.fill(0xDEAD);
+                fd.dequant.fill(0xDEAD);
+                fd.residual_buf.fill(0xDEAD);
+                fd.color_map_y.fill(0x7F);
+                fd.color_map_uv.fill(0x7F);
+                for l in &mut fd.lr {
+                    l.kind.fill(0x7F);
+                    l.sgr_set.fill(0x7F);
+                }
+            }
+            for planes in &mut g.plane_sets {
+                for p in planes {
+                    p.data.fill(0xDEAD);
+                }
+            }
+            for s in &mut g.scratches {
+                s.poison();
+            }
+        }
+        assert_eq!(decode_all(&mut pooled), expected);
+    }
+
+    #[test]
+    fn av1_seek_target_skips_superseded_and_matches_exact_frames() {
+        let raw = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.ivf"),
+        )
+        .unwrap();
+        let w = u16::from_le_bytes([raw[12], raw[13]]) as u32;
+        let h = u16::from_le_bytes([raw[14], raw[15]]) as u32;
+        let mut packets = Vec::new();
+        let mut pos = 32usize;
+        while pos + 12 <= raw.len() {
+            let sz = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            let pts = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap()) as i64;
+            pos += 12;
+            packets.push(Packet {
+                stream: 0,
+                pts: Some(pts),
+                dts: Some(pts),
+                duration: Some(1),
+                keyframe: packets.is_empty(),
+                data: raw[pos..pos + sz].to_vec(),
+            });
+            pos += sz;
+        }
+        let info = StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Video,
+            codec: rpv_core::Codec::Av1,
+            time_base: rpv_core::Rational { num: 1, den: 25 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: Vec::new(),
+            width: w,
+            height: h,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let mut base = Decoder::new(&info).unwrap();
+        for p in &packets {
+            base.send(p).unwrap();
+        }
+        base.drain().unwrap();
+        let mut all = Vec::new();
+        while let Some(f) = base.receive().unwrap() {
+            all.push((
+                f.pts,
+                f.planes.into_iter().map(|pl| pl.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert!(all.len() >= 3);
+        let target = all[2].0;
+
+        for threads in [1usize, 4] {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads);
+            dec.set_seek_target(Some(target));
+            for p in &packets {
+                dec.send(p).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut got = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                got.push((
+                    f.pts,
+                    f.planes.into_iter().map(|pl| pl.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(got[0], all[0], "preview threads={threads}");
+            assert_eq!(got[1], all[2], "target threads={threads}");
+            assert_eq!(got.len(), all.len() - 1);
+
+            dec.flush();
+            dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+            for p in &packets {
+                dec.send(p).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut tail = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                tail.push((
+                    f.pts,
+                    f.planes.into_iter().map(|pl| pl.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(tail, vec![all[0].clone(), all.last().unwrap().clone()]);
+        }
     }
 }

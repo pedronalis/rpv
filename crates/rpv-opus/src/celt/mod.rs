@@ -371,7 +371,7 @@ impl CeltDecoder {
             stream_channels,
             lm,
         );
-        let mut tf_res = vec![0i32; NB_EBANDS];
+        let mut tf_res = [0i32; NB_EBANDS];
         tf_decode(decoder, self.start, self.end, transient, lm, &mut tf_res);
         tell = decoder.tell() as i32;
         let spread = if tell + 4 <= total_bits {
@@ -379,9 +379,9 @@ impl CeltDecoder {
         } else {
             2
         };
-        let mut cap = vec![0i32; NB_EBANDS];
+        let mut cap = [0i32; NB_EBANDS];
         allocation::init_caps(&mut cap, lm, stream_channels);
-        let mut offsets = vec![0i32; NB_EBANDS];
+        let mut offsets = [0i32; NB_EBANDS];
         let mut dynalloc_logp = 6i32;
         let mut fraction_budget = total_bits << BITRES;
         let mut fraction_tell = decoder.tell_frac() as i32;
@@ -438,7 +438,7 @@ impl CeltDecoder {
             self.end,
             stream_channels,
         );
-        let mut masks = vec![0u8; 2 * NB_EBANDS];
+        let mut masks = [0u8; 2 * NB_EBANDS];
         let mut x = vec![0.0f32; frame_size];
         let mut y = if stream_channels == 2 {
             Some(vec![0.0f32; frame_size])

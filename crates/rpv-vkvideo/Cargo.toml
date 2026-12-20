@@ -27,6 +27,7 @@ rpv-vp9 = { path = "../rpv-vp9" }
 rpv-bridge = { path = "../rpv-bridge" }
 
 [build-dependencies]
+miniz_oxide = "0.8"
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
 
 [[bin]]

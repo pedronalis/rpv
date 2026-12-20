@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 /// The reference frames visible to the current frame, indexed by
 /// `LAST_FRAME..=ALTREF_FRAME` (index 0 is unused).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Refs {
     pub frames: [Option<Arc<RefFrame>>; 8],
 }
@@ -52,7 +52,7 @@ pub struct InterState {
     pub w8: usize,
     pub h8: usize,
     /// MotionFieldMvs[ref][y8][x8].
-    pub motion_field: Vec<Mv>,
+    pub motion_field: Arc<Vec<Mv>>,
 
     num_mv_found: usize,
     new_mv_count: usize,
@@ -127,47 +127,29 @@ impl InterState {
     }
 
     pub fn new(h: &Header, s: &Sequence, mi_rows: usize, mi_cols: usize) -> Self {
-        let d = &h.data;
-        let fl = &d.flags;
-        let sf = &s.data.flags;
-        let order_bits = s.order_bits;
-        let mut sign_bias = [false; 8];
-        for r in LAST_FRAME as usize..=ALTREF_FRAME as usize {
-            sign_bias[r] = relative(d.OrderHints[r], d.OrderHint, order_bits) > 0;
-        }
-        let mut gm_type = [0u8; 8];
-        let mut gm_params = [[0i32; 6]; 8];
-        for r in 0..8 {
-            gm_type[r] = h.motion.GmType[r];
-            for j in 0..6 {
-                gm_params[r][j] = h.motion.gm_params[r][j];
-            }
-        }
-        let w8 = mi_cols >> 1;
-        let h8 = mi_rows >> 1;
-        Self {
-            order_hint: d.OrderHint,
-            order_hints: d.OrderHints,
-            order_bits,
-            sign_bias,
-            gm_type,
-            gm_params,
-            skip_mode_frame: [d.SkipModeFrame[0] as i8, d.SkipModeFrame[1] as i8],
-            force_integer_mv: fl.force_integer_mv() != 0,
-            allow_hp: fl.allow_high_precision_mv() != 0,
-            motion_switchable: fl.is_motion_mode_switchable() != 0,
-            use_ref_frame_mvs: fl.use_ref_frame_mvs() != 0,
-            reference_select: fl.reference_select() != 0,
-            skip_mode_present: fl.skip_mode_present() != 0,
-            allow_warped_motion: fl.allow_warped_motion() != 0,
-            interp_filter: d.interpolation_filter as u8,
-            dual_filter: sf.enable_dual_filter() != 0,
-            jnt_comp: sf.enable_jnt_comp() != 0,
-            masked_compound: sf.enable_masked_compound() != 0,
-            interintra_enabled: sf.enable_interintra_compound() != 0,
-            w8,
-            h8,
-            motion_field: Vec::new(),
+        let mut st = Self {
+            order_hint: 0,
+            order_hints: [0; 8],
+            order_bits: 0,
+            sign_bias: [false; 8],
+            gm_type: [0; 8],
+            gm_params: [[0; 6]; 8],
+            skip_mode_frame: [0; 2],
+            force_integer_mv: false,
+            allow_hp: false,
+            motion_switchable: false,
+            use_ref_frame_mvs: false,
+            reference_select: false,
+            skip_mode_present: false,
+            allow_warped_motion: false,
+            interp_filter: 0,
+            dual_filter: false,
+            jnt_comp: false,
+            masked_compound: false,
+            interintra_enabled: false,
+            w8: 0,
+            h8: 0,
+            motion_field: Arc::new(Vec::new()),
             num_mv_found: 0,
             new_mv_count: 0,
             ref_stack_mv: [[[0; 2]; 2]; 9],
@@ -200,7 +182,75 @@ impl InterState {
             above_intra: false,
             left_single: false,
             above_single: false,
+        };
+        st.reset(h, s, mi_rows, mi_cols);
+        st
+    }
+
+    pub fn reset(&mut self, h: &Header, s: &Sequence, mi_rows: usize, mi_cols: usize) {
+        let d = &h.data;
+        let fl = &d.flags;
+        let sf = &s.data.flags;
+        let order_bits = s.order_bits;
+        self.order_hint = d.OrderHint;
+        self.order_hints = d.OrderHints;
+        self.order_bits = order_bits;
+        for r in LAST_FRAME as usize..=ALTREF_FRAME as usize {
+            self.sign_bias[r] = relative(d.OrderHints[r], d.OrderHint, order_bits) > 0;
         }
+        for r in 0..8 {
+            self.gm_type[r] = h.motion.GmType[r];
+            self.gm_params[r] = h.motion.gm_params[r];
+        }
+        self.skip_mode_frame = [d.SkipModeFrame[0] as i8, d.SkipModeFrame[1] as i8];
+        self.force_integer_mv = fl.force_integer_mv() != 0;
+        self.allow_hp = fl.allow_high_precision_mv() != 0;
+        self.motion_switchable = fl.is_motion_mode_switchable() != 0;
+        self.use_ref_frame_mvs = fl.use_ref_frame_mvs() != 0;
+        self.reference_select = fl.reference_select() != 0;
+        self.skip_mode_present = fl.skip_mode_present() != 0;
+        self.allow_warped_motion = fl.allow_warped_motion() != 0;
+        self.interp_filter = d.interpolation_filter as u8;
+        self.dual_filter = sf.enable_dual_filter() != 0;
+        self.jnt_comp = sf.enable_jnt_comp() != 0;
+        self.masked_compound = sf.enable_masked_compound() != 0;
+        self.interintra_enabled = sf.enable_interintra_compound() != 0;
+        self.w8 = mi_cols >> 1;
+        self.h8 = mi_rows >> 1;
+        if let Some(mf) = Arc::get_mut(&mut self.motion_field) {
+            mf.clear();
+        } else {
+            self.motion_field = Arc::new(Vec::new());
+        }
+        self.num_mv_found = 0;
+        self.new_mv_count = 0;
+        self.ref_stack_mv = [[[0; 2]; 2]; 9];
+        self.weight_stack = [0; 9];
+        self.global_mvs = [[0; 2]; 2];
+        self.found_match = false;
+        self.close_matches = 0;
+        self.total_matches = 0;
+        self.new_mv_ctx = 0;
+        self.ref_mv_ctx = 0;
+        self.zero_mv_ctx = 0;
+        self.drl_ctx_stack = [0; 9];
+        self.ref_mv_idx = 0;
+        self.num_samples = 0;
+        self.num_samples_scanned = 0;
+        self.cand_list = [[0; 4]; 8];
+        self.local_warp = [0; 6];
+        self.local_valid = false;
+        self.compound_type = COMPOUND_AVERAGE as u8;
+        self.wedge_index = 0;
+        self.wedge_sign = 0;
+        self.mask_type = false;
+        self.wedge_interintra = false;
+        self.left_ref = [0; 2];
+        self.above_ref = [0; 2];
+        self.left_intra = false;
+        self.above_intra = false;
+        self.left_single = false;
+        self.above_single = false;
     }
 
     fn lower_precision(&self, mv: &mut Mv) {
@@ -1904,36 +1954,50 @@ impl Fd {
 
     pub(crate) fn motion_field_estimation(&mut self, refs: &Refs) {
         let (w8, h8) = (self.iv.w8, self.iv.h8);
-        self.iv.motion_field = vec![[INVALID_MV, INVALID_MV]; 8 * w8 * h8];
+        let len = 8 * w8 * h8;
+        let mut mf_arc = std::mem::replace(&mut self.iv.motion_field, Arc::new(Vec::new()));
+        let mf_vec = Arc::get_mut(&mut mf_arc);
+        let mut mf = if let Some(v) = mf_vec {
+            v.resize(len, [INVALID_MV, INVALID_MV]);
+            v.fill([INVALID_MV, INVALID_MV]);
+            std::mem::take(v)
+        } else {
+            vec![[INVALID_MV, INVALID_MV]; len]
+        };
         let Some(last) = refs.frames[LAST_FRAME as usize].as_ref() else {
+            self.iv.motion_field = Arc::new(mf);
             return;
         };
         let cur_gold = self.iv.order_hints[GOLDEN_FRAME as usize];
         let last_alt = last.saved_order_hints[ALTREF_FRAME as usize];
         if last_alt != cur_gold {
-            self.projection(refs, LAST_FRAME as usize, -1);
+            self.projection(refs, LAST_FRAME as usize, -1, &mut mf);
         }
         let mut ref_stamp = MFMV_STACK_SIZE - 2;
         let oh = self.iv.order_hint;
         let dist = |s: &Self, r: i32| s.iv.dist(s.iv.order_hints[r as usize], oh);
-        if dist(self, BWDREF_FRAME) > 0 && self.projection(refs, BWDREF_FRAME as usize, 1) {
+        if dist(self, BWDREF_FRAME) > 0 && self.projection(refs, BWDREF_FRAME as usize, 1, &mut mf)
+        {
             ref_stamp -= 1;
         }
-        if dist(self, ALTREF2_FRAME) > 0 && self.projection(refs, ALTREF2_FRAME as usize, 1) {
+        if dist(self, ALTREF2_FRAME) > 0
+            && self.projection(refs, ALTREF2_FRAME as usize, 1, &mut mf)
+        {
             ref_stamp -= 1;
         }
         if dist(self, ALTREF_FRAME) > 0
             && ref_stamp >= 0
-            && self.projection(refs, ALTREF_FRAME as usize, 1)
+            && self.projection(refs, ALTREF_FRAME as usize, 1, &mut mf)
         {
             ref_stamp -= 1;
         }
         if ref_stamp >= 0 {
-            self.projection(refs, LAST2_FRAME as usize, -1);
+            self.projection(refs, LAST2_FRAME as usize, -1, &mut mf);
         }
+        self.iv.motion_field = Arc::new(mf);
     }
 
-    fn projection(&mut self, refs: &Refs, src: usize, dst_sign: i32) -> bool {
+    fn projection(&mut self, refs: &Refs, src: usize, dst_sign: i32, mf: &mut [Mv]) -> bool {
         let Some(f) = refs.frames[src].as_ref() else {
             return false;
         };
@@ -1984,7 +2048,7 @@ impl Fd {
                 for dst in LAST_FRAME as usize..=ALTREF_FRAME as usize {
                     let ref_to_dst = iv.dist(iv.order_hint, iv.order_hints[dst]);
                     let p = mv_projection(mv, ref_to_dst, ref_offset);
-                    iv.motion_field[(dst * h8 + py as usize) * w8 + px as usize] = p;
+                    mf[(dst * h8 + py as usize) * w8 + px as usize] = p;
                 }
             }
         }
@@ -2484,9 +2548,7 @@ impl Fd {
         if !is_compound && !interintra {
             for i in 0..h {
                 let out = &mut p.data[(y + i) * p.stride + x..][..w];
-                for (o, &v) in out.iter_mut().zip(&p0[i * w..(i + 1) * w]) {
-                    *o = v.clamp(0, maxv) as u16;
-                }
+                crate::simd::store_pred_clamped(&p0[i * w..(i + 1) * w], out, maxv);
             }
         } else if ct == COMPOUND_AVERAGE {
             let sh = 1 + post;
@@ -2495,9 +2557,7 @@ impl Fd {
                 let out = &mut p.data[(y + i) * p.stride + x..][..w];
                 let a = &p0[i * w..(i + 1) * w];
                 let b = &p1[i * w..(i + 1) * w];
-                for ((o, &u), &v) in out.iter_mut().zip(a).zip(b) {
-                    *o = ((u + v + rnd) >> sh).clamp(0, maxv) as u16;
-                }
+                crate::simd::compound_avg_store(a, b, out, sh, rnd, maxv);
             }
         } else if ct == COMPOUND_DISTANCE {
             let sh = 4 + post;
@@ -2685,22 +2745,7 @@ fn clamped_row<'a>(
 /// Horizontal 8-tap pass over one row window of `w + 7` samples.
 #[inline(always)]
 fn filter_row(win: &[u16], f: &[i16; 8], r0: u32, out: &mut [i32]) {
-    let w = out.len();
-    let mut acc = [0i32; 128];
-    let acc = &mut acc[..w];
-    for t in 0..8 {
-        let ft = f[t] as i32;
-        if ft == 0 {
-            continue;
-        }
-        for (a, &s) in acc.iter_mut().zip(&win[t..t + w]) {
-            *a += ft * s as i32;
-        }
-    }
-    let rnd = 1 << (r0 - 1);
-    for (o, &a) in out.iter_mut().zip(acc.iter()) {
-        *o = (a + rnd) >> r0;
-    }
+    crate::simd::mc_filter_h(win, f, r0, out);
 }
 
 /// Block inter prediction process (7.11.3.4) for one plane of a reference.
@@ -2734,6 +2779,26 @@ fn mc_block<R: Rows>(
         let fy = ((y >> 6) & SUBPEL_MASK as i64) as usize;
         let x0 = (x >> SCALE_SUBPEL_BITS) - 3;
         let y0 = (y >> SCALE_SUBPEL_BITS) - 3;
+        if fx == 0 && fy == 0 && r0 <= 7 && r1 >= 1 && r0 + r1 <= 14 {
+            let mut ebuf = [0u16; 136];
+            let sh = 14 - r0 - r1;
+            for r in 0..h {
+                let yy = clip3(0, last_y, y0 + (3 + r) as i64) as usize;
+                let row = p.row(yy);
+                let win = clamped_row(row, x0 + 3, w, last_x, &mut ebuf);
+                let out = &mut pred[r * w..(r + 1) * w];
+                if sh == 0 {
+                    for (o, &s) in out.iter_mut().zip(win) {
+                        *o = s as i32;
+                    }
+                } else {
+                    for (o, &s) in out.iter_mut().zip(win) {
+                        *o = (s as i32) << sh;
+                    }
+                }
+            }
+            return;
+        }
         // With a zero vertical phase only the centre tap is non-zero, so
         // only intermediate rows 3..3 + h contribute.
         let (row_start, rows) = if fy == 0 { (3, h) } else { (0, h + 7) };
@@ -2760,28 +2825,21 @@ fn mc_block<R: Rows>(
         }
         let rnd = 1 << (r1 - 1);
         if fy == 0 {
-            for (o, &v) in pred.iter_mut().zip(&tmp[..w * h]) {
-                *o = (128 * v + rnd) >> r1;
-            }
+            crate::simd::mc_identity_v(&tmp[..w * h], rnd, r1, pred);
         } else {
             let vf = &SUBPEL_FILTERS[fv][fy];
-            let mut acc = [0i32; 128];
             for r in 0..h {
-                let acc = &mut acc[..w];
-                acc.fill(0);
-                for t in 0..8 {
-                    let ft = vf[t] as i32;
-                    if ft == 0 {
-                        continue;
-                    }
-                    let src = &tmp[(r + t) * w..(r + t + 1) * w];
-                    for (a, &s) in acc.iter_mut().zip(src) {
-                        *a += ft * s;
-                    }
-                }
-                for (o, &a) in pred[r * w..(r + 1) * w].iter_mut().zip(acc.iter()) {
-                    *o = (a + rnd) >> r1;
-                }
+                let rows = [
+                    &tmp[r * w..(r + 1) * w],
+                    &tmp[(r + 1) * w..(r + 2) * w],
+                    &tmp[(r + 2) * w..(r + 3) * w],
+                    &tmp[(r + 3) * w..(r + 4) * w],
+                    &tmp[(r + 4) * w..(r + 5) * w],
+                    &tmp[(r + 5) * w..(r + 6) * w],
+                    &tmp[(r + 6) * w..(r + 7) * w],
+                    &tmp[(r + 7) * w..(r + 8) * w],
+                ];
+                crate::simd::mc_filter_v(rows, vf, r1, &mut pred[r * w..(r + 1) * w]);
             }
         }
         return;

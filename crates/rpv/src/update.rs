@@ -122,9 +122,19 @@ pub enum Status {
     Failed(UpdateErrorKind),
 }
 
+/// A locally verified replacement and its previous executable. Keep both
+/// identities so a late failure cannot roll back another update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replacement {
+    path: PathBuf,
+    previous: PathBuf,
+    identities: [(u64, u64); 2],
+    sha: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    ReadyToRelaunch(PathBuf),
+    ReadyToRelaunch(Replacement),
     Relaunched,
     OpenedBrowser,
 }
@@ -132,7 +142,7 @@ pub enum ApplyOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     StatusChanged(Status),
-    ReadyToRelaunch(PathBuf),
+    ReadyToRelaunch(Replacement),
     ReadyToExit,
 }
 
@@ -3182,24 +3192,134 @@ fn open_browser(url: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// Spawns the newly replaced AppImage after the caller has persisted playback position.
 #[cfg(not(windows))]
-pub fn relaunch_appimage(path: &Path) -> Result<(), String> {
-    Command::new(path)
-        .env_remove("APPDIR")
-        .env_remove("APPIMAGE")
-        .env_remove("ARGV0")
-        .env_remove("OWD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("relaunch: {e}"))
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() {
+        return Err(std::io::Error::other("not a regular AppImage"));
+    }
+    Ok((m.dev(), m.ino()))
 }
 
+#[cfg(not(windows))]
+fn replacement_lock(path: &Path) -> std::io::Result<File> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no AppImage parent"))?;
+    let file = File::open(parent)?;
+    file.lock()?;
+    Ok(file)
+}
+#[cfg(not(windows))]
+fn replace_verified(
+    path: &Path,
+    part: &Path,
+    sha: &str,
+    original: (u64, u64),
+) -> std::io::Result<Replacement> {
+    let _lock = replacement_lock(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let previous = part.with_extension("rollback");
+    let candidate = identity(part)?;
+    let old = identity(path)?;
+    if old != original {
+        return Err(std::io::Error::other("AppImage changed during download"));
+    }
+    if sha256_reader(&mut File::open(part)?).map_err(std::io::Error::other)? != sha {
+        return Err(std::io::Error::other(
+            "download changed before installation",
+        ));
+    }
+    // A hard link costs no extra copy. Removable drives may not support it.
+    if let Err(e) = fs::hard_link(path, &previous) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        let mut src = File::open(path)?;
+        let mut dst = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .open(&previous)?;
+        if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+            let _ = fs::remove_file(&previous);
+            return Err(e);
+        }
+    }
+    let backup = identity(&previous)?;
+    if identity(path).ok() != Some(old) || identity(part).ok() != Some(candidate) {
+        if identity(&previous).ok() == Some(backup) {
+            let _ = fs::remove_file(&previous);
+        }
+        return Err(std::io::Error::other("AppImage changed during update"));
+    }
+    if let Err(e) = fs::rename(part, path) {
+        let _ = fs::remove_file(&previous);
+        return Err(e);
+    }
+    Ok(Replacement {
+        path: path.to_owned(),
+        previous,
+        identities: [candidate, backup],
+        sha: sha.to_owned(),
+    })
+}
+
+#[cfg(not(windows))]
+fn unchanged(r: &Replacement) -> bool {
+    identity(&r.path).ok() == Some(r.identities[0])
+        && identity(&r.previous).ok() == Some(r.identities[1])
+        && File::open(&r.path)
+            .ok()
+            .and_then(|mut file| sha256_reader(&mut file).ok())
+            .as_ref()
+            == Some(&r.sha)
+}
+
+/// Relaunch only after the caller has persisted playback position and released the GPU.
+#[cfg(not(windows))]
+pub fn relaunch_appimage(r: &Replacement) -> Result<(), String> {
+    let _lock = replacement_lock(&r.path).map_err(|e| e.to_string())?;
+    if !unchanged(r) {
+        return Err("AppImage changed before relaunch".into());
+    }
+    let result = (|| -> Result<(), String> {
+        let mut child = Command::new(&r.path)
+            .env_remove("APPDIR")
+            .env_remove("APPIMAGE")
+            .env_remove("ARGV0")
+            .env_remove("OWD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("relaunch: {e}"))?;
+        // Catch loader and early initialization failures. A clean quick exit is valid.
+        for _ in 0..60 {
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    return Err(format!("early exit: {status}"));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Ok(Some(_)) => break,
+                Err(e) => return Err(format!("waiting for relaunch: {e}")),
+            }
+        }
+        Ok(())
+    })();
+    if unchanged(r) {
+        if result.is_err() {
+            fs::rename(&r.previous, &r.path)
+                .map_err(|e| format!("rollback {}: {e}", r.previous.display()))?;
+        } else {
+            let _ = fs::remove_file(&r.previous);
+        }
+    }
+    result
+}
 #[cfg(windows)]
-pub fn relaunch_appimage(_path: &Path) -> Result<(), String> {
+pub fn relaunch_appimage(_r: &Replacement) -> Result<(), String> {
     Ok(())
 }
 
@@ -3257,6 +3377,8 @@ fn download_and_apply_inner(
         return Ok(ApplyOutcome::OpenedBrowser);
     }
 
+    #[cfg(not(windows))]
+    let original = identity(&target).map_err(|e| UpdateError::disk(e.to_string()))?;
     let pubkey = signing_pubkey().map_err(UpdateError::signature)?;
     let expected_sha =
         fetch_and_verify_expected_sha(release, &pubkey, allow_localhost, false, false, cancel)?;
@@ -3309,9 +3431,12 @@ fn download_and_apply_inner(
                 .map_err(|e| UpdateError::disk(format!("sync: {e}")))?;
             drop(file);
             on_installing();
-            fs::rename(&part, &target)
+            if cancel.is_cancelled() {
+                return Err(UpdateError::cancelled());
+            }
+            let replacement = replace_verified(&target, &part, &expected_sha, original)
                 .map_err(|e| UpdateError::disk(format!("replace AppImage: {e}")))?;
-            Ok(ApplyOutcome::ReadyToRelaunch(target))
+            Ok(ApplyOutcome::ReadyToRelaunch(replacement))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&part);
@@ -3423,6 +3548,18 @@ impl Updater {
         self.cancel.cancel();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+        // The rename can win the race against exit. The UI did not claim
+        // these replacements, so there will be no relaunch to validate them.
+        #[cfg(not(windows))]
+        for event in self.poll() {
+            if let Event::ReadyToRelaunch(r) = event
+                && let Ok(_lock) = replacement_lock(&r.path)
+                && unchanged(&r)
+                && let Err(e) = fs::rename(&r.previous, &r.path)
+            {
+                eprintln!("rpv: rollback {}: {e}", r.previous.display());
+            }
         }
         self.in_flight = false;
     }
@@ -3631,6 +3768,58 @@ impl Updater {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn appimage_relaunch_recovers_only_the_failed_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rpv-update-proof-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("rpv.AppImage");
+        let part = dir.join("verified.part");
+        fs::write(&target, b"previous").unwrap();
+        let original = identity(&target).unwrap();
+        assert!(replace_verified(&target, &part, "", original).is_err());
+        fs::write(&part, b"changed").unwrap();
+        assert!(replace_verified(&target, &part, "", original).is_err());
+        let sha = sha256_reader(&mut File::open(&part).unwrap()).unwrap();
+        assert!(replace_verified(&target, &part, &sha, (0, 0)).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        for body in [
+            "bad executable",
+            "#!/bin/sh\nexit 1\n",
+            "#!/bin/sh\nexit 0\n",
+        ] {
+            fs::write(&part, body).unwrap();
+            fs::set_permissions(&part, fs::Permissions::from_mode(0o700)).unwrap();
+            let r = replace_verified(
+                &target,
+                &part,
+                &sha256_reader(&mut File::open(&part).unwrap()).unwrap(),
+                identity(&target).unwrap(),
+            )
+            .unwrap();
+            let succeeds = body.contains("exit 0");
+            assert_eq!(relaunch_appimage(&r).is_ok(), succeeds);
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                if succeeds { body } else { "previous" }
+            );
+            assert!(!r.previous.exists());
+        }
+        fs::write(&part, b"bad").unwrap();
+        let r = replace_verified(
+            &target,
+            &part,
+            &sha256_reader(&mut File::open(&part).unwrap()).unwrap(),
+            identity(&target).unwrap(),
+        )
+        .unwrap();
+        fs::write(&part, b"newer").unwrap();
+        fs::rename(&part, &target).unwrap();
+        assert!(relaunch_appimage(&r).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"newer");
+        fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn parses_calver_and_semver_and_rejects_prereleases() {
         assert_eq!(parse_version("v2026.12.2"), Some(vec![2026, 12, 2]));

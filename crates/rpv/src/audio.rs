@@ -18,6 +18,7 @@ struct State {
     start: f64,
     played: u64,
     anchor: Instant,
+    proof_pause: Option<Instant>,
     at_anchor: f64,
     latency: f64,
     rate: u32,
@@ -284,9 +285,29 @@ fn mark_output_lost(state: &Mutex<State>) {
     s.anchor = Instant::now();
 }
 
+fn reserve_state_buffers(s: &mut State, rate: u32, channels: u16) {
+    let ch = usize::from(channels.max(1));
+    let tail_cap = (ramp_frames(rate) as usize).saturating_mul(ch);
+    let cap_samples = MAX_QUEUED_SECONDS
+        .saturating_mul(rate.max(1) as usize)
+        .saturating_mul(ch)
+        .saturating_add(tail_cap)
+        .saturating_add((rate.max(1) as usize).saturating_mul(ch));
+    if s.samples.capacity() < cap_samples {
+        s.samples.reserve(cap_samples - s.samples.len());
+    }
+    if s.blocks.capacity() < 512 {
+        s.blocks.reserve(512 - s.blocks.len());
+    }
+    if s.tail.capacity() < tail_cap {
+        s.tail.reserve(tail_cap - s.tail.len());
+    }
+}
+
 fn prepare_reconnected_stream(s: &mut State, new_rate: u32, new_channels: u16, now: Instant) {
     advance_unbacked_clock(s, now);
     adapt_queued_samples(s, new_rate, new_channels);
+    reserve_state_buffers(s, new_rate, new_channels);
     // A new stream starts from silence.
     s.ramp = 0;
     s.tail.clear();
@@ -380,6 +401,7 @@ impl Output {
                             let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
                             s.rate = config.sample_rate;
                             s.channels = config.channels;
+                            reserve_state_buffers(&mut s, config.sample_rate, config.channels);
                         }
                         let stream = build_stream(&config, format, &thread_state)?;
                         Ok((stream, config, format))
@@ -792,30 +814,85 @@ fn join_tolerance(rate: u32) -> u32 {
     rate / 200
 }
 
+// Some remuxers stamp a group of complete blocks late, then immediately
+// return to the sample timeline. Only repair a gap after that confirmation,
+// while all affected blocks are still queued. A lasting gap stays intact.
+fn join_transient_gap(s: &mut State, next: i64) {
+    let n = s.blocks.len();
+    let tolerance = u64::from(join_tolerance(s.rate));
+    if n < 2
+        || s.queued_end
+            .is_none_or(|end| end <= next || end.abs_diff(next) <= tolerance)
+    {
+        return;
+    }
+    for first in (n.saturating_sub(16).max(1)..n).rev() {
+        let (prev, len) = s.blocks[first - 1];
+        let start = prev.saturating_add(len as i64);
+        let gap = s.blocks[first].0.saturating_sub(start);
+        if gap <= tolerance as i64 || gap > i64::from(s.rate) / 25 || start < s.played as i64 {
+            continue;
+        }
+        let mut end = start;
+        for i in first..n {
+            end = end.saturating_add(s.blocks[i].1 as i64);
+        }
+        if end.abs_diff(next) <= tolerance {
+            let mut at = start;
+            for i in first..n {
+                s.blocks[i].0 = at;
+                at = at.saturating_add(s.blocks[i].1 as i64);
+            }
+            s.queued_end = Some(end);
+            break;
+        }
+    }
+}
+
 /// Queues device frames starting at device frame `start` of the timeline, capped at
 /// [`MAX_QUEUED_SECONDS`] so a stalled consumer cannot accumulate unbounded audio in RAM.
 fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
-    let count = samples.len() / channels.max(1);
+    let ch = channels.max(1);
+    let count = samples.len() / ch;
     if count == 0 {
         return;
     }
-    s.samples.extend(samples.iter().copied());
-    s.blocks.push_back((start, count));
+    s.samples.extend(samples[..count * ch].iter().copied());
+    if let Some(last) = s.blocks.back_mut()
+        && last.0.saturating_add(last.1 as i64) == start
+        && last.1 < 256
+        && count < 256
+        && last.1.saturating_add(count) <= 512
+    {
+        last.1 += count;
+    } else {
+        s.blocks.push_back((start, count));
+    }
     s.queued_end = Some(start.saturating_add(count as i64));
     let max_frames = MAX_QUEUED_SECONDS.saturating_mul(s.rate.max(1) as usize);
-    let max_samples = max_frames.saturating_mul(channels.max(1));
+    let max_samples = max_frames.saturating_mul(ch);
     while s.samples.len() > max_samples {
         let Some((_, block_frames)) = s.blocks.pop_front() else {
             s.samples.clear();
             break;
         };
-        let drop_samples = block_frames
-            .saturating_mul(channels.max(1))
-            .min(s.samples.len());
+        let drop_samples = block_frames.saturating_mul(ch).min(s.samples.len());
         s.samples.drain(..drop_samples);
     }
 }
 impl Audio {
+    // A TS PES can group 15 AAC frames under one late timestamp.
+    pub(crate) fn transient_gap_pending(&self) -> bool {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = s.blocks.len();
+        (n.saturating_sub(16).max(1)..n).rev().any(|i| {
+            let (prev, count) = s.blocks[i - 1];
+            let delta = s.blocks[i]
+                .0
+                .saturating_sub(prev.saturating_add(count as i64));
+            delta > i64::from(join_tolerance(s.rate)) && delta <= i64::from(s.rate) / 25
+        })
+    }
     pub fn new(force_test: bool) -> Self {
         let mut this = Self {
             state: Arc::new(Mutex::new(State {
@@ -825,6 +902,7 @@ impl Audio {
                 start: 0.0,
                 played: 0,
                 anchor: Instant::now(),
+                proof_pause: None,
                 at_anchor: 0.0,
                 latency: 0.0,
                 rate: 48000,
@@ -919,6 +997,9 @@ impl Audio {
             // One reference for every decision: the exact device frame where the running segment
             // expects this block, against the block's own frame-rounded pts.
             let desired = ((pts - s.start) * (f64::from(self.rate) / speed)).round();
+            if eff_in_rate == self.rate && speed == 1.0 {
+                join_transient_gap(&mut s, desired as i64);
+            }
             let aligned = match (&converter.segment, s.queued_end) {
                 (Some(segment), Some(end)) => {
                     (desired - (end as f64 + segment.lag(self.rate))).abs() <= tolerance
@@ -962,39 +1043,42 @@ impl Audio {
             || (channels == 6 && matches!(mask, 0x3f | 0x60f))
             || (channels == 8 && mask == 0x63f)
             || (channels == 1 && source_channels == 1);
-        if is_identity && source_channels == channels {
-            converter
-                .mapped
-                .extend_from_slice(&frame.samples[..frames * channels]);
-        } else {
-            let need_new = converter
-                .remix
-                .as_ref()
-                .is_none_or(|(m, ch, _)| *m != mask || *ch != channels);
-            if need_new {
-                converter.remix = Remix::from_mask(mask, channels, true)
-                    .ok()
-                    .map(|r| (mask, channels, r));
-            }
-            if let Some((_, _, remix)) = &converter.remix {
-                let _ = remix.process(
-                    &frame.samples[..frames * source_channels],
-                    &mut converter.mapped,
-                );
+        let bypass = eff_in_rate == self.rate;
+        let zero_copy_passthrough = bypass && is_identity && source_channels == channels;
+        if !zero_copy_passthrough {
+            if is_identity && source_channels == channels {
+                converter
+                    .mapped
+                    .extend_from_slice(&frame.samples[..frames * channels]);
             } else {
-                for index in 0..frames {
-                    let input = &frame.samples[index * source_channels..][..source_channels];
-                    for channel in 0..channels {
-                        converter.mapped.push(match channel {
-                            c if c < source_channels => input[c],
-                            1 if source_channels == 1 => input[0],
-                            _ => 0.0,
-                        });
+                let need_new = converter
+                    .remix
+                    .as_ref()
+                    .is_none_or(|(m, ch, _)| *m != mask || *ch != channels);
+                if need_new {
+                    converter.remix = Remix::from_mask(mask, channels, true)
+                        .ok()
+                        .map(|r| (mask, channels, r));
+                }
+                if let Some((_, _, remix)) = &converter.remix {
+                    let _ = remix.process(
+                        &frame.samples[..frames * source_channels],
+                        &mut converter.mapped,
+                    );
+                } else {
+                    for index in 0..frames {
+                        let input = &frame.samples[index * source_channels..][..source_channels];
+                        for channel in 0..channels {
+                            converter.mapped.push(match channel {
+                                c if c < source_channels => input[c],
+                                1 if source_channels == 1 => input[0],
+                                _ => 0.0,
+                            });
+                        }
                     }
                 }
             }
         }
-        let bypass = eff_in_rate == self.rate;
         let fresh = !bypass && converter.segment.is_none();
         if fresh {
             converter.start(generation, eff_in_rate, self.rate, channels);
@@ -1031,7 +1115,9 @@ impl Audio {
         if fresh {
             s.queued_end = Some(start);
         }
-        let output = if bypass {
+        let output = if zero_copy_passthrough {
+            &frame.samples[..frames * channels]
+        } else if bypass {
             &converter.mapped
         } else {
             &converter.converted
@@ -1051,6 +1137,16 @@ impl Audio {
     #[cfg(test)]
     pub(crate) fn enable_test_buffer(&mut self) {
         self.simulated = false;
+    }
+    #[cfg(test)]
+    pub(crate) fn test_fill(&self, data: &mut [f32]) {
+        fill(
+            data,
+            &mut self.state.lock().unwrap(),
+            self.rate,
+            self.channels,
+            0.0,
+        );
     }
     pub fn clock(&self) -> f64 {
         self.control().clock()
@@ -1150,7 +1246,9 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     }
     s.at_anchor = s.start + (s.played as f64 / f64::from(rate.max(1))) * s.speed;
     s.anchor = Instant::now();
-    for frame in data.chunks_mut(ch) {
+    let total_out_frames = data.len() / ch;
+    let mut out_frame = 0usize;
+    while out_frame < total_out_frames {
         let played = i64::try_from(s.played).unwrap_or(i64::MAX);
         while let Some(&(start, count)) = s.blocks.front() {
             if start >= played {
@@ -1169,6 +1267,41 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 break;
             }
         }
+        if s.ramp == steps
+            && let Some(&(start, count)) = s.blocks.front()
+            && start == played
+        {
+            let run_frames = count
+                .min(total_out_frames - out_frame)
+                .min(s.samples.len() / ch);
+            if run_frames > 0 {
+                let run_samples = run_frames * ch;
+                let dst = &mut data[out_frame * ch..(out_frame + run_frames) * ch];
+                let eff_vol = if s.muted { 0.0 } else { s.volume };
+                let (first, second) = s.samples.as_slices();
+                let first_take = first.len().min(run_samples);
+                for (out, &value) in dst[..first_take].iter_mut().zip(&first[..first_take]) {
+                    *out = T::from_sample(value * eff_vol);
+                }
+                if first_take < run_samples {
+                    let rem = run_samples - first_take;
+                    for (out, &value) in dst[first_take..].iter_mut().zip(&second[..rem]) {
+                        *out = T::from_sample(value * eff_vol);
+                    }
+                }
+                s.samples.drain(..run_samples);
+                let block = s.blocks.front_mut().unwrap();
+                block.0 = block.0.saturating_add(run_frames as i64);
+                block.1 -= run_frames;
+                if block.1 == 0 {
+                    s.blocks.pop_front();
+                }
+                s.played = s.played.saturating_add(run_frames as u64);
+                out_frame += run_frames;
+                continue;
+            }
+        }
+        let frame = &mut data[out_frame * ch..(out_frame + 1) * ch];
         let ready = s.blocks.front().is_some_and(|&(start, _)| start == played);
         // Sound after silence rises from zero; the gain is exactly 1 once the ramp is done.
         s.ramp = if ready { (s.ramp + 1).min(steps) } else { 0 };
@@ -1194,6 +1327,7 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         }
         s.played = s.played.saturating_add(1);
+        out_frame += 1;
     }
 }
 
@@ -1208,7 +1342,8 @@ fn keep_fading_tail(s: &mut State) {
     let ch = usize::from(s.channels.max(1));
     let steps = ramp_frames(s.rate);
     s.ramp = s.ramp.min(steps);
-    let mut tail = vec![0.0f32; s.ramp as usize * ch];
+    let mut tail = std::mem::take(&mut s.tail);
+    tail.resize(s.ramp as usize * ch, 0.0);
     fade_out(&mut tail, s, ch, steps);
     s.tail = tail;
 }
@@ -1449,6 +1584,35 @@ mod pacing_regressions {
         a.pause(false);
         fill(&mut out, &mut a.state.lock().unwrap(), 48000, 2, 0.0);
         assert!((a.clock() - 16.9).abs() < 0.02);
+    }
+    #[test]
+    fn repair_only_transient_packet_timestamp_jumps() {
+        for (pts, expected) in [
+            (
+                vec![0, 1024, 3584, 3585, 4096],
+                vec![0, 1024, 2048, 3072, 4096],
+            ),
+            (
+                vec![0, 1024, 3584, 4608, 5632],
+                vec![0, 1024, 3584, 4608, 5632],
+            ),
+        ] {
+            let mut a = Audio::new(true);
+            a.enable_test_buffer();
+            for sample in pts {
+                a.enqueue(
+                    &AudioFrame {
+                        pts: 0,
+                        sample_rate: 48000,
+                        channels: 2,
+                        samples: vec![0.25; 2048],
+                    },
+                    sample as f64 / 48000.0,
+                );
+            }
+            let s = a.state.lock().unwrap();
+            assert_eq!(s.blocks.iter().map(|b| b.0).collect::<Vec<_>>(), expected);
+        }
     }
     #[test]
     fn conversion_preserves_fractional_frames_between_aac_blocks() {
@@ -2099,11 +2263,30 @@ mod shared_reset_test {
         }
     }
 }
+#[test]
+fn proof_dump_stops_only_its_own_clock_and_never_rewinds_it() {
+    let audio = Audio::new(true);
+    let control = audio.control();
+    let other = Audio::new(true);
+    let before = control.clock();
+    let mut during = 0.0;
+    let pause = control.proof_dump(|| {
+        during = audio.clock();
+        let independent = other.clock();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(during, audio.clock());
+        assert!(other.clock() > independent);
+    });
+    assert!(pause >= Duration::from_millis(2));
+    assert!(before <= during && during <= control.clock());
+}
+
 fn clock_locked_state(s: &State, simulated: bool) -> f64 {
     if s.paused {
         s.at_anchor
     } else if simulated {
-        s.at_anchor + s.anchor.elapsed().as_secs_f64() * s.speed
+        let now = s.proof_pause.unwrap_or_else(Instant::now);
+        s.at_anchor + now.saturating_duration_since(s.anchor).as_secs_f64() * s.speed
     } else {
         // Do not run beyond the samples actually accepted by the output callback.
         let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - s.latency) * s.speed;
@@ -2118,6 +2301,29 @@ fn clock_locked_state(s: &State, simulated: bool) -> f64 {
 }
 
 impl AudioControl {
+    /// Freeze all readers of this simulated clock, including the decoder. No audio
+    /// lock is held during GPU readback or disk I/O.
+    pub(crate) fn proof_dump(&self, dump: impl FnOnce()) -> Duration {
+        if !self.simulated {
+            dump();
+            return Duration::ZERO;
+        }
+        let start = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            s.proof_pause = Some(now);
+            now
+        };
+        dump();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let end = Instant::now();
+        // A concurrent seek may have established a new anchor during the dump.
+        let anchor = s.anchor;
+        s.anchor += end.saturating_duration_since(start.max(anchor));
+        s.proof_pause = None;
+        end.duration_since(start)
+    }
+
     fn clock_locked(&self, s: &State) -> f64 {
         clock_locked_state(s, self.simulated)
     }

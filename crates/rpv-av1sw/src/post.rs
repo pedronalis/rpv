@@ -403,34 +403,31 @@ impl Fd {
         let rows = h + 6;
         sc.inter.resize(rows * w, 0);
         let rnd0 = 1 << (r0 - 1);
-        let mut acc = vec![0i32; w];
         for r in 0..rows {
-            let src = &sc.src[r * sw..(r + 1) * sw];
-            acc.fill(0);
-            for t in 0..7 {
-                let ft = hf[t];
-                for (a, &v) in acc.iter_mut().zip(&src[t..t + w]) {
-                    *a += ft * v;
-                }
-            }
-            for (o, &a) in sc.inter[r * w..(r + 1) * w].iter_mut().zip(acc.iter()) {
-                *o = ((a + rnd0) >> r0).clamp(-offset, limit - offset);
-            }
+            crate::simd::wiener_h_row(
+                &sc.src[r * sw..(r + 1) * sw],
+                &hf,
+                rnd0,
+                r0 as u32,
+                offset,
+                limit,
+                &mut sc.inter[r * w..(r + 1) * w],
+            );
         }
         let maxv = (1 << bd) - 1;
         let rnd1 = 1 << (r1 - 1);
         for r in 0..h {
-            acc.fill(0);
-            for t in 0..7 {
-                let ft = vf[t];
-                for (a, &v) in acc.iter_mut().zip(&sc.inter[(r + t) * w..(r + t + 1) * w]) {
-                    *a += ft * v;
-                }
-            }
+            let rows7 = [
+                &sc.inter[r * w..(r + 1) * w],
+                &sc.inter[(r + 1) * w..(r + 2) * w],
+                &sc.inter[(r + 2) * w..(r + 3) * w],
+                &sc.inter[(r + 3) * w..(r + 4) * w],
+                &sc.inter[(r + 4) * w..(r + 5) * w],
+                &sc.inter[(r + 5) * w..(r + 6) * w],
+                &sc.inter[(r + 6) * w..(r + 7) * w],
+            ];
             let dst = &mut out.data[(y + r) * out.stride + x..][..w];
-            for (o, &a) in dst.iter_mut().zip(acc.iter()) {
-                *o = ((a + rnd1) >> r1).clamp(0, maxv) as u16;
-            }
+            crate::simd::wiener_v_row(rows7, &vf, rnd1, r1 as u32, maxv, dst);
         }
     }
 
@@ -462,22 +459,9 @@ impl Fd {
         for i in 0..h {
             let row = &s.cdef.data[(y + i) * s.cdef.stride + x..][..w];
             let dst = &mut out.data[(y + i) * out.stride + x..][..w];
-            for j in 0..w {
-                let u = (row[j] as i32) << SGRPROJ_RST_BITS;
-                let mut v = w1 * u;
-                v += if r0 != 0 {
-                    w0 * flt[0][i * w + j]
-                } else {
-                    w0 * u
-                };
-                v += if r1 != 0 {
-                    w2 * flt[1][i * w + j]
-                } else {
-                    w2 * u
-                };
-                let o = round2(v, (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS) as u32);
-                dst[j] = clip3(0, maxv, o) as u16;
-            }
+            let f0 = (r0 != 0).then(|| &flt[0][i * w..(i + 1) * w]);
+            let f1 = (r1 != 0).then(|| &flt[1][i * w..(i + 1) * w]);
+            crate::simd::sgr_blend_row(row, f0, f1, w0, w1, w2, maxv, dst);
         }
         sc.flt0 = std::mem::take(&mut flt[0]);
         sc.flt1 = std::mem::take(&mut flt[1]);
@@ -512,61 +496,91 @@ impl Fd {
         let one_over_n = ((1i64 << SGRPROJ_RECIP_BITS) + n / 2) / n;
         // A and B at rows y - 1 ..= y + h and columns x - 1 ..= x + w.
         let (aw, ah) = (w + 2, h + 2);
-        // Vertical box sums over 2r + 1 rows, for all source columns.
-        sc.vs.clear();
-        sc.vs.resize(ah * sw, 0);
-        sc.vs2.clear();
-        sc.vs2.resize(ah * sw, 0);
-        for i in 0..ah {
-            // Box centre row in the fetched block: (i - 1) + 3.
-            let top = i + 2 - r;
-            let (vs, vs2) = (
-                &mut sc.vs[i * sw..(i + 1) * sw],
-                &mut sc.vs2[i * sw..(i + 1) * sw],
-            );
-            for k in 0..2 * r + 1 {
-                let row = &sc.src[(top + k) * sw..(top + k + 1) * sw];
-                for ((a, b), &c) in vs.iter_mut().zip(vs2.iter_mut()).zip(row) {
-                    *a += c;
-                    *b += c * c;
-                }
+        // Sliding vertical box sum over 2r + 1 rows, updated incrementally per row.
+        sc.vs.resize(sw, 0);
+        sc.vs.fill(0);
+        sc.vs2.resize(sw, 0);
+        sc.vs2.fill(0);
+        for k in (2 - r)..=(2 + r) {
+            let row = &sc.src[k * sw..(k + 1) * sw];
+            for ((a, b), &c) in sc.vs.iter_mut().zip(sc.vs2.iter_mut()).zip(row) {
+                *a += c;
+                *b += c * c;
             }
         }
-        sc.aa.resize(ah * aw, 0);
-        sc.bb.resize(ah * aw, 0);
+        if bd == 8 {
+            sc.aa32.resize(ah * aw, 0);
+            sc.bb32.resize(ah * aw, 0);
+        } else {
+            sc.aa.resize(ah * aw, 0);
+            sc.bb.resize(ah * aw, 0);
+        }
         let one = 1i64 << SGRPROJ_SGR_BITS;
         for i in 0..ah {
-            let vs = &sc.vs[i * sw..(i + 1) * sw];
-            let vs2 = &sc.vs2[i * sw..(i + 1) * sw];
-            for j in 0..aw {
-                // Box centre column in the fetched block: (j - 1) + 3.
-                let left = j + 2 - r;
-                let mut b = 0i64;
-                let mut a = 0i64;
-                for k in 0..2 * r + 1 {
-                    b += vs[left + k] as i64;
-                    a += vs2[left + k] as i64;
+            if i > 0 {
+                let sub_row = &sc.src[(i + 1 - r) * sw..(i + 2 - r) * sw];
+                let add_row = &sc.src[(i + 2 + r) * sw..(i + 3 + r) * sw];
+                for (((a, b), &sub), &add) in sc
+                    .vs
+                    .iter_mut()
+                    .zip(sc.vs2.iter_mut())
+                    .zip(sub_row)
+                    .zip(add_row)
+                {
+                    *a += add - sub;
+                    *b += add * add - sub * sub;
                 }
-                let a = r2(a, 2 * (bd - 8));
-                let d = r2(b, bd - 8);
-                let p = (a * n - d * d).max(0);
-                let z = r2(p * scale, SGRPROJ_MTABLE_BITS as u32);
-                let a2 = if z >= 255 {
-                    256
-                } else if z == 0 {
-                    1
+            }
+            let mut b = 0i64;
+            let mut a = 0i64;
+            for k in (2 - r)..=(2 + r) {
+                b += sc.vs[k] as i64;
+                a += sc.vs2[k] as i64;
+            }
+            for j in 0..aw {
+                if j > 0 {
+                    b += (sc.vs[j + 2 + r] - sc.vs[j + 1 - r]) as i64;
+                    a += (sc.vs2[j + 2 + r] - sc.vs2[j + 1 - r]) as i64;
+                }
+                if bd == 8 {
+                    let p = (a * n - b * b).max(0);
+                    let z = r2(p * scale, SGRPROJ_MTABLE_BITS as u32);
+                    let a2 = SGR_X_BY_X[z.min(255) as usize] as i64;
+                    let b2 = (one - a2) * b * one_over_n;
+                    sc.aa32[i * aw + j] = a2 as i32;
+                    sc.bb32[i * aw + j] = r2(b2, SGRPROJ_RECIP_BITS as u32) as i32;
                 } else {
-                    ((z << SGRPROJ_SGR_BITS) + z / 2) / (z + 1)
-                };
-                let b2 = (one - a2) * b * one_over_n;
-                sc.aa[i * aw + j] = a2;
-                sc.bb[i * aw + j] = r2(b2, SGRPROJ_RECIP_BITS as u32);
+                    let aa = r2(a, 2 * (bd - 8));
+                    let d = r2(b, bd - 8);
+                    let p = (aa * n - d * d).max(0);
+                    let z = r2(p * scale, SGRPROJ_MTABLE_BITS as u32);
+                    let a2 = SGR_X_BY_X[z.min(255) as usize] as i64;
+                    let b2 = (one - a2) * b * one_over_n;
+                    sc.aa[i * aw + j] = a2;
+                    sc.bb[i * aw + j] = r2(b2, SGRPROJ_RECIP_BITS as u32);
+                }
             }
         }
         for i in 0..h {
             let odd = (y + i) & 1 != 0;
-            let shift = if pass == 0 && odd { 4 } else { 5 };
+            let shift = if pass == 0 && odd { 4u32 } else { 5u32 };
             let row = &s.cdef.data[(y + i) * s.cdef.stride + x..][..w];
+            if bd == 8 {
+                crate::simd::sgr_finish_row_8bit(
+                    row,
+                    &sc.aa32[i * aw..],
+                    &sc.aa32[(i + 1) * aw..],
+                    &sc.aa32[(i + 2) * aw..],
+                    &sc.bb32[i * aw..],
+                    &sc.bb32[(i + 1) * aw..],
+                    &sc.bb32[(i + 2) * aw..],
+                    pass,
+                    y + i,
+                    shift,
+                    &mut f[i * w..(i + 1) * w],
+                );
+                continue;
+            }
             for j in 0..w {
                 let mut a = 0i64;
                 let mut b = 0i64;
@@ -589,11 +603,28 @@ impl Fd {
                     }
                 }
                 let v = a * row[j] as i64 + b;
-                f[i * w + j] = r2(v, (SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS) as u32) as i32;
+                f[i * w + j] =
+                    r2(v, SGRPROJ_SGR_BITS as u32 + shift - SGRPROJ_RST_BITS as u32) as i32;
             }
         }
     }
 }
+
+const SGR_X_BY_X: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut z = 0usize;
+    while z < 256 {
+        t[z] = if z == 0 {
+            1
+        } else if z >= 255 {
+            256
+        } else {
+            (((z << 8) + z / 2) / (z + 1)) as u16
+        };
+        z += 1;
+    }
+    t
+};
 
 #[derive(Default)]
 pub(crate) struct LrScratch {
@@ -603,8 +634,26 @@ pub(crate) struct LrScratch {
     vs2: Vec<i32>,
     aa: Vec<i64>,
     bb: Vec<i64>,
+    aa32: Vec<i32>,
+    bb32: Vec<i32>,
     flt0: Vec<i32>,
     flt1: Vec<i32>,
+}
+
+#[cfg(test)]
+impl LrScratch {
+    pub(crate) fn poison(&mut self) {
+        self.src.fill(0xDEAD);
+        self.inter.fill(0xDEAD);
+        self.vs.fill(0xDEAD);
+        self.vs2.fill(0xDEAD);
+        self.aa.fill(0xDEAD);
+        self.bb.fill(0xDEAD);
+        self.aa32.fill(0xDEAD);
+        self.bb32.fill(0xDEAD);
+        self.flt0.fill(0xDEAD);
+        self.flt1.fill(0xDEAD);
+    }
 }
 
 /// CDEF filter of one block whose taps are all available (7.15.2), `W`
@@ -656,63 +705,20 @@ fn cdef_inner<const W: usize>(
             n += 3;
         }
     }
-    for i in 0..h {
-        let base = ((y0 + i) * src.stride + x0) as isize;
-        let xs: [i16; W] = load::<W>(&src.data, base as usize);
-        let mut sum = [0i16; W];
-        let mut max = xs;
-        let mut min = xs;
-        for &(o, tap, primary) in &taps {
-            let p = load::<W>(&src.data, (base + o) as usize);
-            if primary {
-                cdef_tap(&mut sum, &mut max, &mut min, &xs, &p, tap, pri16, pri_sh);
-            } else {
-                cdef_tap(&mut sum, &mut max, &mut min, &xs, &p, tap, sec16, sec_sh);
-            }
-        }
-        let dst: &mut [u16; W] = (&mut out.data[base as usize..base as usize + W])
-            .try_into()
-            .unwrap();
-        for j in 0..W {
-            let s = sum[j];
-            let r = (8i16.wrapping_add(s).wrapping_sub((s < 0) as i16)) >> 4;
-            let v = xs[j].wrapping_add(r);
-            dst[j] = v.max(min[j]).min(max[j]) as u16;
-        }
-    }
-}
-
-#[inline(always)]
-fn load<const W: usize>(data: &[u16], at: usize) -> [i16; W] {
-    let s: &[u16; W] = data[at..at + W].try_into().unwrap();
-    s.map(|v| v as i16)
-}
-
-/// One CDEF tap over a row of lanes: constrain (7.15.2) and accumulate.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn cdef_tap<const W: usize>(
-    sum: &mut [i16; W],
-    max: &mut [i16; W],
-    min: &mut [i16; W],
-    xs: &[i16; W],
-    p: &[i16; W],
-    tap: i16,
-    threshold: i16,
-    sh: u32,
-) {
-    // Wrapping forms and the masked shift only let the vectorizer see
-    // through the arithmetic; no value here comes near the i16 limits.
-    let sh = sh & 15;
-    for j in 0..W {
-        let diff = p[j].wrapping_sub(xs[j]);
-        let a = diff.max(diff.wrapping_neg());
-        let m = a.min(threshold.wrapping_sub(a >> sh).max(0));
-        let c = if diff < 0 { m.wrapping_neg() } else { m };
-        sum[j] = sum[j].wrapping_add(tap.wrapping_mul(c));
-        max[j] = max[j].max(p[j]);
-        min[j] = min[j].min(p[j]);
-    }
+    crate::simd::cdef_filter_block_inner(
+        &src.data,
+        &mut out.data,
+        src.stride,
+        x0,
+        y0,
+        W,
+        h,
+        &taps,
+        pri16,
+        sec16,
+        pri_sh,
+        sec_sh,
+    );
 }
 
 fn r2(x: i64, n: u32) -> i64 {

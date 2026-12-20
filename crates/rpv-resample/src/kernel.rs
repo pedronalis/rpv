@@ -18,29 +18,64 @@
 //! phase is normalized to unity DC gain, which removes the tiny gain ripple that truncating the
 //! ideal sinc would otherwise leave across fractional delays.
 
-use std::f64::consts::TAU;
+use std::{
+    f64::consts::TAU,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 /// Stop-band attenuation of the fixed design, in dB.
 pub(crate) const STOPBAND_DB: f64 = 120.0;
-/// Number of fractional phases stored in the table (the table also stores phase 1.0).
+/// Number of fractional phases stored in the interpolated table (plus phase 1.0).
 pub(crate) const PHASES: usize = 2048;
+/// Largest exact nominal rational cycle kept without interpolation.
+pub(crate) const MAX_EXACT_PHASES: usize = 512;
 /// Hard cap on the number of taps, to bound table memory for extreme downsampling ratios.
 pub(crate) const MAX_TAPS: usize = 1536;
+const MAX_CACHED_KERNELS: usize = 16;
 
 const MIN_TAPS: usize = 64;
 const TAP_GRANULARITY: usize = 8;
 const MIN_CUTOFF: f64 = 1e-4;
 const MAX_CUTOFF: f64 = 0.5;
 
+type KernelCacheEntry = ((u32, u32), Arc<Kernel>);
+
+static KERNEL_CACHE: Mutex<Vec<KernelCacheEntry>> = Mutex::new(Vec::new());
+
 /// A tabulated windowed-sinc low-pass kernel.
 pub(crate) struct Kernel {
     taps: usize,
     radius: usize,
     cutoff: f64,
-    table: Vec<f32>,
+    beta: f64,
+    window_denominator: f64,
+    gcd: u32,
+    exact_phases: usize,
+    exact_table: Option<Vec<f32>>,
+    interp_table: OnceLock<Vec<f32>>,
 }
 
 impl Kernel {
+    /// Returns a shared cached kernel for `in_rate -> out_rate`.
+    pub(crate) fn cached(in_rate: u32, out_rate: u32) -> Arc<Self> {
+        {
+            let cache = KERNEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, kernel)) = cache.iter().find(|&&(k, _)| k == (in_rate, out_rate)) {
+                return Arc::clone(kernel);
+            }
+        }
+        let designed = Arc::new(Self::design(in_rate, out_rate));
+        let mut cache = KERNEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, kernel)) = cache.iter().find(|&&(k, _)| k == (in_rate, out_rate)) {
+            return Arc::clone(kernel);
+        }
+        if cache.len() >= MAX_CACHED_KERNELS {
+            cache.remove(0);
+        }
+        cache.push(((in_rate, out_rate), Arc::clone(&designed)));
+        designed
+    }
+
     /// Designs the kernel for `in_rate -> out_rate`.
     pub(crate) fn design(in_rate: u32, out_rate: u32) -> Self {
         let in_rate_f = f64::from(in_rate);
@@ -62,39 +97,45 @@ impl Kernel {
         let beta = 0.1102 * (STOPBAND_DB - 8.7);
         let window_denominator = bessel_i0(beta);
 
-        let mut table = vec![0.0f32; (PHASES + 1) * taps];
-        let mut row = vec![0.0f64; taps];
-        let radius_f = radius as f64;
-        let first_tap = -(radius as i64) + 1;
-        for phase in 0..=PHASES {
-            let fraction = phase as f64 / PHASES as f64;
-            let mut sum = 0.0;
-            for (tap, value) in row.iter_mut().enumerate() {
-                let m = (first_tap + tap as i64) as f64;
-                let u = fraction - m;
-                let value_f = if u.abs() < radius_f {
-                    let normalized = u / radius_f;
-                    let window = bessel_i0(beta * (1.0 - normalized * normalized).sqrt())
-                        / window_denominator;
-                    2.0 * cutoff * sinc(2.0 * cutoff * u) * window
-                } else {
-                    0.0
-                };
-                *value = value_f;
-                sum += value_f;
-            }
-            if sum.abs() > f64::EPSILON {
-                for (tap, value) in row.iter().enumerate() {
-                    table[phase * taps + tap] = (value / sum) as f32;
-                }
-            }
-        }
+        let g = gcd(in_rate, out_rate);
+        let exact_phases = (out_rate / g) as usize;
+        let (exact_table, interp_table) = if exact_phases <= MAX_EXACT_PHASES {
+            (
+                Some(build_table(
+                    exact_phases,
+                    exact_phases,
+                    taps,
+                    radius,
+                    cutoff,
+                    beta,
+                    window_denominator,
+                )),
+                OnceLock::new(),
+            )
+        } else {
+            let lock = OnceLock::new();
+            let _ = lock.set(build_table(
+                PHASES + 1,
+                PHASES,
+                taps,
+                radius,
+                cutoff,
+                beta,
+                window_denominator,
+            ));
+            (None, lock)
+        };
 
         Self {
             taps,
             radius,
             cutoff,
-            table,
+            beta,
+            window_denominator,
+            gcd: g,
+            exact_phases,
+            exact_table,
+            interp_table,
         }
     }
 
@@ -107,24 +148,59 @@ impl Kernel {
         }
     }
 
+    fn interp_table(&self) -> &[f32] {
+        self.interp_table.get_or_init(|| {
+            build_table(
+                PHASES + 1,
+                PHASES,
+                self.taps,
+                self.radius,
+                self.cutoff,
+                self.beta,
+                self.window_denominator,
+            )
+        })
+    }
+
+    /// Full precomputed exact nominal table when available.
+    #[inline]
+    pub(crate) fn exact_table(&self) -> Option<&[f32]> {
+        self.exact_table.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn gcd(&self) -> u32 {
+        self.gcd
+    }
+
+    #[inline]
+    pub(crate) fn exact_phases(&self) -> usize {
+        self.exact_phases
+    }
+
     /// The two tabulated phases around `fraction` and the interpolation weight.
     pub(crate) fn phase_taps(&self, fraction: f64) -> (&[f32], &[f32], f32) {
+        let table = self.interp_table();
         let scaled = fraction.clamp(0.0, 1.0) * PHASES as f64;
         let phase = (scaled as usize).min(PHASES - 1);
         let delta = (scaled - phase as f64) as f32;
         let low = phase * self.taps;
         let high = (phase + 1) * self.taps;
         (
-            &self.table[low..low + self.taps],
-            &self.table[high..high + self.taps],
+            &table[low..low + self.taps],
+            &table[high..high + self.taps],
             delta,
         )
     }
 
-    /// Address of the tabulated phases, to prove a reset reuses them.
+    /// Address of the primary phase table, to prove a reset reuses it.
     #[cfg(test)]
     pub(crate) fn table_address(&self) -> *const f32 {
-        self.table.as_ptr()
+        if let Some(exact) = &self.exact_table {
+            exact.as_ptr()
+        } else {
+            self.interp_table().as_ptr()
+        }
     }
 
     pub(crate) fn taps(&self) -> usize {
@@ -139,6 +215,54 @@ impl Kernel {
     pub(crate) fn cutoff_hz(&self, in_rate: u32) -> f64 {
         self.cutoff * f64::from(in_rate)
     }
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn build_table(
+    entries: usize,
+    denom: usize,
+    taps: usize,
+    radius: usize,
+    cutoff: f64,
+    beta: f64,
+    window_denominator: f64,
+) -> Vec<f32> {
+    let mut table = vec![0.0f32; entries * taps];
+    let mut row = vec![0.0f64; taps];
+    let radius_f = radius as f64;
+    let first_tap = -(radius as i64) + 1;
+    for phase in 0..entries {
+        let fraction = phase as f64 / denom as f64;
+        let mut sum = 0.0;
+        for (tap, value) in row.iter_mut().enumerate() {
+            let m = (first_tap + tap as i64) as f64;
+            let u = fraction - m;
+            let value_f = if u.abs() < radius_f {
+                let normalized = u / radius_f;
+                let window =
+                    bessel_i0(beta * (1.0 - normalized * normalized).sqrt()) / window_denominator;
+                2.0 * cutoff * sinc(2.0 * cutoff * u) * window
+            } else {
+                0.0
+            };
+            *value = value_f;
+            sum += value_f;
+        }
+        if sum.abs() > f64::EPSILON {
+            for (tap, value) in row.iter().enumerate() {
+                table[phase * taps + tap] = (value / sum) as f32;
+            }
+        }
+    }
+    table
 }
 
 fn design_taps(in_rate: f64, out_rate: f64) -> usize {

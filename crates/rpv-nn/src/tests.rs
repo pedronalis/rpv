@@ -2242,7 +2242,7 @@ fn a_rife_shape_outside_a_bundle_part_reads_its_own_line() {
     let key = f.key(&m, 2);
     assert_eq!(
         (key.split, key.px, key.tile, key.epi),
-        (4, 1, false, Epi::Relu),
+        (4, 2, true, Epi::Relu),
         "{key:?}"
     );
     assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key));
@@ -2270,17 +2270,29 @@ fn rife_passes_compile_and_validate() {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        if (1..6).contains(&i) {
-            // One packed word per quad of the block's input.
-            assert_eq!(
-                source.matches("dst[o + ").count(),
-                kinds(i - 1).len() / 4,
-                "{name}"
-            );
+        if let Some(rest) = name.strip_prefix("input") {
+            let p32 = rest.ends_with("_p32");
+            let idx: usize = rest
+                .trim_end_matches("_p32")
+                .parse()
+                .unwrap_or_else(|_| panic!("bad input pass {name}"));
+            if idx == 0 {
+                assert_eq!(source.matches("dst[").count(), 1, "{name}");
+            } else if p32 {
+                assert_eq!(source.matches("dst[o").count(), 2, "{name}");
+            } else {
+                assert_eq!(
+                    source.matches("dst[o + ").count(),
+                    kinds(idx).len() / 4,
+                    "{name}"
+                );
+            }
         }
-        // No builtin that may fuse or reorder what FORMAT spells out.
+        // No builtin that may fuse or reorder what FORMAT spells out (`colour_yuv_head0` preserves `wgsl_first_s2` `fma` order).
         assert!(
-            !source.contains("mix(") && !source.contains("smoothstep") && !source.contains("fma"),
+            !source.contains("mix(")
+                && !source.contains("smoothstep")
+                && (name == "colour_yuv_head0" || !source.contains("fma")),
             "{name}"
         );
         if i == 0 {
@@ -2380,6 +2392,77 @@ fn camflow_passes_compile_and_validate() {
                 "{name}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+    }
+}
+
+#[test]
+fn preload_block_clamps_hx_hy_before_plus_one() {
+    let sources = [
+        ("rife input4", super::rife_wgsl::input_wgsl(4)),
+        ("rife fit", super::rife_wgsl::fit_wgsl()),
+        ("rife final", super::rife_wgsl::final_wgsl()),
+        (
+            "camflow input3",
+            super::camflow_wgsl::input_wgsl(3, false, false),
+        ),
+    ];
+    for (name, src) in sources {
+        assert!(
+            src.contains("), 0) + 1,"),
+            "{name} must clamp hx/hy to >= 0 before adding 1"
+        );
+        assert!(
+            !src.contains(")) + 1, 0)"),
+            "{name} still adds 1 before clamping hx/hy to >= 0"
+        );
+    }
+}
+
+#[test]
+fn motion_preloads_cover_bilinear_neighbors_at_both_edges() {
+    use super::{camflow_wgsl, rife_wgsl};
+    // Evaluate the emitted bounds as WGSL constants on a 64x64 canvas. Even a
+    // zero-weight neighbor is fetched by mix4 and must have been initialized.
+    for (pass, src, wg_w, wg_h) in [
+        ("input4", rife_wgsl::input_wgsl(4), 8u32, 8u32),
+        ("fit", rife_wgsl::fit_wgsl(), 8, 8),
+        ("final", rife_wgsl::final_wgsl(), 8, 8),
+        ("final_420", rife_wgsl::final_420_wgsl(), 16, 8),
+        ("camflow", camflow_wgsl::input_wgsl(3, false, false), 16, 16),
+    ] {
+        let boxes: Vec<_> = src.split("let lx = ").skip(1).collect();
+        assert_eq!(boxes.len(), if pass == "camflow" { 3 } else { 4 });
+        for (bounds, scale) in boxes.iter().zip(rife_wgsl::SCALES) {
+            let (expr, _) = bounds.split_once("let ew = ").unwrap();
+            let grid = 64 / scale;
+            let last_x = 64 / wg_w - 1;
+            let last_y = 64 / wg_h - 1;
+            for (x, y) in [(0, 0), (last_x, 0), (0, last_y), (last_x, last_y), (1, 1)] {
+                let neighbors = |g, span| {
+                    let start = g * span;
+                    let index = |px: u32| (px + scale / 2) / scale;
+                    (
+                        index(start).saturating_sub(1),
+                        index(start + span - 1).clamp(1, grid - 1),
+                    )
+                };
+                let ((lx, hx), (ly, hy)) = (neighbors(x, wg_w), neighbors(y, wg_h));
+                let check = format!(
+                    "const wg_id = vec2<u32>({x}u, {y}u);
+                     const lx = {expr}
+                     const_assert lx == {lx}u && hx == {hx}u && ly == {ly}u && hy == {hy}u;"
+                )
+                .replace("let ", "const ")
+                .replace("p.pw", "64u")
+                .replace("p.ph", "64u");
+                naga::front::wgsl::parse_str(&check).unwrap_or_else(|e| {
+                    panic!(
+                        "{pass} scale {scale} group ({x},{y}): {}",
+                        e.emit_to_string(&check)
+                    )
+                });
+            }
         }
     }
 }

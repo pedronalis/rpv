@@ -1967,16 +1967,13 @@ mod tests {
         let en = pipeline(&facts, &stats, false, UiLang::En);
         assert_eq!(en.stages[1].why.as_deref(), Some("2x couldn’t keep up"));
 
-        // The image graph off: Picture shows Original ("off in the settings") and interpolation
-        // says the image graph is off.
+        // Original leaves camera interpolation running independently of the image graph.
         let (facts, mut stats) = overlay_case(1);
         stats.image_mode = crate::stats::ImageMode::Original;
         stats.image_active = false;
         stats.image_restore_active = false;
         stats.quality_off = Some(QualityOff::Setting);
         (stats.net, stats.net_ms) = (None, None);
-        stats.interp = crate::interp::Mode::Off;
-        stats.interp_off = Some(InterpOff::Quality(QualityOff::Setting));
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
         assert_eq!(p.stages[1].node, Node::Off);
         assert_eq!(p.stages[1].value.as_deref(), Some("Original"));
@@ -1984,12 +1981,19 @@ mod tests {
             p.stages[1].why.as_deref(),
             Some("desligada nas configurações")
         );
+        assert_eq!(p.stages[2].node, Node::On);
+        assert_eq!(p.stages[2].value.as_deref(), Some("Câmera"));
+        assert!(p.stages[1].cost.is_none());
+        // Full mode still requires the image graph.
+        stats.interp_setting = crate::interp::Mode::All;
+        stats.interp = crate::interp::Mode::Off;
+        stats.interp_off = Some(InterpOff::Quality(QualityOff::Setting));
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
         assert_eq!(p.stages[2].node, Node::Off);
         assert_eq!(
             p.stages[2].why.as_deref(),
             Some("qualidade de imagem desligada")
         );
-        assert!(p.stages[1].cost.is_none());
         // Typed engine reasons are localized in every interface language.
         stats.interp_off = Some(InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow));
         let p = pipeline(&facts, &stats, false, UiLang::Zh);

@@ -148,8 +148,15 @@ impl<'a> Engine<'a> {
         let r_lps = u32::from(tables::RANGE_LPS[s >> 1][(self.range >> 6) as usize & 3]);
         self.range -= r_lps;
         let scaled = self.range << OFFSET_SHIFT;
-        let bin = if self.low < scaled {
+        if self.low < scaled {
             *ctx = MPS_NEXT[s];
+            if self.range < 256 {
+                self.range <<= 1;
+                self.low <<= 1;
+                if self.low & RESERVOIR_MASK == 0 {
+                    self.refill();
+                }
+            }
             s & 1 == 1
         } else {
             // LPS: the offset moves into the LPS interval, which
@@ -157,10 +164,9 @@ impl<'a> Engine<'a> {
             self.low -= scaled;
             self.range = r_lps;
             *ctx = LPS_NEXT[s];
+            self.renormalise();
             s & 1 == 0
-        };
-        self.renormalise();
-        bin
+        }
     }
 
     /// Decodes one bypass bin (clause 9.3.3.2.3 DecodeBypass).
@@ -215,7 +221,13 @@ impl<'a> Engine<'a> {
         if self.low >= self.range << OFFSET_SHIFT {
             true
         } else {
-            self.renormalise();
+            if self.range < 256 {
+                self.range <<= 1;
+                self.low <<= 1;
+                if self.low & RESERVOIR_MASK == 0 {
+                    self.refill();
+                }
+            }
             false
         }
     }

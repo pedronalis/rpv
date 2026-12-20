@@ -103,10 +103,153 @@ impl Embedded {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StyleField {
+    Name,
+    Fontname,
+    Fontsize,
+    PrimaryColour,
+    SecondaryColour,
+    OutlineColour,
+    BackColour,
+    Bold,
+    Italic,
+    Underline,
+    StrikeOut,
+    ScaleX,
+    ScaleY,
+    Spacing,
+    Angle,
+    BorderStyle,
+    Outline,
+    Shadow,
+    Alignment,
+    MarginL,
+    MarginR,
+    MarginV,
+    Encoding,
+    AlphaLevel,
+    Unknown,
+}
+
+impl StyleField {
+    fn from_name(field: &str) -> Self {
+        if field.eq_ignore_ascii_case("Name") {
+            Self::Name
+        } else if field.eq_ignore_ascii_case("Fontname") {
+            Self::Fontname
+        } else if field.eq_ignore_ascii_case("Fontsize") {
+            Self::Fontsize
+        } else if field.eq_ignore_ascii_case("PrimaryColour")
+            || field.eq_ignore_ascii_case("PrimaryColor")
+        {
+            Self::PrimaryColour
+        } else if field.eq_ignore_ascii_case("SecondaryColour")
+            || field.eq_ignore_ascii_case("SecondaryColor")
+        {
+            Self::SecondaryColour
+        } else if field.eq_ignore_ascii_case("OutlineColour")
+            || field.eq_ignore_ascii_case("OutlineColor")
+            || field.eq_ignore_ascii_case("TertiaryColour")
+            || field.eq_ignore_ascii_case("TertiaryColor")
+        {
+            Self::OutlineColour
+        } else if field.eq_ignore_ascii_case("BackColour")
+            || field.eq_ignore_ascii_case("BackColor")
+        {
+            Self::BackColour
+        } else if field.eq_ignore_ascii_case("Bold") {
+            Self::Bold
+        } else if field.eq_ignore_ascii_case("Italic") {
+            Self::Italic
+        } else if field.eq_ignore_ascii_case("Underline") {
+            Self::Underline
+        } else if field.eq_ignore_ascii_case("StrikeOut") {
+            Self::StrikeOut
+        } else if field.eq_ignore_ascii_case("ScaleX") {
+            Self::ScaleX
+        } else if field.eq_ignore_ascii_case("ScaleY") {
+            Self::ScaleY
+        } else if field.eq_ignore_ascii_case("Spacing") {
+            Self::Spacing
+        } else if field.eq_ignore_ascii_case("Angle") {
+            Self::Angle
+        } else if field.eq_ignore_ascii_case("BorderStyle") {
+            Self::BorderStyle
+        } else if field.eq_ignore_ascii_case("Outline") {
+            Self::Outline
+        } else if field.eq_ignore_ascii_case("Shadow") {
+            Self::Shadow
+        } else if field.eq_ignore_ascii_case("Alignment") {
+            Self::Alignment
+        } else if field.eq_ignore_ascii_case("MarginL") {
+            Self::MarginL
+        } else if field.eq_ignore_ascii_case("MarginR") {
+            Self::MarginR
+        } else if field.eq_ignore_ascii_case("MarginV") {
+            Self::MarginV
+        } else if field.eq_ignore_ascii_case("Encoding") {
+            Self::Encoding
+        } else if field.eq_ignore_ascii_case("AlphaLevel") {
+            Self::AlphaLevel
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventField {
+    Layer,
+    Marked,
+    Start,
+    End,
+    Style,
+    Name,
+    MarginL,
+    MarginR,
+    MarginV,
+    Effect,
+    Text,
+    Unknown,
+}
+
+impl EventField {
+    fn from_name(field: &str) -> Self {
+        if field.eq_ignore_ascii_case("Text") {
+            Self::Text
+        } else if field.eq_ignore_ascii_case("Layer") {
+            Self::Layer
+        } else if field.eq_ignore_ascii_case("Marked") {
+            Self::Marked
+        } else if field.eq_ignore_ascii_case("Start") {
+            Self::Start
+        } else if field.eq_ignore_ascii_case("End") {
+            Self::End
+        } else if field.eq_ignore_ascii_case("Style") {
+            Self::Style
+        } else if field.eq_ignore_ascii_case("Name") || field.eq_ignore_ascii_case("Actor") {
+            Self::Name
+        } else if field.eq_ignore_ascii_case("MarginL") {
+            Self::MarginL
+        } else if field.eq_ignore_ascii_case("MarginR") {
+            Self::MarginR
+        } else if field.eq_ignore_ascii_case("MarginV") {
+            Self::MarginV
+        } else if field.eq_ignore_ascii_case("Effect") {
+            Self::Effect
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 pub(crate) fn parse(text: &str) -> Script {
     let mut script = Script::default();
     let mut section = Section::Other;
     let mut embedded = Embedded::default();
+    let mut style_fields: Vec<StyleField> = Vec::new();
+    let mut event_fields: Vec<EventField> = Vec::new();
 
     for raw in text.split(['\n', '\r']) {
         let line = normalize(raw);
@@ -124,8 +267,8 @@ pub(crate) fn parse(text: &str) -> Script {
 
         match section {
             Section::Info => parse_info(line, &mut script),
-            Section::Styles => parse_styles_line(line, &mut script),
-            Section::Events => parse_events_line(line, &mut script),
+            Section::Styles => parse_styles_line(line, &mut script, &mut style_fields),
+            Section::Events => parse_events_line(line, &mut script, &mut event_fields),
             Section::Fonts => {
                 if let Some(name) = strip_prefix_ci(line, "fontname:") {
                     embedded.start(&mut script, name.trim_start().to_string(), false);
@@ -260,9 +403,14 @@ fn parse_ycbcr(value: &str) -> YcbcrMatrix {
     }
 }
 
-fn parse_styles_line(line: &str, script: &mut Script) {
+fn parse_styles_line(line: &str, script: &mut Script, style_fields: &mut Vec<StyleField>) {
     if let Some(format) = strip_prefix_ci(line, "format:") {
         script.style_format = split_format(format);
+        *style_fields = script
+            .style_format
+            .iter()
+            .map(|f| StyleField::from_name(f))
+            .collect();
         return;
     }
     let Some(value) = strip_prefix_ci(line, "style:") else {
@@ -270,9 +418,13 @@ fn parse_styles_line(line: &str, script: &mut Script) {
     };
     if script.style_format.is_empty() {
         script.style_format = default_style_format(script.format);
+        *style_fields = script
+            .style_format
+            .iter()
+            .map(|f| StyleField::from_name(f))
+            .collect();
     }
-    let format = script.style_format.clone();
-    let style = parse_style(value.trim_start(), &format, script.format);
+    let style = parse_style(value.trim_start(), style_fields, script.format);
     script.styles.push(style);
 }
 
@@ -301,7 +453,7 @@ fn split_format(format: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_style(value: &str, format: &[String], script_format: ScriptFormat) -> Style {
+fn parse_style(value: &str, format: &[StyleField], script_format: ScriptFormat) -> Style {
     let mut style = Style {
         scale_x: 100.0,
         scale_y: 100.0,
@@ -310,70 +462,38 @@ fn parse_style(value: &str, format: &[String], script_format: ScriptFormat) -> S
     let mut alpha_level = None;
     let mut position = 0usize;
 
-    for field in format {
+    for &field in format {
         let Some((token, next)) = next_token(value, position) else {
             break;
         };
         position = next;
 
-        if field.eq_ignore_ascii_case("Name") {
-            style.name = token.trim_start_matches('*').to_string();
-        } else if field.eq_ignore_ascii_case("Fontname") {
-            style.font_name = token.to_string();
-        } else if field.eq_ignore_ascii_case("Fontsize") {
-            style.font_size = parse_double(token);
-        } else if field.eq_ignore_ascii_case("PrimaryColour")
-            || field.eq_ignore_ascii_case("PrimaryColor")
-        {
-            style.primary_color = parse_color_header(token);
-        } else if field.eq_ignore_ascii_case("SecondaryColour")
-            || field.eq_ignore_ascii_case("SecondaryColor")
-        {
-            style.secondary_color = parse_color_header(token);
-        } else if field.eq_ignore_ascii_case("OutlineColour")
-            || field.eq_ignore_ascii_case("OutlineColor")
-            || field.eq_ignore_ascii_case("TertiaryColour")
-            || field.eq_ignore_ascii_case("TertiaryColor")
-        {
-            style.outline_color = parse_color_header(token);
-        } else if field.eq_ignore_ascii_case("BackColour")
-            || field.eq_ignore_ascii_case("BackColor")
-        {
-            style.back_color = parse_color_header(token);
-        } else if field.eq_ignore_ascii_case("Bold") {
-            style.bold = parse_int_header(token) != 0;
-        } else if field.eq_ignore_ascii_case("Italic") {
-            style.italic = parse_int_header(token) != 0;
-        } else if field.eq_ignore_ascii_case("Underline") {
-            style.underline = parse_int_header(token) != 0;
-        } else if field.eq_ignore_ascii_case("StrikeOut") {
-            style.strikeout = parse_int_header(token) != 0;
-        } else if field.eq_ignore_ascii_case("ScaleX") {
-            style.scale_x = parse_double(token);
-        } else if field.eq_ignore_ascii_case("ScaleY") {
-            style.scale_y = parse_double(token);
-        } else if field.eq_ignore_ascii_case("Spacing") {
-            style.spacing = parse_double(token);
-        } else if field.eq_ignore_ascii_case("Angle") {
-            style.angle = parse_double(token);
-        } else if field.eq_ignore_ascii_case("BorderStyle") {
-            style.border_style = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("Outline") {
-            style.outline = parse_double(token);
-        } else if field.eq_ignore_ascii_case("Shadow") {
-            style.shadow = parse_double(token);
-        } else if field.eq_ignore_ascii_case("Alignment") {
-            style.alignment = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("MarginL") {
-            style.margin_l = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("MarginR") {
-            style.margin_r = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("MarginV") {
-            style.margin_v = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("Encoding") {
-            style.encoding = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("AlphaLevel") {
-            alpha_level = Some(parse_int_header(token));
+        match field {
+            StyleField::Name => style.name = token.trim_start_matches('*').to_string(),
+            StyleField::Fontname => style.font_name = token.to_string(),
+            StyleField::Fontsize => style.font_size = parse_double(token),
+            StyleField::PrimaryColour => style.primary_color = parse_color_header(token),
+            StyleField::SecondaryColour => style.secondary_color = parse_color_header(token),
+            StyleField::OutlineColour => style.outline_color = parse_color_header(token),
+            StyleField::BackColour => style.back_color = parse_color_header(token),
+            StyleField::Bold => style.bold = parse_int_header(token) != 0,
+            StyleField::Italic => style.italic = parse_int_header(token) != 0,
+            StyleField::Underline => style.underline = parse_int_header(token) != 0,
+            StyleField::StrikeOut => style.strikeout = parse_int_header(token) != 0,
+            StyleField::ScaleX => style.scale_x = parse_double(token),
+            StyleField::ScaleY => style.scale_y = parse_double(token),
+            StyleField::Spacing => style.spacing = parse_double(token),
+            StyleField::Angle => style.angle = parse_double(token),
+            StyleField::BorderStyle => style.border_style = parse_int_header(token),
+            StyleField::Outline => style.outline = parse_double(token),
+            StyleField::Shadow => style.shadow = parse_double(token),
+            StyleField::Alignment => style.alignment = parse_int_header(token),
+            StyleField::MarginL => style.margin_l = parse_int_header(token),
+            StyleField::MarginR => style.margin_r = parse_int_header(token),
+            StyleField::MarginV => style.margin_v = parse_int_header(token),
+            StyleField::Encoding => style.encoding = parse_int_header(token),
+            StyleField::AlphaLevel => alpha_level = Some(parse_int_header(token)),
+            StyleField::Unknown => {}
         }
     }
 
@@ -401,9 +521,14 @@ fn parse_style(value: &str, format: &[String], script_format: ScriptFormat) -> S
     style
 }
 
-fn parse_events_line(line: &str, script: &mut Script) {
+fn parse_events_line(line: &str, script: &mut Script, event_fields: &mut Vec<EventField>) {
     if let Some(format) = strip_prefix_ci(line, "format:") {
         script.event_format = split_format(format);
+        *event_fields = script
+            .event_format
+            .iter()
+            .map(|f| EventField::from_name(f))
+            .collect();
         return;
     }
     let (kind, rest) = if let Some(rest) = strip_prefix_ci(line, "dialogue:") {
@@ -415,14 +540,18 @@ fn parse_events_line(line: &str, script: &mut Script) {
     };
     if script.event_format.is_empty() {
         script.event_format = default_event_format(script.format);
+        *event_fields = script
+            .event_format
+            .iter()
+            .map(|f| EventField::from_name(f))
+            .collect();
     }
-    let format = script.event_format.clone();
-    if let Some(event) = parse_event(kind, rest.trim_start(), &format) {
+    if let Some(event) = parse_event(kind, rest.trim_start(), event_fields) {
         script.events.push(event);
     }
 }
 
-fn parse_event(kind: EventKind, value: &str, format: &[String]) -> Option<Event> {
+fn parse_event(kind: EventKind, value: &str, format: &[EventField]) -> Option<Event> {
     let mut event = Event {
         kind,
         layer: 0,
@@ -440,8 +569,8 @@ fn parse_event(kind: EventKind, value: &str, format: &[String]) -> Option<Event>
     let mut position = 0usize;
     let mut has_text = false;
 
-    for field in format {
-        if field.eq_ignore_ascii_case("Text") {
+    for &field in format {
+        if field == EventField::Text {
             let text = &value[position.min(value.len())..];
             event.text = text.trim_end_matches([' ', '\t', '\r']).to_string();
             has_text = true;
@@ -452,27 +581,21 @@ fn parse_event(kind: EventKind, value: &str, format: &[String]) -> Option<Event>
         };
         position = next;
 
-        if field.eq_ignore_ascii_case("Layer") {
-            event.layer = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("Marked") {
-            let token = token.rsplit_once('=').map_or(token, |(_, value)| value);
-            event.layer = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("Start") {
-            event.start_cs = parse_timecode(token).unwrap_or(0);
-        } else if field.eq_ignore_ascii_case("End") {
-            event.end_cs = parse_timecode(token).unwrap_or(0);
-        } else if field.eq_ignore_ascii_case("Style") {
-            event.style = token.to_string();
-        } else if field.eq_ignore_ascii_case("Name") || field.eq_ignore_ascii_case("Actor") {
-            event.name = token.to_string();
-        } else if field.eq_ignore_ascii_case("MarginL") {
-            event.margin_l = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("MarginR") {
-            event.margin_r = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("MarginV") {
-            event.margin_v = parse_int_header(token);
-        } else if field.eq_ignore_ascii_case("Effect") {
-            event.effect = token.to_string();
+        match field {
+            EventField::Layer => event.layer = parse_int_header(token),
+            EventField::Marked => {
+                let token = token.rsplit_once('=').map_or(token, |(_, value)| value);
+                event.layer = parse_int_header(token);
+            }
+            EventField::Start => event.start_cs = parse_timecode(token).unwrap_or(0),
+            EventField::End => event.end_cs = parse_timecode(token).unwrap_or(0),
+            EventField::Style => event.style = token.to_string(),
+            EventField::Name => event.name = token.to_string(),
+            EventField::MarginL => event.margin_l = parse_int_header(token),
+            EventField::MarginR => event.margin_r = parse_int_header(token),
+            EventField::MarginV => event.margin_v = parse_int_header(token),
+            EventField::Effect => event.effect = token.to_string(),
+            EventField::Text | EventField::Unknown => {}
         }
     }
 

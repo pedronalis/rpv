@@ -14,15 +14,15 @@ use rpv_core::Result;
 pub(crate) struct BlockSnap {
     pub b: Block,
     pub inter: InterSnap,
-    /// Palette colour maps (only when the block uses a palette).
-    pub color_map_y: Option<Box<[u8]>>,
-    pub color_map_uv: Option<Box<[u8]>>,
+    /// Offset into `RowOps::palette_data` (4096 bytes each, only when using a palette).
+    pub color_map_y: Option<u32>,
+    pub color_map_uv: Option<u32>,
 }
 
 /// One unit of reconstruction work, in decoding order.
 pub(crate) enum Op {
-    /// Restores the block state for the operations that follow.
-    Block(Box<BlockSnap>),
+    /// Restores the block state (`RowOps::blocks[idx]`) for the operations that follow.
+    Block(u32),
     /// Inter prediction of the current block (`compute_prediction`), with
     /// the above-right and below-left availability of each plane for the
     /// inter-intra prediction.
@@ -60,18 +60,43 @@ pub(crate) struct RowOps {
     pub ops: Vec<Op>,
     /// (position in the transform's coefficient array, value).
     pub coefs: Vec<(u16, i32)>,
+    pub blocks: Vec<BlockSnap>,
+    pub palette_data: Vec<u8>,
+}
+
+impl RowOps {
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.coefs.clear();
+        self.blocks.clear();
+        self.palette_data.clear();
+    }
 }
 
 impl Fd {
     /// Records the start of a block (after its mode info).
     pub(crate) fn record_block(&mut self) {
+        let row = self.op_row;
+        let ops_row = &mut self.ops[row];
+        let color_map_y = (self.b.palette_size_y > 0).then(|| {
+            let off = ops_row.palette_data.len() as u32;
+            ops_row.palette_data.extend_from_slice(&self.color_map_y);
+            off
+        });
+        let color_map_uv = (self.b.palette_size_uv > 0).then(|| {
+            let off = ops_row.palette_data.len() as u32;
+            ops_row.palette_data.extend_from_slice(&self.color_map_uv);
+            off
+        });
         let snap = BlockSnap {
-            b: self.b.clone(),
+            b: self.b,
             inter: self.iv.snap(),
-            color_map_y: (self.b.palette_size_y > 0).then(|| self.color_map_y.clone().into()),
-            color_map_uv: (self.b.palette_size_uv > 0).then(|| self.color_map_uv.clone().into()),
+            color_map_y,
+            color_map_uv,
         };
-        self.push_op(Op::Block(Box::new(snap)));
+        let idx = ops_row.blocks.len() as u32;
+        ops_row.blocks.push(snap);
+        ops_row.ops.push(Op::Block(idx));
     }
 
     /// The superblock row whose op list receives the current block's work.
@@ -84,14 +109,19 @@ impl Fd {
     pub(crate) fn replay_row(&mut self, row: &RowOps, refs: &Refs) -> Result<()> {
         for op in &row.ops {
             match op {
-                Op::Block(s) => {
-                    self.b = s.b.clone();
+                &Op::Block(idx) => {
+                    let s = &row.blocks[idx as usize];
+                    self.b = s.b;
                     self.iv.restore(&s.inter);
-                    if let Some(m) = &s.color_map_y {
-                        self.color_map_y.copy_from_slice(m);
+                    if let Some(off) = s.color_map_y {
+                        let off = off as usize;
+                        self.color_map_y
+                            .copy_from_slice(&row.palette_data[off..off + 4096]);
                     }
-                    if let Some(m) = &s.color_map_uv {
-                        self.color_map_uv.copy_from_slice(m);
+                    if let Some(off) = s.color_map_uv {
+                        let off = off as usize;
+                        self.color_map_uv
+                            .copy_from_slice(&row.palette_data[off..off + 4096]);
                     }
                 }
                 Op::Inter(avail) => self.compute_prediction(refs, avail)?,
@@ -203,13 +233,15 @@ impl Fd {
         ops: &[RowOps],
         refs: &Refs,
         f: &RefFrame,
+        scratch: &mut crate::post::LrScratch,
+        cdef_buf: &mut [Plane; 3],
+        lr_buf: &mut [Plane; 3],
     ) -> Result<()> {
         let units = self.mi_rows.div_ceil(16);
         let chunks = f.planes[0].chunk_count();
         let cdef_on = self.cdef_active();
         let lr_on = self.lr_active();
         let types = self.h.restoration.FrameRestorationType;
-        let mut scratch = crate::post::LrScratch::default();
         if self.upscaled_width != self.frame_width {
             for row in ops {
                 self.replay_row(row, refs)?;
@@ -232,7 +264,7 @@ impl Fd {
             let mut lr = alloc_like(&up_cdef);
             if lr_on {
                 for j in 0..chunks {
-                    self.lr_stripe(j, &up_cur, &up_cdef, &mut lr, &mut scratch);
+                    self.lr_stripe(j, &up_cur, &up_cdef, &mut lr, scratch);
                 }
             }
             for p in 0..self.num_planes {
@@ -244,8 +276,16 @@ impl Fd {
             f.progress.set(chunks as u32);
             return Ok(());
         }
-        let mut cdef_out = cdef_on.then(|| alloc_like(&self.cur));
-        let mut lr_out = lr_on.then(|| alloc_like(&self.cur));
+        if cdef_on {
+            for (dst, src) in cdef_buf.iter_mut().zip(self.cur.iter()) {
+                dst.ensure_like(src);
+            }
+        }
+        if lr_on {
+            for (dst, src) in lr_buf.iter_mut().zip(self.cur.iter()) {
+                dst.ensure_like(src);
+            }
+        }
         let sb_h = if self.sb128 { 128 } else { 64 };
         let (mut lf_done, mut cdef_done, mut lr_done) = (0, 0, 0);
         for (k, row) in ops.iter().enumerate() {
@@ -266,8 +306,8 @@ impl Fd {
                 lf_done.saturating_sub(1)
             };
             while cdef_done < cdef_target {
-                if let Some(out) = cdef_out.as_mut() {
-                    self.cdef_unit(cdef_done, out);
+                if cdef_on {
+                    self.cdef_unit(cdef_done, cdef_buf);
                 }
                 cdef_done += 1;
             }
@@ -277,14 +317,15 @@ impl Fd {
                 cdef_done.min(chunks)
             };
             while lr_done < lr_target {
-                let cdef = cdef_out.as_ref().unwrap_or(&self.cur);
-                if let Some(out) = lr_out.as_mut() {
-                    self.lr_stripe(lr_done, &self.cur, cdef, out, &mut scratch);
+                let cdef = if cdef_on { &*cdef_buf } else { &self.cur };
+                if lr_on {
+                    self.lr_stripe(lr_done, &self.cur, cdef, lr_buf, scratch);
                 }
                 for p in 0..self.num_planes {
-                    let src = match (&lr_out, types[p] != 0) {
-                        (Some(lr), true) => &lr[p],
-                        _ => &cdef[p],
+                    let src = if lr_on && types[p] != 0 {
+                        &lr_buf[p]
+                    } else {
+                        &cdef[p]
                     };
                     f.planes[p].publish(lr_done, src);
                 }

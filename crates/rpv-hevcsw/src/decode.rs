@@ -9,7 +9,23 @@ use rpv_core::{Error, Result};
 use rpv_hevc::Picture;
 use rpv_hevc::slice::{Slice, Weight};
 use rpv_hevc::syntax::{Pps, Sps};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+fn offset_extra() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RPV_OFFSET_EXTRA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn saodbg_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("RPV_SAODBG").ok().as_deref() == Some("1"))
+}
 
 /// Conformance-window crop in luma samples, applied to reference coordinates.
 #[derive(Clone, Copy, Default)]
@@ -116,7 +132,7 @@ pub(crate) struct SaoCtb {
     cr: SaoComp,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Cell {
     pub(crate) depth: u8,
     decoded: bool,
@@ -144,11 +160,39 @@ pub(crate) struct Cell {
     pub(crate) qp: i32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Plane {
     pub w: usize,
     pub h: usize,
+    pub(crate) y_off: usize,
     pub data: Vec<u16>,
+}
+
+impl Plane {
+    fn prepare(&mut self, w: usize, h: usize) {
+        self.prepare_band(w, h, 0, h);
+    }
+
+    fn prepare_band(&mut self, w: usize, full_h: usize, y_off: usize, band_h: usize) {
+        let len = w * band_h;
+        self.w = w;
+        self.h = full_h;
+        self.y_off = y_off;
+        self.data.clear();
+        self.data.resize(len, 0);
+    }
+
+    #[inline(always)]
+    pub(crate) fn row(&self, y: usize) -> &[u16] {
+        let ry = y - self.y_off;
+        &self.data[ry * self.w..][..self.w]
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_mut(&mut self, y: usize) -> &mut [u16] {
+        let ry = y - self.y_off;
+        &mut self.data[ry * self.w..][..self.w]
+    }
 }
 
 #[derive(Clone)]
@@ -164,6 +208,7 @@ pub struct Frame {
     /// Motion field at 4x4 luma granularity, used by temporal prediction.
     pub(crate) mv: Vec<MvField>,
     pub(crate) mv_w: usize,
+    pub(crate) mv_y_off: usize,
     /// Reference picture POC selected by each motion field entry. Spec
     /// 8.5.3.2.9 builds RefPicListCol from the lists of the slice that contains
     /// the collocated block, so the POC must travel with the motion field
@@ -183,7 +228,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn new(w: usize, h: usize, chroma: u8, bit_depth: u8) -> Self {
+    pub(crate) fn new(w: usize, h: usize, chroma: u8, bit_depth: u8) -> Self {
         let (sx, sy) = match chroma {
             1 => (2, 2),
             2 => (2, 1),
@@ -199,25 +244,114 @@ impl Frame {
             y: Plane {
                 w,
                 h,
+                y_off: 0,
                 data: vec![0; w * h],
             },
             u: Plane {
                 w: cw,
                 h: ch,
+                y_off: 0,
                 data: vec![0; cw * ch],
             },
             v: Plane {
                 w: cw,
                 h: ch,
+                y_off: 0,
                 data: vec![0; cw * ch],
             },
             mv: vec![MvField::intra(); w.div_ceil(4) * h.div_ceil(4)],
             mv_w: w.div_ceil(4),
+            mv_y_off: 0,
             mv_ref_poc: vec![[i32::MIN; 2]; w.div_ceil(4) * h.div_ceil(4)],
             mv_ref_long: vec![[false; 2]; w.div_ceil(4) * h.div_ceil(4)],
             ref_lists: [Vec::new(), Vec::new()],
             block_qp: None,
         }
+    }
+
+    pub(crate) fn prepare(&mut self, w: usize, h: usize, chroma: u8, bit_depth: u8) {
+        let (sx, sy) = match chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let cw = w.div_ceil(sx);
+        let ch = h.div_ceil(sy);
+        self.width = w;
+        self.height = h;
+        self.bit_depth = bit_depth;
+        self.chroma = chroma;
+        self.y.prepare(w, h);
+        self.u.prepare(cw, ch);
+        self.v.prepare(cw, ch);
+        let mv_w = w.div_ceil(4);
+        let mv_len = mv_w * h.div_ceil(4);
+        self.mv_w = mv_w;
+        self.mv_y_off = 0;
+        self.mv.clear();
+        self.mv.resize(mv_len, MvField::intra());
+        self.mv_ref_poc.clear();
+        self.mv_ref_poc.resize(mv_len, [i32::MIN; 2]);
+        self.mv_ref_long.clear();
+        self.mv_ref_long.resize(mv_len, [false; 2]);
+        self.ref_lists[0].clear();
+        self.ref_lists[1].clear();
+        self.block_qp = None;
+    }
+
+    pub(crate) fn prepare_band(
+        &mut self,
+        w: usize,
+        h: usize,
+        chroma: u8,
+        bit_depth: u8,
+        y_off: usize,
+        y_band_h: usize,
+        cy_off: usize,
+        cy_band_h: usize,
+        mv_y_off: usize,
+        mv_band_h: usize,
+    ) {
+        let (sx, sy) = match chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let cw = w.div_ceil(sx);
+        let ch = h.div_ceil(sy);
+        self.width = w;
+        self.height = h;
+        self.bit_depth = bit_depth;
+        self.chroma = chroma;
+        self.y.prepare_band(w, h, y_off, y_band_h);
+        self.u.prepare_band(cw, ch, cy_off, cy_band_h);
+        self.v.prepare_band(cw, ch, cy_off, cy_band_h);
+        let mv_w = w.div_ceil(4);
+        let mv_len = mv_w * mv_band_h;
+        self.mv_w = mv_w;
+        self.mv_y_off = mv_y_off;
+        self.mv.clear();
+        self.mv.resize(mv_len, MvField::intra());
+        self.mv_ref_poc.clear();
+        self.mv_ref_poc.resize(mv_len, [i32::MIN; 2]);
+        self.mv_ref_long.clear();
+        self.mv_ref_long.resize(mv_len, [false; 2]);
+        self.block_qp = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&mut self) {
+        self.y.data.fill(0xDEAD);
+        self.u.data.fill(0xDEAD);
+        self.v.data.fill(0xDEAD);
+        let bogus_mv = MvField {
+            pred: 3,
+            ref_idx: [12, 13],
+            mv: [(0x5EADu16 as i16, -0x2153i16); 2],
+        };
+        self.mv.fill(bogus_mv);
+        self.mv_ref_poc.fill([0xDEAD; 2]);
+        self.mv_ref_long.fill([true; 2]);
     }
 
     pub(crate) fn max_sample(&self) -> i32 {
@@ -289,6 +423,37 @@ fn scan_type(mode: u8, n: usize, is_chroma: bool, max_w: usize, max_h: usize) ->
     } else {
         ScanType::Diag
     }
+}
+
+fn cached_scan_grouped(n: usize, ty: ScanType) -> &'static [u32] {
+    static TABLES: OnceLock<[[Vec<u32>; 3]; 4]> = OnceLock::new();
+    let all = TABLES.get_or_init(|| {
+        [4usize, 8, 16, 32].map(|sz| {
+            [ScanType::Diag, ScanType::Hor, ScanType::Ver].map(|t| scan_grouped(sz, sz, t))
+        })
+    });
+    let idx_n = (n.trailing_zeros() - 2) as usize;
+    let idx_t = match ty {
+        ScanType::Diag => 0,
+        ScanType::Hor => 1,
+        ScanType::Ver => 2,
+    };
+    &all[idx_n][idx_t]
+}
+
+fn cached_scan_cg(cg_n: usize, ty: ScanType) -> &'static [u32] {
+    static TABLES: OnceLock<[[Vec<u32>; 3]; 4]> = OnceLock::new();
+    let all = TABLES.get_or_init(|| {
+        [1usize, 2, 4, 8]
+            .map(|sz| [ScanType::Diag, ScanType::Hor, ScanType::Ver].map(|t| scan_order(sz, sz, t)))
+    });
+    let idx_n = cg_n.trailing_zeros() as usize;
+    let idx_t = match ty {
+        ScanType::Diag => 0,
+        ScanType::Hor => 1,
+        ScanType::Ver => 2,
+    };
+    &all[idx_n][idx_t]
 }
 
 fn scan_order(w: usize, h: usize, ty: ScanType) -> Vec<u32> {
@@ -449,12 +614,13 @@ fn sig_ctx(
     set + offset
 }
 
-pub struct PictureDecoder<'a> {
+pub struct PictureDecoder {
     pub frame: Frame,
-    sps: &'a Sps,
-    pps: &'a Pps,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
     cells: Vec<Cell>,
     cell_w: usize,
+    cell_y_off: usize,
     ctu: usize,
     max_depth: u32,
     ctu_w: usize,
@@ -543,6 +709,171 @@ pub struct PictureDecoder<'a> {
     num_ref_l0: usize,
     num_ref_l1: usize,
     mc: McScratch,
+    tu: Box<TuScratch>,
+    has_unfiltered: bool,
+    unfiltered_y: Vec<u16>,
+    unfiltered_u: Vec<u16>,
+    unfiltered_v: Vec<u16>,
+    sao_src_y: Plane,
+    sao_src_u: Plane,
+    sao_src_v: Plane,
+    sao_comps: Vec<(SaoComp, SaoComp, SaoComp)>,
+    qps_scratch: Vec<i32>,
+}
+
+struct TuScratch {
+    coeff: [i32; 1024],
+    coeff_u: [i32; 1024],
+    coeff_v: [i32; 1024],
+    dq: [i32; 1024],
+    res: [i32; 1024],
+    res_u: [i32; 1024],
+    res_v: [i32; 1024],
+    pred: [i32; 1024],
+    pred_u: [i32; 1024],
+    pred_v: [i32; 1024],
+}
+
+impl Default for TuScratch {
+    fn default() -> Self {
+        Self {
+            coeff: [0; 1024],
+            coeff_u: [0; 1024],
+            coeff_v: [0; 1024],
+            dq: [0; 1024],
+            res: [0; 1024],
+            res_u: [0; 1024],
+            res_v: [0; 1024],
+            pred: [0; 1024],
+            pred_u: [0; 1024],
+            pred_v: [0; 1024],
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Workspace {
+    cells: Vec<Cell>,
+    sao: Vec<SaoCtb>,
+    tiles: Vec<(usize, usize, usize, usize)>,
+    tile_of: Vec<u8>,
+    ctb_disabled: Vec<bool>,
+    ctb_beta: Vec<i8>,
+    ctb_tc: Vec<i8>,
+    ctb_lf_slices: Vec<bool>,
+    ctb_sao_l: Vec<bool>,
+    ctb_sao_c: Vec<bool>,
+    ctb_slice_start: Vec<u32>,
+    luma_res: Vec<i32>,
+    mc: McScratch,
+    tu: Box<TuScratch>,
+    unfiltered_y: Vec<u16>,
+    unfiltered_u: Vec<u16>,
+    unfiltered_v: Vec<u16>,
+    sao_src_y: Plane,
+    sao_src_u: Plane,
+    sao_src_v: Plane,
+    sao_comps: Vec<(SaoComp, SaoComp, SaoComp)>,
+    qps_scratch: Vec<i32>,
+}
+
+#[derive(Default)]
+pub(crate) struct BandOutput {
+    order: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    cx0: usize,
+    cx1: usize,
+    cy0: usize,
+    cy1: usize,
+    gx0: usize,
+    gx1: usize,
+    gy0: usize,
+    gy1: usize,
+    tx0: usize,
+    tx1: usize,
+    ty0: usize,
+    ty1: usize,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
+    mv: Vec<MvField>,
+    mv_ref_poc: Vec<[i32; 2]>,
+    mv_ref_long: Vec<[bool; 2]>,
+    cells: Vec<Cell>,
+    sao: Vec<SaoCtb>,
+    ctb_disabled: Vec<bool>,
+    ctb_beta: Vec<i8>,
+    ctb_tc: Vec<i8>,
+    ctb_lf_slices: Vec<bool>,
+    ctb_sao_l: Vec<bool>,
+    ctb_sao_c: Vec<bool>,
+    ctb_slice_start: Vec<u32>,
+    has_unfiltered: bool,
+    early_end: Option<([u8; cabac::CONTEXTS], [u32; 4])>,
+    end_state: Option<([u8; cabac::CONTEXTS], [u32; 4])>,
+    wpp_sync: Option<([u8; cabac::CONTEXTS], [u32; 4])>,
+    prev_ctb: Option<usize>,
+    last_ctb: Option<usize>,
+    slice_qp: i32,
+    ref_qp: i32,
+    last_cu_qp: i32,
+    dqp_pending: bool,
+    qg_fresh: bool,
+    qg_ref_qp: i32,
+}
+
+#[derive(Default)]
+pub(crate) struct FramePool {
+    pub(crate) frames: Vec<Frame>,
+    workspaces: Vec<Workspace>,
+    band_workers: Vec<(Frame, Workspace)>,
+    band_outputs: Vec<BandOutput>,
+}
+
+impl FramePool {
+    pub(crate) fn take(&mut self) -> (Frame, Workspace) {
+        (
+            self.frames.pop().unwrap_or_else(|| Frame::new(0, 0, 1, 8)),
+            self.workspaces.pop().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn put_workspace(&mut self, work: Workspace) {
+        if self.workspaces.len() < 8 {
+            self.workspaces.push(work);
+        }
+    }
+
+    pub(crate) fn put_frame(&mut self, frame: Frame) {
+        if self.frames.len() < 16 {
+            self.frames.push(frame);
+        }
+    }
+
+    fn take_band_worker(&mut self) -> (Frame, Workspace) {
+        self.band_workers
+            .pop()
+            .unwrap_or_else(|| (Frame::new(0, 0, 1, 8), Workspace::default()))
+    }
+
+    fn put_band_worker(&mut self, frame: Frame, work: Workspace) {
+        if self.band_workers.len() < 16 {
+            self.band_workers.push((frame, work));
+        }
+    }
+
+    fn take_band_output(&mut self) -> BandOutput {
+        self.band_outputs.pop().unwrap_or_default()
+    }
+
+    fn put_band_output(&mut self, out: BandOutput) {
+        if self.band_outputs.len() < 64 {
+            self.band_outputs.push(out);
+        }
+    }
 }
 
 /// Buffers reused by every prediction unit of a picture, so motion
@@ -556,8 +887,95 @@ struct McScratch {
     pad: Vec<u16>,
 }
 
-impl<'a> PictureDecoder<'a> {
-    pub fn new(sps: &'a Sps, pps: &'a Pps) -> Result<Self> {
+struct BandSliceMeta {
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+    tiles: Vec<(usize, usize, usize, usize)>,
+    tile_of: Vec<u8>,
+    refs: [Option<RefPic>; 16],
+    before: Vec<u8>,
+    after: Vec<u8>,
+    lt: Vec<u8>,
+    list0: Vec<RefEntry>,
+    list1: Vec<RefEntry>,
+    collocated: Option<RefEntry>,
+    current_poc: i32,
+    ctu: usize,
+    max_depth: u32,
+    ctu_w: usize,
+    ctu_h: usize,
+    pic_w: usize,
+    pic_h: usize,
+    cell_w: usize,
+    qp: i32,
+    cb_qp_offset: i32,
+    cr_qp_offset: i32,
+    slice_cu_chroma_qp: bool,
+    slice_type: u8,
+    slice_start: usize,
+    slice_cur_start: usize,
+    mvd_l1_zero: bool,
+    collocated_from_l0: bool,
+    temporal_mvp: bool,
+    max_merge: u32,
+    weighted: bool,
+    weight_l0: Weight,
+    weight_l1: Weight,
+    num_ref_l0: usize,
+    num_ref_l1: usize,
+    cabac_init: bool,
+    sao_luma: bool,
+    sao_chroma: bool,
+    deblocking_disabled: bool,
+    beta_offset_div2: i8,
+    tc_offset_div2: i8,
+    loop_filter_across_slices: bool,
+}
+
+struct WppRowState {
+    done_ctbs: usize,
+    early_stop: bool,
+    wpp_sync: Option<([u8; cabac::CONTEXTS], [u32; 4])>,
+    y_bot: Vec<u16>,
+    u_bot: Vec<u16>,
+    v_bot: Vec<u16>,
+    cells_bot: Vec<Cell>,
+    sao_row: Vec<SaoCtb>,
+    slice_start_row: Vec<u32>,
+}
+
+struct WppAbortGuard {
+    aborted: Arc<AtomicBool>,
+    rows: Arc<Vec<(Mutex<WppRowState>, Condvar)>>,
+    active: bool,
+}
+
+impl Drop for WppAbortGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.aborted.store(true, Ordering::Release);
+            for (lock, cvar) in self.rows.iter() {
+                if let Ok(mut st) = lock.lock() {
+                    st.early_stop = true;
+                }
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+impl PictureDecoder {
+    #[cfg(test)]
+    pub fn new(sps: Arc<Sps>, pps: Arc<Pps>) -> Result<Self> {
+        Self::with_workspace(sps, pps, Frame::new(0, 0, 1, 8), Workspace::default())
+    }
+
+    pub(crate) fn with_workspace(
+        sps: Arc<Sps>,
+        pps: Arc<Pps>,
+        mut frame: Frame,
+        mut work: Workspace,
+    ) -> Result<Self> {
         let pic_w = sps.data.pic_width_in_luma_samples as usize;
         let pic_h = sps.data.pic_height_in_luma_samples as usize;
         if debug_flag!("RPV_HVCTRACE") {
@@ -608,7 +1026,8 @@ impl<'a> PictureDecoder<'a> {
         let cell_w = pic_w.div_ceil(4);
         let ctu_w = pic_w.div_ceil(ctu);
         let ctu_h = pic_h.div_ceil(ctu);
-        let mut tiles = Vec::new();
+        let mut tiles = std::mem::take(&mut work.tiles);
+        tiles.clear();
         if pps.data.flags.tiles_enabled_flag() != 0 {
             let cols = pps.data.num_tile_columns_minus1 as usize + 1;
             let rows = pps.data.num_tile_rows_minus1 as usize + 1;
@@ -660,7 +1079,9 @@ impl<'a> PictureDecoder<'a> {
                 pps.data.flags.loop_filter_across_tiles_enabled_flag()
             );
         }
-        let mut tile_of = vec![0u8; ctu_w * ctu_h];
+        let mut tile_of = std::mem::take(&mut work.tile_of);
+        tile_of.clear();
+        tile_of.resize(ctu_w * ctu_h, 0);
         for (i, &(tx, ty, tw, th)) in tiles.iter().enumerate() {
             for y in ty..ty + th {
                 for x in tx..tx + tw {
@@ -668,16 +1089,40 @@ impl<'a> PictureDecoder<'a> {
                 }
             }
         }
+        frame.prepare(pic_w, pic_h, sps.chroma, sps.depth);
+        let cell_count = cell_w * pic_h.div_ceil(4);
+        work.cells.clear();
+        work.cells.resize(cell_count, Cell::default());
+        let ctb_count = ctu_w * ctu_h;
+        work.sao.clear();
+        work.sao.resize(ctb_count, SaoCtb::default());
+        work.ctb_disabled.clear();
+        work.ctb_disabled.resize(ctb_count, false);
+        work.ctb_beta.clear();
+        work.ctb_beta.resize(ctb_count, 0);
+        work.ctb_tc.clear();
+        work.ctb_tc.resize(ctb_count, 0);
+        work.ctb_lf_slices.clear();
+        work.ctb_lf_slices.resize(ctb_count, true);
+        work.ctb_sao_l.clear();
+        work.ctb_sao_l.resize(ctb_count, false);
+        work.ctb_sao_c.clear();
+        work.ctb_sao_c.resize(ctb_count, false);
+        work.ctb_slice_start.clear();
+        work.ctb_slice_start.resize(ctb_count, u32::MAX);
+        work.luma_res.clear();
+        let max_depth = sps.data.log2_diff_max_min_luma_coding_block_size as u32;
         Ok(Self {
-            frame: Frame::new(pic_w, pic_h, sps.chroma, sps.depth),
+            frame,
             sps,
             pps,
-            cells: vec![Cell::default(); cell_w * pic_h.div_ceil(4)],
+            cells: work.cells,
             cell_w,
+            cell_y_off: 0,
             ctu,
-            max_depth: sps.data.log2_diff_max_min_luma_coding_block_size as u32,
+            max_depth,
             ctu_w,
-            ctu_h: pic_h.div_ceil(ctu),
+            ctu_h,
             pic_w,
             pic_h,
             slice_qp: 26,
@@ -689,7 +1134,7 @@ impl<'a> PictureDecoder<'a> {
             cu_chroma_qp_adj_coded: false,
             cu_cb_adj: 0,
             cu_cr_adj: 0,
-            sao: vec![SaoCtb::default(); ctu_w * pic_h.div_ceil(ctu)],
+            sao: work.sao,
             tiles,
             tile_of,
             last_slice_end: None,
@@ -702,20 +1147,20 @@ impl<'a> PictureDecoder<'a> {
             last_cu_qp: 26,
             qg_fresh: false,
             qg_ref_qp: 26,
-            luma_res: Vec::new(),
+            luma_res: work.luma_res,
             cur_cu_x: 0,
             cur_cu_y: 0,
             cur_cu_size: 0,
             next_pu: 0,
             next_tu: 0,
             tq_flag: false,
-            ctb_disabled: vec![false; ctu_w * ctu_h],
-            ctb_beta: vec![0; ctu_w * ctu_h],
-            ctb_tc: vec![0; ctu_w * ctu_h],
-            ctb_lf_slices: vec![true; ctu_w * ctu_h],
-            ctb_sao_l: vec![false; ctu_w * ctu_h],
-            ctb_sao_c: vec![false; ctu_w * ctu_h],
-            ctb_slice_start: vec![u32::MAX; ctu_w * ctu_h],
+            ctb_disabled: work.ctb_disabled,
+            ctb_beta: work.ctb_beta,
+            ctb_tc: work.ctb_tc,
+            ctb_lf_slices: work.ctb_lf_slices,
+            ctb_sao_l: work.ctb_sao_l,
+            ctb_sao_c: work.ctb_sao_c,
+            ctb_slice_start: work.ctb_slice_start,
             current_poc: 0,
             refs: std::array::from_fn(|_| None),
             before: Vec::new(),
@@ -737,8 +1182,48 @@ impl<'a> PictureDecoder<'a> {
             collocated_from_l0: true,
             num_ref_l0: 1,
             num_ref_l1: 1,
-            mc: McScratch::default(),
+            mc: work.mc,
+            tu: work.tu,
+            has_unfiltered: false,
+            unfiltered_y: work.unfiltered_y,
+            unfiltered_u: work.unfiltered_u,
+            unfiltered_v: work.unfiltered_v,
+            sao_src_y: work.sao_src_y,
+            sao_src_u: work.sao_src_u,
+            sao_src_v: work.sao_src_v,
+            sao_comps: work.sao_comps,
+            qps_scratch: work.qps_scratch,
         })
+    }
+
+    pub(crate) fn into_parts(self) -> (Frame, Workspace) {
+        (
+            self.frame,
+            Workspace {
+                cells: self.cells,
+                sao: self.sao,
+                tiles: self.tiles,
+                tile_of: self.tile_of,
+                ctb_disabled: self.ctb_disabled,
+                ctb_beta: self.ctb_beta,
+                ctb_tc: self.ctb_tc,
+                ctb_lf_slices: self.ctb_lf_slices,
+                ctb_sao_l: self.ctb_sao_l,
+                ctb_sao_c: self.ctb_sao_c,
+                ctb_slice_start: self.ctb_slice_start,
+                luma_res: self.luma_res,
+                mc: self.mc,
+                tu: self.tu,
+                unfiltered_y: self.unfiltered_y,
+                unfiltered_u: self.unfiltered_u,
+                unfiltered_v: self.unfiltered_v,
+                sao_src_y: self.sao_src_y,
+                sao_src_u: self.sao_src_u,
+                sao_src_v: self.sao_src_v,
+                sao_comps: self.sao_comps,
+                qps_scratch: self.qps_scratch,
+            },
+        )
     }
 
     pub fn begin_picture(&mut self, poc: i32, _decoding_poc: i32) {
@@ -747,6 +1232,7 @@ impl<'a> PictureDecoder<'a> {
         self.wpp_sync = None;
         self.prev_ctb = None;
         self.last_ctb = None;
+        self.has_unfiltered = false;
     }
 
     pub fn set_references(&mut self, refs: PictureRefs) {
@@ -803,7 +1289,13 @@ impl<'a> PictureDecoder<'a> {
         out
     }
 
-    pub fn decode_slice(&mut self, slice: &Slice, data: &[u8]) -> Result<()> {
+    pub(crate) fn decode_slice_with_pool(
+        &mut self,
+        slice: &Slice,
+        data: &[u8],
+        intra_pool: Option<(&rpv_core::pool::WorkerPool, usize)>,
+        frame_pool: Option<&Arc<Mutex<FramePool>>>,
+    ) -> Result<()> {
         let qp_bd = self.frame.qp_offset();
         let qp = (26 + i32::from(self.pps.data.init_qp_minus26) + slice.qp_delta).clamp(-qp_bd, 51);
         self.slice_qp = qp;
@@ -863,11 +1355,7 @@ impl<'a> PictureDecoder<'a> {
         } else {
             None
         };
-        let extra: usize = std::env::var("RPV_OFFSET_EXTRA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let offset = slice.header_bits / 8 + extra;
+        let offset = slice.header_bits / 8 + offset_extra();
         if debug_flag!("RPV_HVCTRACE") {
             eprintln!(
                 "SLICE header_bits={} offset={} len={} addr={} type={} dep={} lf={} cbq={} crq={} maxmerge={} qpdelta={} cuqpoff={} qplist={}",
@@ -911,6 +1399,14 @@ impl<'a> PictureDecoder<'a> {
         }
         let wpp = self.pps.data.flags.entropy_coding_sync_enabled_flag() != 0;
         if self.tiles.len() > 1 && !wpp {
+            if let Some((pool, threads)) = intra_pool
+                && threads > 1
+                && !slice.dependent
+                && slice.address == 0
+                && slice.entry_points.len() == self.tiles.len() - 1
+            {
+                return self.decode_tiles_parallel(slice, data, offset, pool, threads, frame_pool);
+            }
             // Each tile is an independent CABAC substream decoded in raster
             // order. A CTU that ends the slice segment is not followed by an
             // end-of-slice bin; a CTU that closes a tile instead is followed
@@ -1000,6 +1496,17 @@ impl<'a> PictureDecoder<'a> {
             return Ok(());
         }
         if wpp {
+            if let Some((pool, threads)) = intra_pool
+                && threads > 1
+                && self.tiles.len() == 1
+                && !slice.dependent
+                && slice.address == 0
+                && self.ctu_w >= 2
+                && self.ctu_h >= 2
+                && slice.entry_points.len() == self.ctu_h - 1
+            {
+                return self.decode_wpp_parallel(slice, data, offset, pool, threads, frame_pool);
+            }
             // With WPP every CTU row of a tile is a separate CABAC substream.
             // Each row restarts the arithmetic decoder and the context tables,
             // then synchronises with the second CTU of the row above when the
@@ -1139,6 +1646,1052 @@ impl<'a> PictureDecoder<'a> {
         Ok(())
     }
 
+    fn band_slice_meta(&self, slice: &Slice) -> Arc<BandSliceMeta> {
+        Arc::new(BandSliceMeta {
+            sps: Arc::clone(&self.sps),
+            pps: Arc::clone(&self.pps),
+            tiles: self.tiles.clone(),
+            tile_of: self.tile_of.clone(),
+            refs: self.refs.clone(),
+            before: self.before.clone(),
+            after: self.after.clone(),
+            lt: self.lt.clone(),
+            list0: self.list0.clone(),
+            list1: self.list1.clone(),
+            collocated: self.collocated,
+            current_poc: self.current_poc,
+            ctu: self.ctu,
+            max_depth: self.max_depth,
+            ctu_w: self.ctu_w,
+            ctu_h: self.ctu_h,
+            pic_w: self.pic_w,
+            pic_h: self.pic_h,
+            cell_w: self.cell_w,
+            qp: self.slice_qp,
+            cb_qp_offset: self.cb_qp_offset,
+            cr_qp_offset: self.cr_qp_offset,
+            slice_cu_chroma_qp: self.slice_cu_chroma_qp,
+            slice_type: self.slice_type,
+            slice_start: self.slice_start,
+            slice_cur_start: self.slice_cur_start,
+            mvd_l1_zero: self.mvd_l1_zero,
+            collocated_from_l0: self.collocated_from_l0,
+            temporal_mvp: self.temporal_mvp,
+            max_merge: self.max_merge,
+            weighted: self.weighted,
+            weight_l0: self.weight_l0.clone(),
+            weight_l1: self.weight_l1.clone(),
+            num_ref_l0: self.num_ref_l0,
+            num_ref_l1: self.num_ref_l1,
+            cabac_init: slice.cabac_init,
+            sao_luma: slice.sao_luma,
+            sao_chroma: slice.sao_chroma,
+            deblocking_disabled: slice.deblocking_disabled,
+            beta_offset_div2: slice.beta_offset_div2,
+            tc_offset_div2: slice.tc_offset_div2,
+            loop_filter_across_slices: slice.loop_filter_across_slices,
+        })
+    }
+
+    fn prepare_band_decoder(
+        meta: &BandSliceMeta,
+        mut frame: Frame,
+        mut work: Workspace,
+        y_off: usize,
+        y_band_h: usize,
+        cy_off: usize,
+        cy_band_h: usize,
+        cell_y_off: usize,
+        cell_band_h: usize,
+        mv_y_off: usize,
+        mv_band_h: usize,
+        base_id: u32,
+    ) -> Self {
+        frame.prepare_band(
+            meta.pic_w,
+            meta.pic_h,
+            meta.sps.chroma,
+            meta.sps.depth,
+            y_off,
+            y_band_h,
+            cy_off,
+            cy_band_h,
+            mv_y_off,
+            mv_band_h,
+        );
+        frame.ref_lists[0].clear();
+        frame.ref_lists[0].extend(meta.list0.iter().map(|r| (r.poc, r.long)));
+        frame.ref_lists[1].clear();
+        frame.ref_lists[1].extend(meta.list1.iter().map(|r| (r.poc, r.long)));
+        let cell_count = meta.cell_w * cell_band_h;
+        work.cells.clear();
+        work.cells.resize(cell_count, Cell::default());
+        let ctb_count = meta.ctu_w * meta.ctu_h;
+        work.sao.clear();
+        work.sao.resize(ctb_count, SaoCtb::default());
+        work.tiles.clear();
+        work.tiles.extend_from_slice(&meta.tiles);
+        work.tile_of.clear();
+        work.tile_of.extend_from_slice(&meta.tile_of);
+        work.ctb_disabled.clear();
+        work.ctb_disabled.resize(ctb_count, false);
+        work.ctb_beta.clear();
+        work.ctb_beta.resize(ctb_count, 0);
+        work.ctb_tc.clear();
+        work.ctb_tc.resize(ctb_count, 0);
+        work.ctb_lf_slices.clear();
+        work.ctb_lf_slices.resize(ctb_count, true);
+        work.ctb_sao_l.clear();
+        work.ctb_sao_l.resize(ctb_count, false);
+        work.ctb_sao_c.clear();
+        work.ctb_sao_c.resize(ctb_count, false);
+        work.ctb_slice_start.clear();
+        work.ctb_slice_start.resize(ctb_count, u32::MAX);
+        work.luma_res.clear();
+        Self {
+            frame,
+            sps: Arc::clone(&meta.sps),
+            pps: Arc::clone(&meta.pps),
+            cells: work.cells,
+            cell_w: meta.cell_w,
+            cell_y_off,
+            ctu: meta.ctu,
+            max_depth: meta.max_depth,
+            ctu_w: meta.ctu_w,
+            ctu_h: meta.ctu_h,
+            pic_w: meta.pic_w,
+            pic_h: meta.pic_h,
+            slice_qp: meta.qp,
+            ref_qp: meta.qp,
+            dqp_pending: false,
+            cb_qp_offset: meta.cb_qp_offset,
+            cr_qp_offset: meta.cr_qp_offset,
+            slice_cu_chroma_qp: meta.slice_cu_chroma_qp,
+            cu_chroma_qp_adj_coded: false,
+            cu_cb_adj: 0,
+            cu_cr_adj: 0,
+            sao: work.sao,
+            tiles: work.tiles,
+            tile_of: work.tile_of,
+            last_slice_end: None,
+            wpp_sync: None,
+            slice_start: meta.slice_start,
+            slice_cur_start: meta.slice_cur_start,
+            prev_ctb: None,
+            last_ctb: None,
+            nominal_qp: meta.qp,
+            last_cu_qp: meta.qp,
+            qg_fresh: false,
+            qg_ref_qp: meta.qp,
+            luma_res: work.luma_res,
+            cur_cu_x: 0,
+            cur_cu_y: 0,
+            cur_cu_size: 0,
+            next_pu: base_id,
+            next_tu: base_id,
+            tq_flag: false,
+            ctb_disabled: work.ctb_disabled,
+            ctb_beta: work.ctb_beta,
+            ctb_tc: work.ctb_tc,
+            ctb_lf_slices: work.ctb_lf_slices,
+            ctb_sao_l: work.ctb_sao_l,
+            ctb_sao_c: work.ctb_sao_c,
+            ctb_slice_start: work.ctb_slice_start,
+            current_poc: meta.current_poc,
+            refs: meta.refs.clone(),
+            before: meta.before.clone(),
+            after: meta.after.clone(),
+            lt: meta.lt.clone(),
+            slice_type: meta.slice_type,
+            list0: meta.list0.clone(),
+            list1: meta.list1.clone(),
+            temporal_mvp: meta.temporal_mvp,
+            collocated: meta.collocated,
+            max_merge: meta.max_merge,
+            weighted: meta.weighted,
+            weight_l0: meta.weight_l0.clone(),
+            weight_l1: meta.weight_l1.clone(),
+            cu_skip: false,
+            last_merge: false,
+            part_mode_last: 0,
+            mvd_l1_zero: meta.mvd_l1_zero,
+            collocated_from_l0: meta.collocated_from_l0,
+            num_ref_l0: meta.num_ref_l0,
+            num_ref_l1: meta.num_ref_l1,
+            mc: work.mc,
+            tu: work.tu,
+            has_unfiltered: false,
+            unfiltered_y: work.unfiltered_y,
+            unfiltered_u: work.unfiltered_u,
+            unfiltered_v: work.unfiltered_v,
+            sao_src_y: work.sao_src_y,
+            sao_src_u: work.sao_src_u,
+            sao_src_v: work.sao_src_v,
+            sao_comps: work.sao_comps,
+            qps_scratch: work.qps_scratch,
+        }
+    }
+
+    fn pack_band_output(
+        &self,
+        out: &mut BandOutput,
+        order: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        tx0: usize,
+        tx1: usize,
+        ty0: usize,
+        ty1: usize,
+        early_end: Option<([u8; cabac::CONTEXTS], [u32; 4])>,
+        end_state: Option<([u8; cabac::CONTEXTS], [u32; 4])>,
+    ) {
+        let (sx, sy) = self.frame.chroma_subsampling();
+        let cx0 = x0 / sx;
+        let cx1 = x1.div_ceil(sx);
+        let cy0 = y0 / sy;
+        let cy1 = y1.div_ceil(sy);
+        let gx0 = x0 / 4;
+        let gx1 = x1.div_ceil(4);
+        let gy0 = y0 / 4;
+        let gy1 = y1.div_ceil(4);
+        out.order = order;
+        out.x0 = x0;
+        out.x1 = x1;
+        out.y0 = y0;
+        out.y1 = y1;
+        out.cx0 = cx0;
+        out.cx1 = cx1;
+        out.cy0 = cy0;
+        out.cy1 = cy1;
+        out.gx0 = gx0;
+        out.gx1 = gx1;
+        out.gy0 = gy0;
+        out.gy1 = gy1;
+        out.tx0 = tx0;
+        out.tx1 = tx1;
+        out.ty0 = ty0;
+        out.ty1 = ty1;
+        out.has_unfiltered = self.has_unfiltered;
+        out.early_end = early_end;
+        out.end_state = end_state;
+        out.wpp_sync = self.wpp_sync;
+        out.prev_ctb = self.prev_ctb;
+        out.last_ctb = self.last_ctb;
+        out.slice_qp = self.slice_qp;
+        out.ref_qp = self.ref_qp;
+        out.last_cu_qp = self.last_cu_qp;
+        out.dqp_pending = self.dqp_pending;
+        out.qg_fresh = self.qg_fresh;
+        out.qg_ref_qp = self.qg_ref_qp;
+        out.y.clear();
+        for y in y0..y1 {
+            out.y.extend_from_slice(&self.frame.y.row(y)[x0..x1]);
+        }
+        out.u.clear();
+        out.v.clear();
+        for cy in cy0..cy1 {
+            out.u.extend_from_slice(&self.frame.u.row(cy)[cx0..cx1]);
+            out.v.extend_from_slice(&self.frame.v.row(cy)[cx0..cx1]);
+        }
+        out.cells.clear();
+        out.mv.clear();
+        out.mv_ref_poc.clear();
+        out.mv_ref_long.clear();
+        for gy in gy0..gy1 {
+            let cell_rel = (gy - self.cell_y_off) * self.cell_w;
+            out.cells
+                .extend_from_slice(&self.cells[cell_rel + gx0..cell_rel + gx1]);
+            let mv_rel = (gy - self.frame.mv_y_off) * self.frame.mv_w;
+            out.mv
+                .extend_from_slice(&self.frame.mv[mv_rel + gx0..mv_rel + gx1]);
+            out.mv_ref_poc
+                .extend_from_slice(&self.frame.mv_ref_poc[mv_rel + gx0..mv_rel + gx1]);
+            out.mv_ref_long
+                .extend_from_slice(&self.frame.mv_ref_long[mv_rel + gx0..mv_rel + gx1]);
+        }
+        out.sao.clear();
+        out.ctb_disabled.clear();
+        out.ctb_beta.clear();
+        out.ctb_tc.clear();
+        out.ctb_lf_slices.clear();
+        out.ctb_sao_l.clear();
+        out.ctb_sao_c.clear();
+        out.ctb_slice_start.clear();
+        for ty in ty0..ty1 {
+            let base = ty * self.ctu_w;
+            out.sao.extend_from_slice(&self.sao[base + tx0..base + tx1]);
+            out.ctb_disabled
+                .extend_from_slice(&self.ctb_disabled[base + tx0..base + tx1]);
+            out.ctb_beta
+                .extend_from_slice(&self.ctb_beta[base + tx0..base + tx1]);
+            out.ctb_tc
+                .extend_from_slice(&self.ctb_tc[base + tx0..base + tx1]);
+            out.ctb_lf_slices
+                .extend_from_slice(&self.ctb_lf_slices[base + tx0..base + tx1]);
+            out.ctb_sao_l
+                .extend_from_slice(&self.ctb_sao_l[base + tx0..base + tx1]);
+            out.ctb_sao_c
+                .extend_from_slice(&self.ctb_sao_c[base + tx0..base + tx1]);
+            out.ctb_slice_start
+                .extend_from_slice(&self.ctb_slice_start[base + tx0..base + tx1]);
+        }
+    }
+
+    fn merge_band_output(&mut self, band: &BandOutput) {
+        let rw = band.x1 - band.x0;
+        let cw = band.cx1 - band.cx0;
+        let gw = band.gx1 - band.gx0;
+        let tw = band.tx1 - band.tx0;
+        if band.early_end.is_none() {
+            for (i, y) in (band.y0..band.y1).enumerate() {
+                self.frame.y.row_mut(y)[band.x0..band.x1]
+                    .copy_from_slice(&band.y[i * rw..(i + 1) * rw]);
+            }
+            for (i, cy) in (band.cy0..band.cy1).enumerate() {
+                self.frame.u.row_mut(cy)[band.cx0..band.cx1]
+                    .copy_from_slice(&band.u[i * cw..(i + 1) * cw]);
+                self.frame.v.row_mut(cy)[band.cx0..band.cx1]
+                    .copy_from_slice(&band.v[i * cw..(i + 1) * cw]);
+            }
+            for (i, gy) in (band.gy0..band.gy1).enumerate() {
+                let cell_rel = (gy - self.cell_y_off) * self.cell_w;
+                self.cells[cell_rel + band.gx0..cell_rel + band.gx1]
+                    .copy_from_slice(&band.cells[i * gw..(i + 1) * gw]);
+                let mv_rel = (gy - self.frame.mv_y_off) * self.frame.mv_w;
+                self.frame.mv[mv_rel + band.gx0..mv_rel + band.gx1]
+                    .copy_from_slice(&band.mv[i * gw..(i + 1) * gw]);
+                self.frame.mv_ref_poc[mv_rel + band.gx0..mv_rel + band.gx1]
+                    .copy_from_slice(&band.mv_ref_poc[i * gw..(i + 1) * gw]);
+                self.frame.mv_ref_long[mv_rel + band.gx0..mv_rel + band.gx1]
+                    .copy_from_slice(&band.mv_ref_long[i * gw..(i + 1) * gw]);
+            }
+            for (i, ty) in (band.ty0..band.ty1).enumerate() {
+                let base = ty * self.ctu_w;
+                let s0 = i * tw;
+                let s1 = s0 + tw;
+                self.sao[base + band.tx0..base + band.tx1].copy_from_slice(&band.sao[s0..s1]);
+                self.ctb_disabled[base + band.tx0..base + band.tx1]
+                    .copy_from_slice(&band.ctb_disabled[s0..s1]);
+                self.ctb_beta[base + band.tx0..base + band.tx1]
+                    .copy_from_slice(&band.ctb_beta[s0..s1]);
+                self.ctb_tc[base + band.tx0..base + band.tx1].copy_from_slice(&band.ctb_tc[s0..s1]);
+                self.ctb_lf_slices[base + band.tx0..base + band.tx1]
+                    .copy_from_slice(&band.ctb_lf_slices[s0..s1]);
+                self.ctb_sao_l[base + band.tx0..base + band.tx1]
+                    .copy_from_slice(&band.ctb_sao_l[s0..s1]);
+                self.ctb_sao_c[base + band.tx0..base + band.tx1]
+                    .copy_from_slice(&band.ctb_sao_c[s0..s1]);
+                self.ctb_slice_start[base + band.tx0..base + band.tx1]
+                    .copy_from_slice(&band.ctb_slice_start[s0..s1]);
+            }
+        } else {
+            let (sx, sy) = self.frame.chroma_subsampling();
+            for (ri, ty) in (band.ty0..band.ty1).enumerate() {
+                for (ci, tx) in (band.tx0..band.tx1).enumerate() {
+                    let li = ri * tw + ci;
+                    if band.ctb_slice_start[li] == u32::MAX {
+                        continue;
+                    }
+                    let addr = ty * self.ctu_w + tx;
+                    self.sao[addr] = band.sao[li];
+                    self.ctb_disabled[addr] = band.ctb_disabled[li];
+                    self.ctb_beta[addr] = band.ctb_beta[li];
+                    self.ctb_tc[addr] = band.ctb_tc[li];
+                    self.ctb_lf_slices[addr] = band.ctb_lf_slices[li];
+                    self.ctb_sao_l[addr] = band.ctb_sao_l[li];
+                    self.ctb_sao_c[addr] = band.ctb_sao_c[li];
+                    self.ctb_slice_start[addr] = band.ctb_slice_start[li];
+                    let px0 = (tx * self.ctu).max(band.x0);
+                    let px1 = ((tx + 1) * self.ctu).min(band.x1);
+                    let py0 = (ty * self.ctu).max(band.y0);
+                    let py1 = ((ty + 1) * self.ctu).min(band.y1);
+                    for y in py0..py1 {
+                        let bi = (y - band.y0) * rw + (px0 - band.x0);
+                        self.frame.y.row_mut(y)[px0..px1]
+                            .copy_from_slice(&band.y[bi..bi + (px1 - px0)]);
+                    }
+                    let cpx0 = (px0 / sx).max(band.cx0);
+                    let cpx1 = px1.div_ceil(sx).min(band.cx1);
+                    let cpy0 = (py0 / sy).max(band.cy0);
+                    let cpy1 = py1.div_ceil(sy).min(band.cy1);
+                    for cy in cpy0..cpy1 {
+                        let bi = (cy - band.cy0) * cw + (cpx0 - band.cx0);
+                        self.frame.u.row_mut(cy)[cpx0..cpx1]
+                            .copy_from_slice(&band.u[bi..bi + (cpx1 - cpx0)]);
+                        self.frame.v.row_mut(cy)[cpx0..cpx1]
+                            .copy_from_slice(&band.v[bi..bi + (cpx1 - cpx0)]);
+                    }
+                    let gpx0 = (px0 / 4).max(band.gx0);
+                    let gpx1 = px1.div_ceil(4).min(band.gx1);
+                    let gpy0 = (py0 / 4).max(band.gy0);
+                    let gpy1 = py1.div_ceil(4).min(band.gy1);
+                    for gy in gpy0..gpy1 {
+                        let bi = (gy - band.gy0) * gw + (gpx0 - band.gx0);
+                        let gn = gpx1 - gpx0;
+                        let cell_rel = (gy - self.cell_y_off) * self.cell_w;
+                        self.cells[cell_rel + gpx0..cell_rel + gpx1]
+                            .copy_from_slice(&band.cells[bi..bi + gn]);
+                        let mv_rel = (gy - self.frame.mv_y_off) * self.frame.mv_w;
+                        self.frame.mv[mv_rel + gpx0..mv_rel + gpx1]
+                            .copy_from_slice(&band.mv[bi..bi + gn]);
+                        self.frame.mv_ref_poc[mv_rel + gpx0..mv_rel + gpx1]
+                            .copy_from_slice(&band.mv_ref_poc[bi..bi + gn]);
+                        self.frame.mv_ref_long[mv_rel + gpx0..mv_rel + gpx1]
+                            .copy_from_slice(&band.mv_ref_long[bi..bi + gn]);
+                    }
+                }
+            }
+            self.last_slice_end = band.early_end;
+            self.prev_ctb = band.prev_ctb;
+            self.last_ctb = band.last_ctb;
+            self.slice_qp = band.slice_qp;
+            self.ref_qp = band.ref_qp;
+            self.last_cu_qp = band.last_cu_qp;
+            self.dqp_pending = band.dqp_pending;
+            self.qg_fresh = band.qg_fresh;
+            self.qg_ref_qp = band.qg_ref_qp;
+        }
+        if band.wpp_sync.is_some() {
+            self.wpp_sync = band.wpp_sync;
+        }
+        self.has_unfiltered |= band.has_unfiltered;
+        if let Some(end) = band.end_state {
+            self.last_slice_end = Some(end);
+        }
+    }
+
+    fn decode_wpp_parallel(
+        &mut self,
+        slice: &Slice,
+        data: &[u8],
+        offset: usize,
+        pool: &rpv_core::pool::WorkerPool,
+        threads: usize,
+        frame_pool: Option<&Arc<Mutex<FramePool>>>,
+    ) -> Result<()> {
+        let meta = self.band_slice_meta(slice);
+        let shared_data: Arc<[u8]> = Arc::from(&data[offset..]);
+        let mut sub_bounds = Vec::with_capacity(self.ctu_h);
+        for row in 0..self.ctu_h {
+            let start = if row == 0 {
+                0
+            } else {
+                usize::try_from(slice.entry_points[row - 1]).unwrap_or(usize::MAX)
+            };
+            let end = slice
+                .entry_points
+                .get(row)
+                .map(|&v| v as usize)
+                .unwrap_or(shared_data.len());
+            if start >= shared_data.len() {
+                return Err(Error::Invalid("HEVC WPP payload offset".into()));
+            }
+            sub_bounds.push((start, end.min(shared_data.len())));
+        }
+        let sub_bounds: Arc<[(usize, usize)]> = Arc::from(sub_bounds);
+        let (sx, sy) = self.frame.chroma_subsampling();
+        let cw = self.frame.u.w;
+        let cell_w = self.cell_w;
+        let ctu_w = self.ctu_w;
+        let ctu_h = self.ctu_h;
+        let pic_w = self.pic_w;
+        let ctu = self.ctu;
+        let row_states: Arc<Vec<(Mutex<WppRowState>, Condvar)>> = Arc::new(
+            (0..ctu_h)
+                .map(|_| {
+                    (
+                        Mutex::new(WppRowState {
+                            done_ctbs: 0,
+                            early_stop: false,
+                            wpp_sync: None,
+                            y_bot: vec![0; pic_w],
+                            u_bot: vec![0; cw],
+                            v_bot: vec![0; cw],
+                            cells_bot: vec![Cell::default(); cell_w],
+                            sao_row: vec![SaoCtb::default(); ctu_w],
+                            slice_start_row: vec![u32::MAX; ctu_w],
+                        }),
+                        Condvar::new(),
+                    )
+                })
+                .collect(),
+        );
+        let first_early = Arc::new(AtomicUsize::new(usize::MAX));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let cells_per_ctb = (ctu / 4) * (ctu / 4);
+        let span = u32::try_from(ctu_w * cells_per_ctb + 64).unwrap_or(1 << 18);
+        let id_base0 = self.next_pu.max(self.next_tu);
+        let nworkers = threads.min(ctu_h).max(1);
+        let owned_pool;
+        let active_pool = match frame_pool {
+            Some(p) => Arc::clone(p),
+            None => {
+                owned_pool = Arc::new(Mutex::new(FramePool::default()));
+                owned_pool
+            }
+        };
+
+        let first_early_out = Arc::clone(&first_early);
+        let active_pool_out = Arc::clone(&active_pool);
+
+        let run_worker = move |wid: usize| -> Vec<(usize, Result<Option<BandOutput>>)> {
+            let guard = WppAbortGuard {
+                aborted: Arc::clone(&aborted),
+                rows: Arc::clone(&row_states),
+                active: true,
+            };
+            let assigned_count = (ctu_h - wid).div_ceil(nworkers);
+            let (frame, work, mut out_pool) = {
+                let mut g = active_pool.lock().unwrap_or_else(|e| e.into_inner());
+                let (f, w) = g.take_band_worker();
+                let outs = (0..assigned_count)
+                    .map(|_| g.take_band_output())
+                    .collect::<Vec<_>>();
+                (f, w, outs)
+            };
+            let mut dec_slot = Some((frame, work));
+            let mut results = Vec::with_capacity(assigned_count);
+            for yy in (wid..ctu_h).step_by(nworkers) {
+                if first_early.load(Ordering::Acquire) < yy || aborted.load(Ordering::Acquire) {
+                    if let Ok(mut st) = row_states[yy].0.lock() {
+                        st.early_stop = true;
+                        row_states[yy].1.notify_all();
+                    }
+                    results.push((yy, Ok(None)));
+                    continue;
+                }
+                let (f, w) = dec_slot.take().unwrap();
+                let y0 = yy * ctu;
+                let y1 = ((yy + 1) * ctu).min(meta.pic_h);
+                let y_off = if yy == 0 { 0 } else { y0 - 1 };
+                let cy0 = y0 / sy;
+                let cy1 = y1.div_ceil(sy);
+                let cy_off = if yy == 0 { 0 } else { cy0 - 1 };
+                let gy0 = y0 / 4;
+                let gy1 = y1.div_ceil(4);
+                let gy_off = if yy == 0 { 0 } else { gy0 - 1 };
+                let base_id = id_base0 + (yy as u32) * span;
+                let mut dec = PictureDecoder::prepare_band_decoder(
+                    &meta,
+                    f,
+                    w,
+                    y_off,
+                    y1 - y_off,
+                    cy_off,
+                    cy1 - cy_off,
+                    gy_off,
+                    gy1 - gy_off,
+                    gy_off,
+                    gy1 - gy_off,
+                    base_id,
+                );
+                let (sub, sub_end) = sub_bounds[yy];
+                let mut ctx = Contexts::new(meta.slice_type, meta.qp, meta.cabac_init);
+                let mut cabac = Cabac::new_bounded(&shared_data, sub, sub_end);
+                let mut copied = 0usize;
+                let mut early_end = None;
+                let mut end_state = None;
+                let mut cancelled = false;
+                let mut err: Option<Error> = None;
+
+                for xx in 0..ctu_w {
+                    if yy > 0 {
+                        let need = (xx + 2).min(ctu_w);
+                        if copied < need {
+                            let (lock, cvar) = &row_states[yy - 1];
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.done_ctbs < need
+                                && !st.early_stop
+                                && !aborted.load(Ordering::Acquire)
+                            {
+                                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.early_stop || aborted.load(Ordering::Acquire) {
+                                cancelled = true;
+                                break;
+                            }
+                            let px0 = copied * ctu;
+                            let px1 = (need * ctu).min(pic_w);
+                            let cpx0 = px0 / sx;
+                            let cpx1 = px1.div_ceil(sx);
+                            let gpx0 = px0 / 4;
+                            let gpx1 = px1.div_ceil(4);
+                            let y_above = y0 - 1;
+                            let cy_above = cy0 - 1;
+                            let gy_above = gy0 - 1;
+                            dec.frame.y.row_mut(y_above)[px0..px1]
+                                .copy_from_slice(&st.y_bot[px0..px1]);
+                            dec.frame.u.row_mut(cy_above)[cpx0..cpx1]
+                                .copy_from_slice(&st.u_bot[cpx0..cpx1]);
+                            dec.frame.v.row_mut(cy_above)[cpx0..cpx1]
+                                .copy_from_slice(&st.v_bot[cpx0..cpx1]);
+                            let cell_rel = (gy_above - dec.cell_y_off) * dec.cell_w;
+                            dec.cells[cell_rel + gpx0..cell_rel + gpx1]
+                                .copy_from_slice(&st.cells_bot[gpx0..gpx1]);
+                            for cx in copied..need {
+                                let above_addr = (yy - 1) * ctu_w + cx;
+                                dec.sao[above_addr] = st.sao_row[cx];
+                                dec.ctb_slice_start[above_addr] = st.slice_start_row[cx];
+                            }
+                            if xx == 0
+                                && st.slice_start_row[1] == meta.slice_cur_start as u32
+                                && let Some((state, rice)) = &st.wpp_sync
+                            {
+                                ctx.state.copy_from_slice(state);
+                                ctx.rice = *rice;
+                            }
+                            copied = need;
+                        }
+                    }
+
+                    let addr = yy * ctu_w + xx;
+                    dec.note_ctb_attrs(
+                        addr,
+                        meta.deblocking_disabled,
+                        meta.beta_offset_div2,
+                        meta.tc_offset_div2,
+                        meta.loop_filter_across_slices,
+                        meta.sao_luma,
+                        meta.sao_chroma,
+                    );
+                    if let Err(e) = dec.parse_sao_flags(
+                        &mut cabac,
+                        &mut ctx,
+                        addr,
+                        meta.sao_luma,
+                        meta.sao_chroma,
+                    ) {
+                        err = Some(e);
+                        break;
+                    }
+                    if let Err(e) = dec.decode_cu(&mut cabac, &mut ctx, xx * ctu, yy * ctu, 0) {
+                        err = Some(e);
+                        break;
+                    }
+                    let trm = cabac.terminate();
+                    if xx == 1 {
+                        dec.wpp_sync = Some((ctx.state, ctx.rice));
+                    }
+                    if trm == 1 {
+                        if yy + 1 < ctu_h || xx + 1 < ctu_w {
+                            early_end = Some((ctx.state, ctx.rice));
+                            first_early.fetch_min(yy, Ordering::AcqRel);
+                        } else {
+                            end_state = Some((ctx.state, ctx.rice));
+                        }
+                        break;
+                    }
+                    if xx + 1 == ctu_w {
+                        if yy + 1 == ctu_h {
+                            err = Some(Error::Invalid("HEVC slice segment terminator".into()));
+                            break;
+                        }
+                        if cabac.terminate() != 1 {
+                            err = Some(Error::Invalid(format!(
+                                "HEVC WPP substream terminator addr={addr} row={yy} col={xx}"
+                            )));
+                            break;
+                        }
+                    }
+
+                    if yy + 1 < ctu_h {
+                        let px0 = xx * ctu;
+                        let px1 = ((xx + 1) * ctu).min(pic_w);
+                        let cpx0 = px0 / sx;
+                        let cpx1 = px1.div_ceil(sx);
+                        let gpx0 = px0 / 4;
+                        let gpx1 = px1.div_ceil(4);
+                        let y_bot = y1 - 1;
+                        let cy_bot = cy1 - 1;
+                        let gy_bot = gy1 - 1;
+                        let (lock, cvar) = &row_states[yy];
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.y_bot[px0..px1].copy_from_slice(&dec.frame.y.row(y_bot)[px0..px1]);
+                        st.u_bot[cpx0..cpx1].copy_from_slice(&dec.frame.u.row(cy_bot)[cpx0..cpx1]);
+                        st.v_bot[cpx0..cpx1].copy_from_slice(&dec.frame.v.row(cy_bot)[cpx0..cpx1]);
+                        let cell_rel = (gy_bot - dec.cell_y_off) * dec.cell_w;
+                        st.cells_bot[gpx0..gpx1]
+                            .copy_from_slice(&dec.cells[cell_rel + gpx0..cell_rel + gpx1]);
+                        st.sao_row[xx] = dec.sao[addr];
+                        st.slice_start_row[xx] = dec.ctb_slice_start[addr];
+                        if xx == 1 {
+                            st.wpp_sync = dec.wpp_sync;
+                        }
+                        st.done_ctbs = xx + 1;
+                        cvar.notify_all();
+                    }
+                }
+
+                if (early_end.is_some() || cancelled || err.is_some())
+                    && let Ok(mut st) = row_states[yy].0.lock()
+                {
+                    st.early_stop = true;
+                    row_states[yy].1.notify_all();
+                }
+
+                let res = if let Some(e) = err {
+                    Err(e)
+                } else if cancelled || first_early.load(Ordering::Acquire) < yy {
+                    Ok(None)
+                } else {
+                    let mut band = out_pool.pop().unwrap_or_default();
+                    dec.pack_band_output(
+                        &mut band,
+                        yy,
+                        0,
+                        pic_w,
+                        y0,
+                        y1,
+                        0,
+                        ctu_w,
+                        yy,
+                        yy + 1,
+                        early_end,
+                        end_state,
+                    );
+                    Ok(Some(band))
+                };
+                dec_slot = Some(dec.into_parts());
+                results.push((yy, res));
+            }
+            if let Some((f, w)) = dec_slot {
+                let mut g = active_pool.lock().unwrap_or_else(|e| e.into_inner());
+                g.put_band_worker(f, w);
+                for b in out_pool {
+                    g.put_band_output(b);
+                }
+            } else if !out_pool.is_empty() {
+                let mut g = active_pool.lock().unwrap_or_else(|e| e.into_inner());
+                for b in out_pool {
+                    g.put_band_output(b);
+                }
+            }
+            let mut guard = guard;
+            guard.active = false;
+            results
+        };
+
+        let mut handles = Vec::with_capacity(nworkers.saturating_sub(1));
+        for wid in 1..nworkers {
+            let run = run_worker.clone();
+            handles.push(pool.submit(move || run(wid)));
+        }
+        let local_res = run_worker(0);
+        let mut ordered: Vec<Option<Result<Option<BandOutput>>>> =
+            (0..ctu_h).map(|_| None).collect();
+        for (yy, r) in local_res {
+            ordered[yy] = Some(r);
+        }
+        let mut panic_err = None;
+        for h in handles {
+            match h.join() {
+                Ok(vec) => {
+                    for (yy, r) in vec {
+                        ordered[yy] = Some(r);
+                    }
+                }
+                Err(msg) => {
+                    if panic_err.is_none() {
+                        panic_err = Some(Error::Invalid(format!("HEVC WPP worker panic: {msg}")));
+                    }
+                }
+            }
+        }
+        if let Some(e) = panic_err {
+            return Err(e);
+        }
+        let limit = first_early_out.load(Ordering::Acquire).min(ctu_h - 1);
+        let mut pool_back = Vec::with_capacity(ctu_h);
+        for yy in 0..=limit {
+            match ordered[yy].take() {
+                Some(Ok(Some(band))) => {
+                    self.merge_band_output(&band);
+                    pool_back.push(band);
+                }
+                Some(Ok(None)) => {}
+                Some(Err(e)) => {
+                    let mut g = active_pool_out.lock().unwrap_or_else(|e| e.into_inner());
+                    for b in pool_back {
+                        g.put_band_output(b);
+                    }
+                    return Err(e);
+                }
+                None => {
+                    return Err(Error::Invalid("HEVC WPP worker missed row".into()));
+                }
+            }
+        }
+        self.next_pu = id_base0 + ((limit + 1) as u32) * span;
+        self.next_tu = self.next_pu;
+        let mut g = active_pool_out.lock().unwrap_or_else(|e| e.into_inner());
+        for b in pool_back {
+            g.put_band_output(b);
+        }
+        Ok(())
+    }
+
+    fn decode_tiles_parallel(
+        &mut self,
+        slice: &Slice,
+        data: &[u8],
+        offset: usize,
+        pool: &rpv_core::pool::WorkerPool,
+        threads: usize,
+        frame_pool: Option<&Arc<Mutex<FramePool>>>,
+    ) -> Result<()> {
+        let meta = self.band_slice_meta(slice);
+        let shared_data: Arc<[u8]> = Arc::from(&data[offset..]);
+        let tile_count = self.tiles.len();
+        let mut sub_bounds = Vec::with_capacity(tile_count);
+        for ti in 0..tile_count {
+            let start = if ti == 0 {
+                0
+            } else {
+                usize::try_from(slice.entry_points[ti - 1]).unwrap_or(usize::MAX)
+            };
+            let end = slice
+                .entry_points
+                .get(ti)
+                .map(|&v| v as usize)
+                .unwrap_or(shared_data.len());
+            if start >= shared_data.len() {
+                return Err(Error::Invalid("HEVC tile payload offset".into()));
+            }
+            sub_bounds.push((start, end.min(shared_data.len())));
+        }
+        let sub_bounds: Arc<[(usize, usize)]> = Arc::from(sub_bounds);
+        let (_sx, sy) = self.frame.chroma_subsampling();
+        let ctu = self.ctu;
+        let ctu_w = self.ctu_w;
+        let cells_per_ctb = (ctu / 4) * (ctu / 4);
+        let mut tile_id_base = Vec::with_capacity(tile_count);
+        let mut cur_id = self.next_pu.max(self.next_tu);
+        for &(_tx, _ty, tw, th) in &self.tiles {
+            tile_id_base.push(cur_id);
+            cur_id += u32::try_from(tw * th * cells_per_ctb + 64).unwrap_or(1 << 18);
+        }
+        let tile_id_base: Arc<[u32]> = Arc::from(tile_id_base);
+        let next_tile = Arc::new(AtomicUsize::new(0));
+        let first_early = Arc::new(AtomicUsize::new(usize::MAX));
+        let nworkers = threads.min(tile_count).max(1);
+        let owned_pool;
+        let active_pool = match frame_pool {
+            Some(p) => Arc::clone(p),
+            None => {
+                owned_pool = Arc::new(Mutex::new(FramePool::default()));
+                owned_pool
+            }
+        };
+
+        let first_early_tile_out = Arc::clone(&first_early);
+        let active_pool_tile_out = Arc::clone(&active_pool);
+
+        let run_worker = move || -> Vec<(usize, Result<Option<BandOutput>>)> {
+            let (frame, work) = active_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_band_worker();
+            let mut dec_slot = Some((frame, work));
+            let mut results = Vec::new();
+            loop {
+                let ti = next_tile.fetch_add(1, Ordering::Relaxed);
+                if ti >= tile_count {
+                    break;
+                }
+                if first_early.load(Ordering::Acquire) < ti {
+                    results.push((ti, Ok(None)));
+                    continue;
+                }
+                let (tx, ty, tw, th) = meta.tiles[ti];
+                let x0 = tx * ctu;
+                let x1 = ((tx + tw) * ctu).min(meta.pic_w);
+                let y0 = ty * ctu;
+                let y1 = ((ty + th) * ctu).min(meta.pic_h);
+                let cy0 = y0 / sy;
+                let cy1 = y1.div_ceil(sy);
+                let gy0 = y0 / 4;
+                let gy1 = y1.div_ceil(4);
+                let (f, w) = dec_slot.take().unwrap();
+                let mut dec = PictureDecoder::prepare_band_decoder(
+                    &meta,
+                    f,
+                    w,
+                    y0,
+                    y1 - y0,
+                    cy0,
+                    cy1 - cy0,
+                    gy0,
+                    gy1 - gy0,
+                    gy0,
+                    gy1 - gy0,
+                    tile_id_base[ti],
+                );
+                let (sub, sub_end) = sub_bounds[ti];
+                let mut ctx = Contexts::new(meta.slice_type, meta.qp, meta.cabac_init);
+                let mut cabac = Cabac::new_bounded(&shared_data, sub, sub_end);
+                let last_ti = ti + 1 == tile_count;
+                let mut early_end = None;
+                let mut end_state = None;
+                let mut err: Option<Error> = None;
+
+                'tile: for row in 0..th {
+                    let yy = ty + row;
+                    for col in 0..tw {
+                        let xx = tx + col;
+                        let addr = yy * ctu_w + xx;
+                        dec.note_ctb_attrs(
+                            addr,
+                            meta.deblocking_disabled,
+                            meta.beta_offset_div2,
+                            meta.tc_offset_div2,
+                            meta.loop_filter_across_slices,
+                            meta.sao_luma,
+                            meta.sao_chroma,
+                        );
+                        if let Err(e) = dec.parse_sao_flags(
+                            &mut cabac,
+                            &mut ctx,
+                            addr,
+                            meta.sao_luma,
+                            meta.sao_chroma,
+                        ) {
+                            err = Some(e);
+                            break 'tile;
+                        }
+                        if let Err(e) = dec.decode_cu(&mut cabac, &mut ctx, xx * ctu, yy * ctu, 0) {
+                            err = Some(e);
+                            break 'tile;
+                        }
+                        let trm = cabac.terminate();
+                        let tile_end = row + 1 == th && col + 1 == tw;
+                        if trm == 1 {
+                            if !last_ti || !tile_end {
+                                early_end = Some((ctx.state, ctx.rice));
+                                first_early.fetch_min(ti, Ordering::AcqRel);
+                            } else {
+                                end_state = Some((ctx.state, ctx.rice));
+                            }
+                            break 'tile;
+                        }
+                        if tile_end {
+                            if last_ti {
+                                err = Some(Error::Invalid("HEVC slice segment terminator".into()));
+                                break 'tile;
+                            }
+                            if cabac.terminate() != 1 {
+                                err = Some(Error::Invalid(format!(
+                                    "HEVC tile substream terminator tile={ti} addr={addr}"
+                                )));
+                                break 'tile;
+                            }
+                        }
+                    }
+                }
+
+                let res = if let Some(e) = err {
+                    Err(e)
+                } else if first_early.load(Ordering::Acquire) < ti {
+                    Ok(None)
+                } else {
+                    let mut band = active_pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take_band_output();
+                    dec.pack_band_output(
+                        &mut band,
+                        ti,
+                        x0,
+                        x1,
+                        y0,
+                        y1,
+                        tx,
+                        tx + tw,
+                        ty,
+                        ty + th,
+                        early_end,
+                        end_state,
+                    );
+                    Ok(Some(band))
+                };
+                dec_slot = Some(dec.into_parts());
+                results.push((ti, res));
+            }
+            if let Some((f, w)) = dec_slot {
+                active_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put_band_worker(f, w);
+            }
+            results
+        };
+
+        let mut handles = Vec::with_capacity(nworkers.saturating_sub(1));
+        for _ in 1..nworkers {
+            let run = run_worker.clone();
+            handles.push(pool.submit(run));
+        }
+        let local_res = run_worker();
+        let mut ordered: Vec<Option<Result<Option<BandOutput>>>> =
+            (0..tile_count).map(|_| None).collect();
+        for (ti, r) in local_res {
+            ordered[ti] = Some(r);
+        }
+        let mut panic_err = None;
+        for h in handles {
+            match h.join() {
+                Ok(vec) => {
+                    for (ti, r) in vec {
+                        ordered[ti] = Some(r);
+                    }
+                }
+                Err(msg) => {
+                    if panic_err.is_none() {
+                        panic_err = Some(Error::Invalid(format!("HEVC tile worker panic: {msg}")));
+                    }
+                }
+            }
+        }
+        if let Some(e) = panic_err {
+            return Err(e);
+        }
+        let limit = first_early_tile_out
+            .load(Ordering::Acquire)
+            .min(tile_count - 1);
+        let mut pool_back = Vec::with_capacity(tile_count);
+        for ti in 0..=limit {
+            match ordered[ti].take() {
+                Some(Ok(Some(band))) => {
+                    self.merge_band_output(&band);
+                    pool_back.push(band);
+                }
+                Some(Ok(None)) => {}
+                Some(Err(e)) => {
+                    let mut g = active_pool_tile_out
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for b in pool_back {
+                        g.put_band_output(b);
+                    }
+                    return Err(e);
+                }
+                None => {
+                    return Err(Error::Invalid("HEVC tile worker missed tile".into()));
+                }
+            }
+        }
+        self.next_pu = cur_id;
+        self.next_tu = cur_id;
+        let mut g = active_pool_tile_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for b in pool_back {
+            g.put_band_output(b);
+        }
+        Ok(())
+    }
+
     /// SAO block parameters are coded before the CU quadtree of each CTB.
     fn parse_sao(
         &mut self,
@@ -1147,7 +2700,18 @@ impl<'a> PictureDecoder<'a> {
         addr: usize,
         slice: &rpv_hevc::slice::Slice,
     ) -> Result<()> {
-        if !slice.sao_luma && !slice.sao_chroma {
+        self.parse_sao_flags(cabac, ctx, addr, slice.sao_luma, slice.sao_chroma)
+    }
+
+    fn parse_sao_flags(
+        &mut self,
+        cabac: &mut Cabac,
+        ctx: &mut Contexts,
+        addr: usize,
+        sao_luma: bool,
+        sao_chroma: bool,
+    ) -> Result<()> {
+        if !sao_luma && !sao_chroma {
             return Ok(());
         }
         let tile = self.tile_of[addr] as usize;
@@ -1179,7 +2743,7 @@ impl<'a> PictureDecoder<'a> {
             self.sao[addr] = self.sao[src];
             return Ok(());
         }
-        let enabled = [slice.sao_luma, slice.sao_chroma, slice.sao_chroma];
+        let enabled = [sao_luma, sao_chroma, sao_chroma];
         let mut comps = [SaoComp::default(); 3];
         for comp in 0..3 {
             if !enabled[comp] {
@@ -1231,9 +2795,7 @@ impl<'a> PictureDecoder<'a> {
                     for _ in 0..2 {
                         ec = (ec << 1) | cabac.bypass() as u8;
                     }
-                    if debug_flag!("RPV_HVCTRACE")
-                        && std::env::var("RPV_SAODBG").ok().as_deref() == Some("1")
-                    {
+                    if debug_flag!("RPV_HVCTRACE") && saodbg_enabled() {
                         eprintln!("SAOEO addr={} comp={} class={}", addr, comp, ec);
                     }
                     p.eo_class = ec;
@@ -1272,20 +2834,48 @@ impl<'a> PictureDecoder<'a> {
     }
 
     fn note_ctb(&mut self, addr: usize, slice: &rpv_hevc::slice::Slice) {
+        self.note_ctb_attrs(
+            addr,
+            slice.deblocking_disabled,
+            slice.beta_offset_div2,
+            slice.tc_offset_div2,
+            slice.loop_filter_across_slices,
+            slice.sao_luma,
+            slice.sao_chroma,
+        );
+    }
+
+    fn note_ctb_attrs(
+        &mut self,
+        addr: usize,
+        deblocking_disabled: bool,
+        beta_offset_div2: i8,
+        tc_offset_div2: i8,
+        loop_filter_across_slices: bool,
+        sao_luma: bool,
+        sao_chroma: bool,
+    ) {
         self.prev_ctb = self.last_ctb;
         self.last_ctb = Some(addr);
-        self.ctb_disabled[addr] = slice.deblocking_disabled;
-        self.ctb_beta[addr] = slice.beta_offset_div2;
-        self.ctb_tc[addr] = slice.tc_offset_div2;
+        self.ctb_disabled[addr] = deblocking_disabled;
+        self.ctb_beta[addr] = beta_offset_div2;
+        self.ctb_tc[addr] = tc_offset_div2;
         self.ctb_slice_start[addr] = self.slice_cur_start as u32;
-        self.ctb_lf_slices[addr] = slice.loop_filter_across_slices;
-        self.ctb_sao_l[addr] = slice.sao_luma;
-        self.ctb_sao_c[addr] = slice.sao_chroma;
+        self.ctb_lf_slices[addr] = loop_filter_across_slices;
+        self.ctb_sao_l[addr] = sao_luma;
+        self.ctb_sao_c[addr] = sao_chroma;
     }
 
     pub fn finish(&mut self) {
         let pcm_disable = self.sps.data.flags.pcm_loop_filter_disabled_flag() != 0;
-        let original = self.frame.clone();
+        if self.has_unfiltered {
+            self.unfiltered_y.clear();
+            self.unfiltered_y.extend_from_slice(&self.frame.y.data);
+            self.unfiltered_u.clear();
+            self.unfiltered_u.extend_from_slice(&self.frame.u.data);
+            self.unfiltered_v.clear();
+            self.unfiltered_v.extend_from_slice(&self.frame.v.data);
+        }
         let info = crate::filter::DbInfo {
             ctu: self.ctu,
             ctu_w: self.ctu_w,
@@ -1308,25 +2898,63 @@ impl<'a> PictureDecoder<'a> {
         };
         let no_filters = debug_flag!("RPV_NOFILTERS");
         if !no_filters {
-            if std::env::var_os("RPV_NODEBLOCK").is_none() {
+            if !debug_flag!("RPV_NODEBLOCK") {
                 crate::filter::deblock(&mut self.frame, &self.cells, &info);
             }
-            if std::env::var_os("RPV_NOSAO").is_none() {
-                let src = self.frame.clone();
-                let comps: Vec<(SaoComp, SaoComp, SaoComp)> =
-                    self.sao.iter().map(|s| (s.luma, s.cb, s.cr)).collect();
-                crate::filter::sao(
-                    &mut self.frame,
-                    &src,
-                    &self.cells,
-                    &info,
-                    &comps,
-                    &self.ctb_sao_l,
-                    &self.ctb_sao_c,
-                );
+            if !debug_flag!("RPV_NOSAO") {
+                let (mut need_y, mut need_u, mut need_v) = (false, false, false);
+                self.sao_comps.clear();
+                for (ctb, s) in self.sao.iter().enumerate() {
+                    self.sao_comps.push((s.luma, s.cb, s.cr));
+                    if self.ctb_sao_l[ctb] && s.luma.mode == 1 {
+                        need_y = true;
+                    }
+                    if self.ctb_sao_c[ctb] {
+                        if s.cb.mode == 1 {
+                            need_u = true;
+                        }
+                        if s.cr.mode == 1 {
+                            need_v = true;
+                        }
+                    }
+                }
+                if need_y || need_u || need_v {
+                    if need_y {
+                        self.sao_src_y.w = self.frame.y.w;
+                        self.sao_src_y.h = self.frame.y.h;
+                        self.sao_src_y.data.clear();
+                        self.sao_src_y.data.extend_from_slice(&self.frame.y.data);
+                    }
+                    if need_u {
+                        self.sao_src_u.w = self.frame.u.w;
+                        self.sao_src_u.h = self.frame.u.h;
+                        self.sao_src_u.data.clear();
+                        self.sao_src_u.data.extend_from_slice(&self.frame.u.data);
+                    }
+                    if need_v {
+                        self.sao_src_v.w = self.frame.v.w;
+                        self.sao_src_v.h = self.frame.v.h;
+                        self.sao_src_v.data.clear();
+                        self.sao_src_v.data.extend_from_slice(&self.frame.v.data);
+                    }
+                    crate::filter::sao(
+                        &mut self.frame,
+                        [&self.sao_src_y, &self.sao_src_u, &self.sao_src_v],
+                        &self.cells,
+                        &info,
+                        &self.sao_comps,
+                        &self.ctb_sao_l,
+                        &self.ctb_sao_c,
+                    );
+                }
             }
         }
-        {
+        if self.has_unfiltered {
+            let (sx, sy) = self.frame.chroma_subsampling();
+            let cw_cell = 4 / sx;
+            let ch_cell = 4 / sy;
+            let pw = self.frame.u.w;
+            let ph = self.frame.u.h;
             for (i, c) in self.cells.iter().enumerate() {
                 if !c.pcm && !c.lossless {
                     continue;
@@ -1341,17 +2969,16 @@ impl<'a> PictureDecoder<'a> {
                         let (x, y) = (cx + dx, cy + dy);
                         if x < self.pic_w && y < self.pic_h {
                             self.frame.y.data[y * self.pic_w + x] =
-                                original.y.data[y * self.pic_w + x];
+                                self.unfiltered_y[y * self.pic_w + x];
                         }
                     }
                 }
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let (x, y) = (cx / 2 + dx, cy / 2 + dy);
-                        let pw = self.pic_w / 2;
-                        if x < pw && y < self.pic_h / 2 {
-                            self.frame.u.data[y * pw + x] = original.u.data[y * pw + x];
-                            self.frame.v.data[y * pw + x] = original.v.data[y * pw + x];
+                for dy in 0..ch_cell {
+                    for dx in 0..cw_cell {
+                        let (x, y) = (cx / sx + dx, cy / sy + dy);
+                        if x < pw && y < ph {
+                            self.frame.u.data[y * pw + x] = self.unfiltered_u[y * pw + x];
+                            self.frame.v.data[y * pw + x] = self.unfiltered_v[y * pw + x];
                         }
                     }
                 }
@@ -1361,7 +2988,7 @@ impl<'a> PictureDecoder<'a> {
         let cols = self.pic_w.div_ceil(16);
         let rows = self.pic_h.div_ceil(16);
         let cell_h = self.cells.len() / self.cell_w.max(1);
-        let mut qps = Vec::with_capacity(cols * rows);
+        self.qps_scratch.clear();
         for by in 0..rows {
             for bx in 0..cols {
                 let (mut sum, mut n) = (0i64, 0i64);
@@ -1379,7 +3006,7 @@ impl<'a> PictureDecoder<'a> {
                         n += 1;
                     }
                 }
-                qps.push(if n > 0 {
+                self.qps_scratch.push(if n > 0 {
                     ((sum + n / 2) / n) as i32
                 } else {
                     self.slice_qp
@@ -1390,13 +3017,27 @@ impl<'a> PictureDecoder<'a> {
             rpv_core::video_metadata::CleanupCodec::Hevc,
             cols as u32,
             rows as u32,
-            &qps,
+            &self.qps_scratch,
         )
         .map(std::sync::Arc::new);
     }
 
+    #[inline(always)]
     fn cell(&self, x: usize, y: usize) -> &Cell {
-        &self.cells[(y / 4) * self.cell_w + x / 4]
+        let ry = (y / 4) - self.cell_y_off;
+        &self.cells[ry * self.cell_w + x / 4]
+    }
+
+    #[inline(always)]
+    fn try_cell(&self, x: usize, y: usize) -> Option<&Cell> {
+        let ry = (y / 4).checked_sub(self.cell_y_off)?;
+        self.cells.get(ry * self.cell_w + x / 4)
+    }
+
+    #[inline(always)]
+    fn cell_mut_xy(&mut self, cx: usize, cy: usize) -> Option<&mut Cell> {
+        let ry = cy.checked_sub(self.cell_y_off)?;
+        self.cells.get_mut(ry * self.cell_w + cx)
     }
 
     fn mark_pu(
@@ -1437,9 +3078,14 @@ impl<'a> PictureDecoder<'a> {
                     .is_some_and(|r| r.long),
         ];
         let b_slice = self.slice_type == 0;
+        if self.tq_flag {
+            self.has_unfiltered = true;
+        }
         for yy in (y / 4)..((y + h).div_ceil(4)) {
+            let cy_rel = yy - self.cell_y_off;
+            let mv_rel = yy - self.frame.mv_y_off;
             for xx in (x / 4)..((x + w).div_ceil(4)) {
-                let c = &mut self.cells[yy * self.cell_w + xx];
+                let c = &mut self.cells[cy_rel * self.cell_w + xx];
                 c.depth = depth;
                 c.intra = intra;
                 c.parsed = true;
@@ -1451,7 +3097,7 @@ impl<'a> PictureDecoder<'a> {
                 c.mv = mv;
                 c.ref_poc = ref_poc;
                 c.b_slice = b_slice;
-                let at = yy * self.frame.mv_w + xx;
+                let at = mv_rel * self.frame.mv_w + xx;
                 self.frame.mv[at] = mv;
                 self.frame.mv_ref_poc[at] = ref_poc;
                 self.frame.mv_ref_long[at] = ref_long;
@@ -1463,8 +3109,9 @@ impl<'a> PictureDecoder<'a> {
         self.next_tu += 1;
         let tu = self.next_tu;
         for yy in (y / 4)..((y + h).div_ceil(4)) {
+            let cy_rel = yy - self.cell_y_off;
             for xx in (x / 4)..((x + w).div_ceil(4)) {
-                self.cells[yy * self.cell_w + xx].tu = tu;
+                self.cells[cy_rel * self.cell_w + xx].tu = tu;
             }
         }
         tu
@@ -1472,8 +3119,9 @@ impl<'a> PictureDecoder<'a> {
 
     fn mark_cbf(&mut self, x: usize, y: usize, w: usize, h: usize, chroma: bool, on: bool) {
         for yy in (y / 4)..((y + h).div_ceil(4)) {
+            let cy_rel = yy - self.cell_y_off;
             for xx in (x / 4)..((x + w).div_ceil(4)) {
-                let c = &mut self.cells[yy * self.cell_w + xx];
+                let c = &mut self.cells[cy_rel * self.cell_w + xx];
                 if chroma {
                     c.cbf_c = on;
                 } else {
@@ -1485,8 +3133,9 @@ impl<'a> PictureDecoder<'a> {
 
     fn mark_decoded(&mut self, x: usize, y: usize, w: usize, h: usize) {
         for yy in (y / 4)..((y + h).div_ceil(4)) {
+            let cy_rel = yy - self.cell_y_off;
             for xx in (x / 4)..((x + w).div_ceil(4)) {
-                let c = &mut self.cells[yy * self.cell_w + xx];
+                let c = &mut self.cells[cy_rel * self.cell_w + xx];
                 c.decoded = true;
                 c.qp = self.slice_qp;
                 self.last_cu_qp = self.slice_qp;
@@ -1495,7 +3144,7 @@ impl<'a> PictureDecoder<'a> {
     }
 
     fn decoded_at(&self, x: usize, y: usize) -> bool {
-        x < self.pic_w && y < self.pic_h && self.cell(x, y).decoded
+        x < self.pic_w && y < self.pic_h && self.try_cell(x, y).is_some_and(|c| c.decoded)
     }
 
     /// A neighbour CTB from a previous slice segment is still in the same
@@ -1607,7 +3256,7 @@ impl<'a> PictureDecoder<'a> {
         let ctu_y = (y / self.ctu) * self.ctu;
         let ux = ctu_x + ((x - ctu_x) / unit) * unit;
         let uy = ctu_y + ((y - ctu_y) / unit) * unit;
-        let cell_qp = |px: usize, py: usize| self.cells[(py / 4) * self.cell_w + px / 4].qp;
+        let cell_qp = |px: usize, py: usize| self.cell(px, py).qp;
         // A neighbour outside the CTU only predicts the QP when it belongs
         // to the same slice segment and tile; otherwise the last coded QP is
         // used instead (HM getLastCodedQP).
@@ -1830,8 +3479,9 @@ impl<'a> PictureDecoder<'a> {
 
     fn set_skip(&mut self, x: usize, y: usize, size: usize, skip: bool) {
         for yy in (y / 4)..((y + size).div_ceil(4)) {
+            let cy_rel = yy - self.cell_y_off;
             for xx in (x / 4)..((x + size).div_ceil(4)) {
-                self.cells[yy * self.cell_w + xx].skip = skip;
+                self.cells[cy_rel * self.cell_w + xx].skip = skip;
             }
         }
     }
@@ -2202,7 +3852,7 @@ impl<'a> PictureDecoder<'a> {
         if self.tile_at(nx, ny) != self.tile_at(x, y) || !self.same_slice_at(nx, ny) {
             return None;
         }
-        let c = self.cell(nx, ny);
+        let c = self.try_cell(nx, ny)?;
         if c.decoded && !c.intra {
             Some(c.mv)
         } else {
@@ -2598,7 +4248,7 @@ impl<'a> PictureDecoder<'a> {
         if self.tile_at(nx, ny) != self.tile_at(x, y) || !self.same_slice_at(nx, ny) {
             return None;
         }
-        let c = self.cell(nx, ny);
+        let c = self.try_cell(nx, ny)?;
         if c.decoded && !c.intra {
             Some(c.mv)
         } else {
@@ -2727,8 +4377,9 @@ impl<'a> PictureDecoder<'a> {
                     cw,
                     ch,
                     chroma_modes[0],
-                    &[],
-                    &[],
+                    false,
+                    false,
+                    0,
                     false,
                     false,
                     [0; 2],
@@ -3033,8 +4684,9 @@ impl<'a> PictureDecoder<'a> {
                     cw,
                     ch,
                     chroma_mode,
-                    &[],
-                    &[],
+                    false,
+                    false,
+                    0,
                     false,
                     false,
                     [0; 2],
@@ -3123,8 +4775,8 @@ impl<'a> PictureDecoder<'a> {
         }
         if luma_cbf {
             let bn0 = cabac.bin_count();
-            let (coeff, skip, rdpcm) =
-                self.parse_coeff(cabac, ctx, size, luma_mode, 0, x, y, inter)?;
+            let (skip, rdpcm) =
+                self.parse_coeff_into(cabac, ctx, size, luma_mode, 0, x, y, inter, 0, 0)?;
             if debug_flag!("RPV_HVCTRACE") {
                 eprintln!(
                     "LUMAC x={} y={} w={} bn0={} bn1={}",
@@ -3136,12 +4788,12 @@ impl<'a> PictureDecoder<'a> {
                 );
             }
             if inter {
-                self.add_luma_residual(x, y, size, &coeff, skip, !inter, rdpcm)?;
+                self.add_luma_residual(x, y, size, skip, !inter, rdpcm)?;
             } else {
-                self.reconstruct_luma(x, y, size, &coeff, luma_mode, skip, rdpcm)?;
+                self.reconstruct_luma(x, y, size, true, luma_mode, skip, rdpcm)?;
             }
         } else if !inter {
-            self.reconstruct_luma(x, y, size, &[], luma_mode, false, 0)?;
+            self.reconstruct_luma(x, y, size, false, luma_mode, false, 0)?;
         }
         if size < 8 && self.frame.chroma != 3 {
             return Ok(());
@@ -3170,8 +4822,9 @@ impl<'a> PictureDecoder<'a> {
                 cw,
                 ch,
                 chroma_mode,
-                &[],
-                &[],
+                false,
+                false,
+                0,
                 false,
                 false,
                 [0; 2],
@@ -3179,6 +4832,15 @@ impl<'a> PictureDecoder<'a> {
             )?;
         }
         Ok(())
+    }
+
+    fn tu_slice_mut(&mut self, slot: usize, off: usize, len: usize) -> &mut [i32] {
+        let arr = match slot {
+            0 => &mut self.tu.coeff,
+            1 => &mut self.tu.coeff_u,
+            _ => &mut self.tu.coeff_v,
+        };
+        &mut arr[off..off + len]
     }
 
     fn chroma_coeffs(
@@ -3199,11 +4861,12 @@ impl<'a> PictureDecoder<'a> {
     ) -> Result<()> {
         let bn0 = cabac.bin_count();
         let mut res_scale = [0i32; 2];
-        let mut coeffs: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+        let mut has_comp = [false; 2];
         let mut skip = [false; 2];
         let mut rdpcm = [0u8; 2];
         // 4:2:2 chroma is coded as two square sub-TUs stacked vertically, each
         // with its own CBF, transform-skip flag and RDPCM mode.
+        let mut has_h = [[false; 2]; 2];
         let mut skip_h = [[false; 2]; 2];
         let mut rdpcm_h = [[0u8; 2]; 2];
         for comp in 0..2 {
@@ -3217,8 +4880,24 @@ impl<'a> PictureDecoder<'a> {
                     continue;
                 }
                 let bn = cabac.bin_count();
-                let (c, s, r) = self.parse_coeff(cabac, ctx, cw, mode, comp + 1, x, y, inter)?;
+                let (s, r) = self.parse_coeff_into(
+                    cabac,
+                    ctx,
+                    cw,
+                    mode,
+                    comp + 1,
+                    x,
+                    y,
+                    inter,
+                    comp + 1,
+                    0,
+                )?;
                 if debug_flag!("RPV_HVCTRACE") {
+                    let c = if comp == 0 {
+                        &self.tu.coeff_u[..cw * cw]
+                    } else {
+                        &self.tu.coeff_v[..cw * cw]
+                    };
                     eprintln!(
                         "CCOEF x={} y={} comp={} n={} bn0={} bn1={} vals={:?}",
                         x,
@@ -3230,24 +4909,33 @@ impl<'a> PictureDecoder<'a> {
                         &c[..c.len().min(12)]
                     );
                 }
-                coeffs[comp] = c;
+                has_comp[comp] = true;
                 skip[comp] = s;
                 rdpcm[comp] = r;
             } else {
                 // 4:2:2 chroma: the block is cw wide and 2*cw tall, coded as
                 // two square sub-TUs, one per half, each with its own CBF flag.
-                let mut all = vec![0i32; cw * ch];
                 for half in 0..2 {
                     if (half == 0 && !c0) || (half == 1 && !c1) {
                         continue;
                     }
-                    let (c, s, r) =
-                        self.parse_coeff(cabac, ctx, cw, mode, comp + 1, x, y + half * cw, inter)?;
-                    all[half * cw * cw..half * cw * cw + cw * cw].copy_from_slice(&c);
+                    let off = half * cw * cw;
+                    let (s, r) = self.parse_coeff_into(
+                        cabac,
+                        ctx,
+                        cw,
+                        mode,
+                        comp + 1,
+                        x,
+                        y + half * cw,
+                        inter,
+                        comp + 1,
+                        off,
+                    )?;
+                    has_h[comp][half] = true;
                     skip_h[comp][half] = s;
                     rdpcm_h[comp][half] = r;
                 }
-                coeffs[comp] = all;
             }
         }
         if debug_flag!("RPV_HVCTRACE") {
@@ -3267,17 +4955,8 @@ impl<'a> PictureDecoder<'a> {
             let (sx, sy) = self.frame.chroma_subsampling();
             for half in 0..2 {
                 let off = half * cw * cw;
-                let end = off + cw * cw;
-                let u = if coeffs[0].is_empty() {
-                    &[][..]
-                } else {
-                    &coeffs[0][off..end]
-                };
-                let v = if coeffs[1].is_empty() {
-                    &[][..]
-                } else {
-                    &coeffs[1][off..end]
-                };
+                let has_u = has_h[0][half];
+                let has_v = has_h[1][half];
                 let on = if half == 0 { cb || cr } else { cb1 || cr1 };
                 self.mark_cbf(x, y + half * cw, cw * sx, cw * sy, true, on);
                 if inter {
@@ -3286,8 +4965,9 @@ impl<'a> PictureDecoder<'a> {
                         y + half * cw,
                         cw,
                         cw,
-                        u,
-                        v,
+                        has_u,
+                        has_v,
+                        off,
                         skip_h[0][half],
                         skip_h[1][half],
                         !inter,
@@ -3301,8 +4981,9 @@ impl<'a> PictureDecoder<'a> {
                         cw,
                         cw,
                         mode,
-                        u,
-                        v,
+                        has_u,
+                        has_v,
+                        off,
                         skip_h[0][half],
                         skip_h[1][half],
                         [rdpcm_h[0][half], rdpcm_h[1][half]],
@@ -3322,16 +5003,38 @@ impl<'a> PictureDecoder<'a> {
         );
         if inter {
             self.add_chroma_residual(
-                x, y, cw, ch, &coeffs[0], &coeffs[1], skip[0], skip[1], !inter, rdpcm, res_scale,
+                x,
+                y,
+                cw,
+                ch,
+                has_comp[0],
+                has_comp[1],
+                0,
+                skip[0],
+                skip[1],
+                !inter,
+                rdpcm,
+                res_scale,
             )
         } else {
             self.reconstruct_chroma(
-                x, y, cw, ch, mode, &coeffs[0], &coeffs[1], skip[0], skip[1], rdpcm, res_scale,
+                x,
+                y,
+                cw,
+                ch,
+                mode,
+                has_comp[0],
+                has_comp[1],
+                0,
+                skip[0],
+                skip[1],
+                rdpcm,
+                res_scale,
             )
         }
     }
 
-    fn parse_coeff(
+    fn parse_coeff_into(
         &mut self,
         cabac: &mut Cabac,
         ctx: &mut Contexts,
@@ -3341,7 +5044,9 @@ impl<'a> PictureDecoder<'a> {
         x: usize,
         y: usize,
         inter: bool,
-    ) -> Result<(Vec<i32>, bool, u8)> {
+        dst_slot: usize,
+        dst_off: usize,
+    ) -> Result<(bool, u8)> {
         let is_chroma = comp != 0;
         let (md_w, md_h) = if is_chroma {
             let (sx, sy) = self.frame.chroma_subsampling();
@@ -3350,10 +5055,10 @@ impl<'a> PictureDecoder<'a> {
             (8, 8)
         };
         let ty = scan_type(mode, n, is_chroma, md_w, md_h);
-        let scan = scan_grouped(n, n, ty);
-        let scan_cg = scan_order(n / 4, n / 4, ty);
+        let scan = cached_scan_grouped(n, ty);
+        let scan_cg = cached_scan_cg(n / 4, ty);
         let total = n * n;
-        let mut coeff = vec![0i32; total];
+        self.tu_slice_mut(dst_slot, dst_off, total).fill(0);
         let log2 = n.trailing_zeros();
         let max_ts = (self.pps.data.log2_max_transform_skip_block_size_minus2 as u32 + 2).min(5);
         let mut skip = false;
@@ -3458,7 +5163,7 @@ impl<'a> PictureDecoder<'a> {
             );
         }
         let last = (py * n + px) as u32;
-        coeff[last as usize] = 1;
+        self.tu_slice_mut(dst_slot, dst_off, total)[last as usize] = 1;
         let mut scan_pos_last = 0usize;
         while scan_pos_last < total - 1 && scan[scan_pos_last] != last {
             scan_pos_last += 1;
@@ -3507,14 +5212,14 @@ impl<'a> PictureDecoder<'a> {
                         let c = if single_sig {
                             if is_chroma { 15 } else { 27 }
                         } else {
-                            sig_ctx(pattern, &scan, scan_pos_sig as usize, log2, is_chroma, ty)
+                            sig_ctx(pattern, scan, scan_pos_sig as usize, log2, is_chroma, ty)
                         };
                         sig = cabac.decode(&mut ctx.state[cabac::SIG + base_sig + c]) != 0;
                     } else {
                         sig = true;
                     }
                 }
-                coeff[blk] = i32::from(sig);
+                self.tu_slice_mut(dst_slot, dst_off, total)[blk] = i32::from(sig);
                 if sig {
                     pos[num_non_zero] = blk as u32;
                     num_non_zero += 1;
@@ -3626,6 +5331,7 @@ impl<'a> PictureDecoder<'a> {
                     }
                 }
             }
+            let coeff = self.tu_slice_mut(dst_slot, dst_off, total);
             let mut abs_sum = 0i32;
             for idx in 0..num_non_zero {
                 let blk = pos[idx] as usize;
@@ -3643,16 +5349,17 @@ impl<'a> PictureDecoder<'a> {
             }
         }
         if debug_flag!("RPV_HVCTRACE") {
+            let coeff = self.tu_slice_mut(dst_slot, dst_off, total);
             eprint!(
-                "HMCOEFF comp={} w={} h={} x={} y={} last=({},{}):",
+                "HMCOEF comp={} w={} h={} x={} y={} last=({},{}):",
                 comp, n, n, x, y, px, py
             );
-            for v in &coeff {
+            for v in &*coeff {
                 eprint!(" {}", v);
             }
             eprintln!();
         }
-        Ok((coeff, skip, rdpcm_mode))
+        Ok((skip, rdpcm_mode))
     }
 
     fn read_pcm(
@@ -3709,25 +5416,24 @@ impl<'a> PictureDecoder<'a> {
         }
         cabac.restart();
         for yy in 0..size {
-            for xx in 0..size {
-                self.frame.y.data[(y + yy) * self.pic_w + x + xx] = luma[yy * size + xx];
-            }
+            self.frame.y.row_mut(y + yy)[x..x + size].copy_from_slice(&luma[yy * size..][..size]);
         }
         let (cx, cy) = (x / sx, y / sy);
-        let pw = self.frame.u.w;
         for yy in 0..ch {
-            for xx in 0..cw {
-                self.frame.u.data[(cy + yy) * pw + cx + xx] = cbc[yy * cw + xx];
-                self.frame.v.data[(cy + yy) * pw + cx + xx] = crc[yy * cw + xx];
-            }
+            self.frame.u.row_mut(cy + yy)[cx..cx + cw].copy_from_slice(&cbc[yy * cw..][..cw]);
+            self.frame.v.row_mut(cy + yy)[cx..cx + cw].copy_from_slice(&crc[yy * cw..][..cw]);
         }
         // PCM blocks keep the default DC direction for later intra predictions.
         self.mark_pu(x, y, size, size, depth as u8, 1, true, MvField::intra());
         self.mark_tu(x, y, size, size);
         self.mark_decoded(x, y, size, size);
+        if self.sps.data.flags.pcm_loop_filter_disabled_flag() != 0 {
+            self.has_unfiltered = true;
+        }
         for yy in (y / 4)..((y + size).div_ceil(4)) {
+            let cy_rel = yy - self.cell_y_off;
             for xx in (x / 4)..((x + size).div_ceil(4)) {
-                self.cells[yy * self.cell_w + xx].pcm = true;
+                self.cells[cy_rel * self.cell_w + xx].pcm = true;
             }
         }
         Ok(())
@@ -3741,7 +5447,6 @@ impl<'a> PictureDecoder<'a> {
         };
         let p = self.frame.plane(plane);
         let (pw, ph) = (p.w, p.h);
-        let data = &p.data;
         let lx = x * sx;
         let ly = y * sy;
         let tile = self.tile_at(lx, ly);
@@ -3763,16 +5468,16 @@ impl<'a> PictureDecoder<'a> {
             // independent slice start (spec 8.4.4.2.2).
             self.same_slice_at(px, py)
         };
-        let mut top = vec![0i32; 2 * w];
-        let mut left = vec![0i32; 2 * h];
-        let mut top_ok = vec![false; 2 * w];
-        let mut left_ok = vec![false; 2 * h];
+        let mut top = [0i32; 64];
+        let mut left = [0i32; 64];
+        let mut top_ok = [false; 64];
+        let mut left_ok = [false; 64];
         for i in 0..2 * w {
             let cx = x as isize + i as isize;
             let cy = y as isize - 1;
             top_ok[i] = avail(cx, cy);
             if top_ok[i] {
-                top[i] = i32::from(data[cy as usize * pw + cx as usize]);
+                top[i] = i32::from(p.row(cy as usize)[cx as usize]);
             }
         }
         for i in 0..2 * h {
@@ -3780,41 +5485,49 @@ impl<'a> PictureDecoder<'a> {
             let cy = y as isize + i as isize;
             left_ok[i] = avail(cx, cy);
             if left_ok[i] {
-                left[i] = i32::from(data[cy as usize * pw + cx as usize]);
+                left[i] = i32::from(p.row(cy as usize)[cx as usize]);
             }
         }
         let tl_ok = avail(x as isize - 1, y as isize - 1);
         let tl = if tl_ok {
-            i32::from(data[(y - 1) * pw + x - 1])
+            i32::from(p.row(y - 1)[x - 1])
         } else {
             0
         };
-        let any = tl_ok || top_ok.iter().any(|&v| v) || left_ok.iter().any(|&v| v);
+        let any =
+            tl_ok || top_ok[..2 * w].iter().any(|&v| v) || left_ok[..2 * h].iter().any(|&v| v);
         if !any {
             let dc = 1i32 << (self.frame.bit_depth - 1);
             return Refs {
-                above: vec![dc; 2 * w + 1],
-                left: vec![dc; 2 * h + 1],
+                above: [dc; 65],
+                left: [dc; 65],
             };
         }
         // 8.4.4.2.2: unavailable reference samples are substituted in the
         // reference-line scan order (bottom-left, up to the top-left corner,
         // then left to right along the top). The leading unavailable run takes
         // the first available sample; every later one copies its predecessor.
-        let mut seq = Vec::with_capacity(2 * h + 1 + 2 * w);
-        let mut okv = Vec::with_capacity(2 * h + 1 + 2 * w);
+        let total_ref = 2 * h + 1 + 2 * w;
+        let mut seq = [0i32; 129];
+        let mut okv = [false; 129];
+        let mut idx = 0usize;
         for i in (0..2 * h).rev() {
-            seq.push(left[i]);
-            okv.push(left_ok[i]);
+            seq[idx] = left[i];
+            okv[idx] = left_ok[i];
+            idx += 1;
         }
-        seq.push(tl);
-        okv.push(tl_ok);
-        seq.extend_from_slice(&top);
-        okv.extend_from_slice(&top_ok);
-        let first = okv.iter().position(|&b| b).unwrap_or(seq.len());
+        seq[idx] = tl;
+        okv[idx] = tl_ok;
+        idx += 1;
+        seq[idx..idx + 2 * w].copy_from_slice(&top[..2 * w]);
+        okv[idx..idx + 2 * w].copy_from_slice(&top_ok[..2 * w]);
+        let first = okv[..total_ref]
+            .iter()
+            .position(|&b| b)
+            .unwrap_or(total_ref);
         let dc = 1i32 << (self.frame.bit_depth - 1);
-        let mut last = if first < seq.len() { seq[first] } else { dc };
-        for i in 0..seq.len() {
+        let mut last = if first < total_ref { seq[first] } else { dc };
+        for i in 0..total_ref {
             if i < first {
                 seq[i] = last;
             } else if okv[i] {
@@ -3823,17 +5536,18 @@ impl<'a> PictureDecoder<'a> {
                 seq[i] = last;
             }
         }
-        let mut left_sub = vec![0i32; 2 * h];
-        for i in 0..2 * h {
-            left_sub[2 * h - 1 - i] = seq[i];
-        }
+        let mut out = Refs {
+            above: [0i32; 65],
+            left: [0i32; 65],
+        };
         let tl_sub = seq[2 * h];
-        Refs {
-            above: std::iter::once(tl_sub)
-                .chain(seq[2 * h + 1..].iter().copied())
-                .collect(),
-            left: std::iter::once(tl_sub).chain(left_sub).collect(),
+        out.above[0] = tl_sub;
+        out.above[1..1 + 2 * w].copy_from_slice(&seq[2 * h + 1..2 * h + 1 + 2 * w]);
+        out.left[0] = tl_sub;
+        for i in 0..2 * h {
+            out.left[1 + (2 * h - 1 - i)] = seq[i];
         }
+        out
     }
 
     fn reference(&self, list: usize, idx: i8) -> Result<RefPic> {
@@ -4076,22 +5790,12 @@ impl<'a> PictureDecoder<'a> {
         let size = self.cur_cu_size;
         for yy in (self.cur_cu_y / 4)..((self.cur_cu_y + size).div_ceil(4)) {
             for xx in (self.cur_cu_x / 4)..((self.cur_cu_x + size).div_ceil(4)) {
-                if yy * self.cell_w + xx < self.cells.len() {
-                    self.cells[yy * self.cell_w + xx].qp = qp;
+                if let Some(cell) = self.cell_mut_xy(xx, yy) {
+                    cell.qp = qp;
                 }
             }
         }
         Ok(())
-    }
-
-    /// Residual of a lossless (`cu_transquant_bypass_flag`) transform block:
-    /// the coded levels are the residual itself, with no dequantisation and
-    /// no inverse transform (8.6.2).
-    fn bypass_residual(&self, coeff: &[i32]) -> Option<Vec<i32>> {
-        if !self.tq_flag {
-            return None;
-        }
-        Some(coeff.iter().map(|&v| v.clamp(-32768, 32767)).collect())
     }
 
     /// Scaling list for one transform block, or `None` for the flat list.
@@ -4141,51 +5845,58 @@ impl<'a> PictureDecoder<'a> {
         x: usize,
         y: usize,
         size: usize,
-        coeff: &[i32],
         skip: bool,
         intra: bool,
         rdpcm: u8,
     ) -> Result<()> {
         self.mark_cbf(x, y, size, size, false, true);
-        let res = if let Some(res) = self.bypass_residual(coeff) {
-            res
-        } else if skip {
-            // HM getUseScalingList keeps the 4x4 scaling list for transform-skip
-            // blocks; larger skipped blocks have no list.
-            let scaling = if skip && size > 4 {
-                None
-            } else {
-                self.scaling_matrix(size, 0, intra)
-            };
-            let dq = transform::dequant_scaled(
-                coeff,
-                size,
-                self.slice_qp + self.frame.qp_offset(),
-                scaling,
-                self.frame.bit_depth,
-            );
-            transform::skip_scale(&dq, size, self.frame.bit_depth)
+        let total = size * size;
+        let bd = self.frame.bit_depth;
+        let qp = self.slice_qp + self.frame.qp_offset();
+        let scaling = if skip && size > 4 {
+            None
         } else {
-            let dq = transform::dequant_scaled(
-                coeff,
-                size,
-                self.slice_qp + self.frame.qp_offset(),
-                self.scaling_matrix(size, 0, intra),
-                self.frame.bit_depth,
-            );
-            // Inter luma residuals always use the DCT; DST is intra-only.
-            transform::inverse(&dq, size, false, self.frame.bit_depth)
+            self.scaling_matrix(size, 0, intra)
         };
-        let mut res = res;
+        let tq = self.tq_flag;
+        let ccp = self
+            .pps
+            .data
+            .flags
+            .cross_component_prediction_enabled_flag()
+            != 0
+            && self.frame.chroma == 3;
+        let tu = &mut *self.tu;
+        let coeff = &tu.coeff[..total];
+        let res = &mut tu.res[..total];
+        if tq {
+            for (d, &v) in res.iter_mut().zip(coeff) {
+                *d = v.clamp(-32768, 32767);
+            }
+        } else {
+            let dq = &mut tu.dq[..total];
+            transform::dequant_into(coeff, size, size, qp, scaling, bd, dq);
+            if skip {
+                transform::skip_scale_into(dq, size, bd, res);
+            } else {
+                // Inter luma residuals always use the DCT; DST is intra-only.
+                transform::inverse_into(dq, size, false, bd, res);
+            }
+        }
         rotate_skip_residual(
-            &mut res,
+            res,
             size,
-            skip || self.tq_flag,
+            skip || tq,
             intra,
             self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0,
         );
-        rdpcm_residual(&mut res, size, rdpcm);
-        self.luma_res = res.clone();
+        rdpcm_residual(res, size, rdpcm);
+        if ccp {
+            self.luma_res.clear();
+            self.luma_res.extend_from_slice(res);
+        } else {
+            self.luma_res.clear();
+        }
         if debug_flag!("RPV_RESIDTRACE") && self.current_poc == 0 {
             eprintln!(
                 "RPVITOUT x={} y={} w={} h={} res={:?}",
@@ -4198,11 +5909,9 @@ impl<'a> PictureDecoder<'a> {
         }
         let max = self.frame.max_sample();
         for yy in 0..size {
-            for xx in 0..size {
-                let at = (y + yy) * self.pic_w + x + xx;
-                let v = i32::from(self.frame.y.data[at]) + res[yy * size + xx];
-                self.frame.y.data[at] = v.clamp(0, max) as u16;
-            }
+            let dst_row = &mut self.frame.y.row_mut(y + yy)[x..x + size];
+            let res_row = &res[yy * size..][..size];
+            crate::simd::add_res_inplace_row(dst_row, res_row, max);
         }
         Ok(())
     }
@@ -4213,8 +5922,9 @@ impl<'a> PictureDecoder<'a> {
         y: usize,
         cw: usize,
         ch: usize,
-        u: &[i32],
-        v: &[i32],
+        has_u: bool,
+        has_v: bool,
+        off: usize,
         skip_u: bool,
         skip_v: bool,
         intra: bool,
@@ -4237,73 +5947,76 @@ impl<'a> PictureDecoder<'a> {
             self.frame.chroma,
         );
         let bd = self.frame.bit_depth;
-        let ru = if u.is_empty() {
-            Vec::new()
-        } else if let Some(res) = self.bypass_residual(u) {
-            res
+        let len = cw * ch;
+        let scale_u = if !has_u || self.tq_flag || (skip_u && cw.max(ch) > 4) {
+            None
         } else {
-            let dq = transform::dequant_rect(
-                u,
-                cw,
-                ch,
-                qp_u,
-                if skip_u && cw.max(ch) > 4 {
-                    None
-                } else {
-                    self.scaling_matrix(cw.max(ch), 1, intra)
-                },
-                bd,
-            );
-            if skip_u {
-                transform::skip_scale(&dq, cw.max(ch), bd)
-            } else {
-                transform::inverse_rect(&dq, cw, ch, bd)
-            }
+            self.scaling_matrix(cw.max(ch), 1, intra)
         };
-        let rv = if v.is_empty() {
-            Vec::new()
-        } else if let Some(res) = self.bypass_residual(v) {
-            res
+        let scale_v = if !has_v || self.tq_flag || (skip_v && cw.max(ch) > 4) {
+            None
         } else {
-            let dq = transform::dequant_rect(
-                v,
-                cw,
-                ch,
-                qp_v,
-                if skip_v && cw.max(ch) > 4 {
-                    None
-                } else {
-                    self.scaling_matrix(cw.max(ch), 2, intra)
-                },
-                bd,
-            );
-            if skip_v {
-                transform::skip_scale(&dq, cw.max(ch), bd)
-            } else {
-                transform::inverse_rect(&dq, cw, ch, bd)
-            }
+            self.scaling_matrix(cw.max(ch), 2, intra)
         };
-        let mut ru = ru;
-        let mut rv = rv;
+        let tq = self.tq_flag;
         let rotate = self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0;
-        if cw == ch {
-            rotate_skip_residual(&mut ru, cw, skip_u || self.tq_flag, intra, rotate);
-            rotate_skip_residual(&mut rv, cw, skip_v || self.tq_flag, intra, rotate);
-            if !ru.is_empty() {
-                rdpcm_residual(&mut ru, cw, rdpcm[0]);
+        let tu = &mut *self.tu;
+        let mut use_u = has_u;
+        let mut use_v = has_v;
+        if use_u {
+            let cu = &tu.coeff_u[off..off + len];
+            let ru = &mut tu.res_u[..len];
+            if tq {
+                for (d, &v) in ru.iter_mut().zip(cu) {
+                    *d = v.clamp(-32768, 32767);
+                }
+            } else {
+                let dq = &mut tu.dq[..len];
+                transform::dequant_into(cu, cw, ch, qp_u, scale_u, bd, dq);
+                if skip_u {
+                    transform::skip_scale_into(dq, cw.max(ch), bd, ru);
+                } else {
+                    transform::inverse_rect_into(dq, cw, ch, bd, ru);
+                }
             }
-            if !rv.is_empty() {
-                rdpcm_residual(&mut rv, cw, rdpcm[1]);
+            if cw == ch {
+                rotate_skip_residual(ru, cw, skip_u || tq, intra, rotate);
+                rdpcm_residual(ru, cw, rdpcm[0]);
             }
         }
-        if cw == ch && self.luma_res.len() == cw * ch {
-            if cross[0] != 0 && ru.is_empty() {
-                ru = vec![0i32; cw * ch];
+        if use_v {
+            let cv = &tu.coeff_v[off..off + len];
+            let rv = &mut tu.res_v[..len];
+            if tq {
+                for (d, &v) in rv.iter_mut().zip(cv) {
+                    *d = v.clamp(-32768, 32767);
+                }
+            } else {
+                let dq = &mut tu.dq[..len];
+                transform::dequant_into(cv, cw, ch, qp_v, scale_v, bd, dq);
+                if skip_v {
+                    transform::skip_scale_into(dq, cw.max(ch), bd, rv);
+                } else {
+                    transform::inverse_rect_into(dq, cw, ch, bd, rv);
+                }
             }
-            if cross[1] != 0 && rv.is_empty() {
-                rv = vec![0i32; cw * ch];
+            if cw == ch {
+                rotate_skip_residual(rv, cw, skip_v || tq, intra, rotate);
+                rdpcm_residual(rv, cw, rdpcm[1]);
             }
-            for i in 0..cw * ch {
+        }
+        let ru = &mut tu.res_u[..len];
+        let rv = &mut tu.res_v[..len];
+        if cw == ch && self.luma_res.len() == len {
+            if cross[0] != 0 && !use_u {
+                ru.fill(0);
+                use_u = true;
+            }
+            if cross[1] != 0 && !use_v {
+                rv.fill(0);
+                use_v = true;
+            }
+            for i in 0..len {
                 // FFmpeg keeps the luma residual in an int16_t buffer before
                 // scaling it for cross-component prediction (8.6.6).
                 let ly = self.luma_res[i].clamp(-32768, 32767);
@@ -4315,19 +6028,19 @@ impl<'a> PictureDecoder<'a> {
                 }
             }
         }
-        let pw = self.frame.u.w;
         let max = self.frame.max_sample();
-        for yy in 0..ch {
-            for xx in 0..cw {
-                let at = (cy + yy) * pw + cx + xx;
-                if !ru.is_empty() {
-                    let n = i32::from(self.frame.u.data[at]) + ru[yy * cw + xx];
-                    self.frame.u.data[at] = n.clamp(0, max) as u16;
-                }
-                if !rv.is_empty() {
-                    let n = i32::from(self.frame.v.data[at]) + rv[yy * cw + xx];
-                    self.frame.v.data[at] = n.clamp(0, max) as u16;
-                }
+        if use_u {
+            for yy in 0..ch {
+                let drow = &mut self.frame.u.row_mut(cy + yy)[cx..cx + cw];
+                let rrow = &ru[yy * cw..][..cw];
+                crate::simd::add_res_inplace_row(drow, rrow, max);
+            }
+        }
+        if use_v {
+            for yy in 0..ch {
+                let drow = &mut self.frame.v.row_mut(cy + yy)[cx..cx + cw];
+                let rrow = &rv[yy * cw..][..cw];
+                crate::simd::add_res_inplace_row(drow, rrow, max);
             }
         }
         Ok(())
@@ -4338,13 +6051,13 @@ impl<'a> PictureDecoder<'a> {
         x: usize,
         y: usize,
         size: usize,
-        coeff: &[i32],
+        has_coeff: bool,
         mode: u8,
         skip: bool,
         rdpcm: u8,
     ) -> Result<()> {
-        self.mark_cbf(x, y, size, size, false, !coeff.is_empty());
-        let refs = self.references(x, y, size, size, 0);
+        self.mark_cbf(x, y, size, size, false, has_coeff);
+        let mut refs = self.references(x, y, size, size, 0);
         let filtered = intra::wants_filter(
             mode,
             size,
@@ -4355,78 +6068,96 @@ impl<'a> PictureDecoder<'a> {
         let strong = self.sps.data.flags.strong_intra_smoothing_enabled_flag() != 0;
         if debug_flag!("RPV_HMPRED") && x == 72 && y == 8 {
             eprint!("HMRAW top:");
-            for v in &refs.above {
+            for v in &refs.above[..2 * size + 1] {
                 eprint!(" {}", v);
             }
             eprint!(" left:");
-            for v in &refs.left {
+            for v in &refs.left[..2 * size + 1] {
                 eprint!(" {}", v);
             }
             eprintln!();
         }
-        let refs = if filtered {
-            intra::filter_refs(&refs, size, size, true, strong, self.frame.bit_depth)
+        if filtered {
+            intra::filter_refs_in_place(&mut refs, size, size, true, strong, self.frame.bit_depth);
+        }
+        let max = self.frame.max_sample();
+        let bd = self.frame.bit_depth;
+        let total = size * size;
+        let qp = self.slice_qp + self.frame.qp_offset();
+        let scaling = if !has_coeff || self.tq_flag || (skip && size > 4) {
+            None
         } else {
-            refs
+            self.scaling_matrix(size, 0, true)
         };
-        let pred = intra::predict(
-            &refs,
-            size,
-            size,
-            mode,
-            true,
-            strong,
-            self.frame.max_sample(),
-        );
+        let tq = self.tq_flag;
+        let ccp = self
+            .pps
+            .data
+            .flags
+            .cross_component_prediction_enabled_flag()
+            != 0
+            && self.frame.chroma == 3;
+        let rot = self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0;
+        let poc = self.current_poc;
+        let tu = &mut *self.tu;
+        let pred = &mut tu.pred[..total];
+        intra::predict_into(&refs, size, size, mode, true, max, pred);
         if debug_flag!("RPV_HMPRED") {
             eprint!("HMPRED comp=0 x={} y={} w={} mode={}:", x, y, size, mode);
-            for v in &pred {
+            for v in &*pred {
                 eprint!(" {}", v);
             }
             eprint!(" top:");
-            for v in &refs.above {
+            for v in &refs.above[..2 * size + 1] {
                 eprint!(" {}", v);
             }
             eprint!(" left:");
-            for v in &refs.left {
+            for v in &refs.left[..2 * size + 1] {
                 eprint!(" {}", v);
             }
             eprintln!();
         }
-        let res = if coeff.is_empty() {
-            vec![0i32; size * size]
-        } else if let Some(res) = self.bypass_residual(coeff) {
-            res
-        } else {
-            let scaling = if skip && size > 4 {
-                None
+        if !has_coeff {
+            if ccp {
+                self.luma_res.clear();
+                self.luma_res.resize(total, 0);
             } else {
-                self.scaling_matrix(size, 0, true)
-            };
-            let dq = transform::dequant_scaled(
-                coeff,
-                size,
-                self.slice_qp + self.frame.qp_offset(),
-                scaling,
-                self.frame.bit_depth,
-            );
-            if skip {
-                transform::skip_scale(&dq, size, self.frame.bit_depth)
-            } else {
-                transform::inverse(&dq, size, size == 4, self.frame.bit_depth)
+                self.luma_res.clear();
             }
-        };
-        let mut res = res;
-        rotate_skip_residual(
-            &mut res,
-            size,
-            skip || self.tq_flag,
-            true,
-            self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0,
-        );
-        rdpcm_residual(&mut res, size, rdpcm);
-        self.luma_res = res.clone();
-        if debug_flag!("RPV_RESIDTRACE") && self.current_poc == 0 {
+            for yy in 0..size {
+                let drow = &mut self.frame.y.row_mut(y + yy)[x..x + size];
+                let prow = &pred[yy * size..][..size];
+                for (d, &p) in drow.iter_mut().zip(prow) {
+                    *d = p.clamp(0, max) as u16;
+                }
+            }
+            self.mark_decoded(x, y, size, size);
+            return Ok(());
+        }
+        let coeff = &tu.coeff[..total];
+        let res = &mut tu.res[..total];
+        if tq {
+            for (d, &v) in res.iter_mut().zip(coeff) {
+                *d = v.clamp(-32768, 32767);
+            }
+        } else {
+            let dq = &mut tu.dq[..total];
+            transform::dequant_into(coeff, size, size, qp, scaling, bd, dq);
+            if skip {
+                transform::skip_scale_into(dq, size, bd, res);
+            } else {
+                transform::inverse_into(dq, size, size == 4, bd, res);
+            }
+        }
+        rotate_skip_residual(res, size, skip || tq, true, rot);
+        rdpcm_residual(res, size, rdpcm);
+        if ccp {
+            self.luma_res.clear();
+            self.luma_res.extend_from_slice(res);
+        } else {
+            self.luma_res.clear();
+        }
+        if debug_flag!("RPV_RESIDTRACE") && poc == 0 {
             eprintln!(
                 "RPVITOUT x={} y={} w={} h={} res={:?}",
                 x,
@@ -4436,12 +6167,11 @@ impl<'a> PictureDecoder<'a> {
                 &res[..4.min(res.len())]
             );
         }
-        let max = self.frame.max_sample();
         for yy in 0..size {
-            for xx in 0..size {
-                let v = pred[yy * size + xx] + res[yy * size + xx];
-                self.frame.y.data[(y + yy) * self.pic_w + x + xx] = v.clamp(0, max) as u16;
-            }
+            let drow = &mut self.frame.y.row_mut(y + yy)[x..x + size];
+            let prow = &pred[yy * size..][..size];
+            let rrow = &res[yy * size..][..size];
+            crate::simd::add_pred_res_row(drow, prow, rrow, max);
         }
         self.mark_decoded(x, y, size, size);
         Ok(())
@@ -4454,8 +6184,9 @@ impl<'a> PictureDecoder<'a> {
         cw: usize,
         ch: usize,
         mode: u8,
-        u: &[i32],
-        v: &[i32],
+        has_u: bool,
+        has_v: bool,
+        off: usize,
         skip_u: bool,
         skip_v: bool,
         rdpcm: [u8; 2],
@@ -4467,18 +6198,15 @@ impl<'a> PictureDecoder<'a> {
         if cw != ch {
             let n = cw;
             for half in 0..2 {
-                let off = half * n * n;
-                let end = off + n * n;
-                let su = if u.is_empty() { &[][..] } else { &u[off..end] };
-                let sv = if v.is_empty() { &[][..] } else { &v[off..end] };
                 self.reconstruct_chroma(
                     x,
                     y + half * n,
                     n,
                     n,
                     mode,
-                    su,
-                    sv,
+                    false,
+                    false,
+                    0,
                     skip_u,
                     skip_v,
                     rdpcm,
@@ -4490,8 +6218,8 @@ impl<'a> PictureDecoder<'a> {
         let (sx, sy) = self.frame.chroma_subsampling();
         let cx = x / sx;
         let cy = y / sy;
-        let refs_u = self.references(cx, cy, cw, ch, 1);
-        let refs_v = self.references(cx, cy, cw, ch, 2);
+        let mut refs_u = self.references(cx, cy, cw, ch, 1);
+        let mut refs_v = self.references(cx, cy, cw, ch, 2);
         let max = self.frame.max_sample();
         let bd = self.frame.bit_depth;
         // 4:4:4 chroma reference samples are filtered like luma
@@ -4505,16 +6233,10 @@ impl<'a> PictureDecoder<'a> {
                 true,
                 self.sps.data.flags.intra_smoothing_disabled_flag() != 0,
             );
-        let (refs_u, refs_v) = if chroma_filter {
-            (
-                intra::filter_refs(&refs_u, cw, ch, true, false, bd),
-                intra::filter_refs(&refs_v, cw, ch, true, false, bd),
-            )
-        } else {
-            (refs_u, refs_v)
-        };
-        let pred_u = intra::predict(&refs_u, cw, ch, mode, false, false, max);
-        let pred_v = intra::predict(&refs_v, cw, ch, mode, false, false, max);
+        if chroma_filter {
+            intra::filter_refs_in_place(&mut refs_u, cw, ch, true, false, bd);
+            intra::filter_refs_in_place(&mut refs_v, cw, ch, true, false, bd);
+        }
         let qp_u = chroma_qp(
             self.slice_qp,
             self.cb_qp_offset + self.cu_cb_adj,
@@ -4527,67 +6249,81 @@ impl<'a> PictureDecoder<'a> {
             self.frame.bit_depth,
             self.frame.chroma,
         );
-        let ru = if u.is_empty() {
-            vec![0i32; cw * ch]
-        } else if let Some(res) = self.bypass_residual(u) {
-            res
+        let scale_u = if !has_u || self.tq_flag || (skip_u && cw.max(ch) > 4) {
+            None
         } else {
-            let dq = transform::dequant_rect(
-                u,
-                cw,
-                ch,
-                qp_u,
-                if skip_u && cw.max(ch) > 4 {
-                    None
-                } else {
-                    self.scaling_matrix(cw.max(ch), 1, true)
-                },
-                bd,
-            );
-            if skip_u {
-                transform::skip_scale(&dq, cw.max(ch), bd)
-            } else {
-                transform::inverse_rect(&dq, cw, ch, bd)
-            }
+            self.scaling_matrix(cw.max(ch), 1, true)
         };
-        let rv = if v.is_empty() {
-            vec![0i32; cw * ch]
-        } else if let Some(res) = self.bypass_residual(v) {
-            res
+        let scale_v = if !has_v || self.tq_flag || (skip_v && cw.max(ch) > 4) {
+            None
         } else {
-            let dq = transform::dequant_rect(
-                v,
-                cw,
-                ch,
-                qp_v,
-                if skip_v && cw.max(ch) > 4 {
-                    None
-                } else {
-                    self.scaling_matrix(cw.max(ch), 2, true)
-                },
-                bd,
-            );
-            if skip_v {
-                transform::skip_scale(&dq, cw.max(ch), bd)
-            } else {
-                transform::inverse_rect(&dq, cw, ch, bd)
-            }
+            self.scaling_matrix(cw.max(ch), 2, true)
         };
-        let mut ru = ru;
-        let mut rv = rv;
+        let len = cw * ch;
+        let tq = self.tq_flag;
         let rotate = self.sps.data.flags.transform_skip_rotation_enabled_flag() != 0;
-        if cw == ch {
-            rotate_skip_residual(&mut ru, cw, skip_u || self.tq_flag, true, rotate);
-            rotate_skip_residual(&mut rv, cw, skip_v || self.tq_flag, true, rotate);
+        let tu = &mut *self.tu;
+        let pred_u = &mut tu.pred_u[..len];
+        let pred_v = &mut tu.pred_v[..len];
+        intra::predict_into(&refs_u, cw, ch, mode, false, max, pred_u);
+        intra::predict_into(&refs_v, cw, ch, mode, false, max, pred_v);
+        let ccp_here = cw == ch && self.luma_res.len() == len && (cross[0] != 0 || cross[1] != 0);
+        let mut use_u = has_u;
+        let mut use_v = has_v;
+        if use_u {
+            let cu = &tu.coeff_u[off..off + len];
+            let ru = &mut tu.res_u[..len];
+            if tq {
+                for (d, &v) in ru.iter_mut().zip(cu) {
+                    *d = v.clamp(-32768, 32767);
+                }
+            } else {
+                let dq = &mut tu.dq[..len];
+                transform::dequant_into(cu, cw, ch, qp_u, scale_u, bd, dq);
+                if skip_u {
+                    transform::skip_scale_into(dq, cw.max(ch), bd, ru);
+                } else {
+                    transform::inverse_rect_into(dq, cw, ch, bd, ru);
+                }
+            }
+            if cw == ch {
+                rotate_skip_residual(ru, cw, skip_u || tq, true, rotate);
+                rdpcm_residual(ru, cw, rdpcm[0]);
+            }
         }
-        if cw == ch && !ru.is_empty() {
-            rdpcm_residual(&mut ru, cw, rdpcm[0]);
+        if use_v {
+            let cv = &tu.coeff_v[off..off + len];
+            let rv = &mut tu.res_v[..len];
+            if tq {
+                for (d, &v) in rv.iter_mut().zip(cv) {
+                    *d = v.clamp(-32768, 32767);
+                }
+            } else {
+                let dq = &mut tu.dq[..len];
+                transform::dequant_into(cv, cw, ch, qp_v, scale_v, bd, dq);
+                if skip_v {
+                    transform::skip_scale_into(dq, cw.max(ch), bd, rv);
+                } else {
+                    transform::inverse_rect_into(dq, cw, ch, bd, rv);
+                }
+            }
+            if cw == ch {
+                rotate_skip_residual(rv, cw, skip_v || tq, true, rotate);
+                rdpcm_residual(rv, cw, rdpcm[1]);
+            }
         }
-        if cw == ch && !rv.is_empty() {
-            rdpcm_residual(&mut rv, cw, rdpcm[1]);
-        }
-        if cw == ch && self.luma_res.len() == cw * ch {
-            for i in 0..cw * ch {
+        let ru = &mut tu.res_u[..len];
+        let rv = &mut tu.res_v[..len];
+        if ccp_here {
+            if cross[0] != 0 && !use_u {
+                ru.fill(0);
+                use_u = true;
+            }
+            if cross[1] != 0 && !use_v {
+                rv.fill(0);
+                use_v = true;
+            }
+            for i in 0..len {
                 // FFmpeg keeps the luma residual in an int16_t buffer before
                 // scaling it for cross-component prediction (8.6.6).
                 let ly = self.luma_res[i].clamp(-32768, 32767);
@@ -4599,13 +6335,33 @@ impl<'a> PictureDecoder<'a> {
                 }
             }
         }
-        let pw = self.frame.u.w;
-        for yy in 0..ch {
-            for xx in 0..cw {
-                let pu = pred_u[yy * cw + xx] + ru[yy * cw + xx];
-                let pv = pred_v[yy * cw + xx] + rv[yy * cw + xx];
-                self.frame.u.data[(cy + yy) * pw + cx + xx] = pu.clamp(0, max) as u16;
-                self.frame.v.data[(cy + yy) * pw + cx + xx] = pv.clamp(0, max) as u16;
+        if !use_u && !use_v {
+            for yy in 0..ch {
+                let du = &mut self.frame.u.row_mut(cy + yy)[cx..cx + cw];
+                let dv = &mut self.frame.v.row_mut(cy + yy)[cx..cx + cw];
+                let pu = &pred_u[yy * cw..][..cw];
+                let pv = &pred_v[yy * cw..][..cw];
+                crate::simd::clamp_pred_row(du, pu, max);
+                crate::simd::clamp_pred_row(dv, pv, max);
+            }
+        } else {
+            for yy in 0..ch {
+                let du = &mut self.frame.u.row_mut(cy + yy)[cx..cx + cw];
+                let dv = &mut self.frame.v.row_mut(cy + yy)[cx..cx + cw];
+                let pu = &pred_u[yy * cw..][..cw];
+                let pv = &pred_v[yy * cw..][..cw];
+                if use_u {
+                    let rrow = &ru[yy * cw..][..cw];
+                    crate::simd::add_pred_res_row(du, pu, rrow, max);
+                } else {
+                    crate::simd::clamp_pred_row(du, pu, max);
+                }
+                if use_v {
+                    let rrow = &rv[yy * cw..][..cw];
+                    crate::simd::add_pred_res_row(dv, pv, rrow, max);
+                } else {
+                    crate::simd::clamp_pred_row(dv, pv, max);
+                }
             }
         }
         Ok(())
@@ -4750,13 +6506,13 @@ fn interpolate<const T: usize>(
         }
         (Some(f), None) => {
             for (j, o) in out.chunks_exact_mut(w).enumerate() {
-                filter_h(&src[(j + before) * stride..][..sw], f, o, drop);
+                crate::simd::filter_h(&src[(j + before) * stride..][..sw], f, o, drop);
             }
         }
         (None, Some(f)) => {
             for (j, o) in out.chunks_exact_mut(w).enumerate() {
                 let rows = std::array::from_fn(|k| &src[(j + k) * stride + before..][..w]);
-                filter_v(rows, f, o, |s: u16| s as i16, drop);
+                crate::simd::filter_v_u16(rows, f, o, drop);
             }
         }
         (Some(fh), Some(fv)) => {
@@ -4769,53 +6525,16 @@ fn interpolate<const T: usize>(
             tmp.clear();
             tmp.resize(sh * w, 0);
             for (j, t) in tmp.chunks_exact_mut(w).enumerate() {
-                filter_h(&src[j * stride..][..sw], fh, row, drop);
+                crate::simd::filter_h(&src[j * stride..][..sw], fh, row, drop);
                 for (t, &v) in t.iter_mut().zip(row.iter()) {
                     *t = v as i16;
                 }
             }
             for (j, o) in out.chunks_exact_mut(w).enumerate() {
                 let rows = std::array::from_fn(|k| &tmp[(j + k) * w..][..w]);
-                filter_v(rows, fv, o, |t: i16| t, 6);
+                crate::simd::filter_v_i16(rows, fv, o, 6);
             }
         }
-    }
-}
-
-/// Horizontal pass: `out[i] = sum(f[k] * row[i + k]) >> drop`. Written as
-/// one dot product of 16-bit operands per output, which compiles to
-/// `pmaddwd` on baseline x86-64; samples are at most 12 bits, so reading
-/// them as i16 is exact. Integer sums are exact in any order.
-fn filter_h<const T: usize>(row: &[u16], f: &[i16; T], out: &mut [i32], drop: i32) {
-    let w = out.len();
-    let row = &row[..w + T - 1];
-    for (i, o) in out.iter_mut().enumerate() {
-        let win: &[u16; T] = row[i..i + T].try_into().expect("tap window");
-        let mut sum = 0i32;
-        for k in 0..T {
-            sum += i32::from(win[k] as i16) * i32::from(f[k]);
-        }
-        *o = sum >> drop;
-    }
-}
-
-/// Vertical pass over `T` rows: `out[i] = sum(f[k] * rows[k][i]) >> shift`,
-/// vectorised across `i` with 16-bit multiplies.
-fn filter_v<const T: usize, S: Copy>(
-    rows: [&[S]; T],
-    f: &[i16; T],
-    out: &mut [i32],
-    sample: impl Fn(S) -> i16,
-    shift: i32,
-) {
-    let w = out.len();
-    let rows = rows.map(|r| &r[..w]);
-    for (i, o) in out.iter_mut().enumerate() {
-        let mut sum = 0i32;
-        for k in 0..T {
-            sum += i32::from(sample(rows[k][i])) * i32::from(f[k]);
-        }
-        *o = sum >> shift;
     }
 }
 
@@ -4831,20 +6550,17 @@ fn put_uni(
     weighted: bool,
     bd: u8,
 ) {
-    let stride = plane.w;
     let max = (1i32 << bd) - 1;
     let shift = 14 - i32::from(bd);
     let add = if shift > 0 { 1 << (shift - 1) } else { 0 };
     for (j, src) in q.chunks_exact(w).enumerate() {
-        let row = &mut plane.data[(y + j) * stride + x..][..w];
+        let row = &mut plane.row_mut(y + j)[x..x + w];
         if weighted {
             for (d, &v) in row.iter_mut().zip(src) {
                 *d = uni_sample(v, weight, offset, denom, true, bd);
             }
         } else {
-            for (d, &v) in row.iter_mut().zip(src) {
-                *d = ((v + add) >> shift).clamp(0, max) as u16;
-            }
+            crate::simd::put_uni_row(row, src, add, shift, max);
         }
     }
 }
@@ -4863,20 +6579,17 @@ fn put_bi(
     weighted: bool,
     bd: u8,
 ) {
-    let stride = plane.w;
     let max = (1i32 << bd) - 1;
     let shift = 15 - i32::from(bd);
     let add = 1 << (shift - 1);
     for (j, (a, b)) in q0.chunks_exact(w).zip(q1.chunks_exact(w)).enumerate() {
-        let row = &mut plane.data[(y + j) * stride + x..][..w];
+        let row = &mut plane.row_mut(y + j)[x..x + w];
         if weighted {
             for (d, (&a, &b)) in row.iter_mut().zip(a.iter().zip(b)) {
                 *d = bi_sample(a, b, w0, o0, w1, o1, d0.max(d1), true, bd);
             }
         } else {
-            for (d, (&a, &b)) in row.iter_mut().zip(a.iter().zip(b)) {
-                *d = ((a + b + add) >> shift).clamp(0, max) as u16;
-            }
+            crate::simd::put_bi_row(row, a, b, add, shift, max);
         }
     }
 }

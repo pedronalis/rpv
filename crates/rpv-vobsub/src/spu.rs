@@ -516,15 +516,18 @@ struct RawRect {
 
 impl RawRect {
     fn into_rect(self) -> Rect {
-        let mut rgba = Vec::with_capacity(self.width * self.height * 4);
-        for &index in &self.bitmap {
-            let color = self.palette[usize::from(index)];
-            rgba.extend_from_slice(&[
+        let mut clut_rgba = [[0u8; 4]; 256];
+        for (slot, &color) in clut_rgba.iter_mut().zip(&self.palette) {
+            *slot = [
                 (color >> 16) as u8,
                 (color >> 8) as u8,
                 color as u8,
                 (color >> 24) as u8,
-            ]);
+            ];
+        }
+        let mut rgba = vec![0u8; self.width * self.height * 4];
+        for (&index, pixel) in self.bitmap.iter().zip(rgba.as_chunks_mut::<4>().0) {
+            *pixel = clut_rgba[usize::from(index)];
         }
         Rect {
             x: self.x,
@@ -720,6 +723,9 @@ fn crop_transparent(raw: RawRect, used: &[bool; 256]) -> Option<RawRect> {
 
     let width = x2 - x1 + 1;
     let height = y2 - y1 + 1;
+    if x1 == 0 && y1 == 0 && width == raw.width && height == raw.height {
+        return Some(raw);
+    }
     let mut bitmap = Vec::with_capacity(width * height);
     for row in y1..=y2 {
         let start = row * raw.width + x1;

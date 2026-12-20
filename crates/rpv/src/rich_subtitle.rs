@@ -32,14 +32,14 @@ pub struct Image {
     pub height: u32,
     pub stride: u32,
     pub display: [u32; 2],
-    pub bytes: Arc<[u8]>,
+    pub bytes: Arc<Vec<u8>>,
     /// ASS colour, 0xRRGGBBAA; AA is transparency. Ignored for RGBA.
     pub color: u32,
     pub format: Format,
 }
 #[derive(Debug)]
 pub struct PackedMasks {
-    pub bytes: Arc<[u8]>,
+    pub bytes: Arc<Vec<u8>>,
     pub offsets: Vec<u32>,
     pub dropped: u64,
 }
@@ -85,9 +85,13 @@ impl Frame {
             }
             bytes.resize(start, 0);
             let row = size / image.height as usize;
-            for y in 0..image.height as usize {
-                let at = y * image.stride as usize;
-                bytes.extend_from_slice(&image.bytes[at..at + row]);
+            if image.stride as usize == row {
+                bytes.extend_from_slice(&image.bytes[..size]);
+            } else {
+                for y in 0..image.height as usize {
+                    let at = y * image.stride as usize;
+                    bytes.extend_from_slice(&image.bytes[at..at + row]);
+                }
             }
             offsets.push(start as u32);
             accepted.push(image.clone());
@@ -95,7 +99,7 @@ impl Frame {
         bytes.resize(bytes.len().next_multiple_of(4), 0);
         self.images = Arc::new(accepted);
         self.packed = Some(Arc::new(PackedMasks {
-            bytes: bytes.into(),
+            bytes: Arc::new(bytes),
             offsets,
             dropped,
         }));
@@ -124,6 +128,7 @@ struct Ready {
     id: u64,
     time: i64,
     until: i64,
+    static_until: bool,
     frame: Frame,
 }
 pub struct SubtitleWorker {
@@ -167,21 +172,29 @@ impl SubtitleWorker {
 
     /// Never waits for fonts, rasterization, a lock or channel capacity.
     pub fn request(&mut self, scene: Arc<Scene>, time: i64, step: i64) -> Option<Frame> {
-        if self.scene.as_ref().is_none_or(|old| old.id != scene.id) {
+        self.request_ref(&scene, time, step)
+    }
+
+    /// Borrowed variant of [`SubtitleWorker::request`] that only clones `Arc<Scene>` when the
+    /// scene changes or the worker actually needs to be woken.
+    pub fn request_ref(&mut self, scene: &Arc<Scene>, time: i64, step: i64) -> Option<Frame> {
+        let same_scene = self.scene.as_ref().is_some_and(|old| old.id == scene.id);
+        if !same_scene {
             let compatible = self.scene.as_ref().is_some_and(|old| {
                 old.generation == scene.generation
                     && old.header == scene.header
                     && old.forced == scene.forced
                     && Arc::ptr_eq(&old.attachments, &scene.attachments)
-                    && active(old, time) == active(&scene, time)
+                    && active(old, time) == active(scene, time)
             });
             if compatible {
-                let until = next_boundary(&scene, time);
+                let until = next_boundary(scene, time);
                 let old = self.scene.as_ref().unwrap();
                 let from = video_rect(old);
-                let to = video_rect(&scene);
+                let to = video_rect(scene);
                 if let Some(current) = &mut self.current {
                     current.until = current.until.min(until);
+                    current.static_until = false;
                     if from != to {
                         let sx = to[2] as f64 / from[2].max(1) as f64;
                         let sy = to[3] as f64 / from[3].max(1) as f64;
@@ -212,7 +225,7 @@ impl SubtitleWorker {
                 self.current = None;
             }
             self.frames.clear();
-            self.scene = Some(scene.clone());
+            self.scene = Some(Arc::clone(scene));
         }
         while let Ok(ready) = self.ready.try_recv() {
             if self.scene.as_ref().is_some_and(|s| s.id == ready.id) {
@@ -233,32 +246,41 @@ impl SubtitleWorker {
             .current
             .as_ref()
             .is_some_and(|r| r.time <= time && time < r.until);
-        if let Err(mpsc::TrySendError::Disconnected(_)) = self.jobs.as_ref()?.try_send(Job {
-            scene,
-            time,
-            step: step.clamp(1, 50),
-            rewind: !ready_now,
-        }) {
-            // A failed raster worker must neither show stale images nor keep
-            // audio in preroll waiting forever for a subtitle snapshot.
-            self.current = None;
-            self.frames.clear();
-            return Some(Frame::default());
-        }
-        while let Ok(ready) = self.ready.try_recv() {
-            if self.scene.as_ref().is_some_and(|s| s.id == ready.id) {
-                self.frames.insert(ready.time, ready);
+        let skip_wake = same_scene
+            && self.current.as_ref().is_some_and(|r| {
+                r.id == scene.id
+                    && r.static_until
+                    && r.time <= time
+                    && time.saturating_add(220) < r.until
+            });
+        if !skip_wake {
+            if let Err(mpsc::TrySendError::Disconnected(_)) = self.jobs.as_ref()?.try_send(Job {
+                scene: Arc::clone(scene),
+                time,
+                step: step.clamp(1, 50),
+                rewind: !ready_now,
+            }) {
+                // A failed raster worker must neither show stale images nor keep
+                // audio in preroll waiting forever for a subtitle snapshot.
+                self.current = None;
+                self.frames.clear();
+                return Some(Frame::default());
             }
-        }
-        self.frames
-            .retain(|&t, _| t >= time - 50 && t <= time + 300);
-        if let Some((_, ready)) = self
-            .frames
-            .range(..=time)
-            .next_back()
-            .filter(|(_, r)| time < r.until)
-        {
-            self.current = Some(ready.clone());
+            while let Ok(ready) = self.ready.try_recv() {
+                if self.scene.as_ref().is_some_and(|s| s.id == ready.id) {
+                    self.frames.insert(ready.time, ready);
+                }
+            }
+            self.frames
+                .retain(|&t, _| t >= time - 50 && t <= time + 300);
+            if let Some((_, ready)) = self
+                .frames
+                .range(..=time)
+                .next_back()
+                .filter(|(_, r)| time < r.until)
+            {
+                self.current = Some(ready.clone());
+            }
         }
         self.current
             .as_ref()
@@ -277,6 +299,9 @@ impl Drop for SubtitleWorker {
 /// Lifts bottom-half subtitle images so none reaches below row `limit`, while leaving top-half
 /// signs pinned in place so they are never pushed off the top of the screen.
 pub fn lift_above(frame: Frame, limit: i32, screen_height: i32) -> Frame {
+    if frame.images.is_empty() {
+        return frame;
+    }
     let half = screen_height / 2;
     let is_bottom = |i: &Image| {
         let bottom = i.y + i.display[1] as i32;
@@ -365,6 +390,9 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     let mut frame_size = None;
     let mut generation = None;
     let mut scene = None;
+    let mut scene_bounds: Vec<i64> = Vec::new();
+    let mut scene_has_bitmaps = false;
+    let mut scene_has_webvtt = false;
     let mut cursor = job.time;
     let mut last_job_time: Option<i64> = None;
     let mut previous = Frame::default();
@@ -417,19 +445,37 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
         if ruby.set_frame_size(size) {
             scene = None;
         }
-        let target = start_cursor(s, job.time, job.step);
         if scene != Some(s.id) {
             ruby.sync_events(r, &s.cues);
             scene = Some(s.id);
-            cursor = target;
-        } else if (job.rewind && job.time < cursor)
-            || last_job_time.is_some_and(|prev| job.time < prev)
-        {
-            // Rewind look-ahead whenever subtitle delay/clock moves backwards or the UI lacks a
-            // ready frame at `time` on the same scene without looping back behind a cue boundary.
+            scene_bounds.clear();
+            scene_bounds.reserve(s.cues.len() * 2);
+            scene_has_bitmaps = false;
+            scene_has_webvtt = false;
+            for c in &s.cues {
+                let (start_ms, end_ms) = cue_bounds_ms(c);
+                scene_bounds.push(start_ms);
+                scene_bounds.push(end_ms);
+                scene_has_bitmaps |= c.bitmap.is_some();
+                scene_has_webvtt |= c.webvtt.is_some();
+            }
+            scene_bounds.sort_unstable();
+            scene_bounds.dedup();
+            let target =
+                start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
             cursor = target;
         } else {
-            cursor = cursor.max(target);
+            let target =
+                start_cursor_cached(s, &scene_bounds, scene_has_webvtt, job.time, job.step);
+            if (job.rewind && job.time < cursor)
+                || last_job_time.is_some_and(|prev| job.time < prev)
+            {
+                // Rewind look-ahead whenever subtitle delay/clock moves backwards or the UI lacks a
+                // ready frame at `time` on the same scene without looping back behind a cue boundary.
+                cursor = target;
+            } else {
+                cursor = cursor.max(target);
+            }
         }
         last_job_time = Some(job.time);
         if cursor <= job.time + 200 {
@@ -442,36 +488,29 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
                 r.render_layout(&layout)
             };
             let [x, y, _, _] = video_rect(s);
-            let mut next = Frame {
-                packed: None,
-                images: Arc::new(
-                    ass.images
-                        .iter()
-                        .map(|i| Image {
-                            x: x + i.x,
-                            y: y + i.y,
-                            width: i.w,
-                            height: i.h,
-                            stride: i.stride,
-                            display: [i.w, i.h],
-                            bytes: i.mask.clone(),
-                            color: i.color,
-                            format: Format::R8,
-                        })
-                        .collect(),
-                ),
-            };
-            let mut images = next.images.as_ref().clone();
-            if let Some(bitmap) = s
-                .cues
-                .iter()
-                .rev()
-                .find(|c| {
-                    c.start * 1000.0 <= cursor as f64
-                        && (cursor as f64) < c.end * 1000.0
-                        && c.bitmap.is_some()
-                })
-                .and_then(|c| c.bitmap.as_ref())
+            let mut images: Vec<Image> = Vec::with_capacity(ass.images.len());
+            images.extend(ass.images.iter().map(|i| Image {
+                x: x + i.x,
+                y: y + i.y,
+                width: i.w,
+                height: i.h,
+                stride: i.stride,
+                display: [i.w, i.h],
+                bytes: i.mask.clone(),
+                color: i.color,
+                format: Format::R8,
+            }));
+            if scene_has_bitmaps
+                && let Some(bitmap) = s
+                    .cues
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        c.start * 1000.0 <= cursor as f64
+                            && (cursor as f64) < c.end * 1000.0
+                            && c.bitmap.is_some()
+                    })
+                    .and_then(|c| c.bitmap.as_ref())
             {
                 let [_, _, w, h] = video_rect(s);
                 let sx = w as f64 / bitmap.canvas[0].max(1) as f64;
@@ -487,20 +526,37 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
                     i
                 }));
             }
-            next.images = Arc::new(images);
+            let mut next = Frame {
+                packed: None,
+                images: Arc::new(images),
+            };
             if !next.same_images(&previous) {
                 next.prepare(&previous);
                 previous = next;
             }
             // Do not hold a past image across the start/end of any event, even if the worker is late.
-            let until = next_boundary(s, cursor);
+            let cue_until = next_boundary_cached(s, &scene_bounds, scene_has_webvtt, cursor);
+            let static_until = if ruby.is_empty() {
+                r.valid_until_ms()
+                    .filter(|&vu| vu > cursor)
+                    .map(|vu| cue_until.min(vu))
+            } else {
+                None
+            };
+            let until = static_until.unwrap_or(cue_until);
             match output.try_send(Ready {
                 id: s.id,
                 time: cursor,
                 until,
+                static_until: static_until.is_some(),
                 frame: previous.clone(),
             }) {
-                Ok(()) => cursor = cursor.saturating_add(job.step).min(until),
+                Ok(()) => {
+                    cursor = match static_until {
+                        Some(u) => u,
+                        None => cursor.saturating_add(job.step).min(cue_until),
+                    };
+                }
                 Err(mpsc::TrySendError::Disconnected(_)) => return,
                 Err(mpsc::TrySendError::Full(_)) => {
                     // Keep this boundary pending. Advancing would permanently
@@ -555,6 +611,9 @@ impl Image {
     pub fn pixels(&self) -> Result<Vec<u8>, String> {
         let size = self.packed_len()?;
         let row = size / self.height as usize;
+        if self.stride as usize == row {
+            return Ok(self.bytes[..size].to_vec());
+        }
         let mut out = Vec::with_capacity(size);
         for y in 0..self.height as usize {
             let at = y * self.stride as usize;
@@ -564,10 +623,26 @@ impl Image {
     }
 }
 
-fn start_cursor(s: &Scene, time: i64, step: i64) -> i64 {
+fn next_boundary_cached(s: &Scene, bounds: &[i64], has_webvtt: bool, time: i64) -> i64 {
+    let idx = bounds.partition_point(|&t| t <= time);
+    let mut best = bounds.get(idx).copied().unwrap_or(i64::MAX);
+    if has_webvtt {
+        for c in &s.cues {
+            if let Some(vtt) = c.webvtt.as_ref()
+                && let Some(t) = vtt.next_boundary(time)
+                && t > time
+            {
+                best = best.min(t);
+            }
+        }
+    }
+    best
+}
+
+fn start_cursor_cached(s: &Scene, bounds: &[i64], has_webvtt: bool, time: i64, step: i64) -> i64 {
     let mut cursor = time.div_euclid(step) * step;
     loop {
-        let next = next_boundary(s, cursor);
+        let next = next_boundary_cached(s, bounds, has_webvtt, cursor);
         if next > cursor && next <= time {
             cursor = next;
         } else {
@@ -646,7 +721,7 @@ mod boundary_tests {
             video: [384, 288],
             shape: None,
         });
-        let mask: Arc<[u8]> = Arc::from(vec![255; 180 * 120]);
+        let mask: Arc<Vec<u8>> = Arc::new(vec![255; 180 * 120]);
         let (jobs, _blocked_input) = mpsc::sync_channel(1);
         let (_output, ready) = mpsc::sync_channel(1);
         let mut worker = SubtitleWorker {
@@ -659,6 +734,7 @@ mod boundary_tests {
                 id: 1,
                 time: 1000,
                 until: 2000,
+                static_until: false,
                 frame: Frame {
                     packed: None,
                     images: Arc::new(vec![Image {
@@ -730,7 +806,7 @@ mod boundary_tests {
             height: 1,
             stride: 4,
             display: [1, 1],
-            bytes: Arc::from([255; 4]),
+            bytes: Arc::new(vec![255; 4]),
             color: 0,
             format: Format::Rgba,
         };
@@ -775,6 +851,7 @@ mod boundary_tests {
                 id: 1,
                 time: 1100,
                 until: next_boundary(&s, 1100),
+                static_until: false,
                 frame,
             })
             .unwrap();
@@ -1034,6 +1111,19 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             video: [1920, 1080],
             shape: None,
         });
+        let start_cursor = |s: &Scene, time: i64, step: i64| -> i64 {
+            let mut bounds = Vec::with_capacity(s.cues.len() * 2);
+            let mut has_webvtt = false;
+            for c in &s.cues {
+                let (a, b) = cue_bounds_ms(c);
+                bounds.push(a);
+                bounds.push(b);
+                has_webvtt |= c.webvtt.is_some();
+            }
+            bounds.sort_unstable();
+            bounds.dedup();
+            start_cursor_cached(s, &bounds, has_webvtt, time, step)
+        };
         assert_eq!(next_boundary(&scene, 4_016), 4_030);
         assert_eq!(start_cursor(&scene, 4_030, 16), 4_030);
         assert!(!active(&scene, 4_030).is_empty());
@@ -1076,7 +1166,7 @@ mod packing_tests {
             height: 2,
             stride,
             display: [4, 8],
-            bytes: Arc::from(bytes),
+            bytes: Arc::new(bytes.to_vec()),
             color: 0x10203040,
             format,
         }
@@ -1109,7 +1199,7 @@ mod packing_tests {
             "color/position copied pixels again"
         );
         let images = Arc::make_mut(&mut moved.images);
-        images[0].bytes = Arc::from([0, 0, 0, 0, 0]);
+        images[0].bytes = Arc::new(vec![0, 0, 0, 0, 0]);
         moved.prepare(&frame);
         assert!(!Arc::ptr_eq(moved.packed.as_ref().unwrap(), p));
         assert_eq!(moved.packed.as_ref().unwrap().bytes[0], 0);
@@ -1121,7 +1211,7 @@ mod packing_tests {
             height: 8191,
             stride: 8191,
             display: [8191, 8191],
-            bytes: Arc::from(vec![17; 8191 * 8191]),
+            bytes: Arc::new(vec![17; 8191 * 8191]),
             ..image(&[255, 255], 1, Format::R8)
         };
         let tail = Image {
@@ -1129,7 +1219,7 @@ mod packing_tests {
             height: 4,
             stride: 8190,
             display: [8190, 4],
-            bytes: Arc::from(vec![33; 8190 * 4]),
+            bytes: Arc::new(vec![33; 8190 * 4]),
             ..large.clone()
         };
         let extra = Image {
@@ -1137,7 +1227,7 @@ mod packing_tests {
             height: 1,
             stride: 1,
             display: [1, 1],
-            bytes: Arc::from([44]),
+            bytes: Arc::new(vec![44]),
             ..large.clone()
         };
         let mut frame = Frame {

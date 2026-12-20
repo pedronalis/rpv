@@ -27,6 +27,7 @@ fn quantizer_follows_every_decoded_picture() {
                 count += 1;
             }
         }
+        decoder.drain().unwrap();
         while let Some(frame) = decoder.receive().unwrap() {
             assert_eq!(
                 frame.metadata().quantizer.unwrap().codec,

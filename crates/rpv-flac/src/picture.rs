@@ -130,7 +130,7 @@ mod tests {
         keep(&block(0, PNG), &mut front, &mut other);
         assert!(front.is_none() && other.is_some());
         keep(&block(3, PNG), &mut front, &mut other);
-        assert_eq!(front.unwrap().data, PNG);
+        assert_eq!(&*front.unwrap().data, PNG);
         assert_eq!(
             truncated_length(&block(3, PNG)),
             Some(block(3, PNG).len() as u64)

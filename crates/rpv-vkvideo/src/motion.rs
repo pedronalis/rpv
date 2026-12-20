@@ -79,6 +79,25 @@ impl PairStats {
             PairVerdict::Motion
         }
     }
+
+    fn redraw_on_pan(&self, prev: Self, height: u32) -> bool {
+        let [x, y] = self.global;
+        let step = x.hypot(y);
+        let drift = (x - prev.global[0]).hypot(y - prev.global[1]);
+        // Stay inside the stroke gate's reach and require a steady, dominant pan.
+        let steady = step >= 1.0
+            && step <= 28.0 * height as f32 / 1080.0
+            && drift < (0.1 * step).min(1.0)
+            && self.camera > 0.5;
+        // A pose change adds local motion and breaks matches at the outlines.
+        // In parallax the secondary motion still agrees in both directions.
+        let local = self.consistent - self.camera;
+        let prev_local = prev.consistent - prev.camera;
+        steady
+            && local > prev_local + 0.1
+            && self.consistent < prev.consistent
+            && 4.0 * (1.0 - self.consistent) > 1.0 - self.camera
+    }
 }
 
 /// A single-plane image the flow accelerator and the shaders share.
@@ -214,8 +233,7 @@ pub struct PairFlow {
     cam_flow: Option<Plane>,
     /// Full-internal-res metadata `rgba8unorm` (`occ_m, rigidity_r, fb_trust, fixed_stroke`).
     cam_meta: Option<Plane>,
-    /// Half of `cam_meta` per side, `rgba8unorm`: around its fixed strokes, how still the picture
-    /// stands (held at a), the gate where the synthesis reads it and the band itself.
+    /// Half of `cam_meta` per side, `rgba8unorm`: stroke rim, gate, moving contour, rigid motion.
     cam_zone: Option<Plane>,
     /// True once `CamFlow` produced valid flow/meta for the current pair.
     has_camflow: std::sync::atomic::AtomicBool,
@@ -228,6 +246,8 @@ pub struct Pair {
     pub b: u64,
     pub stats: PairStats,
     flow: Option<Arc<PairFlow>>,
+    /// The sampled picture agrees with one integer translation, including its edges.
+    rigid: bool,
     /// The shot the analysis put the pair in ([`Motion::shot_of`]).
     shot: u64,
 }
@@ -353,6 +373,8 @@ struct ClassifyInFlight {
     _b: GpuFrame,
     _flow: Arc<PairFlow>,
     _earlier: Option<Arc<PairFlow>>,
+    /// The meta texels `debug_override_cam_meta` copied in, alive until the copy ran.
+    _debug_meta: Option<Buffer>,
 }
 
 /// Per-pass timing breakdown collected by `Motion::enable_bench_probe` + `take_bench_timings`.
@@ -587,7 +609,18 @@ const LEVELS: usize = 4;
 /// blurs the blocks' vote away); level 0 settles the fraction.
 const GLOBAL_SEARCH: [(usize, u32, u32); 3] = [(3, 8, 1), (1, 2, 1), (0, 2, 2)];
 // The largest square of candidates, and no motion after it.
-const GLOBAL_CANDIDATES: u64 = 17 * 17 + 1;
+const GLOBAL_CANDIDATES: u64 = 21 * 21 + 1;
+
+fn global_search(camflow: bool) -> [(usize, u32, u32); 3] {
+    if camflow {
+        // At 1/8 scale, a repeated glyph one space away can align better than the
+        // actual half-step. Sample at 1/4, with wider spacing past 16 px (est_offset).
+        [(2, 10, 2), (1, 2, 2), (0, 2, 3)]
+    } else {
+        GLOBAL_SEARCH
+    }
+}
+
 /// The statistics word holding our estimator's camera (S10.5 pair, x low).
 const CAMERA_WORD: usize = 6;
 /// Our estimator's working memory: the pyramid levels below the flow resolution (one buffer per
@@ -723,17 +756,20 @@ pub struct Motion {
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
     /// Keeps the last pair classified: its shot and its flow. The next classified pair of the same shot
-    /// starts from it, so a shot held once stays held (one change of state per shot).
+    /// starts from it, including the recovery countdown for Camera mode.
     shot: Option<(u64, Arc<PairFlow>)>,
     /// In-house neural `CamFlow v1` runner for `Camera` / `Full` interpolation.
     camflow: Option<rpv_nn::CamFlow>,
     camflow_cmds: [vk::CommandBuffer; 2],
     camflow_slot: usize,
     camflow_in_flight: [Option<ClassifyInFlight>; 2],
-    camflow_last_shot: Option<u64>,
+    /// Last CamFlow pair's shot, end picture, timeline value and pan reference.
+    camflow_history: Option<(u64, u64, u64, PairStats)>,
     dummy_cam_flow: Option<Plane>,
     dummy_cam_meta: Option<Plane>,
     camflow_stats: CamFlowStats,
+    /// Test aid: meta texels the next CamFlow pair writes over its own (`debug_override_cam_meta`).
+    debug_meta: Option<(Buffer, bool)>,
     /// The pictures of the last pair analysed, unless it was a cut, and the shots counted so far:
     /// every pair passes the analysis, also those no picture is built for (a stepped pan, a
     /// repeated picture), so the shot is followed there and only a cut ends it.
@@ -1061,7 +1097,7 @@ impl Motion {
     /// Attach a lazily constructed `CamFlow` runner and drop idle pre-attach `PairFlow`s lacking `cam_flow`.
     pub fn attach_camflow(&mut self, cf: rpv_nn::CamFlow) {
         self.camflow = Some(cf);
-        self.camflow_last_shot = None;
+        self.camflow_history = None;
         self.flows.retain(|f| f.cam_flow.is_some());
     }
 
@@ -1195,10 +1231,11 @@ impl Motion {
             camflow_cmds,
             camflow_slot: 0,
             camflow_in_flight: [None, None],
-            camflow_last_shot: None,
+            camflow_history: None,
             dummy_cam_flow: Some(dummy_cam_flow),
             dummy_cam_meta: Some(dummy_cam_meta),
             camflow_stats: CamFlowStats::default(),
+            debug_meta: None,
             analysed: None,
             shots: 0,
             slots: Vec::new(),
@@ -1389,46 +1426,47 @@ impl Motion {
                     None,
                 )
                 .map_err(vk_error)?;
+            const SYNTH_CANVAS_Z: &[u8] =
+                include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv.z"));
             let pipelines_src = [
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma.spv.z")).as_slice(),
                     c"luma",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair.spv.z")).as_slice(),
                     c"pair",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth.spv.z")).as_slice(),
                     c"synth",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify.spv.z")).as_slice(),
                     c"classify",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_align.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_align.spv.z"))
+                        .as_slice(),
                     c"blend_align",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max.spv"))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max.spv.z"))
                         .as_slice(),
                     c"blend_mean_max",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_luma.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_luma.spv.z")).as_slice(),
                     c"blend_luma",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_chroma.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_chroma.spv.z"))
+                        .as_slice(),
                     c"blend_chroma",
                 ),
+                (SYNTH_CANVAS_Z, c"synth_canvas"),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice(),
-                    c"synth_canvas",
-                ),
-                (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_diff.spv")).as_slice(),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_diff.spv.z")).as_slice(),
                     c"pair_diff",
                 ),
             ];
@@ -1436,101 +1474,98 @@ impl Motion {
                 .iter()
                 .map(|(b, n)| (*b, *n, false))
                 .chain([
+                    (SYNTH_CANVAS_Z, c"synth_canvas", true),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv"))
-                            .as_slice(),
-                        c"synth_canvas",
-                        true,
-                    ),
-                    (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv.z"))
                             .as_slice(),
                         c"warp_seed",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv.z"))
                             .as_slice(),
                         c"warp_rows",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv.z"))
                             .as_slice(),
                         c"warp_cols",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_down.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_down.spv.z"))
+                            .as_slice(),
                         c"est_down",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search.spv.z"))
                             .as_slice(),
                         c"est_search",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_global.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_global.spv.z"))
                             .as_slice(),
                         c"est_global",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_pick.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_pick.spv.z"))
+                            .as_slice(),
                         c"est_pick",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle.spv.z"))
                             .as_slice(),
                         c"est_settle",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle_finish.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle_finish.spv.z"))
                             .as_slice(),
                         c"est_settle_finish",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_upsample_l2.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_upsample_l2.spv.z"))
                             .as_slice(),
                         c"est_upsample_l2",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv.z")).as_slice(),
                         c"blend",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_coarse.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_coarse.spv.z"))
                             .as_slice(),
                         c"est_search_coarse",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_l0.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_l0.spv.z"))
                             .as_slice(),
                         c"est_search_l0",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_luma.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_luma.spv.z"))
                             .as_slice(),
                         c"synth_luma",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_chroma.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_chroma.spv.z"))
                             .as_slice(),
                         c"synth_chroma",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv.z"))
                             .as_slice(),
                         c"synth_canvas_cam",
                         false,
@@ -1538,49 +1573,53 @@ impl Motion {
                     (
                         include_bytes!(concat!(
                             env!("OUT_DIR"),
-                            "/motion-synth_canvas_cam_f16.spv"
+                            "/motion-synth_canvas_cam_f16.spv.z"
                         ))
                         .as_slice(),
                         c"synth_canvas_cam_f16",
                         true,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma_exact_diff.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma_exact_diff.spv.z"))
                             .as_slice(),
                         c"luma_exact_diff",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate.spv.z"))
+                            .as_slice(),
                         c"dup_gate",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate_l2.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate_l2.spv.z"))
                             .as_slice(),
                         c"dup_gate_l2",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_peak.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_peak.spv.z"))
                             .as_slice(),
                         c"pair_peak",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify_gate.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify_gate.spv.z"))
                             .as_slice(),
                         c"classify_gate",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max_luma.spv"))
-                            .as_slice(),
+                        include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/motion-blend_mean_max_luma.spv.z"
+                        ))
+                        .as_slice(),
                         c"blend_mean_max_luma",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-camflow_zone.spv"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-camflow_zone.spv.z"))
                             .as_slice(),
                         c"camflow_zone",
                         false,
@@ -1589,12 +1628,8 @@ impl Motion {
                 .collect();
             let mut decoded_words = Vec::with_capacity(jobs.len());
             for &(bytes, _, patch_fp16) in &jobs {
-                let mut words: Vec<u32> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|x| u32::from_le_bytes(*x))
-                    .collect();
+                let mut words = rpv_image_vk::decompress_spv(bytes)
+                    .map_err(|e| Error::Invalid(format!("motion shader decompress: {e}")))?;
                 if patch_fp16 {
                     rpv_image_vk::patch_storage_format_rgba16f(&mut words);
                 }
@@ -2184,10 +2219,11 @@ impl Motion {
                         vk::Format::R8G8B8A8_UNORM,
                         vk::Format::R8G8B8A8_UNORM,
                         vk::OpticalFlowUsageFlagsNV::empty(),
-                        // `debug_cam_meta` copies it out.
+                        // `debug_cam_meta` copies it out, `debug_override_cam_meta` in.
                         vk::ImageUsageFlags::STORAGE
                             | vk::ImageUsageFlags::SAMPLED
-                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
                     )?;
                     let cz_plane = Plane::new(
                         &self.ctx,
@@ -2310,7 +2346,8 @@ impl Motion {
             } else {
                 None
             };
-            let precomputed = self.native_indirect_table(detail.coarse_flow());
+            let camflow_only = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
+            let precomputed = self.native_indirect_table(detail.coarse_flow(), camflow_only);
             let pre_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(precomputed.as_ptr().cast(), precomputed.len() * 4)
             };
@@ -2407,10 +2444,9 @@ impl Motion {
                 &flow,
                 [luma_a, luma_b],
                 &p,
-                detail.coarse_flow(),
+                detail,
             );
             self.record_stats_into(cmd, a, b, &flow, &p, true);
-            let camflow_only = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
             if detail != AnalysisDetail::LockOnly {
                 let layout = self.resources.pipeline_layout;
                 let mut p_cg = p;
@@ -2717,7 +2753,7 @@ impl Motion {
         )?;
         Ok(flowed)
     }
-    fn native_indirect_table(&self, coarse_only: bool) -> [u32; INDIRECT_SLOTS * 3] {
+    fn native_indirect_table(&self, coarse_only: bool, camflow: bool) -> [u32; INDIRECT_SLOTS * 3] {
         let est = self.estimator.as_ref().unwrap();
         let mut table = [0u32; INDIRECT_SLOTS * 3];
         let mut set_slot = |slot: usize, x: u32, y: u32, z: u32| {
@@ -2725,12 +2761,19 @@ impl Motion {
             table[slot * 3 + 1] = y;
             table[slot * 3 + 2] = z;
         };
-        for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
+        for (n, (level, radius, step)) in global_search(camflow).into_iter().enumerate() {
             let e = est.levels[level].0;
             let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
             let cands_per_wg = if num_cands <= 32 { 32 } else { 16 };
-            let cols = (e.width / 2 / step).max(1);
-            let rows = (e.height / 2 / step).max(1);
+            let samples = |n: u32| {
+                if camflow {
+                    n.div_ceil(step)
+                } else {
+                    (n / 2 / step).max(1)
+                }
+            };
+            let cols = samples(e.width);
+            let rows = samples(e.height);
             let slot = match n {
                 0 => 0,
                 1 => 3,
@@ -2783,8 +2826,9 @@ impl Motion {
         flow: &Arc<PairFlow>,
         [luma_a, luma_b]: [vk::ImageView; 2],
         base: &Params,
-        coarse_only: bool,
+        detail: AnalysisDetail,
     ) -> bool {
+        let coarse_only = detail.coarse_flow();
         let d = self.ctx.device.clone();
         let (slot_a, slot_b, rebuild_mask) =
             self.estimator.as_mut().unwrap().choose_slots(a_id, b_id);
@@ -2801,6 +2845,7 @@ impl Motion {
             &[
                 (17, &est.pyramid[slot_a]),
                 (18, &est.pyramid[slot_b]),
+                (8, &self.stats_gpu),
                 (9, &est.vectors),
             ],
         );
@@ -2851,13 +2896,14 @@ impl Motion {
                 );
                 transfer_to_compute_barrier(&d, cmd);
             }
-            for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
+            let camflow = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
+            for (n, (level, radius, step)) in global_search(camflow).into_iter().enumerate() {
                 let (e, at) = est.levels[level];
                 let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
                 let mut p = *base;
                 p.count = level as u32;
                 let [w, h] = size(e);
-                p.nb[0] = [w, h, 0.0, 0.0];
+                p.nb[0] = [w, h, f32::from(camflow), 0.0];
                 p.nb[1] = [
                     at as f32,
                     est.camera_at(0) as f32,
@@ -2909,7 +2955,7 @@ impl Motion {
                 let [w, h] = size(est.levels[0].0);
                 p.nb[0] = [w, h, 0.0, 0.0];
                 p.nb[1] = [0.0, est.camera_at(0) as f32, est.sums_at() as f32, 0.0];
-                p.nb[2] = [grid.0 as f32, grid.1 as f32, 0.0, 0.0];
+                p.nb[2] = [grid.0 as f32, grid.1 as f32, f32::from(camflow), 0.0];
                 push(&p);
                 d.cmd_bind_pipeline(
                     cmd,
@@ -3288,7 +3334,7 @@ impl Motion {
         {
             self.release_after([c._a.lease, c._b.lease], 0, c.value, 0);
         }
-        self.camflow_last_shot = None;
+        self.camflow_history = None;
         if let Some(est) = self.estimator.as_mut() {
             est.pyramid_ids = [0, 0];
         }
@@ -3341,6 +3387,7 @@ impl Motion {
             b: b_id,
             stats,
             flow: Some(flow.clone()),
+            rigid: !flow.is_nvof && word(9) != 0,
             shot: self.shot_of(a_id, b_id, &stats),
         };
         if detail == AnalysisDetail::CameraOnly {
@@ -3352,7 +3399,7 @@ impl Motion {
         }
         if stats.verdict() != PairVerdict::Motion {
             if stats.verdict() == PairVerdict::Cut {
-                self.camflow_last_shot = None;
+                self.camflow_history = None;
             }
             if detail == AnalysisDetail::CameraOnly && self.camflow.is_some() {
                 self.camflow_stats.non_motion += 1;
@@ -3371,7 +3418,7 @@ impl Motion {
                 } else {
                     self.camflow_stats.skip_held += 1;
                 }
-                self.camflow_last_shot = None;
+                self.camflow_history = None;
                 flow.has_camflow.store(false, Ordering::Release);
                 let _ = self.same_shot(&pair, &flow);
                 flow.classify_ready.store(0, Ordering::Release);
@@ -3398,9 +3445,12 @@ impl Motion {
                     .inspect_err(|_| self.uncertain = true)?;
             }
             let run_hold_classify = detail == AnalysisDetail::CameraOnly && flow.is_nvof;
-            let (earlier, prev_cam_val, p_cls) = if run_hold_classify {
-                let earlier = self.same_shot(&pair, &flow);
-                let prev_cam_val = self.camflow_in_flight[cslot ^ 1].as_ref().map(|c| c.value);
+            let earlier = if detail == AnalysisDetail::CameraOnly {
+                self.same_shot(&pair, &flow)
+            } else {
+                None
+            };
+            let p_cls = if run_hold_classify {
                 let mut p_cls = self.params(&a);
                 p_cls.glob_x = stats.global[0] / self.scale as f32;
                 p_cls.glob_y = stats.global[1] / self.scale as f32;
@@ -3423,18 +3473,57 @@ impl Motion {
                         (21, &flow.warp),
                     ],
                 );
-                (earlier, prev_cam_val, Some(p_cls))
+                Some(p_cls)
             } else {
-                (None, None, None)
+                None
             };
             // `camflow_zone`: the band around the fixed strokes, once per pair from the meta.
+            // Only an adjacent pair can corroborate a fixed stroke. The timeline value
+            // distinguishes it from a previously classified pair after a pool reuse.
+            let prev_cam_val = earlier
+                .as_ref()
+                .map(|e| e.camflow_ready.load(Ordering::Acquire));
+            let previous = earlier.as_ref().and_then(|e| {
+                let ready = prev_cam_val?;
+                let (shot, b, value, stats) = self.camflow_history?;
+                (ready != 0 && (shot, b, value) == (pair.shot, pair.a, ready))
+                    .then_some((e.cam_meta.as_ref()?.shader, stats))
+            });
+            let prev_meta = previous.map(|(meta, _)| meta);
             self.bind(
                 self.zone_sets[cslot],
-                &[(25, meta_img.shader), (26, zone_img.native)],
+                &[
+                    (11, a.luma),
+                    (13, b.luma),
+                    (25, meta_img.shader),
+                    (26, zone_img.native),
+                    (27, prev_meta.unwrap_or(meta_img.shader)),
+                ],
                 &[],
             );
             let mut p_zone = self.params(&a);
             p_zone.flags = 16;
+            // Only the probe can supply a learned mask. Never trust the hand rule on a redraw.
+            if matches!(self.debug_meta, Some((_, true))) {
+                p_zone.flags |= 128;
+            }
+            p_zone.count = u32::from(prev_meta.is_some());
+            // Consecutive redraws all break matches against the same pan. Comparing
+            // against the last redraw would protect only the first change of pose.
+            let reference = if let Some((_, pan)) = previous
+                && stats.redraw_on_pan(pan, self.height)
+            {
+                p_zone.flags |= 64;
+                // Slowly absorb sustained local motion so a new layer of parallax
+                // cannot keep the old pan reference indefinitely.
+                PairStats {
+                    camera: pan.camera + (stats.camera - pan.camera) / 16.0,
+                    consistent: pan.consistent + (stats.consistent - pan.consistent) / 16.0,
+                    ..pan
+                }
+            } else {
+                stats
+            };
             // The gate grows with the camera step.
             p_zone.glob_x = stats.global[0] / self.scale as f32;
             p_zone.glob_y = stats.global[1] / self.scale as f32;
@@ -3460,8 +3549,9 @@ impl Motion {
                 cam_cmd,
                 &[flow_img.image, meta_img.image, zone_img.image],
             );
-            let reset_prev = self.camflow_last_shot != Some(pair.shot);
-            self.camflow_last_shot = Some(pair.shot);
+            let reset_prev = self
+                .camflow_history
+                .is_none_or(|(shot, _, _, _)| shot != pair.shot);
             let to_cam_in = |f: &GpuFrame| rpv_nn::CamFrameIn {
                 id: f.identity(),
                 luma: f.luma,
@@ -3480,6 +3570,7 @@ impl Motion {
                 meta_view: meta_img.native,
                 global_cam: Some(stats.global),
             };
+            let debug_meta = self.debug_meta.take().map(|(buf, _)| buf);
             unsafe {
                 self.camflow
                     .as_mut()
@@ -3487,7 +3578,36 @@ impl Motion {
                     .record_yuv(cam_cmd, &a_in, &b_in, reset_prev, out)
                     .map_err(|e| Error::Invalid(format!("camflow record_yuv: {e}")))?;
                 let d = &self.ctx.device;
-                compute_barrier(d, cam_cmd);
+                if let Some(texels) = &debug_meta {
+                    let [mw, mh] = self.camflow.as_ref().unwrap().meta_extent();
+                    let written = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                    d.cmd_pipeline_barrier2(
+                        cam_cmd,
+                        &vk::DependencyInfo::default().memory_barriers(&written),
+                    );
+                    d.cmd_copy_buffer_to_image(
+                        cam_cmd,
+                        texels.handle,
+                        meta_img.image,
+                        vk::ImageLayout::GENERAL,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D {
+                                width: mw,
+                                height: mh,
+                                depth: 1,
+                            })],
+                    );
+                    transfer_to_compute_barrier(d, cam_cmd);
+                }
                 d.cmd_bind_pipeline(
                     cam_cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -3564,12 +3684,11 @@ impl Motion {
                     .map_err(vk_error)?;
             }
             let mut waits = vec![a.ready, b.ready];
-            if earlier.is_some()
-                && let Some(val) = prev_cam_val
-            {
+            if let Some(val) = prev_cam_val.filter(|&value| value != 0) {
                 waits.push((self.analysis_timeline.handle, val));
             }
             let cam_done = self.submit_analysis(cam_cmd, &waits)?;
+            self.camflow_history = Some((pair.shot, pair.b, cam_done, reference));
             flow.camflow_ready.store(cam_done, Ordering::Release);
             flow.has_camflow.store(true, Ordering::Release);
             self.camflow_in_flight[cslot] = Some(ClassifyInFlight {
@@ -3578,11 +3697,9 @@ impl Motion {
                 _b: b.clone(),
                 _flow: flow.clone(),
                 _earlier: earlier,
+                _debug_meta: debug_meta,
             });
             if detail == AnalysisDetail::CameraOnly {
-                if !flow.is_nvof {
-                    let _ = self.same_shot(&pair, &flow);
-                }
                 flow.classify_ready.store(0, Ordering::Release);
                 flow.classified.store(pair.a, Ordering::Release);
                 return Ok(Some(pair));
@@ -3722,6 +3839,7 @@ impl Motion {
             _b: b,
             _flow: flow,
             _earlier: earlier,
+            _debug_meta: None,
         });
         Ok(Some(pair))
     }
@@ -3749,6 +3867,7 @@ impl Motion {
             b,
             stats,
             flow: None,
+            rigid: false,
             shot: self.shot_of(a, b, &stats),
         })
     }
@@ -3858,6 +3977,42 @@ impl Motion {
         self.timeline.wait(done)?;
         let texels = buffer.read()?.as_chunks::<4>().0.to_vec();
         Ok((texels, width))
+    }
+    /// Test aid: the meta picture (`meta_extent` texels of occlusion, rigidity, trust and fixed
+    /// stroke) the next pair CamFlow runs on writes over its own right after CamFlow, so its zone
+    /// and syntheses read these instead. `None` drops a pending one; set or drop it before each
+    /// analysis, since a pair CamFlow skips leaves it pending. In learned mode,
+    /// a strong injected lock can also confirm a stroke on a changing pose.
+    #[doc(hidden)]
+    pub fn debug_override_cam_meta(
+        &mut self,
+        texels: Option<&[[u8; 4]]>,
+        learned: bool,
+    ) -> Result<()> {
+        self.debug_meta = None;
+        let Some(texels) = texels else {
+            return Ok(());
+        };
+        let [w, h] = self
+            .camflow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("CamFlow is off".into()))?
+            .meta_extent();
+        if texels.len() != w as usize * h as usize {
+            return Err(Error::Invalid(format!(
+                "{} meta texels for a {w}x{h} meta picture",
+                texels.len()
+            )));
+        }
+        let buffer = Buffer::new(
+            &self.ctx,
+            texels.len() as u64 * 4,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            None,
+        )?;
+        buffer.write(texels.as_flattened())?;
+        self.debug_meta = Some((buffer, learned));
+        Ok(())
     }
     #[doc(hidden)]
     pub fn debug_warp(&mut self, pair: &Pair) -> Result<Vec<u8>> {
@@ -4016,7 +4171,7 @@ impl Motion {
         p.shift_x = shift[0];
         p.shift_y = shift[1];
         p.hold_above = self.hold_above;
-        p.nb[0] = [shift_at_a[0], shift_at_a[1], 0.0, 0.0];
+        p.nb[0] = [shift_at_a[0], shift_at_a[1], f32::from(pair.rigid), 0.0];
         let use_camflow = !local
             && alpha > 0.0
             && flow.has_camflow.load(Ordering::Acquire)
@@ -4331,7 +4486,7 @@ impl Motion {
         p.shift_x = shift[0];
         p.shift_y = shift[1];
         p.hold_above = self.hold_above;
-        p.nb[0] = [shift_at_a[0], shift_at_a[1], 0.0, 0.0];
+        p.nb[0] = [shift_at_a[0], shift_at_a[1], f32::from(pair.rigid), 0.0];
         p.nb[1] = [
             f32::from_bits(target.canvas[0]),
             f32::from_bits(target.canvas[1]),
@@ -5689,6 +5844,25 @@ fn pack_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redraw_requires_a_steady_pan_and_broken_matches() {
+        let stats = |x, consistent, camera| super::PairStats {
+            global: [x, 0.0],
+            consistent,
+            camera,
+            diff_mean: 8.0,
+            diff_max: 60.0,
+        };
+        let prev = stats(10.56, 0.929, 0.854);
+        let pose = stats(10.16, 0.907, 0.688);
+        assert!(pose.redraw_on_pan(prev, 480));
+        assert!(!pose.redraw_on_pan(pose, 480));
+        assert!(!pose.redraw_on_pan(stats(-10.56, 0.929, 0.854), 480));
+        assert!(!stats(20.0, 0.907, 0.688).redraw_on_pan(stats(20.0, 0.929, 0.854), 480));
+        // A band slows from 8 to 4 px while the rest of the frame keeps moving at 8.
+        assert!(!stats(7.91, 0.986, 0.826).redraw_on_pan(stats(8.0, 1.0, 1.0), 720));
+    }
+
     #[test]
     fn camera_hold_reads_a_level_or_keeps_the_default() {
         use super::{CAMERA_HOLD, parse_hold};

@@ -30,6 +30,17 @@ enum Kind {
     Unknown,
 }
 
+/// Lightweight page metadata without allocating segments or body bytes.
+#[derive(Clone, Copy)]
+struct PageMeta {
+    start: u64,
+    end: u64,
+    flags: u8,
+    granule: i64,
+    serial: u32,
+    seq: u32,
+}
+
 /// One Ogg page, with the CRC already checked.
 struct Page {
     start: u64,
@@ -37,6 +48,7 @@ struct Page {
     flags: u8,
     granule: i64,
     serial: u32,
+    seq: u32,
     segments: Vec<u8>,
     body: Vec<u8>,
 }
@@ -232,7 +244,10 @@ impl OggDemuxer {
             last_segment: None,
             duration: None,
         };
-        this.scan()?;
+        if this.input.len <= (2 << 20) || !this.try_fast_scan()? {
+            this.reset_catalog();
+            this.scan()?;
+        }
         if this.public.is_empty() {
             return Err(if this.has_unsupported_streams() {
                 Error::Unsupported("Ogg stream codec".into())
@@ -243,6 +258,198 @@ impl OggDemuxer {
         this.duration = this.total_duration();
         Ok(this)
     }
+    fn reset_catalog(&mut self) {
+        self.streams.clear();
+        self.links.clear();
+        self.public.clear();
+        self.attached.clear();
+        self.attachments.clear();
+        self.pending.clear();
+        self.last_extradata = None;
+        self.last_segment = None;
+        self.data_offset = 0;
+        self.position = 0;
+    }
+    /// Fast open for unchained files > 2 MiB: parses link-0 headers, verifies continuity at the
+    /// midpoint and scans the tail for ending granules, falling back to `scan()` on any ambiguity.
+    fn try_fast_scan(&mut self) -> Result<bool> {
+        let head_limit = self.input.len.min(512 << 10);
+        let mut at = 0u64;
+        let mut link = Link {
+            start: 0,
+            end: 0,
+            streams: vec![],
+            meta_end: 0.0,
+            duration: 0.0,
+            offset: 0.0,
+            got_data: false,
+        };
+        let mut first_data: Option<u64> = None;
+        let mut head_seq: Vec<(u32, u32, i64)> = Vec::new();
+        while at < head_limit {
+            let page = match read_page(&mut self.input, at) {
+                Ok(Some(page)) => page,
+                Ok(None) | Err(Error::Eof) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            at = page.end;
+            let bos = page.flags & FLAG_BOS != 0;
+            if bos && link.got_data {
+                return Ok(false);
+            }
+            if page.flags & FLAG_EOS != 0 {
+                return Ok(false);
+            }
+            if self.streams.is_empty() {
+                link.start = page.start;
+            }
+            let Some(index) = self.stream_at(page.serial, 0, &page) else {
+                return Ok(false);
+            };
+            {
+                let st = &mut self.streams[index];
+                st.granule = page.granule;
+                if page.granule != NO_GRANULE {
+                    st.end_granule = page.granule;
+                }
+            }
+            if let Some(entry) = head_seq.iter_mut().find(|e| e.0 == page.serial) {
+                entry.1 = page.seq;
+            }
+            if self.streams[index].header_pending {
+                let parts = self.split_page(index, &page);
+                for (i, part) in parts.iter().enumerate() {
+                    if self.streams[index].kind == Kind::Unknown {
+                        self.detect(index, &part.data);
+                    }
+                    let still_header =
+                        self.header_packet(index, &part.data, &page, i + 1 == parts.len())?;
+                    if still_header {
+                        continue;
+                    }
+                    if self.streams[index].header_pending {
+                        self.streams[index].data_start = part.start;
+                        self.streams[index].header_pending = false;
+                        self.streams[index].headers_known = true;
+                    }
+                    if first_data.is_none() {
+                        first_data = Some(part.start);
+                    }
+                }
+            } else if first_data.is_none() {
+                first_data = Some(page.start);
+            }
+            link.end = page.end;
+            if !link.streams.contains(&index) {
+                link.streams.push(index);
+                head_seq.push((page.serial, page.seq, page.granule));
+            }
+            if let Some(entry) = head_seq.iter_mut().find(|e| e.0 == page.serial) {
+                entry.1 = page.seq;
+                if page.granule != NO_GRANULE {
+                    entry.2 = page.granule;
+                }
+            }
+            if !self.streams[index].header_pending {
+                link.got_data = true;
+            }
+            if link.got_data && self.streams.iter().all(|s| !s.header_pending) {
+                break;
+            }
+        }
+        if self.streams.is_empty()
+            || !link.got_data
+            || self
+                .streams
+                .iter()
+                .any(|s| s.header_pending || s.kind == Kind::Unknown)
+        {
+            return Ok(false);
+        }
+        let data_start = first_data.unwrap_or(at);
+        let tail_start = self.input.len.saturating_sub(256 << 10).max(at);
+        // Probe near the midpoint for unexpected BOS/EOS/serials.
+        let mid_probe = at + (tail_start.saturating_sub(at)) / 2;
+        if mid_probe > at && mid_probe < tail_start {
+            let mut pos = mid_probe;
+            let limit = (mid_probe + (128 << 10)).min(tail_start);
+            let mut mid_hits = 0usize;
+            while pos < limit && mid_hits < 8 {
+                let Ok(Some(meta)) = read_page_meta(&mut self.input, pos) else {
+                    break;
+                };
+                pos = meta.end;
+                if meta.flags & (FLAG_BOS | FLAG_EOS) != 0 {
+                    return Ok(false);
+                }
+                let Some(h) = head_seq.iter_mut().find(|e| e.0 == meta.serial) else {
+                    return Ok(false);
+                };
+                if meta.seq <= h.1
+                    || (meta.granule != NO_GRANULE && h.2 != NO_GRANULE && meta.granule < h.2)
+                {
+                    return Ok(false);
+                }
+                h.1 = meta.seq;
+                if meta.granule != NO_GRANULE {
+                    h.2 = meta.granule;
+                }
+                mid_hits += 1;
+            }
+            if mid_hits == 0 {
+                return Ok(false);
+            }
+        }
+        // Scan the tail window without allocating segments/body bytes.
+        let mut pos = tail_start;
+        let mut tail_seen: Vec<(u32, u32, i64, bool)> = head_seq
+            .iter()
+            .map(|&(serial, seq, g)| (serial, seq, g, false))
+            .collect();
+        let mut last_end = at;
+        while pos < self.input.len {
+            let meta = match read_page_meta(&mut self.input, pos) {
+                Ok(Some(meta)) => meta,
+                Ok(None) | Err(Error::Eof) => break,
+                Err(_) => return Ok(false),
+            };
+            pos = meta.end;
+            last_end = meta.end;
+            if meta.flags & FLAG_BOS != 0 {
+                return Ok(false);
+            }
+            let Some(entry) = tail_seen.iter_mut().find(|e| e.0 == meta.serial) else {
+                return Ok(false);
+            };
+            if meta.seq <= entry.1 {
+                return Ok(false);
+            }
+            if meta.granule != NO_GRANULE {
+                if entry.2 != NO_GRANULE && meta.granule < entry.2 {
+                    return Ok(false);
+                }
+                entry.2 = meta.granule;
+            }
+            entry.1 = meta.seq;
+            entry.3 = true;
+        }
+        if !tail_seen.iter().all(|e| e.3 && e.2 >= 0) {
+            return Ok(false);
+        }
+        for &(serial, _, end_g, _) in &tail_seen {
+            if let Some(st) = self.streams.iter_mut().find(|s| s.serial == serial) {
+                st.end_granule = end_g;
+            }
+        }
+        link.end = last_end.max(at);
+        self.finish_link(link);
+        self.data_offset = data_start;
+        self.position = self.data_offset;
+        self.assign_public();
+        self.collect_pictures_all();
+        self.reset_reading_state();
+        Ok(true)
+    }
     /// One pass over every page: builds the links, parses each link's headers and records the last
     /// granule of every serial. Chained duration needs all links, so a tail-only scan is not enough.
     fn scan(&mut self) -> Result<()> {
@@ -250,7 +457,52 @@ impl OggDemuxer {
         let mut pending_link: Option<Link> = None;
         let mut first_data: Option<u64> = None;
         while at < self.input.len {
-            let page = match read_page(&mut self.input, at) {
+            let meta = match read_page_meta(&mut self.input, at) {
+                Ok(Some(meta)) => meta,
+                Ok(None) | Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            let bos = meta.flags & FLAG_BOS != 0;
+            let starts_link = match &pending_link {
+                None => true,
+                Some(link) => {
+                    bos && (link.got_data
+                        || link.streams.iter().all(|&index| self.streams[index].eos))
+                }
+            };
+            let link_index = self.links.len();
+            let existing = if starts_link {
+                None
+            } else {
+                self.streams
+                    .iter()
+                    .position(|s| s.serial == meta.serial && s.link == link_index)
+            };
+            let need_body = existing.is_none_or(|idx| self.streams[idx].header_pending);
+            if !need_body {
+                at = meta.end;
+                let index = existing.unwrap();
+                {
+                    let st = &mut self.streams[index];
+                    st.granule = meta.granule;
+                    if meta.granule != NO_GRANULE {
+                        st.end_granule = meta.granule;
+                    }
+                    st.eos = meta.flags & FLAG_EOS != 0;
+                }
+                if first_data.is_none() {
+                    first_data = Some(meta.start);
+                }
+                if let Some(link) = pending_link.as_mut() {
+                    link.end = meta.end;
+                    if !link.streams.contains(&index) {
+                        link.streams.push(index);
+                    }
+                    link.got_data = true;
+                }
+                continue;
+            }
+            let page = match read_page(&mut self.input, meta.start) {
                 Ok(Some(page)) => page,
                 Ok(None) | Err(Error::Eof) => break,
                 Err(e) => return Err(e),
@@ -1080,21 +1332,33 @@ impl Demuxer for OggDemuxer {
                 .is_some_and(|i| i.kind == StreamKind::Video);
         let mut position = self.bisect(local_target, link, stream);
         if keyframe_only {
-            // Granules locate the preceding Theora intra frame without decoding.
+            // Granules locate the preceding intra frame without decoding for Theora and VP8.
             // Start bisection one frame earlier so its complete page is retained.
             let mut anchor = self.links[link].start;
-            if self.streams[stream].kind == Kind::Theora {
+            let stream_kind = self.streams[stream].kind;
+            if matches!(stream_kind, Kind::Theora | Kind::Vp8) {
                 let mut cursor = position;
                 while cursor < self.links[link].end {
-                    let Some(page) = read_page(&mut self.input, cursor)? else {
+                    let Some(page) = read_page_meta(&mut self.input, cursor)? else {
                         break;
                     };
                     cursor = page.end;
                     if page.serial == self.streams[stream].serial && page.granule >= 0 {
-                        let params = self.streams[stream].headers.theora;
-                        let key = (page.granule as u64 >> params.shift) as i64
-                            + i64::from(params.version < 0x030201)
-                            - 1;
+                        let key = match stream_kind {
+                            Kind::Theora => {
+                                let params = self.streams[stream].headers.theora;
+                                (page.granule as u64 >> params.shift) as i64
+                                    + i64::from(params.version < 0x030201)
+                                    - 1
+                            }
+                            Kind::Vp8 => {
+                                let g = page.granule as u64;
+                                let pts = (g >> 32) as i64 - i64::from((g >> 30) & 3 == 0);
+                                let dist = ((g >> 3) & 0x07ff_ffff) as i64;
+                                pts.saturating_sub(dist)
+                            }
+                            _ => unreachable!(),
+                        };
                         anchor = self.bisect(key.saturating_sub(1), link, stream);
                         break;
                     }
@@ -1182,58 +1446,98 @@ fn kind_of(data: &[u8]) -> Kind {
     }
 }
 
-fn read_page(input: &mut Input, at: u64) -> Result<Option<Page>> {
-    let mut search = at;
-    while search < input.len {
-        let take = (input.len - search).min(MAX_PAGE);
-        let chunk = input.read(search, take)?;
-        let Some(found) = chunk.windows(4).position(|window| window == b"OggS") else {
+fn find_oggs(input: &mut Input, from: u64) -> Result<Option<u64>> {
+    let mut search = from;
+    while search + 4 <= input.len {
+        if input.read_slice(search, 4)? == b"OggS" {
+            return Ok(Some(search));
+        }
+        let take = (input.len - search).min(MAX_PAGE) as usize;
+        let chunk = input.read_slice(search, take)?;
+        if let Some(found) = chunk.windows(4).position(|window| window == b"OggS") {
+            return Ok(Some(search + found as u64));
+        }
+        if search + take as u64 >= input.len {
             return Ok(None);
-        };
-        let start = search + found as u64;
+        }
+        search += (take - 3) as u64;
+    }
+    Ok(None)
+}
+
+type VerifiedPage = (PageMeta, [u8; 255], usize, usize);
+
+fn verify_and_decode_page(input: &mut Input, at: u64) -> Result<Option<VerifiedPage>> {
+    let mut search = at;
+    while let Some(start) = find_oggs(input, search)? {
         if start + 27 > input.len {
             return Err(Error::Eof);
         }
-        let header = input.read(start, 27)?;
+        let header: [u8; 27] = input.read_exact_array(start)?;
         let version = header[4];
         let count = header[26] as usize;
-        let tail_len = 27usize + count;
-        if start + tail_len as u64 > input.len {
+        let tail_len = 27u64 + count as u64;
+        if start + tail_len > input.len {
             return Err(Error::Eof);
         }
-        let tail = input.read(start + 27, count as u64)?;
-        let body_len: usize = tail.iter().map(|&v| v as usize).sum();
-        if start + tail_len as u64 + body_len as u64 > input.len {
+        let mut segs = [0u8; 255];
+        segs[..count].copy_from_slice(input.read_slice(start + 27, count)?);
+        let body_len: usize = segs[..count].iter().map(|&v| v as usize).sum();
+        if start + tail_len + body_len as u64 > input.len {
             return Err(Error::Eof);
         }
-        let body = input.read(start + tail_len as u64, body_len as u64)?;
-        let mut crc_bytes = Vec::with_capacity(tail_len + body_len);
-        crc_bytes.extend_from_slice(&header);
-        crc_bytes[22..26].fill(0);
-        crc_bytes.extend_from_slice(&tail);
-        crc_bytes.extend_from_slice(&body);
         let stored = u32::from_le_bytes(header[22..26].try_into().unwrap());
-        if crc32(&crc_bytes) != stored {
-            search = start + 4;
-            continue;
-        }
-        if version != 0 {
+        let mut header_zeroed = header;
+        header_zeroed[22..26].fill(0);
+        let mut crc = crc32_update(0, &header_zeroed);
+        crc = crc32_update(crc, &segs[..count]);
+        let body_slice = input.read_slice(start + tail_len, body_len)?;
+        crc = crc32_update(crc, body_slice);
+        if crc != stored || version != 0 {
             search = start + 4;
             continue;
         }
         let granule = i64::from_le_bytes(header[6..14].try_into().unwrap());
         let serial = u32::from_le_bytes(header[14..18].try_into().unwrap());
-        return Ok(Some(Page {
-            start,
-            end: start + tail_len as u64 + body_len as u64,
-            flags: header[5],
-            granule,
-            serial,
-            segments: tail,
-            body,
-        }));
+        let seq = u32::from_le_bytes(header[18..22].try_into().unwrap());
+        return Ok(Some((
+            PageMeta {
+                start,
+                end: start + tail_len + body_len as u64,
+                flags: header[5],
+                granule,
+                serial,
+                seq,
+            },
+            segs,
+            count,
+            body_len,
+        )));
     }
     Ok(None)
+}
+
+fn read_page_meta(input: &mut Input, at: u64) -> Result<Option<PageMeta>> {
+    Ok(verify_and_decode_page(input, at)?.map(|(meta, _, _, _)| meta))
+}
+
+fn read_page(input: &mut Input, at: u64) -> Result<Option<Page>> {
+    let Some((meta, segs, count, body_len)) = verify_and_decode_page(input, at)? else {
+        return Ok(None);
+    };
+    let tail_start = meta.start + 27;
+    let body_start = tail_start + count as u64;
+    let body = input.read(body_start, body_len as u64)?;
+    Ok(Some(Page {
+        start: meta.start,
+        end: meta.end,
+        flags: meta.flags,
+        granule: meta.granule,
+        serial: meta.serial,
+        seq: meta.seq,
+        segments: segs[..count].to_vec(),
+        body,
+    }))
 }
 
 const fn crc_table() -> [u32; 256] {
@@ -1256,15 +1560,47 @@ const fn crc_table() -> [u32; 256] {
     table
 }
 
-const CRC_TABLE: [u32; 256] = crc_table();
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    tables[0] = crc_table();
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev << 8) ^ tables[0][(prev >> 24) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+}
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0u32;
+const CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+
+fn crc32_update(mut crc: u32, mut data: &[u8]) -> u32 {
+    while let Some((chunk, rest)) = data.split_first_chunk::<8>() {
+        let a = crc ^ u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let b = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC_TABLES[7][(a >> 24) as usize]
+            ^ CRC_TABLES[6][((a >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[5][((a >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[4][(a & 0xff) as usize]
+            ^ CRC_TABLES[3][(b >> 24) as usize]
+            ^ CRC_TABLES[2][((b >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[1][((b >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[0][(b & 0xff) as usize];
+        data = rest;
+    }
     for &byte in data {
-        let index = ((crc >> 24) as u8 ^ byte) as usize;
-        crc = (crc << 8) ^ CRC_TABLE[index];
+        crc = (crc << 8) ^ CRC_TABLES[0][(((crc >> 24) as u8) ^ byte) as usize];
     }
     crc
+}
+
+#[cfg(test)]
+fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0, data)
 }
 
 fn set_audio(info: &mut StreamInfo, rate: u32, channels: u16) {

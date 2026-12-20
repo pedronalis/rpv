@@ -248,10 +248,11 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 /// Extensions that next and previous step through: video, then audio-only music files.
-const PLAYABLE: &[&str] = &[
+pub const PLAYABLE: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "wmv",
     "asf", "flv", "ogv", "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav",
     "ape", "wv", "tta", "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
+    "3gp", "eac3",
 ];
 /// A media file by its extension alone (no `stat` syscall); hidden names are ignored
 /// (`._01.mkv` is the Mac's resource fork beside `01.mkv` on a drive it once wrote).
@@ -629,5 +630,16 @@ mod playable_tests {
             .collect();
         assert_eq!(names, vec!["ep01.asf", "ep02.MTS", "ep03.vob"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn all_navigation_formats_are_in_the_picker() {
+    let installer = include_str!("../../../packaging/windows/rpv.iss");
+    for ext in PLAYABLE {
+        assert!(installer.contains(&format!("Ext(\".{ext}\")")), "{ext}");
+    }
+    for ext in ["3gp", "eac3", "mka", "aiff"] {
+        assert!(playable_name(Path::new(&format!("test.{ext}"))), "{ext}");
     }
 }

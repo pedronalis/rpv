@@ -24,9 +24,20 @@ impl<'a> Bits<'a> {
         self.data.len() * 8 - self.bit
     }
 
+    #[inline]
     pub(crate) fn read(&mut self, count: u32) -> Result<u64> {
         if count > 64 || count as usize > self.remaining() {
             return Err(Error::Invalid("truncated FLAC frame".into()));
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let byte_idx = self.bit >> 3;
+        let bit_off = self.bit & 7;
+        if self.data.len() - byte_idx >= 8 && bit_off + count as usize <= 64 {
+            let word = u64::from_be_bytes(self.data[byte_idx..byte_idx + 8].try_into().unwrap());
+            self.bit += count as usize;
+            return Ok((word << bit_off) >> (64 - count));
         }
         let mut value = 0u64;
         let mut left = count as usize;
@@ -107,32 +118,61 @@ impl<'a> Bits<'a> {
     }
 }
 
-pub(crate) fn crc8(data: &[u8]) -> u8 {
-    let mut crc = 0u8;
-    for byte in data {
-        crc ^= byte;
-        for _ in 0..8 {
+const fn make_crc8_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u8;
+        let mut b = 0;
+        while b < 8 {
             crc = if crc & 0x80 != 0 {
                 (crc << 1) ^ 0x07
             } else {
                 crc << 1
             };
+            b += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const fn make_crc16_table() -> [u16; 256] {
+    let mut table = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut b = 0;
+        while b < 8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+            b += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC8_TABLE: [u8; 256] = make_crc8_table();
+static CRC16_TABLE: [u16; 256] = make_crc16_table();
+
+pub(crate) fn crc8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in data {
+        crc = CRC8_TABLE[(crc ^ byte) as usize];
     }
     crc
 }
 
 pub(crate) fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0u16;
-    for byte in data {
-        crc ^= (*byte as u16) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-        }
+    for &byte in data {
+        crc = (crc << 8) ^ CRC16_TABLE[((crc >> 8) as u8 ^ byte) as usize];
     }
     crc
 }

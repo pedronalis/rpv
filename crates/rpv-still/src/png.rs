@@ -5,7 +5,9 @@
 //! Sixteen-bit samples become eight bits by rounding (`(v * 255 + 32895) >> 16`), FFmpeg's
 //! conversion for `rgba` output. Chunk CRCs are not checked, and a truncated or damaged image
 //! stream keeps the rows decoded before the damage (the rest stays zero, transparent black).
-use crate::{Image, Limits, Pixels, inflate};
+use crate::{Image, Limits, Pixels};
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use rpv_core::{Error, Result};
 
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -119,6 +121,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 
 /// Reverses the filter of `row` in place against the previous unfiltered row.
 fn unfilter(kind: u8, row: &mut [u8], previous: &[u8], bpp: usize) -> Result<()> {
+    let head = bpp.min(row.len());
     match kind {
         0 => {}
         1 => {
@@ -132,19 +135,21 @@ fn unfilter(kind: u8, row: &mut [u8], previous: &[u8], bpp: usize) -> Result<()>
             }
         }
         3 => {
-            for i in 0..row.len() {
-                let a = if i >= bpp { u16::from(row[i - bpp]) } else { 0 };
-                row[i] = row[i].wrapping_add(((a + u16::from(previous[i])) / 2) as u8);
+            for i in 0..head {
+                row[i] = row[i].wrapping_add(previous[i] >> 1);
+            }
+            for i in head..row.len() {
+                row[i] = row[i]
+                    .wrapping_add(((u16::from(row[i - bpp]) + u16::from(previous[i])) >> 1) as u8);
             }
         }
         4 => {
-            for i in 0..row.len() {
-                let (a, c) = if i >= bpp {
-                    (row[i - bpp], previous[i - bpp])
-                } else {
-                    (0, 0)
-                };
-                row[i] = row[i].wrapping_add(paeth(a, previous[i], c));
+            // For i < bpp, left (a) and up-left (c) are 0, so paeth(0, b, 0) == b.
+            for i in 0..head {
+                row[i] = row[i].wrapping_add(previous[i]);
+            }
+            for i in head..row.len() {
+                row[i] = row[i].wrapping_add(paeth(row[i - bpp], previous[i], previous[i - bpp]));
             }
         }
         _ => return Err(invalid("filter type")),
@@ -313,36 +318,62 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
     if raw_size > idat.len().saturating_mul(1032).saturating_add(1024) {
         return Err(invalid("picture larger than its data"));
     }
-    let mut raw = Vec::new();
-    if let Err(error) = inflate::zlib(&idat, &mut raw, raw_size)
-        && raw.is_empty()
-    {
-        return Err(error);
+    let mut raw = vec![0u8; raw_size];
+    let mut box_dec = DecompressorOxide::new();
+    let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
+        | inflate_flags::TINFL_FLAG_IGNORE_ADLER32
+        | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let (status, _, out_written) = decompress(&mut box_dec, &idat, &mut raw, 0, flags);
+    if !matches!(status, TINFLStatus::Done | TINFLStatus::HasMoreOutput) && out_written == 0 {
+        return Err(invalid("deflate stream"));
     }
     drop(idat);
-    let damaged_at = raw.len();
-    raw.resize(raw_size, 0);
+    let damaged_at = out_written;
 
     let (width, height) = (header.width, header.height);
     let mut rgba = vec![0u8; width * height * 4];
     let bpp = header.bits_per_pixel().div_ceil(8);
+    let fast_8bit_row = !header.interlaced && header.depth == 8 && converter.key.is_none();
     let mut at = 0;
+    let mut zero_prev = Vec::new();
     for (x0, y0, dx, dy, w, h) in passes {
         let stride = header.row_bytes(w);
-        let mut previous = vec![0u8; stride];
+        if zero_prev.len() < stride {
+            zero_prev.resize(stride, 0);
+        }
         for y in 0..h {
             let row_start = at + 1;
             if row_start > damaged_at {
                 break;
             }
             let kind = raw[at];
-            let row = &mut raw[row_start..row_start + stride];
-            unfilter(kind, row, &previous, bpp)?;
-            previous.copy_from_slice(row);
-            let out_row = (y0 + y * dy) * width;
-            for x in 0..w {
-                let o = (out_row + x0 + x * dx) * 4;
-                rgba[o..o + 4].copy_from_slice(&converter.pixel(&previous, x));
+            let (before, after) = raw.split_at_mut(row_start);
+            let row = &mut after[..stride];
+            let previous = if y == 0 {
+                &zero_prev[..stride]
+            } else {
+                &before[row_start - 1 - stride..row_start - 1]
+            };
+            unfilter(kind, row, previous, bpp)?;
+            if fast_8bit_row && header.color == 6 {
+                let dst = (y0 + y * dy) * width * 4;
+                rgba[dst..dst + stride].copy_from_slice(row);
+            } else if fast_8bit_row && header.color == 2 {
+                let dst = &mut rgba[(y0 + y * dy) * width * 4..(y0 + y * dy) * width * 4 + w * 4];
+                for (px, dst_px) in row
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                {
+                    *dst_px = [px[0], px[1], px[2], 255];
+                }
+            } else {
+                let out_row = (y0 + y * dy) * width;
+                for x in 0..w {
+                    let o = (out_row + x0 + x * dx) * 4;
+                    rgba[o..o + 4].copy_from_slice(&converter.pixel(row, x));
+                }
             }
             at = row_start + stride;
         }

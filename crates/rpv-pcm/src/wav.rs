@@ -16,6 +16,9 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
+mod aiff;
+pub use aiff::is_aiff;
+
 trait Input: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Input for T {}
 
@@ -124,6 +127,7 @@ pub struct WavDemuxer {
     pos: u64,
     duration: Option<Duration>,
     mask: u32,
+    aiff_swap_centers: bool,
 }
 
 impl WavDemuxer {
@@ -147,6 +151,9 @@ impl WavDemuxer {
         let mut input = BufReader::with_capacity(64 << 10, input);
         let length = input.seek(SeekFrom::End(0))?;
         let head = read_at(&mut input, 0, 12)?;
+        if is_aiff(&head) {
+            return Self::from_aiff(input, &head, length);
+        }
         if head.len() >= 12 && &head[..4] == b"RIFX" && &head[8..12] == b"WAVE" {
             return Err(unsupported("big-endian RIFX"));
         }
@@ -383,6 +390,7 @@ impl WavDemuxer {
             pos: data_start,
             duration,
             mask: layout,
+            aiff_swap_centers: false,
         })
     }
 }
@@ -463,6 +471,14 @@ impl Demuxer for WavDemuxer {
         data.truncate(data.len() / block_align as usize * block_align as usize);
         if data.is_empty() {
             return Ok(None);
+        }
+        if self.aiff_swap_centers {
+            // AIFF six-channel order is L Lc C R Rc S. The mixer reads L R C Lc Rc S.
+            let width = block_align as usize / 6;
+            for frame in data.chunks_exact_mut(block_align as usize) {
+                let (left, right) = frame.split_at_mut(3 * width);
+                left[width..2 * width].swap_with_slice(&mut right[..width]);
+            }
         }
         let blocks = (self.pos - self.data_start) / block_align;
         let pts = i64::try_from(blocks * samples_per_block).map_err(|_| invalid("too long"))?;

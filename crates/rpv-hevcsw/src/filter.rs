@@ -436,51 +436,61 @@ fn filter_luma_lines_v(
     np: bool,
     nq: bool,
 ) {
-    let mut dp0 = 0;
-    let mut dq0 = 0;
-    let mut dp3 = 0;
-    let mut dq3 = 0;
-    for i in 0..4 {
-        let y = y0 + i;
-        let p2 = px(frame, 0, x - 3, y);
-        let p1 = px(frame, 0, x - 2, y);
-        let p0 = px(frame, 0, x - 1, y);
-        let q0 = px(frame, 0, x, y);
-        let q1 = px(frame, 0, x + 1, y);
-        let q2 = px(frame, 0, x + 2, y);
-        if i == 0 {
-            dp0 = (p2 - 2 * p1 + p0).abs();
-            dq0 = (q2 - 2 * q1 + q0).abs();
-        }
-        if i == 3 {
-            dp3 = (p2 - 2 * p1 + p0).abs();
-            dq3 = (q2 - 2 * q1 + q0).abs();
-        }
-    }
+    let luma = &frame.y;
+    let w = luma.w;
+    let d = &luma.data;
+    let r0 = y0 * w + x;
+    let p2_0 = i32::from(d[r0 - 3]);
+    let p1_0 = i32::from(d[r0 - 2]);
+    let p0_0 = i32::from(d[r0 - 1]);
+    let q0_0 = i32::from(d[r0]);
+    let q1_0 = i32::from(d[r0 + 1]);
+    let q2_0 = i32::from(d[r0 + 2]);
+    let dp0 = (p2_0 - 2 * p1_0 + p0_0).abs();
+    let dq0 = (q2_0 - 2 * q1_0 + q0_0).abs();
+
+    let r3 = (y0 + 3) * w + x;
+    let p2_3 = i32::from(d[r3 - 3]);
+    let p1_3 = i32::from(d[r3 - 2]);
+    let p0_3 = i32::from(d[r3 - 1]);
+    let q0_3 = i32::from(d[r3]);
+    let q1_3 = i32::from(d[r3 + 1]);
+    let q2_3 = i32::from(d[r3 + 2]);
+    let dp3 = (p2_3 - 2 * p1_3 + p0_3).abs();
+    let dq3 = (q2_3 - 2 * q1_3 + q0_3).abs();
+
     let dp = dp0 + dp3;
     let dq = dq0 + dq3;
-    let d = dp0 + dq0 + dp3 + dq3;
-    if d >= beta {
+    let dsum = dp + dq;
+    if dsum >= beta {
         return;
     }
     let side = (beta + (beta >> 1)) >> 3;
     let fp = dp < side;
     let fq = dq < side;
-    let strong = strong_line_v(frame, x, y0, beta, tc) && strong_line_v(frame, x, y0 + 3, beta, tc);
+    let strong = strong_line_v(frame, x, y0, p0_0, q0_0, dp0 + dq0, beta, tc)
+        && strong_line_v(frame, x, y0 + 3, p0_3, q0_3, dp3 + dq3, beta, tc);
     for i in 0..4 {
         pel_filter_luma_v(frame, x, y0 + i, tc, strong, fp, fq, np, nq);
     }
 }
 
-fn strong_line_v(frame: &crate::decode::Frame, x: usize, y: usize, beta: i32, tc: i32) -> bool {
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn strong_line_v(
+    frame: &crate::decode::Frame,
+    x: usize,
+    y: usize,
+    p0: i32,
+    q0: i32,
+    dpq: i32,
+    beta: i32,
+    tc: i32,
+) -> bool {
     let p3 = px(frame, 0, x - 4, y);
-    let p0 = px(frame, 0, x - 1, y);
-    let q0 = px(frame, 0, x, y);
     let q3 = px(frame, 0, x + 3, y);
-    let dp0 = (px(frame, 0, x - 3, y) - 2 * px(frame, 0, x - 2, y) + p0).abs();
-    let dq0 = (px(frame, 0, x + 2, y) - 2 * px(frame, 0, x + 1, y) + q0).abs();
     (p3 - p0).abs() + (q0 - q3).abs() < (beta >> 3)
-        && 2 * (dp0 + dq0) < (beta >> 2)
+        && 2 * dpq < (beta >> 2)
         && (p0 - q0).abs() < ((tc * 5 + 1) >> 1)
 }
 
@@ -601,51 +611,61 @@ fn filter_luma_lines_h(
     np: bool,
     nq: bool,
 ) {
-    let mut dp0 = 0;
-    let mut dq0 = 0;
-    let mut dp3 = 0;
-    let mut dq3 = 0;
-    for i in 0..4 {
-        let x = x0 + i;
-        let p2 = px(frame, 0, x, y - 3);
-        let p1 = px(frame, 0, x, y - 2);
-        let p0 = px(frame, 0, x, y - 1);
-        let q0 = px(frame, 0, x, y);
-        let q1 = px(frame, 0, x, y + 1);
-        let q2 = px(frame, 0, x, y + 2);
-        if i == 0 {
-            dp0 = (p2 - 2 * p1 + p0).abs();
-            dq0 = (q2 - 2 * q1 + q0).abs();
-        }
-        if i == 3 {
-            dp3 = (p2 - 2 * p1 + p0).abs();
-            dq3 = (q2 - 2 * q1 + q0).abs();
-        }
-    }
+    let luma = &frame.y;
+    let w = luma.w;
+    let d = &luma.data;
+    let base = y * w + x0;
+    let p2_0 = i32::from(d[base - 3 * w]);
+    let p1_0 = i32::from(d[base - 2 * w]);
+    let p0_0 = i32::from(d[base - w]);
+    let q0_0 = i32::from(d[base]);
+    let q1_0 = i32::from(d[base + w]);
+    let q2_0 = i32::from(d[base + 2 * w]);
+    let dp0 = (p2_0 - 2 * p1_0 + p0_0).abs();
+    let dq0 = (q2_0 - 2 * q1_0 + q0_0).abs();
+
+    let b3 = base + 3;
+    let p2_3 = i32::from(d[b3 - 3 * w]);
+    let p1_3 = i32::from(d[b3 - 2 * w]);
+    let p0_3 = i32::from(d[b3 - w]);
+    let q0_3 = i32::from(d[b3]);
+    let q1_3 = i32::from(d[b3 + w]);
+    let q2_3 = i32::from(d[b3 + 2 * w]);
+    let dp3 = (p2_3 - 2 * p1_3 + p0_3).abs();
+    let dq3 = (q2_3 - 2 * q1_3 + q0_3).abs();
+
     let dp = dp0 + dp3;
     let dq = dq0 + dq3;
-    let d = dp0 + dq0 + dp3 + dq3;
-    if d >= beta {
+    let dsum = dp + dq;
+    if dsum >= beta {
         return;
     }
     let side = (beta + (beta >> 1)) >> 3;
     let fp = dp < side;
     let fq = dq < side;
-    let strong = strong_line_h(frame, x0, y, beta, tc) && strong_line_h(frame, x0 + 3, y, beta, tc);
+    let strong = strong_line_h(frame, x0, y, p0_0, q0_0, dp0 + dq0, beta, tc)
+        && strong_line_h(frame, x0 + 3, y, p0_3, q0_3, dp3 + dq3, beta, tc);
     for i in 0..4 {
         pel_filter_luma_h(frame, x0 + i, y, tc, strong, fp, fq, np, nq);
     }
 }
 
-fn strong_line_h(frame: &crate::decode::Frame, x: usize, y: usize, beta: i32, tc: i32) -> bool {
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn strong_line_h(
+    frame: &crate::decode::Frame,
+    x: usize,
+    y: usize,
+    p0: i32,
+    q0: i32,
+    dpq: i32,
+    beta: i32,
+    tc: i32,
+) -> bool {
     let p3 = px(frame, 0, x, y - 4);
-    let p0 = px(frame, 0, x, y - 1);
-    let q0 = px(frame, 0, x, y);
     let q3 = px(frame, 0, x, y + 3);
-    let dp0 = (px(frame, 0, x, y - 3) - 2 * px(frame, 0, x, y - 2) + p0).abs();
-    let dq0 = (px(frame, 0, x, y + 2) - 2 * px(frame, 0, x, y + 1) + q0).abs();
     (p3 - p0).abs() + (q0 - q3).abs() < (beta >> 3)
-        && 2 * (dp0 + dq0) < (beta >> 2)
+        && 2 * dpq < (beta >> 2)
         && (p0 - q0).abs() < ((tc * 5 + 1) >> 1)
 }
 
@@ -842,9 +862,9 @@ fn filter_chroma_h(
     }
 }
 
-pub fn sao(
+pub(crate) fn sao(
     frame: &mut crate::decode::Frame,
-    src: &crate::decode::Frame,
+    src_planes: [&crate::decode::Plane; 3],
     cells: &[Cell],
     info: &DbInfo<'_>,
     comps: &[(SaoComp, SaoComp, SaoComp)],
@@ -859,14 +879,14 @@ pub fn sao(
         let l_en = enabled_luma[ctb];
         let c_en = enabled_chroma[ctb];
         if l_en && l.mode == 1 {
-            sao_plane(frame, src, info, tx, ty, 0, &l);
+            sao_plane(frame, src_planes[0], info, tx, ty, 0, &l);
         }
         if c_en {
             if cb.mode == 1 {
-                sao_plane(frame, src, info, tx, ty, 1, &cb);
+                sao_plane(frame, src_planes[1], info, tx, ty, 1, &cb);
             }
             if cr.mode == 1 {
-                sao_plane(frame, src, info, tx, ty, 2, &cr);
+                sao_plane(frame, src_planes[2], info, tx, ty, 2, &cr);
             }
         }
         let _ = cells;
@@ -875,7 +895,7 @@ pub fn sao(
 
 fn sao_plane(
     frame: &mut crate::decode::Frame,
-    src: &crate::decode::Frame,
+    sp: &crate::decode::Plane,
     info: &DbInfo<'_>,
     tx: usize,
     ty: usize,
@@ -896,13 +916,6 @@ fn sao_plane(
     let y0 = ty / sy;
     let w = (info.ctu / sx).min(pw - x0);
     let h = (info.ctu / sy).min(ph - y0);
-    let sp = if plane == 0 {
-        &src.y
-    } else if plane == 1 {
-        &src.u
-    } else {
-        &src.v
-    };
     let bo = comp.type_idx == 1;
     let eo_class = comp.eo_class;
     let shift = u32::from(frame.bit_depth) - 5;
@@ -925,98 +938,161 @@ fn sao_plane(
     let cb_y = cb / info.ctu_w;
     let cur_start = info.ctb_slice_start[cb];
     let cur_lf = info.ctb_lf_slices[cb];
-    // HM derives one availability flag per CTB edge (TComPicSym::
-    // deriveLoopFilterBoundaryAvailibility). Slice boundaries use the flag of
-    // the current slice for the left/above side and the neighbour for the
-    // right/below side; tile boundaries restrict only when the PPS disables
-    // filtering across tiles.
+    // Precompute the 3x3 CTB-neighbourhood availability once per CTB instead of
+    // per pixel (HM TComPicSym::deriveLoopFilterBoundaryAvailibility).
+    let mut ctb_ok = [[false; 3]; 3];
+    let ctu_h = info.pic_h.div_ceil(info.ctu);
+    for (dy_idx, dcy) in [-1isize, 0, 1].into_iter().enumerate() {
+        let ny = cb_y as isize + dcy;
+        if ny < 0 || ny >= ctu_h as isize {
+            continue;
+        }
+        for (dx_idx, dcx) in [-1isize, 0, 1].into_iter().enumerate() {
+            let nx = cb_x as isize + dcx;
+            if nx < 0 || nx >= info.ctu_w as isize {
+                continue;
+            }
+            if dcx == 0 && dcy == 0 {
+                ctb_ok[dy_idx][dx_idx] = true;
+                continue;
+            }
+            let nb = ny as usize * info.ctu_w + nx as usize;
+            if !info.lf_tiles && info.tile_of[nb] != tile {
+                continue;
+            }
+            let nb_start = info.ctb_slice_start[nb];
+            if nb_start == cur_start {
+                ctb_ok[dy_idx][dx_idx] = true;
+                continue;
+            }
+            let nb_lf = info.ctb_lf_slices[nb];
+            ctb_ok[dy_idx][dx_idx] = match (dcx.cmp(&0), dcy.cmp(&0)) {
+                (std::cmp::Ordering::Less, std::cmp::Ordering::Less)
+                | (std::cmp::Ordering::Less, std::cmp::Ordering::Equal)
+                | (std::cmp::Ordering::Equal, std::cmp::Ordering::Less) => cur_lf,
+                (std::cmp::Ordering::Less, std::cmp::Ordering::Greater)
+                | (std::cmp::Ordering::Greater, std::cmp::Ordering::Less) => {
+                    if cur_start > nb_start { cur_lf } else { nb_lf }
+                }
+                _ => nb_lf,
+            };
+        }
+    }
+    let ctb_w_p = (info.ctu / sx) as i32;
+    let ctb_h_p = (info.ctu / sy) as i32;
+    let x0_i = x0 as i32;
+    let y0_i = y0 as i32;
     let avail = |nx: i32, ny: i32| -> bool {
         if nx < 0 || ny < 0 || nx >= pw as i32 || ny >= ph as i32 {
             return false;
         }
-        let nb = info.ctb(nx as usize * sx, ny as usize * sy);
-        if nb == cb {
-            return true;
+        let dcx = if nx < x0_i {
+            0
+        } else if nx >= x0_i + ctb_w_p {
+            2
+        } else {
+            1
+        };
+        let dcy = if ny < y0_i {
+            0
+        } else if ny >= y0_i + ctb_h_p {
+            2
+        } else {
+            1
+        };
+        ctb_ok[dcy][dcx]
+    };
+
+    let max = max_sample(frame);
+    let sw = sp.w;
+    let sp_data = &sp.data;
+    let out = if plane == 0 {
+        &mut frame.y
+    } else if plane == 1 {
+        &mut frame.u
+    } else {
+        &mut frame.v
+    };
+    let dw = out.w;
+    let dst_data = &mut out.data;
+
+    if bo {
+        let band_pos = i32::from(comp.band_pos);
+        let offsets = [
+            comp.offsets[0] * off_scale,
+            comp.offsets[1] * off_scale,
+            comp.offsets[2] * off_scale,
+            comp.offsets[3] * off_scale,
+        ];
+        for y in y0..y0 + h {
+            let srow = &sp_data[y * sw + x0..y * sw + x0 + w];
+            let drow = &mut dst_data[y * dw + x0..y * dw + x0 + w];
+            crate::simd::sao_bo_row(srow, drow, shift, band_pos, offsets, max);
         }
-        if !info.lf_tiles && info.tile_of[nb] != tile {
-            return false;
-        }
-        if info.ctb_slice_start[nb] == cur_start {
-            return true;
-        }
-        let nb_x = nb % info.ctu_w;
-        let nb_y = nb / info.ctu_w;
-        let nb_lf = info.ctb_lf_slices[nb];
-        match (nb_x.cmp(&cb_x), nb_y.cmp(&cb_y)) {
-            (std::cmp::Ordering::Less, std::cmp::Ordering::Less) => cur_lf,
-            (std::cmp::Ordering::Less, std::cmp::Ordering::Equal) => cur_lf,
-            (std::cmp::Ordering::Less, std::cmp::Ordering::Greater) => {
-                if cur_start > info.ctb_slice_start[nb] {
-                    cur_lf
-                } else {
-                    nb_lf
-                }
-            }
-            (std::cmp::Ordering::Equal, std::cmp::Ordering::Less) => cur_lf,
-            (std::cmp::Ordering::Equal, std::cmp::Ordering::Greater) => nb_lf,
-            (std::cmp::Ordering::Greater, std::cmp::Ordering::Less) => {
-                if cur_start > info.ctb_slice_start[nb] {
-                    cur_lf
-                } else {
-                    nb_lf
-                }
-            }
-            (std::cmp::Ordering::Greater, std::cmp::Ordering::Equal) => nb_lf,
-            (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater) => nb_lf,
-            (std::cmp::Ordering::Equal, std::cmp::Ordering::Equal) => true,
+        return;
+    }
+
+    let (dx, dy) = match eo_class {
+        0 => (1i32, 0i32),
+        1 => (0, 1),
+        2 => (1, 1),
+        _ => (-1, 1),
+    };
+    let edge_px = |x: usize, y: usize| -> u16 {
+        let p = i32::from(sp_data[y * sw + x]);
+        let n1x = x as i32 - dx;
+        let n1y = y as i32 - dy;
+        let n2x = x as i32 + dx;
+        let n2y = y as i32 + dy;
+        if !avail(n1x, n1y) || !avail(n2x, n2y) {
+            p as u16
+        } else {
+            let a = i32::from(sp_data[n1y as usize * sw + n1x as usize]);
+            let b = i32::from(sp_data[n2y as usize * sw + n2x as usize]);
+            let idx = ((p - a).signum() + (p - b).signum() + 2) as usize;
+            (p + table[idx]).clamp(0, max) as u16
         }
     };
-    for y in y0..y0 + h {
-        for x in x0..x0 + w {
-            let p = i32::from(sp.data[y * sp.w + x]);
-            let _ = p;
-            let v = if bo {
-                let mut class = (p >> shift) - i32::from(comp.band_pos);
-                if class < 0 {
-                    class += 32;
-                }
-                if class < 4 {
-                    p + comp.offsets[class as usize] * off_scale
-                } else {
-                    p
-                }
-            } else {
-                // Edge offset: classify with two neighbours in one direction.
-                let (dx, dy) = match eo_class {
-                    0 => (1i32, 0i32),
-                    1 => (0, 1),
-                    2 => (1, 1),
-                    _ => (-1, 1),
-                };
-                let n1x = x as i32 - dx;
-                let n1y = y as i32 - dy;
-                let n2x = x as i32 + dx;
-                let n2y = y as i32 + dy;
-                if !avail(n1x, n1y) || !avail(n2x, n2y) {
-                    p
-                } else {
-                    let a = i32::from(sp.data[n1y as usize * sp.w + n1x as usize]);
-                    let b = i32::from(sp.data[n2y as usize * sp.w + n2x as usize]);
-                    let s1 = (p - a).signum();
-                    let s2 = (p - b).signum();
-                    let idx = (s1 + s2 + 2) as usize;
-                    p + table[idx]
-                }
-            };
-            let max = max_sample(frame);
-            let out = if plane == 0 {
-                &mut frame.y
-            } else if plane == 1 {
-                &mut frame.u
-            } else {
-                &mut frame.v
-            };
-            out.data[y * out.w + x] = v.clamp(0, max) as u16;
+
+    if w <= 2 || h <= 2 {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                dst_data[y * dw + x] = edge_px(x, y);
+            }
         }
+        return;
+    }
+
+    // Top edge row
+    for x in x0..x0 + w {
+        dst_data[y0 * dw + x] = edge_px(x, y0);
+    }
+    // Interior rows: left/right border pixels use edge_px; interior (x0+1..x0+w-1)
+    // neighbours stay inside the current CTB and need no bounds/slice checks.
+    let inner_w = w - 2;
+    for y in y0 + 1..y0 + h - 1 {
+        dst_data[y * dw + x0] = edge_px(x0, y);
+        let base = y * sw + x0 + 1;
+        let dbase = y * dw + x0 + 1;
+        let (a_off, b_off): (usize, usize) = match eo_class {
+            0 => (base - 1, base + 1),
+            1 => (base - sw, base + sw),
+            2 => (base - sw - 1, base + sw + 1),
+            _ => (base - sw + 1, base + sw - 1),
+        };
+        crate::simd::sao_eo_row(
+            &sp_data[base..base + inner_w],
+            &sp_data[a_off..a_off + inner_w],
+            &sp_data[b_off..b_off + inner_w],
+            &mut dst_data[dbase..dbase + inner_w],
+            table,
+            max,
+        );
+        dst_data[y * dw + x0 + w - 1] = edge_px(x0 + w - 1, y);
+    }
+    // Bottom edge row
+    let yb = y0 + h - 1;
+    for x in x0..x0 + w {
+        dst_data[yb * dw + x] = edge_px(x, yb);
     }
 }

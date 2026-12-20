@@ -53,6 +53,15 @@ fn throughput_1080p() {
             break;
         }
     }
+    if frames < limit {
+        dec.drain().unwrap();
+        while VideoDecoder::receive(&mut dec).unwrap().is_some() {
+            frames += 1;
+            if frames >= limit {
+                break;
+            }
+        }
+    }
     let secs = start.elapsed().as_secs_f64();
     println!(
         "{n} pacotes, {threads} threads, {frames} quadros em {secs:.3}s = {:.2} quadros/s",

@@ -1,0 +1,819 @@
+# CamFlow regression scenes, played by scripts/camflow-regression.py in the real player.
+#
+# quick: every row of "Regression scenes" in docs/solutions/2026-12-16-camera-congelada-em-1080p.md.
+# full: quick plus the long runs, all picture modes and an HEVC 10-bit control.
+# validation and general: frozen windows nobody tuned for, from works and sequences in neither the
+# other set, the training sources nor the quick and full rows. Iteration uses validation only;
+# Each general set decides once (docs/plans/2026-12-19-camflow-decisao.md, etapa 5).
+# timing: 165 Hz interval runs, no dumps.
+#
+# start/duration are seconds; duration counts from launch, as `--duration` does. tracks are the
+# audio and subtitle stream indexes written to posicoes.tsv. roi is y0 y1 x0 x1 at source size.
+# step: the frozen pair list keeps every step-th pair the reference built in the judged window.
+# window (optional): the judged window, a_ns in [w0, w1) seconds; else from 0.3 s after the
+# reference's first pair to 0.5 s before its last. roi_window limits credits_static to a_ns in it.
+# must: times whose pairs are always dumped and judged (a pass without them is invalid); worst:
+# the pair the complaint names, shown on the page; both must name pairs the reference built. credits_roll
+# scenes check every analysed pair against roll_gy up to roll_end (seconds) and still after it,
+# in-betweens or not, and count the in-betweens built from roll_end on (the reference holds the card).
+# credit_min: credit pixels a pair needs for credits_frame (2,000, as motion_gpu.rs).
+
+[videos]
+orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv"
+hack = "/media/Backup HD/Animes/hack Sign/Hack_Sign 01 - DVD DUAL.mkv"
+gnosia = "/media/Backup HD/Animes/GNOSIA.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22/GNOSIA.S01E01.Starting.Point.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Lucano22.mkv"
+hikaru = "/media/SSD/Animes/The.Summer.Hikaru.Died.S01.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS/The.Summer.Hikaru.Died.S01E01.Replacement.1080p.NF.WEB-DL.DDP5.1.H.264.DUAL-OLYMPUS.mkv"
+solo = "/media/SSD/Animes/Solo.Leveling.2024.1080p.BluRay.FLAC.x264.DUAL-Weezy/Solo.Leveling.S01E01.1080p.BluRay.FLAC.2.0.x264.DUAL-Weezy.mkv"
+kekkai = "/media/Backup HD/Animes/[2015] Kekkai Sensen [BD 1080p HEVC DUAL] [YusukeFLA]/Kekkai Sensen - 02 [BD 1080p HEVC DUAL] [YusukeFLA].mkv"
+# general (final test)
+witchbeast = "/media/Backup HD/Animes/The.Witch.and.the.Beast.S01.1080p.CR.WEB-DL.AAC2.0.H.264-OLYMPUS/The.Witch.and.the.Beast.S01E01.The.Witch.and.the.City.of.Blazing.Red.1080p.CR.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv"
+gridman = "/media/Backup HD/Animes/SSSS.Gridman [BD 1080p FLAC]/[Zero Arms & New Wave] SSSS.Gridman - 01 [BD-1080P] [392AC95F].mkv"
+lazarus = "/media/Backup HD/Animes/Lazarus.S01.1080p.AMZN.WEB-DL.DDP2.0.H.264.DUAL-OLYMPUS/Lazarus.S01E01.Goodbye.Cruel.World.1080p.AMZN.WEB-DL.DDP2.0.H.264.DUAL-OLYMPUS.mkv"
+taktop = "/media/SSD/Animes/Takt Op. Destiny - [Chrl][WEBDL][1080p][H.264][AAC][DUAL] - 2021/01 - Takt Op. Destiny.mkv"
+windbreaker = "/media/Backup HD/Animes/Wind.Breaker.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Anitsu/Wind.Breaker.S01E01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-Anitsu.mkv"
+# general2 (independent replacement after the first holdout was invalid)
+trigun = "/media/Backup HD/Animes/Trigun/Trigun/Trigun Ep. 01.mkv"
+turn = "/media/SSD/Animes/Turn A Gundam/Turn A Gundam 01- Uivando para a Lua.mkv"
+kaiji2 = "/media/Backup HD/Animes/[Erai-raws] Gyakkyou Burai Kaiji 2nd Season - 01 ~ 26 [480p][Multiple Subtitle]/[Erai-raws] Gyakkyou Burai Kaiji 2nd Season - 01 [480p][Multiple Subtitle].mkv"
+kaiji = "/media/Backup HD/Animes/[Erai-raws] Gyakkyou Burai Kaiji - 01 ~ 26 [480p][Multiple Subtitle]/[Erai-raws] Gyakkyou Burai Kaiji - 01 [480p][Multiple Subtitle].mkv"
+boogie = "/media/SSD/Animes/Boogiepop.Phantom.S01E/Boogiepop.Phantom.S01E01.Portraits.from.Memory.1080p.AO.WEB-DL.AAC2.0.H.264-Kallango.mkv"
+haibane = "/media/Backup HD/Animes/[Kyun] Haibane Renmei/[Kyun] Haibane Renmei - 01 (Novas Penas parte 1) [249EFE68].mkv"
+# general3 (separate series after the second holdout flagged a moving highlight)
+deadman = "/media/Backup HD/Animes/Deadman Wonderland (2011)/Season 1/Deadman Wonderland - S01E01 (1080p) - Dead Man Walking.mkv"
+tex = "/media/Backup HD/Animes/Texhnolyze/Texhnolyze_-_01_[Zettai][86A66215].mkv"
+harlock = "/media/Backup HD/Animes/Captain Harlock - TV/Captain Harlock - TV 01 [BD 1080p] [TNNAC e Weezy] [D85ACD3E].mkv"
+regios = "/media/SSD/Animes/[Aya]_Chrome_Shelled_Regios_/[Aya]_Chrome_Shelled_Regios_24_[DVD][92FF0801].mkv"
+gil = "/media/Backup HD/Animes/Gilgamesh/[ASUF]_Gilgamesh_01_[3EA43766].mkv"
+cobra = "/media/SSD/Animes/[FUCKILL] Space Adventure Cobra/[FUCKILL] Space Adventure Cobra - 01 [1080p].mkv"
+kuro = "/media/SSD/Animes/[EnergyFansubber]Kurozuka -/[EnergyFansubber]Kurozuka - 01 - (Softsub) - (HD 1280x720).mkv"
+bucky = "/media/Backup HD/Animes/Bucky/01 - Sou Bucky! Sonho em governar o mundo!.mkv"
+# validation (iteration)
+mashle = "/media/Backup HD/Animes/Mashle.Magic.And.Muscles.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-xprince00/Mashle.Magic.And.Muscles.S01E01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-xprince00.mkv"
+claymore = "/media/Backup HD/Animes/Claymore 1080p BluRay FLAC2.0 x264-Space_Heaven DUAL-Yatogam1/Claymore - 01 [BD 1080p DUAL].mkv"
+akudama = "/media/Backup HD/Animes/Akudama Drive (1ª Temporada) 1080p.JPBDRip.HEVC.Dual Áudio -  MattMurdock/Akudama Drive - Episódio 01 [BDRip HEVC 1080p][DUAL].mkv"
+goblin = "/media/Backup HD/Animes/[Anitsu] Goblin Slayer [BD 1080p x265 FLAC] [DUAL]/[Anitsu] Goblin Slayer - 01 [BD 1080p x265 FLAC] [DUAL].mkv"
+lom = "/media/Backup HD/Animes/Lord.of.Mysteries.S01.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-OLYMPUS/Lord.of.Mysteries.S01E01.The.Fool.1080p.CR.WEB-DL.AAC2.0.H.264.DUAL-OLYMPUS.mkv"
+
+# ---- quick ----
+
+[[scene]]
+name = "orb_opening_credits"
+video = "orb"
+start = 48.9
+duration = 7.9
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_static"
+roi = [62, 405, 210, 660]
+roi_window = [50.342, 53.554]
+complaint = "Opening credits over a slow pan (49.9 s) and a fast one (53.0 s): letters flicker, or the scenery by them sticks at 24 Hz (16/12)"
+
+[[scene]]
+name = "orb_wall_hand"
+video = "orb"
+start = 110.4
+duration = 3.4
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "invented"
+complaint = "Hand and face over a still wall at 1:52: CamFlow takes the character for the camera and cuts hand and collar (17/12)"
+
+[[scene]]
+name = "orb_end_credits_entry"
+video = "orb"
+start = 1412.0
+duration = 3.0
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+worst = 1413.725
+complaint = "End credits start rolling at (0, -6): letters blink; 23:33.725 lost 1,017 of 1,739 bright points before the 18/12 fix"
+
+[[scene]]
+name = "orb_end_credits_roll"
+video = "orb"
+start = 1436.7
+duration = 3.5
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "End credits rolling at (0, -6): letters blink (18/12)"
+
+[[scene]]
+name = "orb_end_credits_card"
+video = "orb"
+start = 1492.9
+duration = 9.2
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "Last rolling credits and the card at 24:55.95 (0, 0): letters blink (18/12); the roll stops at 24:54.034 and the card stays still to the end, held, with no in-between to dump"
+
+[[scene]]
+name = "hack_noise_band"
+video = "hack"
+start = 84.0
+duration = 3.65
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 1
+metric = "control"
+complaint = "Noise band already in the DVD at 1:25.75: control, not a defect"
+
+[[scene]]
+name = "hack_dunes"
+video = "hack"
+start = 101.65
+duration = 4.6
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 1
+metric = "holds"
+complaint = "The protection repeats frames at 1:42-1:46 (66 of 70 pairs): judder (18/12)"
+
+[[scene]]
+name = "hack_hand"
+video = "hack"
+full_profiles = ["original", "basic", "debanded", "restored", "auto", "film"]
+start = 121.8
+duration = 3.35
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 1
+metric = "outline"
+roi = [293, 463, 70, 395]
+must = [123.290, 123.332, 123.457, 123.540, 123.582, 123.624, 123.665]
+worst = 123.457
+complaint = "The moving fingertip sticks at 2:03.290. At 2:03.478 the fingers break. Build 9fa0d9aa broke 5,548 pixels over the original six pairs, 2,193 at 50%."
+
+[[scene]]
+name = "gnosia_677"
+video = "gnosia"
+start = 675.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "outline"
+complaint = "Hair and face lines by false locks; error against the skipped frame (16/12)"
+
+[[scene]]
+name = "gnosia_1136"
+video = "gnosia"
+start = 1134.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "outline"
+complaint = "Hair and face lines by false locks; error against the skipped frame (16/12)"
+
+[[scene]]
+name = "gnosia_920"
+video = "gnosia"
+start = 918.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "No CamFlow pan pair: control, nothing may change"
+
+[[scene]]
+name = "hikaru_1010"
+video = "hikaru"
+start = 1008.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "No CamFlow pan pair: control, nothing may change"
+
+[[scene]]
+name = "hikaru_1271"
+video = "hikaru"
+start = 1269.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "Control; CamFlow runs on about half its pairs since 18/12, so pairs the candidate marks as CamFlow are judged by the motion metrics instead"
+
+[[scene]]
+name = "solo_173"
+video = "solo"
+start = 171.5
+duration = 3.5
+tracks = [2, 3]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "No CamFlow pan pair: control, nothing may change"
+
+[[scene]]
+name = "orb_opening_slow_pan"
+video = "orb"
+start = 44.8
+duration = 8.5
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [46.2, 49.75]
+complaint = "First opening credits over the slow pan at 46.2-49.8 s (gx 2.7), up to the cut: the credit part of the Codex's 49.9 s excerpt, which ffmpeg starts at the 48.05 s key frame; never measured before 19/12"
+
+[[scene]]
+name = "orb_opening_after_cut"
+video = "orb"
+# Starts 2.5 s before its window: dumped in the player's first second, while the restoration network
+# was still settling, each dump's stall (60-90 ms) skipped listed pairs and made the network yield
+# the interpolation for the rest of the run (19/12, three invalid passes of the same build).
+start = 47.3
+duration = 8.2
+tracks = [1, 2]
+tier = "quick"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [49.78, 51.4]
+complaint = "The cut at 49.8 s, the fast diagonal pan with no text up to 50.63 s and the credits fading in over it (the rest of the Codex's 49.9 s excerpt, up to 50.9 s), which the static count's 50.342-53.554 s window starts after"
+
+# ---- full (quick plus these) ----
+
+[[scene]]
+name = "orb_ending_part1"
+video = "orb"
+start = 1412.0
+duration = 45.0
+tracks = [1, 2]
+tier = "full"
+profile = "pedro"
+step = 24
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "Whole end credits 23:32-24:17, sampled every 24th pair"
+
+[[scene]]
+name = "orb_ending_part2"
+video = "orb"
+start = 1457.0
+duration = 45.1
+tracks = [1, 2]
+tier = "full"
+profile = "pedro"
+step = 24
+metric = "credits_roll"
+roll_gy = -6
+roll_end = 1494.034
+complaint = "Whole end credits 24:17-25:02 with the card, sampled every 24th pair"
+
+[[scene]]
+name = "orb_opening_credits_original"
+video = "orb"
+start = 48.9
+duration = 7.9
+tracks = [1, 2]
+tier = "full"
+profile = "original"
+step = 2
+metric = "credits_static"
+roi = [62, 405, 210, 660]
+roi_window = [50.342, 53.554]
+complaint = "Opening credits in the Original picture mode"
+
+[[scene]]
+name = "kekkai_hevc10_pan"
+video = "kekkai"
+start = 500.0
+duration = 4.0
+tracks = [2, 4]
+tier = "full"
+profile = "pedro"
+step = 2
+metric = "control"
+complaint = "Control on the HEVC 10-bit 4:2:0 path (BD, ffprobe yuv420p10le): street pan at ~16 px a frame from 500 s; nothing may change"
+
+# ---- validation and general ----
+# Frozen on 19/12 before any training, from thumbnails and the source's camera track only (no player
+# run): steady camera of 2 px a frame or more, no cut inside the window, credits_frame windows with
+# over 2,000 credit pixels a pair in the source (witchbeast: 2,500, hence 1,000). Each starts 2.5 s
+# before its window, as orb_opening_after_cut. credits_frame: still text or a still picture over
+# camera motion; outline: thin strokes the camera carries, which must not be held.
+
+[[scene]]
+name = "witchbeast_fire_pan"
+video = "witchbeast"
+start = 67.2
+duration = 8.1
+tracks = [1, 2]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [69.7, 74.3]
+credit_min = 1000
+complaint = "Small vertical opening credits held top right over a 8.6 px pan of fire, with two people walking"
+
+[[scene]]
+name = "gridman_school_tilt"
+video = "gridman"
+start = 512.5
+duration = 7.4
+tracks = [1, -3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [515.05, 518.9]
+complaint = "Burned-in subtitle appearing over a 5 px tilt up from a school's windows to the sky (H.264 10-bit)"
+
+[[scene]]
+name = "gridman_strap_tilt"
+video = "gridman"
+start = 475.0
+duration = 6.9
+tracks = [1, -3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [477.5, 480.9]
+complaint = "Fast tilt up a held drawing (16 px slowing to 4): the TURBO lettering on the strap rides the camera, the burned-in subtitle from 478 s holds"
+
+[[scene]]
+name = "gridman_hand_pan"
+video = "gridman"
+start = 861.0
+duration = 9.7
+tracks = [1, -3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [863.5, 869.7]
+complaint = "Diagonal 5 px pan over a moving character, with a held burned-in subtitle that changes at 869 s"
+
+[[scene]]
+name = "lazarus_credits_tower"
+video = "lazarus"
+start = 106.0
+duration = 7.1
+tracks = [1, 3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [108.55, 112.05]
+complaint = "Opening credits held top left over a 3 px tilt across a CG prison tower and its railings"
+
+[[scene]]
+name = "lazarus_fence_parallax"
+video = "lazarus"
+start = 80.3
+duration = 8.6
+tracks = [1, 3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "outline"
+window = [82.85, 87.9]
+complaint = "Chain-link fence in front, in parallax over a car and a building, on a 3-4 px tilt"
+
+[[scene]]
+name = "lazarus_wire_pan"
+video = "lazarus"
+start = 515.5
+duration = 8.6
+tracks = [1, 3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "outline"
+window = [518.0, 523.05]
+complaint = "Diagonal 10 px pan along a wall topped with barbed wire and fence (thin dark lines the camera carries)"
+
+[[scene]]
+name = "taktop_ink_tilt"
+video = "taktop"
+start = 46.7
+duration = 8.1
+tracks = [1, 3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "outline"
+window = [49.2, 53.8]
+complaint = "Ink drawing of roots and bodies on a 9 px tilt down: dense thin strokes the camera carries, small animated flames"
+
+[[scene]]
+name = "windbreaker_flag_tilt"
+video = "windbreaker"
+start = 453.0
+duration = 9.0
+tracks = [1, 3]
+tier = "general"
+profile = "pedro"
+step = 2
+metric = "outline"
+window = [455.5, 461.0]
+complaint = "A 5.5 px tilt over a flag with large kanji and a crowd: lettering that rides the camera and must not be held"
+
+[[scene]]
+name = "mashle_end_credits"
+video = "mashle"
+start = 1367.4
+duration = 7.7
+tracks = [1, 3]
+tier = "validation"
+profile = "pedro"
+step = 2
+metric = "credits_frame"
+window = [1369.95, 1374.05]
+complaint = "Ending credits held at the left over a 3 px tilt, the character moving"
+
+[[scene]]
+name = "claymore_roll_still"
+video = "claymore"
+start = 1301.5
+duration = 6.5
+tracks = [1, -3]
+tier = "validation"
+profile = "pedro"
+step = 2
+# Both players report subpixel camera motion here. Compare every sampled
+# in-between as a control, including the rolling text on the static picture.
+metric = "control"
+source_pairs = 89
+window = [1304.0, 1306.95]
+complaint = "Credits rolling 9 px a frame beside a still picture that must hold (29.97 fps)"
+
+[[scene]]
+name = "claymore_roll_dissolve"
+video = "claymore"
+start = 1320.5
+duration = 9.5
+tracks = [1, -3]
+tier = "validation"
+profile = "pedro"
+step = 2
+# The installed rule held every source pair. Require the same 180 holds.
+metric = "control"
+held_pairs = 180
+window = [1323.0, 1329.0]
+complaint = "Credits rolling 9 px a frame beside pictures dissolving into each other (29.97 fps)"
+
+[[scene]]
+name = "akudama_tower_tilt"
+video = "akudama"
+start = 18.5
+duration = 7.4
+tracks = [1, 3]
+tier = "validation"
+profile = "pedro"
+step = 2
+metric = "outline"
+window = [21.0, 24.9]
+complaint = "Accelerating tilt (3 to 13 px) past a tower with neon lettering that rides the camera (HEVC 10-bit)"
+
+[[scene]]
+name = "goblin_dark_tilt"
+video = "goblin"
+start = 483.9
+duration = 6.6
+tracks = [1, 3]
+tier = "validation"
+profile = "pedro"
+step = 2
+metric = "outline"
+window = [486.45, 489.5]
+complaint = "Dark 3.5 px tilt over a fight, thin sword edges and goblins moving on their own (HEVC 10-bit)"
+
+[[scene]]
+name = "lom_roots_tilt"
+video = "lom"
+start = 36.5
+duration = 9.0
+tracks = [1, 3]
+tier = "validation"
+profile = "pedro"
+step = 2
+metric = "outline"
+window = [39.0, 44.5]
+complaint = "A 3 px tilt over an ink tree with dense thin roots (1920x816 scope frame)"
+
+# ---- timing (165 Hz intervals, no dumps) ----
+
+[[scene]]
+name = "timing_hand"
+video = "hack"
+start = 119.6
+duration = 6.3
+tracks = [2, 3]
+tier = "timing"
+profile = "pedro"
+metric = "timing"
+complaint = "Frame pacing over the hand pan"
+
+[[scene]]
+name = "timing_pan"
+video = "hack"
+start = 101.65
+duration = 5.45
+tracks = [2, 3]
+tier = "timing"
+profile = "pedro"
+metric = "timing"
+complaint = "Frame pacing over the dunes pan"
+
+# ---- general2: source-selected windows, qualified only on the baseline ----
+
+[[scene]]
+name = "trigun_diner"
+video = "trigun"
+start = 306.56
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [309.06, 310.66]
+complaint = "Location title held over a moving road sign"
+
+[[scene]]
+name = "turn_car"
+video = "turn"
+start = 461.63
+duration = 5.1
+tracks = [0, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [464.13, 465.73]
+complaint = "Burned-in subtitle over a moving red car"
+
+[[scene]]
+name = "kaiji2_money"
+video = "kaiji2"
+start = 585.95
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [588.45, 590.05]
+complaint = "Hands against the banknote outlines"
+
+[[scene]]
+name = "kaiji_faces"
+video = "kaiji"
+start = 61.43
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [63.93, 65.53]
+complaint = "Hair and jacket outlines against the blinds"
+
+[[scene]]
+name = "boogie_hand"
+video = "boogie"
+start = 891.93
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [894.43, 896.03]
+complaint = "Raised fingers beside the face"
+
+[[scene]]
+name = "haibane_fall"
+video = "haibane"
+start = 13.6
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [16.1, 17.7]
+complaint = "Light figure against a flat dark sky"
+
+[[scene]]
+name = "kaiji_cards"
+video = "kaiji"
+start = 53.92
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [56.42, 58.02]
+complaint = "Playing cards on the table"
+
+[[scene]]
+name = "kaiji2_crowd"
+video = "kaiji2"
+start = 445.81
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [448.31, 449.91]
+complaint = "Faces and uniform outlines in a crowd"
+
+[[scene]]
+name = "boogie_taxi"
+video = "boogie"
+start = 1310.47
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [1312.97, 1314.57]
+complaint = "Taxi sign and roof edges at night"
+
+[[scene]]
+name = "kaiji2_alley"
+video = "kaiji2"
+start = 94.13
+duration = 5.1
+tracks = [1, -3]
+tier = "general2"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [96.63, 98.23]
+complaint = "Moving neon signs on a dark background"
+
+# ---- general3: source-selected windows, qualified only on the baseline ----
+
+[[scene]]
+name = "deadman_class"
+video = "deadman"
+start = 2.76
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [5.26, 6.86]
+complaint = "Credits superimposed on moving artwork"
+
+[[scene]]
+name = "deadman_phone"
+video = "deadman"
+start = 125.29
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "credits_frame"
+window = [127.79, 129.39]
+complaint = "Credits superimposed on moving artwork"
+
+[[scene]]
+name = "tex_hand"
+video = "tex"
+start = 225.48
+duration = 5.1
+tracks = [2, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [227.98, 229.58]
+complaint = "Fingers on a bare shoulder"
+
+[[scene]]
+name = "harlock_skull"
+video = "harlock"
+start = 254.47
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [256.97, 258.57]
+complaint = "Skull and uniform outlines"
+
+[[scene]]
+name = "regios_close"
+video = "regios"
+start = 94.31
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [96.81, 98.41]
+complaint = "Hair framing a closed eye"
+
+[[scene]]
+name = "gil_gate"
+video = "gil"
+start = 133.93
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [136.43, 138.03]
+complaint = "Figures under a metal archway"
+
+[[scene]]
+name = "cobra_ship"
+video = "cobra"
+start = 280.53
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [283.03, 284.63]
+complaint = "Spacecraft passing between buildings"
+
+[[scene]]
+name = "kuro_shards"
+video = "kuro"
+start = 65.32
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [67.82, 69.42]
+complaint = "Figure in a shower of glass"
+
+[[scene]]
+name = "bucky_hall"
+video = "bucky"
+start = 170.42
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [172.92, 174.52]
+complaint = "Folded arms in a lecture hall"
+
+[[scene]]
+name = "regios_eyes"
+video = "regios"
+start = 60.73
+duration = 5.1
+tracks = [1, -3]
+tier = "general3"
+profile = "pedro"
+step = 1
+metric = "outline"
+window = [63.23, 64.83]
+complaint = "Eye and hair outlines"

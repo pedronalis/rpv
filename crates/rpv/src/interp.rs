@@ -110,6 +110,29 @@ impl Mode {
     }
 }
 
+/// Where the renderer can consume an in-between picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Video,
+    Canvas,
+}
+
+impl Target {
+    pub fn for_image(
+        setting: Mode,
+        off: Option<&crate::stats::QualityOff>,
+        supported: bool,
+    ) -> Result<Self, &crate::stats::QualityOff> {
+        match off {
+            None => Ok(Self::Canvas),
+            Some(crate::stats::QualityOff::Setting) if setting == Mode::Camera && supported => {
+                Ok(Self::Video)
+            }
+            Some(reason) => Err(reason),
+        }
+    }
+}
+
 /// What a shown instant got; the profile's `kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -380,6 +403,8 @@ pub struct Interp {
     blend_failed: bool,
     /// `RPV_INTERP_DEBUG`, read at start-up (see [`crate::interp_debug`]).
     debug: Option<crate::interp_debug::Debug>,
+    /// Time a test-clock dump held this draw, for --duration and in-flight restoration.
+    pub proof_pause: std::time::Duration,
     /// `RPV_INTERP_DUMP_ENCODED`: deterministic `2560x1440` encoded dumps at `alpha = 0.5`.
     encoded_dump: Option<EncodedDump>,
     /// Set for one refresh when `encoded_dump` triggers a capture `(a_ns, b_ns, global, shift, taps_a, taps_b)`.
@@ -405,13 +430,12 @@ impl Interp {
         interp.encoded_dump = EncodedDump::from_env();
         interp
     }
-    /// What the information panel tells: nothing while off. `quality`: the image graph draws,
-    /// the only path in-between pictures are built for.
-    pub fn label(&self, quality: bool) -> Option<crate::ui::Msg> {
+    /// What the information panel tells: nothing while off.
+    pub fn label(&self, supported: bool) -> Option<crate::ui::Msg> {
         use crate::ui::Msg;
         match self.mode {
             Mode::Off => None,
-            _ if self.unavailable.is_some() || !quality => Some(Msg::InterpUnavailable),
+            _ if self.unavailable.is_some() || !supported => Some(Msg::InterpUnavailable),
             Mode::Steady => Some(Msg::InterpLight),
             Mode::Camera => Some(Msg::InterpCamera),
             Mode::All => Some(Msg::InterpFull),
@@ -661,13 +685,14 @@ impl Interp {
         held: bool,
         invented: Option<&mut dyn Invented>,
     ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
-        let picked = self.poll_and_pick(ctx, media, t, interval_ns, held, invented);
+        let picked = self.poll_and_pick(ctx, media, t, interval_ns, held, invented, Target::Canvas);
         self.pump_after_draw(ctx, media, interval_ns);
         picked
     }
 
     /// Pre-draw phase: polls finished motion analysis and selects the frame or `CanvasSynth`
     /// for the current refresh, without submitting new background analysis or lookahead blends.
+    #[allow(clippy::too_many_arguments)]
     pub fn poll_and_pick(
         &mut self,
         ctx: Option<&Arc<DeviceContext>>,
@@ -676,7 +701,9 @@ impl Interp {
         interval_ns: u64,
         held: bool,
         invented: Option<&mut dyn Invented>,
+        target: Target,
     ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
+        self.proof_pause = std::time::Duration::ZERO;
         self.last_taps = 1;
         self.encoded_dump_tag = None;
         // Any refresh that does not show a built picture ends the run that may reuse one.
@@ -792,10 +819,15 @@ impl Interp {
             interval_ns,
         );
         let a = self.pics[0].frame.identity();
-        if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns)) {
-            self.dump_pair();
+        if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns, b_ns)) {
+            if std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some() {
+                self.proof_pause = media.audio.proof_dump(|| self.dump_pair());
+            } else {
+                self.dump_pair();
+            }
         }
-        if chain_ahead() {
+        // Original consumes video planes directly and cannot draw a deferred CanvasSynth.
+        if target == Target::Canvas && chain_ahead() {
             if !dump_encoded
                 && let Some((last_pair, synth, last_instant, step, taps)) = &self.last_canvas
                 && reuses(self.mode, *last_pair == a, built_ago, stride)
@@ -1088,8 +1120,8 @@ impl Interp {
         want_2x(span, repeats, t_ns, held)
     }
 
-    /// `RPV_INTERP_DUMP_EVERY`: the pair `pics[0]`, `pics[1]` built at fixed fractions, saved with
-    /// its pictures (see [`crate::interp_debug`]).
+    /// `RPV_INTERP_DUMP_PTS` / `RPV_INTERP_DUMP_EVERY`: the pair `pics[0]`, `pics[1]` built at fixed
+    /// fractions, saved with its pictures (see [`crate::interp_debug`]).
     fn dump_pair(&mut self) {
         let (Some(motion), Some(Some(pair)), Some(debug)) = (
             self.motion.as_mut(),
@@ -1106,7 +1138,17 @@ impl Interp {
         };
         let taps = (a.taps, b.taps);
         let none = [0.0; 2];
-        debug.save(&format!("{}-a", a.ns), &a.frame, a.ns, b.ns, -1, none, taps);
+        let ran = motion.camflow_ran(pair);
+        debug.save(
+            &format!("{}-a", a.ns),
+            &a.frame,
+            a.ns,
+            b.ns,
+            -1,
+            none,
+            taps,
+            ran,
+        );
         debug.save(
             &format!("{}-b", a.ns),
             &b.frame,
@@ -1115,6 +1157,7 @@ impl Interp {
             4097,
             none,
             taps,
+            ran,
         );
         for alpha in crate::interp_debug::DUMP_ALPHAS {
             let instant = a.ns + ((b.ns - a.ns) as f64 * f64::from(alpha)).round() as i64;
@@ -1132,7 +1175,16 @@ impl Interp {
                 self.mode == Mode::All,
             );
             if let Ok(f) = built {
-                debug.save(&format!("{}-{q12}", a.ns), &f, a.ns, b.ns, q12, shift, taps);
+                debug.save(
+                    &format!("{}-{q12}", a.ns),
+                    &f,
+                    a.ns,
+                    b.ns,
+                    q12,
+                    shift,
+                    taps,
+                    ran,
+                );
             }
         }
     }
@@ -1148,7 +1200,13 @@ impl Interp {
         // one in analysis, if any, comes later.
         let repeats = !self.pics.is_empty() && self.flight.as_ref().is_none_or(|f| f.ns > t_ns);
         let moves = crate::motion_path::scaler_moves();
-        decide(self.mode, &self.path, span, repeats, t_ns, moves)
+        let camflow = self.mode == Mode::Camera
+            && self
+                .links
+                .front()
+                .and_then(Option::as_ref)
+                .is_some_and(|p| self.motion.as_ref().is_some_and(|m| m.camflow_ran(p)));
+        decide(self.mode, &self.path, span, repeats, t_ns, moves, camflow)
     }
 
     /// Builds the blend of one picture, the first waiting for it (see [`blend_target`]): camera
@@ -1304,7 +1362,7 @@ impl Interp {
                 && b.frame.identity() == pair.b
             {
                 if let Some(d) = self.debug.as_mut() {
-                    d.pair(b.ns, &pair.stats);
+                    d.pair(b.ns, &pair.stats, motion.camflow_ran(&pair));
                 }
                 match pair.stats.verdict() {
                     PairVerdict::Duplicate => {
@@ -1834,6 +1892,7 @@ fn decide(
     repeats: bool,
     t_ns: i64,
     scaler_moves: bool,
+    camflow: bool,
 ) -> Choice {
     let Some((a, b, link)) = span else {
         return Choice::Hold(if repeats {
@@ -1870,7 +1929,8 @@ fn decide(
     // to see shows the held frame, or the two would alternate in steps of up to `STILL`.
     let stands = path.stands(a);
     let settled = |v: [f32; 2]| v[0].hypot(v[1]) < if stands { SETTLED } else { STILL };
-    if b - a > GAP_NS {
+    // Three frames at 24000/1001 fps span 125.125 ms, alternating 125 and 126 in millisecond files.
+    if b - a > GAP_NS && !(camflow && b - a <= GAP_NS + 1_000_000 && path.on_threes(a, b)) {
         let shift = path.shift(a, b, a, keep_shake);
         if stands && !path.brief(a) && !settled(rest(shift)) {
             return Choice::Between { alpha: 0.0, shift };
@@ -1973,7 +2033,7 @@ mod tests {
         repeats: bool,
         t_ns: i64,
     ) -> Choice {
-        super::decide(mode, path, span, repeats, t_ns, true)
+        super::decide(mode, path, span, repeats, t_ns, true, false)
     }
 
     /// Pedro's 720p anime with the whole image graph on a 165 Hz screen: a new picture's draw took
@@ -2148,7 +2208,7 @@ mod tests {
         );
         // A scaler that cannot move the frame (an axis at its own size): every mode builds it.
         for mode in [Mode::Camera, Mode::Steady, Mode::All] {
-            let built = super::decide(mode, &p, span, false, 7 * STEP, false);
+            let built = super::decide(mode, &p, span, false, 7 * STEP, false, false);
             assert!(
                 matches!(built, Choice::Between { .. }),
                 "{mode:?} {built:?}"
@@ -2281,6 +2341,41 @@ mod tests {
             decide(Mode::Camera, &p, None, true, 0),
             Choice::Hold(Kind::HoldDup)
         );
+    }
+
+    #[test]
+    fn camera_at_24p_keeps_even_threes_across_millisecond_rounding() {
+        let step = [4.0, 0.0];
+        let at = |camflow, repeats: &[i64], end: i64| {
+            let mut p = CameraPath::default();
+            p.push(0, None);
+            for &t in repeats {
+                p.push_repeat(t, [0.0; 2]);
+            }
+            p.push(end, Some(step));
+            super::decide(
+                Mode::Camera,
+                &p,
+                Some((0, end, Some(step))),
+                false,
+                end / 2,
+                true,
+                camflow,
+            )
+        };
+        for (repeats, end) in [
+            ([42_000_000, 84_000_000], 126_000_000),
+            ([41_708_333, 83_416_667], 125_125_000),
+        ] {
+            assert!(matches!(
+                at(true, &repeats, end),
+                Choice::Between { alpha: 0.5, .. }
+            ));
+            assert_eq!(at(false, &repeats, end), Choice::Hold(Kind::HoldGap));
+        }
+        for repeats in [&[][..], &[42_000_000], &[30_000_000, 84_000_000]] {
+            assert_eq!(at(true, repeats, 126_000_000), Choice::Hold(Kind::HoldGap));
+        }
     }
 
     #[test]

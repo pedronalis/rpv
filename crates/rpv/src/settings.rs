@@ -381,13 +381,13 @@ impl Settings {
         let mut s = Settings::default();
         if let Some(base) = base {
             match fs::read_to_string(base) {
-                Ok(text) => s = Self::parse_onto(s, &text),
+                Ok(text) => s = Self::parse_onto(s, &camera_defaults(&text)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
         match fs::read_to_string(path) {
-            Ok(text) => Ok(Self::parse_onto(s, &text)),
+            Ok(text) => Ok(Self::parse_onto(s, &camera_defaults(&text))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(s),
             Err(e) => Err(e),
         }
@@ -742,11 +742,37 @@ fn replace_value(line: &str, value: &str) -> String {
     format!("{head}{lead}{value}{trail}{comment}{ending}")
 }
 
+// The installers seed the file once. Only upgrade an untouched factory copy,
+// including the language line appended by Windows Setup. Reading never writes it.
+fn camera_defaults(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut lines = text.lines();
+    if !include_str!("rpv-0.3.0.conf")
+        .lines()
+        .all(|line| lines.next() == Some(line))
+        || lines
+            .next()
+            .is_some_and(|line| !line.starts_with("ui-lang="))
+        || lines.next().is_some()
+    {
+        return text.into();
+    }
+    rewrite(
+        text,
+        &[
+            (Key::Pacing, "nearest".into()),
+            (Key::CadenceDedup, "off".into()),
+        ],
+    )
+    .into()
+}
+
 /// Writes `changes` into the file at `path`, creating it and its folder if needed. The file
 /// is replaced atomically (a temporary file in the same folder, synced, then renamed over
 /// it); on any failure the file on disk is left exactly as it was.
 pub fn save(path: &Path, changes: &[(Key, String)]) -> io::Result<()> {
-    replace(path, |original| rewrite(original, changes))
+    replace(path, |original| {
+        rewrite(&camera_defaults(original), changes)
+    })
 }
 
 /// Replaces the file at `path` with `edit` of its text, atomically and in turn with other
@@ -1061,6 +1087,51 @@ mod tests {
         assert_eq!(packaged.interp, crate::interp::Mode::Camera);
         assert_eq!(packaged.audio_lang, Settings::default().audio_lang);
         assert!(packaged.auto_update);
+    }
+    #[test]
+    fn camera_defaults_survive_install_and_upgrade_without_overriding_manual_choices() {
+        let dir = folder("camera-defaults");
+        let base = dir.join("base.conf");
+        let user = dir.join("rpv.conf");
+        let packaged = include_str!("../../../packaging/rpv.conf");
+        let old = include_str!("rpv-0.3.0.conf");
+        fs::write(&base, packaged).unwrap();
+        let check = |s: Settings| {
+            assert_eq!(s.interp, crate::interp::Mode::Camera);
+            assert_eq!(s.value(Key::Pacing), "nearest");
+            assert_eq!(s.value(Key::CadenceDedup), "off");
+            assert_eq!((s.active(Key::Pacing), s.active(Key::CadenceDedup)), (1, 1));
+        };
+        check(Settings::load_with_base(Some(&base), &user).unwrap());
+        fs::write(&user, format!("{old}resume=no\n")).unwrap();
+        let custom = Settings::load_with_base(Some(&base), &user).unwrap();
+        assert!(!custom.resume);
+        assert!(custom.cadence_dedup);
+        assert_eq!(custom.value(Key::Pacing), "nearest");
+        for text in [
+            packaged.to_owned(),
+            old.to_owned(),
+            old.replace('\n', "\r\n") + "ui-lang=en\n",
+        ] {
+            fs::write(&user, &text).unwrap();
+            check(Settings::load(&user).unwrap());
+            assert_eq!(fs::read_to_string(&user).unwrap(), text);
+            save(&user, &[(Key::Resume, "no".into())]).unwrap();
+            check(Settings::load(&user).unwrap());
+            if text.contains("ui-lang=en") {
+                assert!(fs::read_to_string(&user).unwrap().contains("ui-lang=en\n"));
+            }
+        }
+        fs::write(&user, old).unwrap();
+        save(&user, &[(Key::CadenceDedup, "auto".into())]).unwrap();
+        let manual = Settings::load(&user).unwrap();
+        assert!(manual.cadence_dedup);
+        assert_eq!(manual.value(Key::Pacing), "nearest");
+        fs::write(&user, format!("{old}pacing=auto\n")).unwrap();
+        let manual = Settings::load_with_base(Some(&base), &user).unwrap();
+        assert!(manual.cadence_dedup);
+        assert_eq!(manual.value(Key::Pacing), "auto");
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn packaged_base_config_overlays_cleanly_under_user_config() {

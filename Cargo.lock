@@ -1503,6 +1503,7 @@ dependencies = [
  "ash",
  "cpal",
  "libc",
+ "miniz_oxide",
  "naga",
  "rpv-aac",
  "rpv-ac3",
@@ -2014,6 +2015,7 @@ name = "rpv-vkvideo"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "miniz_oxide",
  "naga",
  "rpv-av1",
  "rpv-bridge",

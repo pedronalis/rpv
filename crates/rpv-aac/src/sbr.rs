@@ -151,8 +151,6 @@ fn exp2fi(x: i32) -> f32 {
         f32::from_bits(((x + 127) as u32) << 23)
     } else if x > 128 {
         f32::INFINITY
-    } else if x > -150 {
-        f32::from_bits(1u32 << (x + 149))
     } else {
         0.0
     }
@@ -300,7 +298,7 @@ impl Sbr {
             gain: vec![0.0; MAX_ENV * MAX_M],
             z: vec![0.0; 320],
             mdct: Transform::new(64)?,
-            mdct_ana: Transform::new(64)?,
+            mdct_ana: Transform::new_with_scale(64, -2.0 * 32768.0)?,
             huff,
             pushed: false,
         };
@@ -1396,7 +1394,6 @@ impl Sbr {
     fn gain_calc(&mut self, ch: usize) {
         const LIMGAIN: [f32; 4] = [0.70795, 1.0, 1.41254, 1.0e10];
         const EPS: f32 = f32::EPSILON;
-        const TINY: f32 = f32::MIN_POSITIVE;
         let kx = self.kx[1];
         let n_lim = self.n_lim;
         let limit_gains = self.bs_limiter_gains as usize;
@@ -1433,7 +1430,6 @@ impl Sbr {
                             / ((1.0 + e_curr[ev(e, m)]) * (1.0 + q_mapped[ev(e, m)])))
                         .sqrt()
                     };
-                    gain[ev(e, m)] += TINY;
                 }
                 for m in from..to.min(MAX_M) {
                     sum[0] += e_origmapped[ev(e, m)];
@@ -1443,9 +1439,14 @@ impl Sbr {
                     LIMGAIN[limit_gains.min(3)] * ((EPS + sum[0]) / (EPS + sum[1])).sqrt();
                 gain_max = gain_max.min(100000.0);
                 for m in from..to.min(MAX_M) {
-                    let q_max = q_m[ev(e, m)] * gain_max / gain[ev(e, m)];
-                    q_m[ev(e, m)] = q_m[ev(e, m)].min(q_max);
-                    gain[ev(e, m)] = gain[ev(e, m)].min(gain_max);
+                    let g = gain[ev(e, m)];
+                    if g > 1e-18 {
+                        let q_max = q_m[ev(e, m)] * gain_max / g;
+                        q_m[ev(e, m)] = q_m[ev(e, m)].min(q_max);
+                        gain[ev(e, m)] = g.min(gain_max);
+                    } else {
+                        gain[ev(e, m)] = 0.0;
+                    }
                 }
                 sum = [0.0; 2];
                 for m in from..to.min(MAX_M) {
@@ -1601,8 +1602,6 @@ fn neg(x: f32) -> f32 {
     f32::from_bits(x.to_bits() ^ 0x8000_0000)
 }
 
-const ANALYSIS_FACTOR: f32 = -2.0 * 32768.0 * 64.0 * 32768.0;
-
 impl Sbr {
     fn qmf_analysis(&mut self, ch: usize, input: &[f32]) {
         let Self {
@@ -1637,9 +1636,6 @@ impl Sbr {
             z[127] = z[32];
             let mut tmp = [0.0f32; 64];
             mdct_ana.imdct(&z[64..128], &mut tmp);
-            for value in tmp.iter_mut() {
-                *value *= ANALYSIS_FACTOR;
-            }
             let base = (d.ypos * 32 + slot) * 64;
             for k in (0..32).step_by(2) {
                 d.w[base + 2 * k] = neg(tmp[63 - k]);
@@ -1766,21 +1762,25 @@ impl Sbr {
                 }
             }
             let base = off;
-            for n in 0..tap {
-                let mut sum = 0.0f32;
-                for (block, offset) in [0usize, 192, 256, 448, 512, 704, 768, 960, 1024, 1216]
-                    .iter()
-                    .enumerate()
-                {
-                    let w = block * tap + n;
-                    let window = if div == 0 {
-                        t::QMF_WINDOW[w]
-                    } else {
-                        t::QMF_WINDOW[2 * w]
-                    };
-                    sum += window * d.synthesis[base + (offset >> div) + n];
+            const BLOCK_OFFSETS: [usize; 10] =
+                [0usize, 192, 256, 448, 512, 704, 768, 960, 1024, 1216];
+            if div == 0 {
+                for n in 0..tap {
+                    let mut sum = 0.0f32;
+                    for (block, offset) in BLOCK_OFFSETS.iter().enumerate() {
+                        sum += t::QMF_WINDOW[block * tap + n] * d.synthesis[base + *offset + n];
+                    }
+                    out[slot * tap + n] = sum;
                 }
-                out[slot * tap + n] = sum;
+            } else {
+                for n in 0..tap {
+                    let mut sum = 0.0f32;
+                    for (block, offset) in BLOCK_OFFSETS.iter().enumerate() {
+                        sum += t::QMF_WINDOW[2 * (block * tap + n)]
+                            * d.synthesis[base + (*offset >> div) + n];
+                    }
+                    out[slot * tap + n] = sum;
+                }
             }
         }
     }

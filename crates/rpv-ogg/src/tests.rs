@@ -668,3 +668,101 @@ fn speex_streams_match_ffmpeg_and_skip_their_headers_after_a_seek() {
         assert_eq!(read(&mut own), reference, "{name} after a seek");
     }
 }
+
+#[test]
+fn crc32_slice_by_8_matches_reference() {
+    fn ref_crc(data: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for &byte in data {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04c1_1db7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+    let mut buf = [0u8; 128];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(131).wrapping_add(17);
+    }
+    for len in 0..=128 {
+        assert_eq!(crc32(&buf[..len]), ref_crc(&buf[..len]), "len={len}");
+    }
+}
+
+fn vp8_head(fps_num: u32, fps_den: u32) -> Vec<u8> {
+    let mut head = b"OVP80\x01\x00\x00".to_vec();
+    head.extend_from_slice(&320u16.to_be_bytes());
+    head.extend_from_slice(&240u16.to_be_bytes());
+    head.extend_from_slice(&[0, 0, 1, 0, 0, 1]); // SAR 1:1
+    head.extend_from_slice(&fps_num.to_be_bytes());
+    head.extend_from_slice(&fps_den.to_be_bytes());
+    head
+}
+
+fn vp8_granule(pts: u64, inv_dist: u64) -> i64 {
+    (((pts + 1) << 32) | (1 << 30) | ((inv_dist & 0x07ff_ffff) << 3)) as i64
+}
+
+#[test]
+fn vp8_keyframe_seek_uses_granule_distance() {
+    let mut file = Vec::new();
+    let tags = b"OVP80\x02 \0\0\0\0\0\0".to_vec();
+    file.extend(page(7, 0, FLAG_BOS, 0, &[&vp8_head(30, 1)]));
+    file.extend(page(7, 1, 0, 0, &[&tags]));
+    // Padding enough pages so bisect jumps near the middle/end (> 4 KB)
+    for frame in 0u64..120 {
+        let is_key = frame % 30 == 0;
+        let dist = frame % 30;
+        let payload = vec![if is_key { 0x10 } else { 0x11 }; 256];
+        let flags = if frame == 119 { FLAG_EOS } else { 0 };
+        file.extend(page(
+            7,
+            2 + frame as u32,
+            flags,
+            vp8_granule(frame, dist),
+            &[&payload],
+        ));
+    }
+    let mut demux = OggDemuxer::from_bytes(file).unwrap();
+    // Seek to frame 100 (3.33s): nearest preceding keyframe is frame 90 (NOT frame 0).
+    demux
+        .seek(Duration::from_millis(3333), SeekMode::Keyframe)
+        .unwrap();
+    let pkt = demux.read_packet().unwrap().unwrap();
+    assert!(pkt.keyframe);
+    assert_eq!(pkt.pts, Some(90));
+}
+
+#[test]
+fn chained_reused_serial_falls_back_to_full_scan() {
+    let mut link = Vec::new();
+    link.extend(page(1, 0, FLAG_BOS, 0, &[&opus_head()]));
+    let mut tags = b"OpusTags".to_vec();
+    tags.extend_from_slice(&[0u8; 8]);
+    link.extend(page(1, 1, 0, 0, &[&tags]));
+    // Make each link > 1.1 MiB so combined chained file exceeds 2 MiB fast-path threshold.
+    let pkt_payload = vec![0x08u8; 1800];
+    let total_pages = 700u32;
+    for i in 1..=total_pages {
+        let flags = if i == total_pages { FLAG_EOS } else { 0 };
+        let granule = i64::from(i) * 960;
+        link.extend(page(1, i + 1, flags, granule, &[&pkt_payload]));
+    }
+    let mut file = link.clone();
+    file.extend_from_slice(&link);
+    assert!(file.len() > (2 << 20));
+    let demux = OggDemuxer::from_bytes(file).unwrap();
+    assert_eq!(demux.link_count(), 2);
+    let secs = demux.chain_seconds().unwrap();
+    let single = f64::from(total_pages) * 960.0 / 48_000.0;
+    assert!(
+        (secs - single * 2.0).abs() < 0.05,
+        "secs={secs} vs expected {}",
+        single * 2.0
+    );
+}

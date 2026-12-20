@@ -24,22 +24,55 @@ impl<'a> Bits<'a> {
         self.bit
     }
 
+    #[inline]
     pub fn read(&mut self, count: u32) -> Result<u32> {
         if count > 32 || count as usize > self.left() {
             return Err(Error::Invalid("truncated Vorbis bitstream".into()));
         }
-        let mut value = 0u32;
-        for index in 0..count as usize {
-            let at = self.bit + index;
-            let bit = (self.data[at >> 3] >> (at & 7)) & 1;
-            value |= (bit as u32) << index;
+        if count == 0 {
+            return Ok(0);
         }
+        let byte_idx = self.bit >> 3;
+        let bit_off = self.bit & 7;
+        let mask = u64::MAX >> (64 - count);
+        let value = if self.data.len() - byte_idx >= 8 {
+            let word = u64::from_le_bytes(self.data[byte_idx..byte_idx + 8].try_into().unwrap());
+            ((word >> bit_off) & mask) as u32
+        } else {
+            let mut acc = 0u64;
+            for (i, &b) in self.data[byte_idx..].iter().enumerate() {
+                acc |= (b as u64) << (i * 8);
+            }
+            ((acc >> bit_off) & mask) as u32
+        };
         self.bit += count as usize;
         Ok(value)
     }
 
+    #[inline]
+    pub fn peek_9(&self) -> Option<usize> {
+        if self.left() < 9 {
+            return None;
+        }
+        let byte_idx = self.bit >> 3;
+        let bit_off = self.bit & 7;
+        let pair = u16::from_le_bytes([self.data[byte_idx], self.data[byte_idx + 1]]);
+        Some(((pair >> bit_off) & 0x1ff) as usize)
+    }
+
+    #[inline]
+    pub fn consume(&mut self, count: usize) {
+        self.bit += count;
+    }
+
+    #[inline]
     pub fn read_bit(&mut self) -> Result<bool> {
-        Ok(self.read(1)? != 0)
+        if self.bit >= self.data.len() * 8 {
+            return Err(Error::Invalid("truncated Vorbis bitstream".into()));
+        }
+        let bit = (self.data[self.bit >> 3] >> (self.bit & 7)) & 1;
+        self.bit += 1;
+        Ok(bit != 0)
     }
 
     pub fn read_u64(&mut self, count: u32) -> Result<u64> {

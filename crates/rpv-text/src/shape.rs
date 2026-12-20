@@ -62,6 +62,10 @@ pub struct FaceShaper {
     shaper_data: Arc<harfrust::ShaperData>,
     /// A named instance of a variable font, and where it sits in variation space.
     instance: Option<(usize, Location)>,
+    vertical_metrics: (i32, i32),
+    upem: u16,
+    span: i32,
+    ppem: f64,
 }
 
 impl FaceShaper {
@@ -85,11 +89,21 @@ impl FaceShaper {
             }
             None => None,
         };
+        let vertical_metrics = selected_vertical_metrics(&font);
+        let upem = font
+            .metrics(Size::unscaled(), LocationRef::default())
+            .units_per_em;
+        let span = libass_span(&font);
+        let ppem = hinted_ppem(i32::from(upem), span);
         Ok(Self {
             data,
             index,
             shaper_data,
             instance,
+            vertical_metrics,
+            upem,
+            span,
+            ppem,
         })
     }
 
@@ -115,8 +129,7 @@ impl FaceShaper {
         if !size.is_finite() || size <= 0.0 || size > 16384.0 {
             return Err("font size out of range".into());
         }
-        let font = self.font_ref()?;
-        let (asc, desc) = selected_vertical_metrics(&font);
+        let (asc, desc) = self.vertical_metrics;
         if asc <= 0 && desc <= 0 {
             return Ok(FontMetrics {
                 ascender: size,
@@ -168,12 +181,7 @@ impl FaceShaper {
         // with the OS/2 win pair. With hinting disabled in libass's settings it then shapes at a
         // fixed 256-pixel font size, so FreeType's integer ppem is 256 * upem / span rounded;
         // libass applies `font_size / 256` afterwards.
-        let font = self.font_ref()?;
-        let upem = font
-            .metrics(Size::unscaled(), LocationRef::default())
-            .units_per_em;
-        let span = libass_span(&font);
-        let ppem = hinted_ppem(i32::from(upem), span);
+        let ppem = self.ppem;
         let scale = size / 256.0;
         let mut buffer = UnicodeBuffer::new();
         buffer.push_str(text);
@@ -277,24 +285,14 @@ impl FaceShaper {
     /// Ratio between the em size FreeType uses and the requested pixel size. libass's
     /// `` synthetic embolden strength comes from this em, not from the requested size.
     pub fn em_ratio(&self) -> Result<f64> {
-        let font = self.font_ref()?;
-        let upem = font
-            .metrics(Size::unscaled(), LocationRef::default())
-            .units_per_em;
-        let span = libass_span(&font);
-        Ok(f64::from(upem) / f64::from(span.max(1)))
+        Ok(f64::from(self.upem) / f64::from(self.span.max(1)))
     }
 
     /// FreeType's `REAL_DIM` size request scales the em so that `ascender - descender` equals
     /// the requested size. libass asks for that size, so outline units are `size / (asc - desc)`
     /// pixels each, not `size / upem`.
     fn em_size(&self, size: f64) -> Result<f64> {
-        let font = self.font_ref()?;
-        let upem = font
-            .metrics(Size::unscaled(), LocationRef::default())
-            .units_per_em;
-        let span = libass_span(&font);
-        Ok(size * f64::from(upem) / f64::from(span))
+        Ok(size * f64::from(self.upem) / f64::from(self.span))
     }
 
     /// Whether the cmap maps `ch`.

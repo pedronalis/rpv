@@ -36,6 +36,53 @@ impl NeuralKey {
 
 pub use rpv_image::content::Content;
 
+/// Optional "anime /absolute/folder" or "film /absolute/folder" rows in
+/// series.conf beside rpv.conf. Only auto mode uses the most specific match.
+pub fn series_content(rules: &str, media: &Path) -> Option<Content> {
+    if rules.is_empty() {
+        return None;
+    }
+    let path = std::path::absolute(media).ok()?;
+    let folder = path.parent()?;
+    rules
+        .lines()
+        .filter_map(|line| {
+            let (name, root) = line.trim().split_once(char::is_whitespace)?;
+            let content = match name {
+                "anime" => Content::Anime,
+                "film" => Content::Film,
+                _ => return None,
+            };
+            let root = Path::new(root.trim());
+            (root.is_absolute() && folder.starts_with(root))
+                .then(|| (root.components().count(), content))
+        })
+        .max_by_key(|row| row.0)
+        .map(|row| row.1)
+}
+
+#[test]
+fn folder_preference_uses_component_boundaries_and_the_closest_series() {
+    let base = std::env::temp_dir().join("Series folder");
+    let rules = format!(
+        "film {}/Live Action\nanime {}\n",
+        base.display(),
+        base.display()
+    );
+    assert_eq!(
+        series_content(&rules, &base.join("Live Action/01.mkv")),
+        Some(Content::Film)
+    );
+    assert_eq!(
+        series_content(&rules, &base.join("Live Action 2/01.mkv")),
+        Some(Content::Anime)
+    );
+    assert_eq!(
+        series_content(&rules, &base.with_file_name("Unrelated").join("01.mkv")),
+        None
+    );
+}
+
 /// What the stage does for a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Choice {

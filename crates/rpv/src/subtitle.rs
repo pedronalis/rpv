@@ -194,6 +194,20 @@ pub struct Cue {
     pub bitmap: Option<Bitmap>,
     pub webvtt: Option<std::sync::Arc<crate::subtitle_vtt::RubyLayout>>,
 }
+
+impl Cue {
+    /// Returns plain text for legacy plain-text rendering, lazily stripping ASS tags only when
+    /// fallback text was omitted on the rich ASS packet path.
+    pub fn plain_text(&self) -> std::borrow::Cow<'_, str> {
+        if !self.text.is_empty() {
+            std::borrow::Cow::Borrowed(&self.text)
+        } else if let Some(ass) = self.ass.as_ref() {
+            std::borrow::Cow::Owned(ass_event_text(&ass.event.text))
+        } else {
+            std::borrow::Cow::Borrowed("")
+        }
+    }
+}
 #[derive(Default)]
 pub struct Parsed {
     pub cues: Vec<Cue>,
@@ -235,9 +249,19 @@ fn sidecar_ext_rank(path: &std::path::Path) -> u8 {
 /// Discovers an external subtitle beside `video_path`: exact stem match first, then
 /// `<stem>.<lang>.<ext>` siblings, then matching files under `Subs/` or `Subtitles/`.
 pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
-    let dir = video_path.parent()?;
+    discover_ordered(video_path, &[]).0
+}
+
+pub(crate) fn discover_ordered(
+    video_path: &std::path::Path,
+    languages: &[String],
+) -> (Option<SidecarTrack>, Vec<std::path::PathBuf>) {
+    let Some(dir) = video_path.parent() else {
+        return Default::default();
+    };
     let stem = video_path
-        .file_stem()?
+        .file_stem()
+        .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
     let mut candidates: Vec<(u8, u8, std::path::PathBuf)> = Vec::new();
@@ -307,16 +331,36 @@ pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
             }
         }
     }
-    candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    candidates.sort_by_cached_key(|(group, format, path)| {
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let suffix = name
+            .strip_prefix(&prefix)
+            .unwrap_or(if *group == 3 { &name } else { "" });
+        let rank = languages
+            .iter()
+            .position(|lang| {
+                suffix
+                    .split('.')
+                    .any(|part| crate::tracks::canonical(part) == crate::tracks::canonical(lang))
+            })
+            .unwrap_or(usize::MAX);
+        (*group, rank, *format, path.clone())
+    });
     candidates.dedup_by(|a, b| a.2 == b.2);
-    for (_, _, path) in candidates {
-        match load_sidecar(&path) {
-            Ok(track) if !track.cues.is_empty() => return Some(track),
-            Ok(_) => {}
-            Err(e) => eprintln!("rpv: sidecar subtitle ignored ({}): {e}", path.display()),
+    let mut paths: Vec<_> = candidates.into_iter().map(|(_, _, p)| p).collect();
+    for (index, path) in paths.iter().enumerate() {
+        if let Ok(track) = load_sidecar(path)
+            && !track.cues.is_empty()
+        {
+            paths.drain(..index);
+            return (Some(track), paths);
         }
     }
-    None
+    Default::default()
 }
 
 /// Loads an external subtitle file (`.ass`, `.ssa`, `.srt`, `.vtt`, or `.idx` + sibling `.sub`).
@@ -409,7 +453,7 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                     keyframe: true,
                     data: format!("{order},0,Default,,0,0,0,,{}", projection.text).into_bytes(),
                 };
-                let Some(mut cue) = ass_packet(&pkt, rpv_core::Rational { num: 1, den: 1000 })
+                let Some(mut cue) = ass_packet_rich(&pkt, rpv_core::Rational { num: 1, den: 1000 })
                 else {
                     continue;
                 };
@@ -458,22 +502,21 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                 .default_stream()
                 .or_else(|| idx.streams.first())
                 .map_or(0, |s| s.index);
-            let sets = rpv_vobsub::decode_idx_sub(&idx, &sub_bytes, stream_id);
+            let mut sets = rpv_vobsub::decode_idx_sub(&idx, &sub_bytes, stream_id);
             let (w, h) = idx.size.unwrap_or((720, 480));
             let canvas = if w > 0 && h > 0 { [w, h] } else { [720, 480] };
             let mut cues = Vec::new();
-            for (i, set) in sets.iter().enumerate() {
-                let origin = set.pts as f64 / 1000.0;
-                let start = origin + f64::from(set.start_display_time) / 1000.0;
-                let end = if set.end_display_time > set.start_display_time {
-                    origin + f64::from(set.end_display_time) / 1000.0
+            for i in 0..sets.len() {
+                let origin = sets[i].pts as f64 / 1000.0;
+                let start = origin + f64::from(sets[i].start_display_time) / 1000.0;
+                let end = if sets[i].end_display_time > sets[i].start_display_time {
+                    origin + f64::from(sets[i].end_display_time) / 1000.0
                 } else {
                     sets.get(i + 1)
                         .map_or(start + 5.0, |next| next.pts as f64 / 1000.0)
                 };
-                let images: Vec<crate::rich_subtitle::Image> = set
-                    .rects
-                    .iter()
+                let images: Vec<crate::rich_subtitle::Image> = std::mem::take(&mut sets[i].rects)
+                    .into_iter()
                     .filter(|r| r.width > 0 && r.height > 0)
                     .map(|r| crate::rich_subtitle::Image {
                         x: r.x as i32,
@@ -482,7 +525,7 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                         height: r.height,
                         stride: r.width.saturating_mul(4),
                         display: [r.width, r.height],
-                        bytes: r.rgba.clone().into(),
+                        bytes: std::sync::Arc::new(r.rgba),
                         color: 0,
                         format: crate::rich_subtitle::Format::Rgba,
                     })
@@ -943,7 +986,7 @@ pub fn parse_srt(text: &str) -> Parsed {
 pub fn active(cues: &[Cue], time: f64) -> String {
     cues.iter()
         .filter(|c| c.start <= time && time < c.end)
-        .map(|c| c.text.as_str())
+        .map(|c| c.plain_text())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -985,10 +1028,25 @@ fn ass_event_text(text: &str) -> String {
 /// Keeps the complete ASS event alongside the phase-1 plain-text fallback.
 pub fn ass_packet(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> Option<Cue> {
     let event = std::sync::Arc::new(rpv_ass::parse_packet(packet, time_base)?);
+    let text = ass_event_text(&event.event.text);
     Some(Cue {
         start: event.start_ms as f64 / 1000.0,
         end: event.end_ms as f64 / 1000.0,
-        text: ass_text(&String::from_utf8_lossy(&packet.data)),
+        text,
+        styled_text: None,
+        ass: Some(event),
+        webvtt: None,
+        bitmap: None,
+    })
+}
+
+/// Parses an ASS packet for the rich subtitle pipeline without eagerly formatting plain fallback text.
+pub fn ass_packet_rich(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> Option<Cue> {
+    let event = std::sync::Arc::new(rpv_ass::parse_packet(packet, time_base)?);
+    Some(Cue {
+        start: event.start_ms as f64 / 1000.0,
+        end: event.end_ms as f64 / 1000.0,
+        text: String::new(),
         styled_text: None,
         ass: Some(event),
         webvtt: None,
@@ -1059,7 +1117,7 @@ mod bitmap_budget_tests {
     use std::sync::Arc;
     #[test]
     fn expired_bitmaps_do_not_accumulate_for_two_minutes() {
-        let bytes: Arc<[u8]> = vec![255; 4 * 1024 * 1024].into();
+        let bytes: Arc<Vec<u8>> = Arc::new(vec![255; 4 * 1024 * 1024]);
         let image = Image {
             x: 0,
             y: 0,
@@ -1106,7 +1164,7 @@ mod bitmap_budget_tests {
             height: 1024,
             stride: 4096,
             display: [1024, 1024],
-            bytes: vec![255; 4 * 1024 * 1024].into(),
+            bytes: Arc::new(vec![255; 4 * 1024 * 1024]),
             color: 0,
             format: Format::Rgba,
         };

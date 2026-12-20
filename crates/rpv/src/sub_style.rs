@@ -1534,6 +1534,30 @@ pub fn main_style(cues: &[crate::subtitle::Cue]) -> Option<String> {
     most_used(&counts)
 }
 
+fn parse_header_cached(header: &str) -> std::sync::Arc<rpv_ass::Script> {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type CachedHeaderScript = Option<(u64, String, Arc<rpv_ass::Script>)>;
+    static CACHE: OnceLock<Mutex<CachedHeaderScript>> = OnceLock::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    header.hash(&mut hasher);
+    let hash = hasher.finish();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((cached_hash, cached_header, cached_script)) = guard.as_ref()
+        && *cached_hash == hash
+        && cached_header == header
+    {
+        return Arc::clone(cached_script);
+    }
+    let parsed = Arc::new(rpv_ass::parse_script(header));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((hash, header.to_owned(), Arc::clone(&parsed)));
+    }
+    parsed
+}
+
 /// The dialogue style of one track, counted over every event loaded since the track was
 /// chosen, so a stretch of songs or signs in the loaded window does not move a forced look.
 #[derive(Debug, Default)]
@@ -1562,7 +1586,7 @@ impl MainStyle {
         if track != self.track || header_hash != self.header {
             let mut non_dialogue = std::collections::HashSet::new();
             if !header.is_empty() {
-                let script = rpv_ass::parse_script(header);
+                let script = parse_header_cached(header);
                 for s in &script.styles {
                     let clean = clean_style_name(&s.name);
                     if !clean.is_empty()
@@ -1597,6 +1621,16 @@ fn forced_cues_for(
     styles: &[String],
     previous: &[crate::subtitle::Cue],
 ) -> Vec<crate::subtitle::Cue> {
+    let mut head: std::collections::HashMap<(u64, u32), usize> =
+        std::collections::HashMap::with_capacity(previous.len());
+    let mut next = vec![usize::MAX; previous.len()];
+    for (idx, p) in previous.iter().enumerate().rev() {
+        if let Some(a) = p.ass.as_ref()
+            && let Some(prev_head) = head.insert((p.start.to_bits(), a.read_order), idx)
+        {
+            next[idx] = prev_head;
+        }
+    }
     cues.iter()
         .map(|cue| {
             let Some(ass) = cue.ass.as_ref().filter(|a| {
@@ -1614,16 +1648,15 @@ fn forced_cues_for(
             );
             let event = &stripped.ass.as_ref().unwrap().event;
             // A previous scene that was not forced holds the event with its tags: never reuse it.
-            previous
-                .iter()
-                .find(|p| {
-                    p.start == cue.start
-                        && p.ass
-                            .as_ref()
-                            .is_some_and(|o| o.read_order == ass.read_order && o.event == *event)
-                })
-                .cloned()
-                .unwrap_or(stripped)
+            let mut cur = head.get(&(cue.start.to_bits(), ass.read_order)).copied();
+            while let Some(idx) = cur {
+                let p = &previous[idx];
+                if p.ass.as_ref().is_some_and(|o| o.event == *event) {
+                    return p.clone();
+                }
+                cur = (next[idx] != usize::MAX).then_some(next[idx]);
+            }
+            stripped
         })
         .collect()
 }
@@ -1646,7 +1679,7 @@ pub fn forced_cues_in(
     main: &str,
     previous: &[crate::subtitle::Cue],
 ) -> Vec<crate::subtitle::Cue> {
-    let script = rpv_ass::parse_script(header);
+    let script = parse_header_cached(header);
     let (_, family) = dialogue_family(&script, main);
     forced_cues_for(cues, &family, previous)
 }
@@ -1661,7 +1694,7 @@ pub fn resolve_forced(
     cues: &[crate::subtitle::Cue],
     previous: &[crate::subtitle::Cue],
 ) -> (String, Vec<crate::subtitle::Cue>) {
-    let script = rpv_ass::parse_script(header);
+    let script = parse_header_cached(header);
     let elected = detected
         .filter(|s| !is_non_dialogue_style(&script, s))
         .map(str::to_owned)
@@ -1696,7 +1729,7 @@ pub fn copy_with_detected(
     cues: &[crate::subtitle::Cue],
     name: &str,
 ) -> Option<SubStyle> {
-    let script = rpv_ass::parse_script(header);
+    let script = parse_header_cached(header);
     let detected = tracked.map(str::to_owned).or_else(|| main_style(cues));
     let elected = detected
         .as_deref()
@@ -1765,10 +1798,23 @@ pub fn plain_as_ass(
     previous: &[crate::subtitle::Cue],
 ) -> Vec<crate::subtitle::Cue> {
     let mut out: Vec<crate::subtitle::Cue> = Vec::with_capacity(cues.len());
-    let used = |out: &[crate::subtitle::Cue], order: u32| {
-        out.iter()
-            .any(|c| c.ass.as_ref().is_some_and(|a| a.read_order == order))
-    };
+    let mut prev_orders: std::collections::HashSet<u32> =
+        std::collections::HashSet::with_capacity(previous.len());
+    let mut used_orders: std::collections::HashSet<u32> =
+        std::collections::HashSet::with_capacity(cues.len());
+    type SpanCueBuckets<'a> =
+        std::collections::HashMap<(u64, u64, &'a str), Vec<(&'a crate::subtitle::Cue, u32)>>;
+    let mut prev_by_span: SpanCueBuckets<'_> =
+        std::collections::HashMap::with_capacity(previous.len());
+    for p in previous {
+        if let Some(a) = p.ass.as_ref() {
+            prev_orders.insert(a.read_order);
+            prev_by_span
+                .entry((p.start.to_bits(), p.end.to_bits(), p.text.as_str()))
+                .or_default()
+                .push((p, a.read_order));
+        }
+    }
     for cue in cues
         .iter()
         .filter(|c| c.bitmap.is_none() && !c.text.is_empty())
@@ -1777,25 +1823,20 @@ pub fn plain_as_ass(
         let end_ms = (cue.end * 1000.0).round().max(0.0) as i64;
         // The renderer keeps one event per read order, so a cue keeps its read order for as
         // long as it stays loaded and a new cue never takes one still in use.
-        if let Some(old) = previous.iter().find(|p| {
-            p.start == cue.start
-                && p.end == cue.end
-                && p.text == cue.text
-                && p.styled_text == cue.styled_text
-                && p.ass.as_ref().is_some_and(|a| !used(&out, a.read_order))
-        }) {
+        if let Some(bucket) =
+            prev_by_span.get(&(cue.start.to_bits(), cue.end.to_bits(), cue.text.as_str()))
+            && let Some(&(old, order)) = bucket.iter().find(|&(p, order)| {
+                p.styled_text == cue.styled_text && !used_orders.contains(order)
+            })
+        {
+            used_orders.insert(order);
             out.push(old.clone());
             continue;
         }
         let base = (start_ms as u32).wrapping_mul(SAME_START);
         let free = (0..SAME_START)
             .map(|k| base.wrapping_add(k))
-            .find(|&order| {
-                !used(&out, order)
-                    && !previous
-                        .iter()
-                        .any(|p| p.ass.as_ref().is_some_and(|a| a.read_order == order))
-            });
+            .find(|order| !used_orders.contains(order) && !prev_orders.contains(order));
         // shortcut: more than SAME_START cues on one millisecond drop the rest; none seen yet.
         let Some(read_order) = free else {
             continue;
@@ -1813,8 +1854,9 @@ pub fn plain_as_ass(
             data: format!("{read_order},0,Default,,0,0,0,,{payload}").into_bytes(),
         };
         if let Some(mut converted) =
-            crate::subtitle::ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 })
+            crate::subtitle::ass_packet_rich(&packet, rpv_core::Rational { num: 1, den: 1000 })
         {
+            used_orders.insert(read_order);
             converted.text = cue.text.clone();
             converted.styled_text = cue.styled_text.clone();
             converted.start = cue.start;

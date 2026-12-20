@@ -716,47 +716,158 @@ fn block(
 
 /// Inverse DCT of one dequantised block into an 8x8 area of `out` (row stride `stride`).
 fn idct(input: &[i32; 64], out: &mut [u8], stride: usize) {
-    // cos((2x + 1) u pi / 16) * C(u) / 2, with C(0) = 1/sqrt(2).
-    static BASIS: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
-    let basis = BASIS.get_or_init(|| {
-        let mut t = [[0f32; 8]; 8];
-        for (x, row) in t.iter_mut().enumerate() {
-            for (u, value) in row.iter_mut().enumerate() {
-                let cu = if u == 0 {
-                    std::f64::consts::FRAC_1_SQRT_2
-                } else {
-                    1.0
-                };
-                *value = (cu / 2.0
-                    * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos())
-                    as f32;
-            }
+    #[inline]
+    fn descale(x: i64, n: u32) -> i64 {
+        (x + (1i64 << (n - 1))) >> n
+    }
+
+    if input[1..].iter().all(|&c| c == 0) {
+        let dc = (((i64::from(input[0]) + 4) >> 3) + 128).clamp(0, 255) as u8;
+        for y in 0..8 {
+            out[y * stride..y * stride + 8].fill(dc);
         }
-        t
-    });
-    // Rows first (over u for each v), then columns.
-    let mut temp = [0f32; 64];
+        return;
+    }
+
+    const FIX_0_298631336: i64 = 2446;
+    const FIX_0_390180644: i64 = 3196;
+    const FIX_0_541196100: i64 = 4433;
+    const FIX_0_765366865: i64 = 6270;
+    const FIX_0_899976223: i64 = 7373;
+    const FIX_1_175875602: i64 = 9633;
+    const FIX_1_501321110: i64 = 12299;
+    const FIX_1_847759065: i64 = 15137;
+    const FIX_1_961570560: i64 = 16069;
+    const FIX_2_053119869: i64 = 16819;
+    const FIX_2_562915447: i64 = 20995;
+    const FIX_3_072711026: i64 = 25172;
+    const CONST_BITS: u32 = 13;
+    const PASS1_BITS: u32 = 2;
+
+    // Row pass (frequencies along horizontal axis, storing row-major).
+    let mut temp = [0i64; 64];
     for v in 0..8 {
         let row = &input[v * 8..v * 8 + 8];
-        if row[1..].iter().all(|&c| c == 0) {
-            let dc = row[0] as f32 * basis[0][0];
+        if row[1] == 0
+            && row[2] == 0
+            && row[3] == 0
+            && row[4] == 0
+            && row[5] == 0
+            && row[6] == 0
+            && row[7] == 0
+        {
+            let dc = i64::from(row[0]) << PASS1_BITS;
             temp[v * 8..v * 8 + 8].fill(dc);
             continue;
         }
-        for x in 0..8 {
-            temp[v * 8 + x] = (0..8).map(|u| row[u] as f32 * basis[x][u]).sum();
-        }
+        let x0 = i64::from(row[0]);
+        let x1 = i64::from(row[1]);
+        let x2 = i64::from(row[2]);
+        let x3 = i64::from(row[3]);
+        let x4 = i64::from(row[4]);
+        let x5 = i64::from(row[5]);
+        let x6 = i64::from(row[6]);
+        let x7 = i64::from(row[7]);
+
+        let z1 = (x2 + x6) * FIX_0_541196100;
+        let tmp2 = z1 + x6 * (-FIX_1_847759065);
+        let tmp3 = z1 + x2 * FIX_0_765366865;
+        let tmp0 = (x0 + x4) << CONST_BITS;
+        let tmp1 = (x0 - x4) << CONST_BITS;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+
+        let mut o0 = x7 * FIX_0_298631336;
+        let mut o1 = x5 * FIX_2_053119869;
+        let mut o2 = x3 * FIX_3_072711026;
+        let mut o3 = x1 * FIX_1_501321110;
+        let oz1 = (x7 + x1) * (-FIX_0_899976223);
+        let oz2 = (x5 + x3) * (-FIX_2_562915447);
+        let oz3 = x7 + x3;
+        let oz4 = x5 + x1;
+        let oz5 = (oz3 + oz4) * FIX_1_175875602;
+        let oz3 = oz3 * (-FIX_1_961570560) + oz5;
+        let oz4 = oz4 * (-FIX_0_390180644) + oz5;
+        o0 += oz1 + oz3;
+        o1 += oz2 + oz4;
+        o2 += oz2 + oz3;
+        o3 += oz1 + oz4;
+
+        let dst = &mut temp[v * 8..v * 8 + 8];
+        let s = CONST_BITS - PASS1_BITS;
+        dst[0] = descale(tmp10 + o3, s);
+        dst[7] = descale(tmp10 - o3, s);
+        dst[1] = descale(tmp11 + o2, s);
+        dst[6] = descale(tmp11 - o2, s);
+        dst[2] = descale(tmp12 + o1, s);
+        dst[5] = descale(tmp12 - o1, s);
+        dst[3] = descale(tmp13 + o0, s);
+        dst[4] = descale(tmp13 - o0, s);
     }
+
+    // Column pass.
     for x in 0..8 {
-        for y in 0..8 {
-            let sum: f32 = (0..8).map(|v| temp[v * 8 + x] * basis[y][v]).sum();
-            out[y * stride + x] = (sum + 128.0).round().clamp(0.0, 255.0) as u8;
+        let c0 = temp[x];
+        let c1 = temp[8 + x];
+        let c2 = temp[16 + x];
+        let c3 = temp[24 + x];
+        let c4 = temp[32 + x];
+        let c5 = temp[40 + x];
+        let c6 = temp[48 + x];
+        let c7 = temp[56 + x];
+        if c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 && c6 == 0 && c7 == 0 {
+            let dc = (((c0 + 16) >> 5) + 128).clamp(0, 255) as u8;
+            for y in 0..8 {
+                out[y * stride + x] = dc;
+            }
+            continue;
         }
+
+        let z1 = (c2 + c6) * FIX_0_541196100;
+        let tmp2 = z1 + c6 * (-FIX_1_847759065);
+        let tmp3 = z1 + c2 * FIX_0_765366865;
+        let tmp0 = (c0 + c4) << CONST_BITS;
+        let tmp1 = (c0 - c4) << CONST_BITS;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+
+        let mut o0 = c7 * FIX_0_298631336;
+        let mut o1 = c5 * FIX_2_053119869;
+        let mut o2 = c3 * FIX_3_072711026;
+        let mut o3 = c1 * FIX_1_501321110;
+        let oz1 = (c7 + c1) * (-FIX_0_899976223);
+        let oz2 = (c5 + c3) * (-FIX_2_562915447);
+        let oz3 = c7 + c3;
+        let oz4 = c5 + c1;
+        let oz5 = (oz3 + oz4) * FIX_1_175875602;
+        let oz3 = oz3 * (-FIX_1_961570560) + oz5;
+        let oz4 = oz4 * (-FIX_0_390180644) + oz5;
+        o0 += oz1 + oz3;
+        o1 += oz2 + oz4;
+        o2 += oz2 + oz3;
+        o3 += oz1 + oz4;
+
+        let s = CONST_BITS + PASS1_BITS + 3;
+        out[x] = (descale(tmp10 + o3, s) + 128).clamp(0, 255) as u8;
+        out[7 * stride + x] = (descale(tmp10 - o3, s) + 128).clamp(0, 255) as u8;
+        out[stride + x] = (descale(tmp11 + o2, s) + 128).clamp(0, 255) as u8;
+        out[6 * stride + x] = (descale(tmp11 - o2, s) + 128).clamp(0, 255) as u8;
+        out[2 * stride + x] = (descale(tmp12 + o1, s) + 128).clamp(0, 255) as u8;
+        out[5 * stride + x] = (descale(tmp12 - o1, s) + 128).clamp(0, 255) as u8;
+        out[3 * stride + x] = (descale(tmp13 + o0, s) + 128).clamp(0, 255) as u8;
+        out[4 * stride + x] = (descale(tmp13 - o0, s) + 128).clamp(0, 255) as u8;
     }
 }
 
 /// Decodes the components of a JPEG without upsampling or colour conversion.
 pub fn decode_raw(data: &[u8], limits: &Limits) -> Result<Raw> {
+    raw(data, limits, false)
+}
+fn raw(data: &[u8], limits: &Limits, mjpeg: bool) -> Result<Raw> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return Err(invalid("no SOI"));
     }
@@ -807,7 +918,18 @@ pub fn decode_raw(data: &[u8], limits: &Limits) -> Result<Raw> {
             0xda => {
                 let body = d.segment()?;
                 let scan = d.scan_header(body)?;
-                d.scan(&scan);
+                if mjpeg {
+                    // AVI frames may omit the four standard T.81 Annex K tables.
+                    // Their bodies are the DHT segments of tests/data/baseline-420.jpg.
+                    if d.dc.iter().chain(&d.ac).all(Option::is_none) {
+                        d.huffman_tables(include_bytes!("mjpeg.dht"))?;
+                    }
+                    let mut reader = Reader::new(d.data, d.pos);
+                    d.decode_scan(&scan, &mut reader)?;
+                    d.pos = reader.pos;
+                } else {
+                    d.scan(&scan);
+                }
                 scans += 1;
                 if !d.frame.as_ref().unwrap().progressive {
                     // A sequential frame with all its components in one scan is complete.
@@ -869,11 +991,16 @@ pub fn decode_raw(data: &[u8], limits: &Limits) -> Result<Raw> {
                 idct(&dequantised, &mut plane[by * 8 * stride + bx * 8..], stride);
             }
         }
-        // Crop to the component's size.
-        let mut data = Vec::with_capacity(c.width * c.height);
-        for y in 0..c.height {
-            data.extend_from_slice(&plane[y * stride..y * stride + c.width]);
-        }
+        // Crop to the component's size (avoid copying when aligned to 8-pixel MCU grid).
+        let data = if stride == c.width && rows == c.height {
+            plane
+        } else {
+            let mut data = Vec::with_capacity(c.width * c.height);
+            for y in 0..c.height {
+                data.extend_from_slice(&plane[y * stride..y * stride + c.width]);
+            }
+            data
+        };
         factors.push((hmax / c.h, vmax / c.v));
         planes.push(Plane {
             width: c.width,
@@ -914,6 +1041,32 @@ pub fn upsample(plane: &Plane, fx: usize, fy: usize, width: usize, height: usize
         return plane.data.clone();
     }
     let (sw, sh) = (plane.width, plane.height);
+    if fx == 2 && fy == 2 && sw >= 2 && (width == 2 * sw || width == 2 * sw - 1) {
+        let mut row = vec![0u32; sw];
+        let mut out = vec![0u8; width * height];
+        for y in 0..height {
+            let (a, b, wy) = taps(y, 2, sh);
+            let top = &plane.data[a * sw..(a + 1) * sw];
+            let bottom = &plane.data[b * sw..(b + 1) * sw];
+            let wy_inv = 4 - wy;
+            for x in 0..sw {
+                row[x] = wy_inv * u32::from(top[x]) + wy * u32::from(bottom[x]);
+            }
+            let line = &mut out[y * width..(y + 1) * width];
+            line[0] = ((4 * row[0] + 8) >> 4) as u8;
+            let pairs = (width - 1) / 2;
+            for p in 0..pairs {
+                let r0 = row[p];
+                let r1 = row[p + 1];
+                line[1 + 2 * p] = ((3 * r0 + r1 + 8) >> 4) as u8;
+                line[2 + 2 * p] = ((r0 + 3 * r1 + 8) >> 4) as u8;
+            }
+            if width.is_multiple_of(2) {
+                line[width - 1] = ((4 * row[sw - 1] + 8) >> 4) as u8;
+            }
+        }
+        return out;
+    }
     let (spanx, spany) = (2 * fx as u32, 2 * fy as u32);
     let columns: Vec<_> = (0..width).map(|x| taps(x, fx, sw)).collect();
     let mut row = vec![0u32; sw];
@@ -951,13 +1104,24 @@ pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
 }
 
 pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
-    let raw = decode_raw(data, limits)?;
+    image(decode_raw(data, limits)?)
+}
+pub(super) fn mjpeg(data: &[u8]) -> Result<Image> {
+    image(raw(data, &Limits::default(), true)?)
+}
+fn image(raw: Raw) -> Result<Image> {
     let (width, height) = (raw.width, raw.height);
     let mut full: Vec<Vec<u8>> = raw
         .planes
-        .iter()
+        .into_iter()
         .zip(&raw.factors)
-        .map(|(p, &(fx, fy))| upsample(p, fx, fy, width, height))
+        .map(|(p, &(fx, fy))| {
+            if fx == 1 && fy == 1 && p.width == width && p.height == height {
+                p.data
+            } else {
+                upsample(&p, fx, fy, width, height)
+            }
+        })
         .collect();
     let pixels = match raw.model {
         ColorModel::Gray => {

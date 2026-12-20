@@ -138,11 +138,13 @@ fn reference<D: VideoDecoder>(
 pub(super) fn expected(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
     match &info.codec {
         Codec::Vp8 => reference(rpv_vp8::Decoder::new(), info, packets, false, |_| Ok(())),
-        Codec::Mpeg1 | Codec::Mpeg2 => {
-            reference(rpv_mpeg2v::Decoder::new(), info, packets, true, |d| {
-                d.drain()
-            })
-        }
+        Codec::Mpeg1 | Codec::Mpeg2 => reference(
+            rpv_mpeg2v::Decoder::with_time_base(info.time_base),
+            info,
+            packets,
+            true,
+            |d| d.drain(),
+        ),
         Codec::Mpeg4Asp => reference(rpv_mpeg4v::Decoder::new(), info, packets, true, |d| {
             d.drain()
         }),
@@ -729,6 +731,28 @@ fn corrupt_hevc_packet_waits_for_a_keyframe_without_permanent_fallback() {
     assert_eq!(video.backend(), "native");
 }
 
+#[test]
+#[ignore = "external: FLV1 through the CPU player facade vs ffmpeg"]
+fn spark_frames_and_seek_match_ffmpeg() {
+    let path = std::env::var_os("RPV_SPARK_SAMPLE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/container.flv")
+        });
+    let (info, packets) = inputs_path(&path);
+    let want = ffmpeg_framemd5(&path);
+    assert!(!want.is_empty());
+    let mut video = Video::new(&info, None).unwrap();
+    for _ in 0..2 {
+        let pictures = actual(&mut video, &packets);
+        assert_eq!(pictures.len(), want.len());
+        for (i, (frame, hash)) in pictures.iter().zip(&want).enumerate() {
+            assert_eq!(&frame.5, hash, "frame {i}");
+        }
+        video.flush();
+    }
+}
+
 fn ffmpeg_framemd5(path: &Path) -> Vec<String> {
     let out = std::process::Command::new("/usr/bin/ffmpeg")
         .args(["-v", "error", "-threads", "2", "-i"])
@@ -953,6 +977,50 @@ fn hevc_cpu_decode_speed_of_a_real_file() {
             frames as f64 / wall
         );
     }
+}
+
+#[test]
+#[ignore = "external: set RPV_ORACLE_FILE (and optionally RPV_ORACLE_FRAMEMD5)"]
+fn file_through_native_player_equals_framemd5() {
+    let path = std::env::var_os("RPV_ORACLE_FILE").expect("RPV_ORACLE_FILE");
+    let path = Path::new(&path);
+    let oracle: Vec<String> = match std::env::var_os("RPV_ORACLE_FRAMEMD5") {
+        Some(md5_path) => std::fs::read_to_string(md5_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+            .collect(),
+        None => ffmpeg_framemd5(path),
+    };
+    assert!(!oracle.is_empty(), "empty oracle for {}", path.display());
+    let mut source = crate::playback_source::open(path).unwrap();
+    let info = source
+        .demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut video = Video::new(&info, None).unwrap();
+    assert_eq!(video.backend(), "native", "{}", path.display());
+    let mut ours = Vec::new();
+    while let Some(packet) = source.demux.read_packet().unwrap() {
+        if packet.stream != info.index {
+            continue;
+        }
+        video.send(&packet).unwrap();
+        while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+            ours.push(record(frame).5);
+        }
+    }
+    video.finish().unwrap();
+    while let Some(Frame::Cpu(frame)) = video.receive().unwrap() {
+        ours.push(record(frame).5);
+    }
+    assert_eq!(video.backend(), "native", "{}", path.display());
+    assert_eq!(ours.len(), oracle.len(), "frame count {}", path.display());
+    assert_eq!(ours, oracle, "framemd5 {}", path.display());
 }
 
 #[test]

@@ -59,6 +59,7 @@ fn mutation_fuzz() {
             keyframe: true,
             data,
         });
+        let _ = dec.drain();
         while let Ok(Some(_)) = dec.receive() {}
         cases += 1;
     }

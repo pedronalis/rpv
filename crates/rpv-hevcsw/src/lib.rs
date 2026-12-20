@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Software HEVC decoder for Main, Main 10 and RExt streams.
 
 /// Reads a debug environment variable once per process. The tracing checks
@@ -15,6 +15,7 @@ mod cabac;
 mod decode;
 mod filter;
 mod intra;
+mod simd;
 mod transform;
 pub use decode::{Frame, Plane};
 
@@ -46,6 +47,10 @@ pub struct Decoder {
     threads: usize,
     budget: usize,
     pool: Arc<Mutex<Option<rpv_core::pool::WorkerPool>>>,
+    frame_pool: Arc<Mutex<decode::FramePool>>,
+    seek_target: Option<i64>,
+    shown: bool,
+    held: Option<Pending>,
 }
 
 impl Decoder {
@@ -78,7 +83,53 @@ impl Decoder {
             threads: threads.clamp(1, 8),
             budget: BUDGET,
             pool: Arc::new(Mutex::new(None)),
+            frame_pool: Arc::new(Mutex::new(decode::FramePool::default())),
+            seek_target: None,
+            shown: false,
+            held: None,
         })
+    }
+
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        self.seek_target = target;
+        if target.is_none()
+            && let Some(held) = self.held.take()
+        {
+            let _ = self.queue_frame(held.convert());
+        }
+    }
+
+    fn filter_pending<I>(&mut self, items: I) -> Vec<Pending>
+    where
+        I: IntoIterator<Item = Pending>,
+    {
+        let mut out = Vec::new();
+        for item in items {
+            let Some(target) = self.seek_target else {
+                if let Some(held) = self.held.take() {
+                    out.push(held);
+                }
+                self.shown = true;
+                out.push(item);
+                continue;
+            };
+            if !self.shown {
+                self.shown = true;
+                out.push(item);
+            } else if item.pts < target {
+                self.held = Some(item);
+            } else {
+                if item.pts > target
+                    && let Some(held) = self.held.take()
+                {
+                    out.push(held);
+                } else {
+                    self.held = None;
+                }
+                out.push(item);
+            }
+        }
+        out
     }
 
     /// Updates the worker count (1..=8), resizing the persistent pool when already created.
@@ -106,8 +157,24 @@ impl Decoder {
         let mut next = self.clone();
         let events = next.parser.flush();
         next.handle(events)?;
-        *self = next;
+        if let Some(held) = next.held.take() {
+            next.queue_frame(held.convert())?;
+        }
+        let mut old = std::mem::replace(self, next);
+        old.recycle_store();
         Ok(())
+    }
+
+    fn recycle_store(&mut self) {
+        if self.store.is_empty() {
+            return;
+        }
+        let mut fp = self.frame_pool.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, stored) in std::mem::take(&mut self.store) {
+            if let Ok(frame) = Arc::try_unwrap(stored.frame) {
+                fp.put_frame(frame);
+            }
+        }
     }
 
     fn queue_frame(&mut self, frame: rpv_core::VideoFrame) -> Result<()> {
@@ -179,7 +246,8 @@ impl Decoder {
             events.extend(next.parser.push(pkt)?);
         }
         next.handle(events)?;
-        *self = next;
+        let mut old = std::mem::replace(self, next);
+        old.recycle_store();
         Ok(())
     }
 
@@ -250,6 +318,7 @@ impl Decoder {
         }
         let completed = self.run_jobs(jobs, CAPACITY, self.budget)?;
         let mut outputs = Vec::new();
+        let mut freed_frames = Vec::new();
         for action in actions {
             match action {
                 Action::Insert(id) => {
@@ -285,15 +354,27 @@ impl Decoder {
                     });
                 }
                 Action::Free(slot) => {
-                    self.store.remove(&slot);
+                    if let Some(stored) = self.store.remove(&slot) {
+                        freed_frames.push(stored.frame);
+                    }
                     self.colors.remove(&slot);
                 }
             }
         }
+        drop(completed);
         // Output conversion is independent per picture: spread it over the
         // persistent workers instead of spawning new threads after each batch.
+        let outputs = self.filter_pending(outputs);
         for out in convert_outputs(outputs, self.threads, &self.pool)? {
             self.queue_frame(out)?;
+        }
+        if !freed_frames.is_empty() {
+            let mut fp = self.frame_pool.lock().unwrap_or_else(|e| e.into_inner());
+            for arc in freed_frames {
+                if let Ok(frame) = Arc::try_unwrap(arc) {
+                    fp.put_frame(frame);
+                }
+            }
         }
         Ok(())
     }
@@ -314,7 +395,7 @@ impl Decoder {
                     let crop = crop_of(&sps);
                     let refs =
                         decode::build_references(&picture, |slot| self.store.get(&slot).cloned());
-                    let frame = decode_picture(&sps, &pps, &picture, refs)?;
+                    let frame = decode_picture(&sps, &pps, &picture, refs, Some(&self.frame_pool))?;
                     for &(ref_slot, info) in &picture.references {
                         if let Some(stored) = self.store.get_mut(&ref_slot) {
                             stored.long = info.flags.used_for_long_term_reference() != 0;
@@ -338,16 +419,26 @@ impl Decoder {
                         continue;
                     };
                     let sps = self.params.as_ref().unwrap().sps.clone();
-                    let mut out = frame_from(&stored.frame, &sps, stored.crop);
-                    out.pts = pts;
-                    if let Some(color) = self.colors.get(&slot) {
-                        out.color = color.0;
-                        out = out.with_metadata(color.1);
+                    let pending = Pending {
+                        frame: stored.frame.clone(),
+                        sps,
+                        crop: stored.crop,
+                        pts,
+                        color: self.colors.get(&slot).copied(),
+                    };
+                    for item in self.filter_pending(std::iter::once(pending)) {
+                        self.queue_frame(item.convert())?;
                     }
-                    self.queue_frame(out)?;
                 }
                 Event::Free { slot } => {
-                    self.store.remove(&slot);
+                    if let Some(stored) = self.store.remove(&slot)
+                        && let Ok(frame) = Arc::try_unwrap(stored.frame)
+                    {
+                        self.frame_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .put_frame(frame);
+                    }
                     self.colors.remove(&slot);
                 }
             }
@@ -419,6 +510,44 @@ impl Decoder {
         let mut finished = 0usize;
         let mut failure: Option<Error> = None;
         while finished < total {
+            if running == 0 && ready.len() == 1 && self.threads > 1 {
+                let id = ready.pop().unwrap();
+                if let Some(job) = jobs[id].take() {
+                    let refs = build_refs(
+                        &job.picture,
+                        &job.ref_jobs,
+                        job.crop,
+                        &completed,
+                        &self.store,
+                    );
+                    let intra_threads = pool.len().min(self.threads.clamp(1, 8));
+                    let result = decode_picture_with_pool(
+                        &job.sps,
+                        &job.pps,
+                        &job.picture,
+                        refs,
+                        Some(&self.frame_pool),
+                        (intra_threads > 1).then_some((pool, intra_threads)),
+                    );
+                    finished += 1;
+                    match result {
+                        Ok(frame) => {
+                            completed.insert(id, Arc::new(frame));
+                            for &child in &dependents[id] {
+                                dep_count[child] -= 1;
+                                if dep_count[child] == 0 {
+                                    ready.push(child);
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+            }
             while running < workers {
                 let Some(at) = (0..ready.len())
                     .max_by_key(|&i| (height[ready[i]], std::cmp::Reverse(ready[i])))
@@ -435,9 +564,10 @@ impl Decoder {
                     &self.store,
                 );
                 let tx = tx.clone();
+                let frame_pool = self.frame_pool.clone();
                 let _ = pool.submit(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        decode_picture(&job.sps, &job.pps, &job.picture, refs)
+                        decode_picture(&job.sps, &job.pps, &job.picture, refs, Some(&frame_pool))
                     }));
                     let mapped = match result {
                         Ok(r) => r,
@@ -487,6 +617,7 @@ impl Decoder {
 }
 
 /// A picture whose output conversion was deferred until its batch finished.
+#[derive(Clone)]
 struct Pending {
     frame: Arc<decode::Frame>,
     sps: Arc<Sps>,
@@ -641,7 +772,7 @@ fn raster<const N: usize>(input: [u8; N], n: usize) -> [u8; N] {
 }
 
 fn log_params(p: &Params) {
-    if std::env::var_os("RPV_HVCTRACE").is_some() {
+    if debug_flag!("RPV_HVCTRACE") {
         eprintln!(
             "PPS useDQP={} dqp={} usets={} maxts={} tq={} cip={}",
             p.pps.data.flags.cu_qp_delta_enabled_flag(),
@@ -655,12 +786,29 @@ fn log_params(p: &Params) {
 }
 
 fn decode_picture(
-    sps: &Sps,
-    pps: &Pps,
+    sps: &Arc<Sps>,
+    pps: &Arc<Pps>,
     picture: &Picture,
     refs: decode::PictureRefs,
+    frame_pool: Option<&Arc<Mutex<decode::FramePool>>>,
 ) -> Result<decode::Frame> {
-    let mut dec = decode::PictureDecoder::new(sps, pps)?;
+    decode_picture_with_pool(sps, pps, picture, refs, frame_pool, None)
+}
+
+fn decode_picture_with_pool(
+    sps: &Arc<Sps>,
+    pps: &Arc<Pps>,
+    picture: &Picture,
+    refs: decode::PictureRefs,
+    frame_pool: Option<&Arc<Mutex<decode::FramePool>>>,
+    intra_pool: Option<(&rpv_core::pool::WorkerPool, usize)>,
+) -> Result<decode::Frame> {
+    let (frame, work) = match frame_pool {
+        Some(pool) => pool.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        None => (decode::Frame::new(0, 0, 1, 8), decode::Workspace::default()),
+    };
+    let mut dec =
+        decode::PictureDecoder::with_workspace(Arc::clone(sps), Arc::clone(pps), frame, work)?;
     dec.begin_picture(picture.header.PicOrderCntVal, picture.header.PicOrderCntVal);
     dec.set_references(refs);
     let bytes = &picture.bitstream;
@@ -694,10 +842,16 @@ fn decode_picture(
             previous = Some(slice.clone());
         }
         let rbsp = rpv_core::bits::unescape(&nal[2..]);
-        dec.decode_slice(&slice, &rbsp)?;
+        dec.decode_slice_with_pool(&slice, &rbsp, intra_pool, frame_pool)?;
     }
     dec.finish();
-    Ok(dec.frame)
+    let (frame, work) = dec.into_parts();
+    if let Some(pool) = frame_pool {
+        pool.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put_workspace(work);
+    }
+    Ok(frame)
 }
 
 fn crop_of(sps: &Sps) -> decode::Crop {
@@ -788,14 +942,21 @@ fn frame_from(decoded: &Frame, sps: &Sps, crop: decode::Crop) -> rpv_core::Video
         let w = if p == 0 { cw } else { cw / sx };
         let h = if p == 0 { ch } else { ch / sy };
         let mut data = Vec::with_capacity(w * h * bytes);
-        for y in 0..h {
-            let row = oy + y;
-            let line = &src.data[row * src.w + ox..row * src.w + ox + w];
+        if ox == 0 && w == src.w {
+            let total = &src.data[oy * src.w..(oy + h) * src.w];
             if bytes == 1 {
-                data.extend(line.iter().map(|&v| v as u8));
+                simd::pack_u16_to_u8(total, &mut data);
             } else {
-                for &v in line {
-                    data.extend_from_slice(&v.to_le_bytes());
+                simd::pack_u16_le(total, &mut data);
+            }
+        } else {
+            for y in 0..h {
+                let row = oy + y;
+                let line = &src.data[row * src.w + ox..row * src.w + ox + w];
+                if bytes == 1 {
+                    simd::pack_u16_to_u8(line, &mut data);
+                } else {
+                    simd::pack_u16_le(line, &mut data);
                 }
             }
         }
@@ -843,7 +1004,8 @@ impl VideoDecoder for Decoder {
         let mut next = self.clone();
         let events = next.parser.push(pkt)?;
         next.handle(events)?;
-        *self = next;
+        let mut old = std::mem::replace(self, next);
+        old.recycle_store();
         Ok(())
     }
 
@@ -874,8 +1036,10 @@ impl VideoDecoder for Decoder {
         self.parser.reset();
         self.params = None;
         self.ready.clear();
-        self.store.clear();
+        self.recycle_store();
         self.colors.clear();
+        self.shown = false;
+        self.held = None;
     }
 }
 
@@ -1138,7 +1302,7 @@ mod contracts {
             sps.data.bit_depth_chroma_minus8 = depth - 8;
             assert!(
                 matches!(
-                    decode::PictureDecoder::new(&sps, &params.pps),
+                    decode::PictureDecoder::new(Arc::new(sps), Arc::clone(&params.pps)),
                     Err(Error::Unsupported(_))
                 ),
                 "depth {depth}"
@@ -1198,12 +1362,12 @@ mod contracts {
         sps.data.pic_width_in_luma_samples = 8192;
         sps.data.pic_height_in_luma_samples = 2064;
         assert!(matches!(
-            decode::PictureDecoder::new(&sps, &params.pps),
+            decode::PictureDecoder::new(Arc::new(sps.clone()), Arc::clone(&params.pps)),
             Err(Error::Unsupported(_))
         ));
         sps.data.pic_width_in_luma_samples = 0;
         assert!(matches!(
-            decode::PictureDecoder::new(&sps, &params.pps),
+            decode::PictureDecoder::new(Arc::new(sps), Arc::clone(&params.pps)),
             Err(Error::Invalid(_))
         ));
     }
@@ -1280,7 +1444,7 @@ mod contracts {
             sps.data.bit_depth_chroma_minus8 = chroma - 8;
             assert!(
                 matches!(
-                    decode::PictureDecoder::new(&sps, &params.pps),
+                    decode::PictureDecoder::new(Arc::new(sps), Arc::clone(&params.pps)),
                     Err(Error::Unsupported(_))
                 ),
                 "luma {luma}/chroma {chroma}"
@@ -1309,5 +1473,172 @@ mod contracts {
             (c.matrix, c.primaries, c.transfer, c.full_range),
             (2, 2, 2, false)
         );
+    }
+
+    #[test]
+    fn recycled_pool_frames_with_dead_sentinel_match_fresh_decode() {
+        let pkt = packet();
+        let mut fresh = Decoder::with_threads(&info(), 1).unwrap();
+        fresh.send(&pkt).unwrap();
+        fresh.drain().unwrap();
+        let mut expected = Vec::new();
+        while let Some(f) = fresh.receive().unwrap() {
+            expected.push(f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>());
+        }
+        assert_eq!(expected.len(), 4);
+
+        let mut pooled = Decoder::with_threads(&info(), 1).unwrap();
+        pooled.send(&pkt).unwrap();
+        pooled.drain().unwrap();
+        while pooled.receive().unwrap().is_some() {}
+        pooled.flush();
+
+        let poisoned_ptr = {
+            let mut fp = pooled.frame_pool.lock().unwrap();
+            let f = fp.frames.last_mut().expect("flush must recycle DPB frames");
+            f.poison_for_test();
+            f.y.data.as_ptr()
+        };
+
+        pooled.send(&pkt).unwrap();
+        pooled.drain().unwrap();
+        let mut actual = Vec::new();
+        while let Some(f) = pooled.receive().unwrap() {
+            actual.push(f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>());
+        }
+        assert_eq!(actual, expected);
+        // Confirm the poisoned buffer was actually popped and reused.
+        assert!(
+            pooled
+                .store
+                .values()
+                .any(|s| s.frame.y.data.as_ptr() == poisoned_ptr)
+                || pooled
+                    .frame_pool
+                    .lock()
+                    .unwrap()
+                    .frames
+                    .iter()
+                    .any(|f| f.y.data.as_ptr() == poisoned_ptr)
+        );
+    }
+
+    #[test]
+    fn seek_target_keeps_preview_and_matches_exact_frames() {
+        use rpv_core::Demuxer;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny.hevc");
+        let mut demux = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let mut packets = Vec::new();
+        while let Some(mut pkt) = demux.read_packet().unwrap() {
+            if pkt.stream == 0 {
+                pkt.pts = Some(packets.len() as i64);
+                packets.push(pkt);
+            }
+        }
+        let mut order = Decoder::with_threads(&info(), 1).unwrap();
+        for pkt in &packets {
+            order.send(pkt).unwrap();
+        }
+        order.drain().unwrap();
+        let mut decode_rank = vec![0i64; packets.len()];
+        let mut rank = 0i64;
+        while let Some(f) = order.receive().unwrap() {
+            decode_rank[f.pts as usize] = rank * 10;
+            rank += 1;
+        }
+        assert_eq!(rank, 4);
+        for (idx, pkt) in packets.iter_mut().enumerate() {
+            pkt.pts = Some(decode_rank[idx]);
+        }
+
+        let mut baseline = Decoder::with_threads(&info(), 1).unwrap();
+        for pkt in &packets {
+            baseline.send(pkt).unwrap();
+        }
+        baseline.drain().unwrap();
+        let mut all = Vec::new();
+        while let Some(f) = baseline.receive().unwrap() {
+            all.push((
+                f.pts,
+                f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(all.len(), 4);
+        let target = all[2].0;
+
+        for threads in [1usize, 4] {
+            let mut dec = Decoder::with_threads(&info(), threads).unwrap();
+            dec.set_seek_target(Some(target));
+            if threads == 1 {
+                for pkt in &packets {
+                    dec.send(pkt).unwrap();
+                }
+            } else {
+                dec.send_batch(&packets).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut got = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                got.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            // Preview frame (idx 0) + target frame (idx 2) + post-target frame (idx 3); idx 1 skipped.
+            assert_eq!(
+                got,
+                vec![all[0].clone(), all[2].clone(), all[3].clone()],
+                "threads={threads}"
+            );
+
+            // Target past all frames holds last frame until drain().
+            dec.flush();
+            dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+            if threads == 1 {
+                for pkt in &packets {
+                    dec.send(pkt).unwrap();
+                }
+            } else {
+                dec.send_batch(&packets).unwrap();
+            }
+            dec.drain().unwrap();
+            let mut held_out = Vec::new();
+            while let Some(f) = dec.receive().unwrap() {
+                held_out.push((
+                    f.pts,
+                    f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+                ));
+            }
+            assert_eq!(
+                held_out,
+                vec![all[0].clone(), all[3].clone()],
+                "threads={threads}"
+            );
+        }
+
+        // Without drain(), set_seek_target(None) releases a currently held frame.
+        let mut dec = Decoder::with_threads(&info(), 1).unwrap();
+        dec.set_seek_target(Some(all.last().unwrap().0 + 10));
+        for pkt in packets.iter().chain(std::iter::once(&packets[0])) {
+            dec.send(pkt).unwrap();
+            if dec.held.is_some() {
+                break;
+            }
+        }
+        assert!(
+            dec.held.is_some(),
+            "expected a held pre-target frame before drain"
+        );
+        let mut pre_release = Vec::new();
+        while let Some(f) = dec.receive().unwrap() {
+            pre_release.push(f.pts);
+        }
+        assert_eq!(pre_release, vec![all[0].0]);
+        dec.set_seek_target(None);
+        let released = dec
+            .receive()
+            .unwrap()
+            .expect("set_seek_target(None) must release held frame");
+        assert_eq!(released.pts, all[1].0);
     }
 }

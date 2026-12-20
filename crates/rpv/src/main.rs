@@ -401,6 +401,7 @@ struct App {
     interp: rpv::interp::Interp,
     /// The first video's fit of the settings to the card, until it ends (see [`rpv::fit`]).
     fit: Option<rpv::fit::Fit>,
+    profiles: Option<rpv::fit::Profiles>,
     /// The screen the first video plays under, muted, while the card is measured.
     fit_screen: Option<rpv::fit::Screen>,
     /// Hyprland's VRR state for the window's monitor.
@@ -469,6 +470,8 @@ struct App {
     /// switches over them.
     settings: rpv::settings::Settings,
     settings_path: std::path::PathBuf,
+    series_rules: String,
+    series_content: Option<rpv::neural::Content>,
     /// The subtitle looks saved in `sub-styles.conf`.
     sub_styles: Vec<rpv::sub_style::SubStyle>,
     /// The fonts a look can take, the episode's first; read on a background thread when the font list opens.
@@ -543,14 +546,97 @@ struct App {
     /// Background GitHub Releases update checker and downloader.
     updater: rpv::update::Updater,
     /// Newly replaced AppImage to spawn only after position, HDR and Vulkan teardown complete.
-    relaunch_on_exit: Option<std::path::PathBuf>,
+    relaunch_on_exit: Option<rpv::update::Replacement>,
     /// OS display/system sleep inhibition across active playback.
     keep_awake: rpv::keep_awake::KeepAwake,
     startup_frames: u8,
     startup_crash_escalation: Option<u8>,
     thumbnail_save: ThumbnailWorker,
+    checkpoint: Checkpoint,
+    opened_at: Option<Instant>,
+    arrow_from: Option<f64>,
 }
 
+#[derive(Default)]
+struct Checkpoint {
+    last: Option<Instant>,
+    pending: Option<std::thread::JoinHandle<()>>,
+    pause_due: bool,
+}
+impl Checkpoint {
+    fn due(&mut self, now: Instant) -> bool {
+        let last = *self.last.get_or_insert(now);
+        (self.pause_due || now.saturating_duration_since(last) >= Duration::from_secs(30))
+            && self.pending.as_ref().is_none_or(|h| h.is_finished())
+    }
+    fn flush(&mut self) {
+        if let Some(job) = self.pending.take() {
+            let _ = job.join();
+        }
+        self.last = None;
+        self.pause_due = false;
+    }
+    fn submit(
+        &mut self,
+        store: std::path::PathBuf,
+        position: rpv::controls::Position,
+        duration: Option<f64>,
+        now: Instant,
+    ) {
+        let handle = std::thread::Builder::new()
+            .name("rpv-position".into())
+            .spawn(move || {
+                if let Err(e) = rpv::controls::save_position(&store, &position, duration) {
+                    eprintln!("rpv: checkpoint: {e}");
+                }
+            });
+        match handle {
+            Ok(job) => self.pending = Some(job),
+            Err(e) => eprintln!("rpv: checkpoint worker: {e}"),
+        }
+        self.last = Some(now);
+        self.pause_due = false;
+    }
+}
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        self.flush()
+    }
+}
+#[cfg(test)]
+#[test]
+fn checkpoint_on_pause_and_every_thirty_seconds() {
+    let dir = std::env::temp_dir().join(format!("rpv-checkpoint-{}", std::process::id()));
+    let store = dir.join("positions.tsv");
+    let mut writer = Checkpoint::default();
+    let now = Instant::now();
+    assert!(!writer.due(now));
+    assert!(!writer.due(now + Duration::from_secs(29)));
+    assert!(writer.due(now + Duration::from_secs(30)));
+    let mut pos = rpv::controls::Position {
+        path: dir.join("episode"),
+        seconds: 30.0,
+        audio_idx: 1,
+        sub_idx: -3,
+    };
+    writer.submit(store.clone(), pos.clone(), Some(100.0), now);
+    writer.flush();
+    let saved = rpv::controls::load_position(&store, &pos.path)
+        .unwrap()
+        .unwrap();
+    assert_eq!((saved.seconds, saved.sub_idx), (30.0, -3));
+    writer.pause_due = true;
+    assert!(writer.due(now));
+    pos.seconds = 95.0;
+    writer.submit(store.clone(), pos.clone(), Some(100.0), now);
+    writer.flush();
+    assert!(
+        rpv::controls::load_position(&store, &pos.path)
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
 #[derive(Default)]
 struct ThumbnailWorker(Option<std::thread::JoinHandle<()>>);
 
@@ -888,11 +974,18 @@ fn open_in_background(
     let device_ctx = (!removal && hwdec).then_some(video_ctx.as_ref()).flatten();
     let mut p = rpv::playback::Playback::open_with_options(&path, &prefs, defer_video, device_ctx)
         .map_err(e)?;
+    let cadence = cadence.filter(|_| !p.alternate_video);
+    removal = cadence.is_some();
     let frame_step_ns = cadence
         .as_ref()
         .map(|c| (c.step * 1e9) as u64)
         .or_else(|| p.demux.default_frame_step_ns())
-        .or_else(|| rpv::cadence::nominal_step(&path).map(|step| (step * 1e9) as u64));
+        .or_else(|| {
+            (!p.alternate_video)
+                .then(|| rpv::cadence::nominal_step(&path))
+                .flatten()
+                .map(|step| (step * 1e9) as u64)
+        });
     if let Some(cadence) = cadence {
         p.set_cadence(cadence).map_err(e)?;
         p.audio.pause(true);
@@ -1396,9 +1489,9 @@ impl App {
         let (path, p) = (self.opts.file.as_ref()?, self.playback.as_ref()?);
         Some(rpv::controls::Position {
             path: path.clone(),
-            seconds: p.audio.clock().max(0.0),
+            seconds: p.seeking().unwrap_or_else(|| p.audio.clock()).max(0.0),
             audio_idx: p.audio_index.map_or(-1, |i| i as i32),
-            sub_idx: p.subtitle_index.map_or(-1, |i| i as i32),
+            sub_idx: p.saved_subtitle(),
         })
     }
     /// The open file, and how to open it again just as it is now.
@@ -1414,7 +1507,40 @@ impl App {
             },
         ))
     }
+    fn checkpoint_position(&mut self) {
+        let now = Instant::now();
+        if self.opts.automated()
+            || self.home.is_some()
+            || self.fit_screen.is_some()
+            || self.pending_open.is_some()
+            || self.preroll
+            || (self.paused && !self.checkpoint.pause_due)
+            || self
+                .playback
+                .as_ref()
+                .is_none_or(|p| p.seeking().is_some() || p.current.is_none())
+            || !self.checkpoint.due(now)
+        {
+            return;
+        }
+        if let (Some(position), Some(p)) = (self.position(), &self.playback) {
+            self.checkpoint.submit(
+                rpv::controls::state_path(),
+                position,
+                p.duration().map(|d| d.as_secs_f64()),
+                now,
+            );
+        }
+    }
     fn save_position(&mut self) {
+        self.checkpoint.flush();
+        if self.opts.automated()
+            || self.home.is_some()
+            || self.fit_screen.is_some()
+            || self.pending_open.is_some()
+        {
+            return;
+        }
         let (Some(position), Some(p)) = (self.position(), &self.playback) else {
             return;
         };
@@ -1460,18 +1586,28 @@ impl App {
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
         // Repeated arrows add up from the target still decoding, not from the old picture.
-        let Some(target) = self.playback.as_ref().map(|p| {
+        let Some((from, target)) = self.playback.as_ref().map(|p| {
             let from = p.seeking().unwrap_or(p.audio.clock());
             // Like mpv's arrows: a CPU-decoded file lands on a keyframe instead of decoding a GOP.
-            p.demux
+            let target = p
+                .demux
                 .snap_keyframe(from, from + delta)
-                .unwrap_or(from + delta)
+                .unwrap_or(from + delta);
+            (from, target)
         }) else {
             return;
         };
         self.seek_to(el, target);
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|p| p.seeking().is_some())
+        {
+            self.arrow_from = Some(from);
+        }
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
+        self.arrow_from = None;
         // The viewer's own seek ends the measuring screen where they chose.
         self.fit_screen_off(el, false);
         self.bg_click.clear_pending_pause();
@@ -1506,6 +1642,10 @@ impl App {
             && !self.preroll
         {
             media.audio.pause(self.paused);
+        }
+        if self.paused {
+            self.checkpoint.pause_due = true;
+            self.checkpoint_position();
         }
         eprintln!("rpv: pausa={}", self.paused);
     }
@@ -1557,6 +1697,10 @@ impl App {
             self.stopped_at_end,
             self.is_minimized(),
         );
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(surface) = &mut self.content_type {
+            surface.inhibit(level == rpv::keep_awake::KeepAwakeLevel::DisplayAndSystem);
+        }
         self.keep_awake.set(level);
     }
     /// A left click at `(x, y)`: returns whether an interface target handled it.
@@ -1751,7 +1895,10 @@ impl App {
                 w.set_title(&window_title(&position.path));
             }
             if let Some(p) = &mut self.playback {
-                p.subtitles_visible = true;
+                p.restore_subtitle(position.sub_idx);
+                if position.sub_idx == -1 {
+                    p.subtitles_visible = true;
+                }
             }
             if self.paused {
                 self.toggle_pause();
@@ -1885,10 +2032,10 @@ impl App {
         if p.audio_index == Some(index) {
             return Ok(());
         }
+        p.select_audio(index)?;
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
-        p.select_audio(index)?;
         self.log_tracks();
         Ok(())
     }
@@ -2028,10 +2175,13 @@ impl App {
             KeyAction::ToggleInterp => {
                 // The panel's path: the engine changes and the choice is written to `rpv.conf`.
                 self.change_setting(el, rpv::settings::Key::Interp, None);
-                let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
+                let supported = self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.interp_target(self.settings.interp).is_ok());
                 Some(Notice::Interp(interp_notice(
                     self.settings.interp,
-                    quality,
+                    supported,
                     self.interp.unavailable.is_some(),
                 )))
             }
@@ -2218,6 +2368,7 @@ impl App {
     /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
     /// its volume and mute stay for the next file.
     fn close_media(&mut self) {
+        self.arrow_from = None;
         self.bg_click.clear_pending_pause();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
@@ -2252,6 +2403,9 @@ impl App {
         saved_home: Option<Home>,
         exit_on_error: bool,
     ) {
+        if !exit_on_error {
+            self.opened_at = std::env::var_os("RPV_TRACE_OPEN").map(|_| Instant::now());
+        }
         self.open_gen = self.open_gen.wrapping_add(1);
         let generation = self.open_gen;
         let prefs = self.settings.preferences();
@@ -2278,6 +2432,7 @@ impl App {
                 let _ = tx.send(res);
             });
         if let Err(e) = spawned {
+            self.opened_at = None;
             eprintln!("rpv: thread de abertura: {e}");
             if let Some(home) = saved_home {
                 self.home = Some(home);
@@ -2326,6 +2481,7 @@ impl App {
         saved_home: Option<Home>,
         exit_on_error: bool,
     ) {
+        self.opened_at = None;
         if self.home.is_some() {
             eprintln!("rpv: fundo da tela inicial: {e}");
             self.playback = None;
@@ -2366,6 +2522,12 @@ impl App {
         if let Some(gpu) = &mut self.gpu {
             gpu.update_hdr(false, false, None, Default::default())
                 .map_err(|err| err.to_string())?;
+        }
+        if playback.audio_fallback {
+            eprintln!(
+                "rpv: preferred audio unavailable, selected={:?}",
+                playback.audio_index
+            );
         }
         self.frame_step_ns = frame_step_ns;
         self.prefetched_file_meta = Some((file_size, container));
@@ -2431,7 +2593,9 @@ impl App {
         self.rate = Default::default();
         self.last_picture = None;
         playback.start_buffering().map_err(e)?;
-        if let Some(saved) = position {
+        if let Some(mut saved) = position {
+            saved.sub_idx = playback.restore_subtitle(saved.sub_idx);
+            playback.subtitles_visible &= subtitles;
             playback.restore_async(&saved, true).map_err(e)?;
             eprintln!("rpv: retomada={:.3}", saved.seconds);
         }
@@ -2456,6 +2620,7 @@ impl App {
         {
             w.set_title(&window_title(&path));
         }
+        self.series_content = rpv::neural::series_content(&self.series_rules, &path);
         self.opts.file = Some(path);
         self.paused = paused;
         self.preroll = true;
@@ -2503,12 +2668,18 @@ impl App {
         let cadence = cache
             .clone()
             .and_then(|cache| rpv::cadence::open(&path, cache));
+        let cadence = cadence.filter(|_| !p.alternate_video);
         // The gate read the step already; otherwise container DefaultDuration, else first packets.
         self.frame_step_ns = cadence
             .as_ref()
             .map(|c| (c.step * 1e9) as u64)
             .or_else(|| p.demux.default_frame_step_ns())
-            .or_else(|| rpv::cadence::nominal_step(&path).map(|step| (step * 1e9) as u64));
+            .or_else(|| {
+                (!p.alternate_video)
+                    .then(|| rpv::cadence::nominal_step(&path))
+                    .flatten()
+                    .map(|step| (step * 1e9) as u64)
+            });
         self.prefetched_file_meta = None;
         let removal = cadence.is_some();
         if let Some(cadence) = cadence {
@@ -2574,11 +2745,15 @@ impl App {
             // A mockup screen: its background frame, still, without subtitles.
             p.seek(instant).map_err(e)?;
         }
-        if let Some(saved) = position {
+        if let Some(saved) = position.clone() {
+            let mut saved = saved;
+            saved.sub_idx = p.restore_subtitle(saved.sub_idx);
             p.restore(&saved).map_err(e)?;
             eprintln!("rpv: retomada={:.3}", saved.seconds);
         }
-        p.subtitles_visible = subtitles;
+        if position.is_none() || sidecar.is_some() || !subtitles {
+            p.subtitles_visible = subtitles;
+        }
         if sidecar == Some(false) && p.sidecar_shown {
             // The viewer had left the file beside the video for a track or for none.
             p.sidecar_shown = false;
@@ -2629,6 +2804,7 @@ impl App {
         {
             w.set_title(&window_title(&path));
         }
+        self.series_content = rpv::neural::series_content(&self.series_rules, &path);
         self.opts.file = Some(path);
         self.paused = paused;
         self.preroll = true;
@@ -2713,35 +2889,36 @@ impl App {
                 let Some(p) = &self.playback else {
                     return Ok(());
                 };
-                let audio = key == Key::AudioLang;
-                let index = if audio {
-                    rpv::tracks::choose(
-                        p.demux.streams(),
-                        rpv_core::StreamKind::Audio,
-                        &self.settings.audio_lang,
-                    )
-                } else {
-                    let audio_lang = p
-                        .audio_index
-                        .and_then(|i| p.demux.streams().iter().find(|s| s.index == i))
-                        .and_then(rpv::tracks::track_language);
-                    rpv::tracks::choose_subtitle(
-                        p.demux.streams(),
-                        &self.settings.sub_lang,
-                        audio_lang.as_deref(),
-                    )
-                };
-                let Some(index) = index else {
+                if key == Key::AudioLang {
+                    let indices: Vec<u32> =
+                        rpv::tracks::ordered_audio(p.demux.streams(), &self.settings.audio_lang)
+                            .into_iter()
+                            .map(|s| s.index)
+                            .collect();
+                    for index in indices {
+                        match self.select_audio(index) {
+                            Err(rpv_core::Error::Unsupported(_)) => continue,
+                            result => return result.map_err(|e| e.to_string()),
+                        }
+                    }
                     return Ok(());
-                };
-                let result = if audio {
-                    self.select_audio(index)
-                } else if p.subtitles_visible && !p.sidecar_shown {
-                    self.select_subtitle(Some(index))
-                } else {
-                    Ok(())
-                };
-                return result.map_err(|e| e.to_string());
+                }
+                let audio_lang = p
+                    .audio_index
+                    .and_then(|i| p.demux.streams().iter().find(|s| s.index == i))
+                    .and_then(rpv::tracks::track_language);
+                let index = rpv::tracks::choose_subtitle(
+                    p.demux.streams(),
+                    &self.settings.sub_lang,
+                    audio_lang.as_deref(),
+                );
+                if p.subtitles_visible
+                    && !p.sidecar_shown
+                    && let Some(index) = index
+                {
+                    return self.select_subtitle(Some(index)).map_err(|e| e.to_string());
+                }
+                return Ok(());
             }
             Key::ImageQuality
             | Key::ImageDeband
@@ -2771,10 +2948,11 @@ impl App {
                         chroma_guided: self.settings.image_chroma_guided,
                         ..Default::default()
                     };
+                    let previous = gpu.interp_target(self.settings.interp).ok();
                     gpu.apply_image_options(self.settings.image_quality, opts)
                         .map_err(|e| e.to_string())?;
                     self.info_panel = None;
-                    if !gpu.image_quality_enabled() {
+                    if previous != gpu.interp_target(self.settings.interp).ok() {
                         self.interp.reset();
                     }
                     return Ok(());
@@ -2824,7 +3002,7 @@ impl App {
         choice: Option<u8>,
     ) {
         use rpv::settings::{Key, Settings};
-        let by_hand = rpv::fit::chosen_by_hand(key) && self.fit.is_some();
+        let by_hand = rpv::fit::chosen_by_hand(key) && self.profiles.is_some();
         let before = self.settings.clone();
         match key {
             Key::AudioLang | Key::SubLang => {
@@ -2873,7 +3051,11 @@ impl App {
         // Only a change that took: a click on the choice already on leaves the fit going.
         if by_hand {
             eprintln!("rpv: fit: the viewer chose {}; keeping it", key.name());
-            self.fit_done();
+            self.fit = None;
+            self.profiles = None;
+            if let Err(e) = rpv::fit::mark(&self.settings_path, "manual") {
+                eprintln!("rpv: fit: {e}");
+            }
         }
         let changes: Vec<_> = Settings::written(key)
             .into_iter()
@@ -2895,6 +3077,96 @@ impl App {
             self.updater.maybe_check_background(true);
         }
     }
+    fn automatic_step(
+        &mut self,
+        el: &ActiveEventLoop,
+        key: rpv::settings::Key,
+        index: usize,
+    ) -> bool {
+        if self.settings.active(key) == index {
+            return true;
+        }
+        let previous = self.settings.clone();
+        self.settings.choose(key, index);
+        let here = self.here();
+        if let Err(e) = self.apply_setting(key, here.clone()) {
+            self.settings = previous;
+            if let Err(error) = self.apply_setting(key, here) {
+                self.fail(el, error);
+            }
+            eprintln!("rpv: fit: {e}");
+            return false;
+        }
+        true
+    }
+    fn check_profile(&mut self, el: &ActiveEventLoop) {
+        use rpv::settings::Key;
+        let Some(profiles) = &mut self.profiles else {
+            return;
+        };
+        let now = Instant::now();
+        if self.fit.is_none()
+            && profiles
+                .checked
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        let (Some(gpu), Some(frame)) = (
+            &mut self.gpu,
+            self.playback.as_ref().and_then(|p| p.current.as_ref()),
+        ) else {
+            return;
+        };
+        profiles.checked = Some(now);
+        let target = gpu.extent();
+        let load = rpv::fit::Load::new(
+            [frame.width(), frame.height()],
+            [target.width, target.height],
+            gpu.refresh_period_ns(),
+            gpu.output_hdr(),
+        );
+        let key = load.key(&gpu.card_id());
+        let same = profiles.current.as_ref() == Some(&key);
+        if same {
+            if self.fit.is_some() {
+                return;
+            }
+            profiles.overloads = if gpu.busy_glance().is_some_and(|b| b > 0.9) {
+                profiles.overloads.saturating_add(1)
+            } else {
+                0
+            };
+            if profiles.overloads < 3 {
+                return;
+            }
+        }
+        let cached = profiles.choices(&key);
+        let initial = profiles.current.is_none();
+        profiles.overloads = 0;
+        let choices = cached.unwrap_or(profiles.baseline);
+        let previous = self.settings.active(Key::Interp);
+        if !same
+            && (!self.automatic_step(el, Key::Interp, choices[0])
+                || !self.automatic_step(el, Key::ImageQuality, choices[1]))
+        {
+            self.automatic_step(el, Key::Interp, previous);
+            self.fit = None;
+            self.profiles = None;
+            return;
+        }
+        if let Some(profiles) = &mut self.profiles {
+            profiles.current = Some(key.clone());
+        }
+        self.fit = if !same && cached.is_some() {
+            None
+        } else {
+            let mut fit = rpv::fit::Fit::default();
+            fit.card = Some(key);
+            fit.screened = !initial;
+            Some(fit)
+        };
+    }
     /// One refresh of the first video's fit (see [`rpv::fit`]): measures, steps a setting down
     /// the way the panel does, and marks the card once the settings fit.
     fn fit_refresh(&mut self, el: &ActiveEventLoop, playing: bool) {
@@ -2915,18 +3187,19 @@ impl App {
                 gpu.busy_glance().map(|b| b * rpv::fit::test_scale())
             });
         }
+        if self
+            .playback
+            .as_ref()
+            .is_none_or(|p| p.video_index == u32::MAX)
+        {
+            return;
+        }
+        if playing && !self.paused {
+            self.check_profile(el);
+        }
         let (Some(fit), Some(gpu)) = (self.fit.as_mut(), self.gpu.as_mut()) else {
             return;
         };
-        if fit.card.is_none() {
-            let card = gpu.card_id();
-            if rpv::fit::fitted(&self.settings_path, &card) {
-                self.fit = None;
-                return;
-            }
-            eprintln!("rpv: fit: card {card} not fitted yet");
-            fit.card = Some(card);
-        }
         // The card shows before the file opens: the screen comes with the first video.
         // Only a moving picture: an audio file or a still never measures, so it never settles.
         if !fit.screened
@@ -2946,7 +3219,8 @@ impl App {
         }
         // In-between pictures built less than twice per file picture add nothing but judder.
         let stride = self.interp.stride();
-        let interpolating = gpu.image_quality_enabled() && self.interp.unavailable.is_none();
+        let interpolating =
+            gpu.interp_target(self.settings.interp).is_ok() && self.interp.unavailable.is_none();
         let thin = interpolating
             && self.interp.mode.between()
             && stride > 1
@@ -2990,22 +3264,10 @@ impl App {
             }
         };
         eprintln!("rpv: fit: {reading} {} {from} -> {to}", key.name());
-        // Unmarked, a step would read as the viewer's own choice on the next run.
-        if let Some(card) = &fit.card
-            && let Err(e) = rpv::fit::mark_started(&self.settings_path, card)
-        {
-            eprintln!("rpv: fit: marking {card}: {e}; stopping");
-            self.fit = None;
-            return;
-        }
         if let Some(screen) = &mut self.fit_screen {
             screen.dropped(key, if key == Key::Interp { interp } else { image });
         }
-        // The panel's own path, without counting as the viewer's choice.
-        let fit = self.fit.take();
-        self.change_setting(el, key, Some(index as u8));
-        self.fit = fit;
-        if self.settings.active(key) != index {
+        if !self.automatic_step(el, key, index) {
             // Left unmarked: the next run measures again.
             eprintln!("rpv: fit: {} {to} did not take; stopping", key.name());
             self.fit = None;
@@ -3038,10 +3300,15 @@ impl App {
     /// Ends the fit and marks the card: the settings on now are the ones it keeps.
     fn fit_done(&mut self) {
         let Some(fit) = self.fit.take() else { return };
-        let Some(card) = fit.card.or_else(|| self.gpu.as_ref().map(|g| g.card_id())) else {
+        let (Some(card), Some(profiles)) = (fit.card, &mut self.profiles) else {
             return;
         };
-        if let Err(e) = rpv::fit::mark(&self.settings_path, &card) {
+        use rpv::settings::Key;
+        let choices = [
+            self.settings.active(Key::Interp),
+            self.settings.active(Key::ImageQuality),
+        ];
+        if let Err(e) = profiles.record(&self.settings_path, &card, choices) {
             eprintln!("rpv: fit: marking {card}: {e}");
         }
     }
@@ -3524,10 +3791,11 @@ impl App {
         // proven in I3); everything else paces exactly when the screen allows it.
         // Non-1.0x playback speed suspends exact pacing and frame interpolation.
         let normal_speed = (self.speed - 1.0).abs() < 1e-3;
+        let interp_target = gpu.interp_target(self.settings.interp).ok();
         let building = normal_speed
             && self.interp.mode.between()
             && self.interp.unavailable.is_none()
-            && gpu.image_quality_enabled();
+            && interp_target.is_some();
         let exact = if building || !normal_speed {
             None
         } else {
@@ -3710,19 +3978,30 @@ impl App {
             gpu.set_scan_over(media.scan_over());
             gpu.set_grain_floor(media.grain_floor());
             gpu.set_upscaled_master(media.upscaled_master());
-            gpu.set_content(media.content());
-            gpu.set_anime_shelf(media.anime_shelf());
+            if self.settings.image_neural == rpv::neural::NeuralKey::Auto
+                && let Some(content) = self.series_content
+            {
+                gpu.set_content(content);
+                gpu.set_anime_shelf(content == rpv::neural::Content::Anime);
+            } else {
+                gpu.set_content(media.content());
+                gpu.set_anime_shelf(media.anime_shelf());
+            }
             let source = media.current.as_ref().expect("checked above");
             {
                 let interp_start = Instant::now();
                 let interp_ctx = gpu.video_context().cloned();
                 let interp_period = gpu.refresh_period_ns();
-                let interp_active = gpu.image_quality_enabled();
-                let (between, canvas_synth, kind) = if !interp_active || !normal_speed {
-                    // Off for this device or non-1.0x speed: nothing invents in-between pictures.
-                    self.interp.hold_before_draw(interp_ctx.as_ref(), media);
-                    (None, None, rpv::interp::Kind::HoldOff)
-                } else {
+                let active = interp_target.filter(|_| normal_speed);
+                let (between, canvas_synth, kind) = if let Some(output) = active {
+                    // Rotated pictures bypass the image graph even when filters are enabled.
+                    let output = if self.settings.interp == rpv::interp::Mode::Camera
+                        && source.rotation_degrees() != 0
+                    {
+                        rpv::interp::Target::Video
+                    } else {
+                        output
+                    };
                     if rpv::neural::RIFE2X_RUNNER {
                         let metadata = source
                             .metadata()
@@ -3752,11 +4031,21 @@ impl App {
                         interp_period,
                         held,
                         invented,
+                        output,
                     );
+                    if !self.interp.proof_pause.is_zero() {
+                        if let Some(start) = &mut self.started {
+                            *start += self.interp.proof_pause;
+                        }
+                        gpu.proof_dump(self.interp.proof_pause);
+                    }
                     gpu.paired_start(media.current.iter().chain(media.upcoming()), |f| {
                         self.interp.device_frame(f)
                     });
                     picked
+                } else {
+                    self.interp.hold_before_draw(interp_ctx.as_ref(), media);
+                    (None, None, rpv::interp::Kind::HoldOff)
                 };
                 let dump_tag = self.interp.encoded_dump_tag.take();
                 gpu.lock_shift = self.interp.lock_shift;
@@ -3918,7 +4207,7 @@ impl App {
                     });
                     file.poll_total();
                     let info_pipeline = if self.ui.panel == rpv::ui::Panel::Info {
-                        let interp = self.interp.label(gpu.image_quality_enabled());
+                        let interp = self.interp.label(interp_target.is_some());
                         let sig = (
                             self.paused,
                             self.ui_lang,
@@ -4135,8 +4424,8 @@ impl App {
                             }));
                         self.subtitle_revision = Some(revision);
                     }
-                    let ready = self.subtitle_worker.request(
-                        self.subtitle_scene.as_ref().unwrap().clone(),
+                    let ready = self.subtitle_worker.request_ref(
+                        self.subtitle_scene.as_ref().unwrap(),
                         subtitle_ms,
                         (gpu.refresh_period_ns() / 1_000_000).max(1) as i64,
                     );
@@ -4428,7 +4717,7 @@ impl App {
                 if result.is_ok()
                     && let Some((a_ns, b_ns, global, shift, taps_a, taps_b)) = dump_tag
                     && let Some(dir) = self.interp.encoded_dump_dir()
-                    && let Ok(Some((bytes, extent))) = gpu.encoded_picture()
+                    && let Ok(Some((bytes, extent))) = gpu.interp_picture()
                 {
                     let _ = std::fs::create_dir_all(dir);
                     let raw_path = dir.join(format!("{a_ns}-2048.rgba"));
@@ -4484,7 +4773,8 @@ impl App {
                 });
                 let failed = self.interp.unavailable.is_some();
                 gpu.paired_submit(self.interp.motion_mut(), failed);
-                if interp_active {
+                // A hold without a camera lock just released the engine. Do not rebuild it.
+                if interp_target.is_some() && (normal_speed || self.interp.lock_shift.is_some()) {
                     self.interp
                         .pump_after_draw(interp_ctx.as_ref(), media, interp_period);
                 }
@@ -4673,6 +4963,33 @@ impl App {
         }
         match drawn {
             Ok(rows) => {
+                if self.home.is_none()
+                    && self.pending_open.is_none()
+                    && self.playback.as_ref().is_some_and(|p| p.current.is_some())
+                    && let Some(start) = self.opened_at.take()
+                {
+                    eprintln!(
+                        "rpv: first_media_ms={:.2} automated={} hwdec={} hdr={} refresh_ns={} seq={}",
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        self.opts.automated(),
+                        self.settings.hwdec,
+                        gpu.output_hdr(),
+                        gpu.refresh_period_ns(),
+                        gpu.present_id
+                    );
+                }
+                if let Some(from) = self.arrow_from
+                    && let Some(p) = &self.playback
+                    && p.seeking().is_none()
+                    && let Some(frame) = &p.current
+                {
+                    self.arrow_from = None;
+                    let landed = rpv::playback::seconds(frame.pts(), p.time_base);
+                    eprintln!(
+                        "rpv: arrow from={from:.3} landed={landed:.3} delta={:+.3}",
+                        landed - from
+                    );
+                }
                 self.startup_frames = self.startup_frames.saturating_add(1);
                 if self.startup_frames == 1 {
                     #[cfg(windows)]
@@ -4707,7 +5024,9 @@ impl App {
                     && rows.iter().any(|r| r.seq >= self.preroll_start_id)
                 {
                     self.preroll = false;
-                    if self.opts.log_timing.is_some() {
+                    if self.opts.log_timing.is_some()
+                        || std::env::var_os("RPV_TRACE_OPEN").is_some()
+                    {
                         eprintln!(
                             "rpv: playing after {:.0} ms of first picture · vrr seen={}",
                             self.preroll_since
@@ -4863,11 +5182,11 @@ fn is_double_click(
 /// the engine runs yet (it catches up a few frames later); `None` when it cannot run here.
 fn interp_notice(
     asked: rpv::interp::Mode,
-    quality: bool,
+    supported: bool,
     unavailable: bool,
 ) -> Option<rpv::interp::Mode> {
     use rpv::interp::Mode;
-    let runs = quality && !unavailable;
+    let runs = supported && !unavailable;
     (asked == Mode::Off || runs).then_some(asked)
 }
 
@@ -5219,13 +5538,14 @@ fn fill_stats(
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
+    let target = gpu.interp_target(setting);
     let off = rpv::stats::interp_off(
         setting,
-        gpu.quality_off(),
+        target.err(),
         interp.unavailable,
         gpu.interp_mode_off(),
     );
-    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none();
+    let runs = target.is_ok() && interp.unavailable.is_none();
     stats.interp_setting = setting;
     stats.interp = if runs {
         interp.mode
@@ -5855,6 +6175,7 @@ impl ApplicationHandler for App {
             self.woken = true;
         }
         self.poll_pending_open(el);
+        self.checkpoint_position();
         self.sync_keep_awake();
         self.sync_ime();
         self.picked_file();
@@ -6154,6 +6475,7 @@ fn run_bench_cli(opts: &Opts) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let opened_at = std::env::var_os("RPV_TRACE_OPEN").map(|_| Instant::now());
     #[cfg(windows)]
     {
         log_without_console();
@@ -6208,7 +6530,6 @@ fn main() -> ExitCode {
         opts.file = Some(newest.path.clone());
     }
     let settings_path = rpv::settings::path();
-    let fit = (opts.fits_card() && rpv::fit::may_fit(&settings_path)).then(rpv::fit::Fit::default);
     let settings = run_settings(
         rpv::settings::Settings::load_with_base(
             rpv::settings::packaged_path().as_deref(),
@@ -6220,7 +6541,24 @@ fn main() -> ExitCode {
         }),
         &opts,
     );
-    let log = match opts.log_timing.as_deref().map(File::create).transpose() {
+    let series_rules = if opts.automated() {
+        String::new()
+    } else {
+        std::fs::read_to_string(settings_path.with_file_name("series.conf")).unwrap_or_default()
+    };
+    let profiles = (opts.fits_card() && rpv::fit::may_fit(&settings_path))
+        .then(|| rpv::fit::Profiles::load(&settings_path, &settings));
+    // An absolute trace path opts into timing the real profile without
+    // --log-timing's automation settings. Never truncate an existing file.
+    let trace = std::env::var_os("RPV_TRACE_OPEN")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.extension().is_some_and(|e| e == "csv"));
+    let log_file = opts
+        .log_timing
+        .as_deref()
+        .map(File::create)
+        .or_else(|| trace.as_deref().map(File::create_new));
+    let log = match log_file.transpose() {
         Ok(f) => f.map(BufWriter::new),
         Err(e) => {
             eprintln!("rpv: criando o log de tempo: {e}");
@@ -6282,6 +6620,8 @@ fn main() -> ExitCode {
         rate: Default::default(),
         last_picture: None,
         settings,
+        series_rules,
+        series_content: None,
         settings_path,
         sub_styles: rpv::sub_style::load(&rpv::sub_style::path()).unwrap_or_else(|e| {
             eprintln!("rpv: {}: {e}", rpv::sub_style::path().display());
@@ -6345,7 +6685,8 @@ fn main() -> ExitCode {
         hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),
         #[cfg(windows)]
         hdr_win32: rpv::hdr_win32::Observer::default(),
-        fit,
+        fit: None,
+        profiles,
         fit_screen: None,
         opts,
         window: None,
@@ -6367,6 +6708,9 @@ fn main() -> ExitCode {
         startup_frames: 0,
         startup_crash_escalation: None,
         thumbnail_save: ThumbnailWorker::default(),
+        checkpoint: Checkpoint::default(),
+        opened_at,
+        arrow_from: None,
     };
     rpv::crash_win32::set_sentinel_tracking(!app.opts.automated());
     if !app.opts.automated() {
@@ -6510,7 +6854,7 @@ mod interp_notice_tests {
         // An engine that failed on this file: unavailable, except "off".
         assert_eq!(interp_notice(Mode::All, true, true), None);
         assert_eq!(interp_notice(Mode::Off, true, true), Some(Mode::Off));
-        // Without the image chain nothing interpolates.
+        // Full interpolation still requires the image graph.
         assert_eq!(interp_notice(Mode::All, false, false), None);
     }
 }

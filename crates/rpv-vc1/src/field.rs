@@ -122,16 +122,10 @@ struct Pad {
 }
 
 fn pad_plane(src: &[u8], width: usize, height: usize) -> (Vec<u8>, usize) {
-    let stride = width + PAD * 2;
-    let mut out = vec![0u8; (height + PAD * 2) * stride];
-    for y in 0..height + PAD * 2 {
-        let sy = (y as isize - PAD as isize).clamp(0, height as isize - 1) as usize;
-        for x in 0..width + PAD * 2 {
-            let sx = (x as isize - PAD as isize).clamp(0, width as isize - 1) as usize;
-            out[y * stride + x] = src[sy * width + sx];
-        }
-    }
-    (out, stride)
+    (
+        crate::inter::pad_plane_with(src, width, height, width, PAD),
+        width + PAD * 2,
+    )
 }
 
 /// Copy one field's rows out of a woven frame into a compact half-height
@@ -226,7 +220,8 @@ pub(crate) fn decode_mvdata(
     let table = mvdata_table(header)?;
     let esc = if numref == 0 { 71 } else { 125 };
     let index = vlc::decode(br, table)?;
-    if std::env::var("VC1_TRACE_MV").is_ok() {
+    static TRACE_MV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE_MV.get_or_init(|| std::env::var("VC1_TRACE_MV").is_ok()) {
         eprintln!("MV index {index} numref {numref} bit {}", br.bits_used());
     }
     let extend_x = header.dmvrange & 1;

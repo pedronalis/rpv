@@ -62,7 +62,8 @@ fn transform(block: &mut [i16; 64], dst: &mut [u8], base: usize, step: isize, pu
             block[row * 8 + col] = out[row] as i16;
         }
     }
-    if std::env::var_os("IDCTDEBUG").is_some() {
+    static IDCT_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *IDCT_DEBUG.get_or_init(|| std::env::var_os("IDCTDEBUG").is_some()) {
         eprintln!("AFTERROW: {:?}", block);
     }
     // Columns, also the vertical transform feeding the pixels.

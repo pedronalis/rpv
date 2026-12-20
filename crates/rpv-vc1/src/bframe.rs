@@ -430,13 +430,14 @@ pub fn decode_b_frame_slices_state(
         for (start_row, end_row) in ranges {
             let (y0, y1) = (start_row * 16, end_row * 16);
             let (c0, c1) = (start_row * 8, end_row * 8);
-            let mut sy = out.y[y0 * width..y1 * width].to_vec();
-            let mut su = out.u[c0 * cw..c1 * cw].to_vec();
-            let mut sv = out.v[c0 * cw..c1 * cw].to_vec();
-            intra::loop_filter_frame(&mut sy, &mut su, &mut sv, width, y1 - y0, header.pq as i32);
-            out.y[y0 * width..y1 * width].copy_from_slice(&sy);
-            out.u[c0 * cw..c1 * cw].copy_from_slice(&su);
-            out.v[c0 * cw..c1 * cw].copy_from_slice(&sv);
+            intra::loop_filter_frame(
+                &mut out.y[y0 * width..y1 * width],
+                &mut out.u[c0 * cw..c1 * cw],
+                &mut out.v[c0 * cw..c1 * cw],
+                width,
+                y1 - y0,
+                header.pq as i32,
+            );
         }
     }
     out.height = height;

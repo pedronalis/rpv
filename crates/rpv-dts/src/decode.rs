@@ -222,6 +222,8 @@ pub struct CoreDecoder {
     output_history_lfe_fixed: i32,
     float_filter_mode: Option<bool>,
     output_history_lfe_float: f32,
+    planes: [Vec<f32>; 28],
+    lfe_scratch: Vec<f32>,
 }
 
 impl CoreDecoder {
@@ -293,6 +295,8 @@ impl CoreDecoder {
             output_history_lfe_fixed: 0,
             float_filter_mode: None,
             output_history_lfe_float: 0.0,
+            planes: std::array::from_fn(|_| Vec::new()),
+            lfe_scratch: Vec::new(),
         })
     }
 
@@ -1536,8 +1540,18 @@ impl CoreDecoder {
     pub(crate) fn filter_frame(&mut self) -> Result<(Vec<f32>, usize, usize)> {
         let x96 = self.has_x96();
         let nsamples = (self.npcmblocks * PCMBLOCK_SAMPLES) << usize::from(x96);
-        let mut planes: Vec<Vec<f32>> = vec![vec![0.0; nsamples]; 28];
         let mut present = [false; 28];
+        let mut zeroed = [false; 28];
+        let ensure_plane = |planes: &mut [Vec<f32>; 28],
+                            present: &[bool; 28],
+                            zeroed: &mut [bool; 28],
+                            idx: usize| {
+            if !present[idx] && !zeroed[idx] {
+                planes[idx].resize(nsamples, 0.0);
+                planes[idx][..nsamples].fill(0.0);
+                zeroed[idx] = true;
+            }
+        };
         if self.float_filter_mode != Some(x96) {
             for qmf in self.qmf.iter_mut() {
                 *qmf = Qmf::new();
@@ -1561,6 +1575,7 @@ impl CoreDecoder {
                 return Err(Error::Invalid("dts: unsupported speaker".into()));
             }
             present[plane] = true;
+            self.planes[plane].resize(nsamples, 0.0);
             let samples = &self.subband[ch];
             let qmf = &mut self.qmf[ch];
             if x96 {
@@ -1587,7 +1602,7 @@ impl CoreDecoder {
                         qmf,
                         window,
                         &input,
-                        &mut planes[plane][j * 64..][..64],
+                        &mut self.planes[plane][j * 64..][..64],
                     );
                 }
             } else {
@@ -1602,7 +1617,7 @@ impl CoreDecoder {
                         qmf,
                         window,
                         &input,
-                        &mut planes[plane][j * 32..][..32],
+                        &mut self.planes[plane][j * 32..][..32],
                     );
                 }
             }
@@ -1615,23 +1630,30 @@ impl CoreDecoder {
             } else {
                 &t::lfe_fir_64[..]
             };
-            let plane = &mut planes[5];
+            self.planes[5].resize(nsamples, 0.0);
             if x96 {
                 let half = nsamples / 2;
                 lfe_fir(
-                    &mut plane[half..],
+                    &mut self.planes[5][half..nsamples],
                     &self.lfe,
                     coeff,
                     self.npcmblocks,
                     dec_select,
                 );
-                let interpolated = plane[half..].to_vec();
+                let tail = nsamples - half;
+                self.lfe_scratch.resize(tail, 0.0);
+                self.lfe_scratch
+                    .copy_from_slice(&self.planes[5][half..nsamples]);
                 let mut hist = self.output_history_lfe_float;
-                lfe_x96(&mut plane[..nsamples], &interpolated, &mut hist);
+                lfe_x96(
+                    &mut self.planes[5][..nsamples],
+                    &self.lfe_scratch[..tail],
+                    &mut hist,
+                );
                 self.output_history_lfe_float = hist;
             } else {
                 lfe_fir(
-                    &mut plane[..nsamples],
+                    &mut self.planes[5][..nsamples],
                     &self.lfe,
                     coeff,
                     self.npcmblocks,
@@ -1648,10 +1670,17 @@ impl CoreDecoder {
         // Undo embedded XCH downmix.
         if self.header.es_format && self.ext_audio_mask & CORE_EXT_XCH != 0 && self.audio_mode >= 8
         {
-            let cs = planes[6].clone();
+            ensure_plane(&mut self.planes, &present, &mut zeroed, 3);
+            ensure_plane(&mut self.planes, &present, &mut zeroed, 4);
+            ensure_plane(&mut self.planes, &present, &mut zeroed, 6);
+            let (left, right) = self.planes.split_at_mut(6);
+            let cs = &right[0][..nsamples];
+            let (p3_lo, p4_hi) = left.split_at_mut(4);
+            let p3 = &mut p3_lo[3][..nsamples];
+            let p4 = &mut p4_hi[0][..nsamples];
             for n in 0..nsamples {
-                planes[3][n] -= cs[n] * std::f32::consts::FRAC_1_SQRT_2;
-                planes[4][n] -= cs[n] * std::f32::consts::FRAC_1_SQRT_2;
+                p3[n] -= cs[n] * std::f32::consts::FRAC_1_SQRT_2;
+                p4[n] -= cs[n] * std::f32::consts::FRAC_1_SQRT_2;
             }
         }
         // Undo embedded XXCH downmix.
@@ -1663,15 +1692,36 @@ impl CoreDecoder {
                 let src = self
                     .map_prm_ch_to_spkr(ch)
                     .ok_or_else(|| Error::Invalid("dts: unmapped XXCH channel".into()))?;
+                if src >= 28 {
+                    return Err(Error::Invalid("dts: unsupported XXCH speaker".into()));
+                }
                 for spkr in 0..self.xxch_mask_nbits {
                     if self.xxch_dmix_mask[ch - xch_base] & (1 << spkr) != 0 {
                         let coeff = self.xxch_dmix_coeff[coeff_ptr];
                         coeff_ptr += 1;
                         if coeff != 0 {
                             let gain = coeff as f32 * (-1.0 / (1 << 15) as f32);
-                            let source = planes[src].clone();
-                            for n in 0..nsamples {
-                                planes[spkr][n] += source[n] * gain;
+                            ensure_plane(&mut self.planes, &present, &mut zeroed, src);
+                            ensure_plane(&mut self.planes, &present, &mut zeroed, spkr);
+                            if src == spkr {
+                                for n in 0..nsamples {
+                                    let v = self.planes[spkr][n];
+                                    self.planes[spkr][n] = v + v * gain;
+                                }
+                            } else if src < spkr {
+                                let (lo, hi) = self.planes.split_at_mut(spkr);
+                                let source = &lo[src][..nsamples];
+                                let dst = &mut hi[0][..nsamples];
+                                for n in 0..nsamples {
+                                    dst[n] += source[n] * gain;
+                                }
+                            } else {
+                                let (lo, hi) = self.planes.split_at_mut(src);
+                                let dst = &mut lo[spkr][..nsamples];
+                                let source = &hi[0][..nsamples];
+                                for n in 0..nsamples {
+                                    dst[n] += source[n] * gain;
+                                }
                             }
                         }
                     }
@@ -1679,8 +1729,9 @@ impl CoreDecoder {
             }
             for spkr in 0..self.xxch_mask_nbits {
                 if self.xxch_core_mask & (1 << spkr) != 0 {
+                    ensure_plane(&mut self.planes, &present, &mut zeroed, spkr);
                     for n in 0..nsamples {
-                        planes[spkr][n] *= scale_inv;
+                        self.planes[spkr][n] *= scale_inv;
                     }
                 }
             }
@@ -1688,11 +1739,15 @@ impl CoreDecoder {
 
         if self.ext_audio_mask & (CORE_EXT_XXCH | CORE_EXT_XCH | EXSS_EXT_XXCH) == 0 {
             if (self.header.sumdiff_front && self.audio_mode > 0) || self.audio_mode == 3 {
-                let (lo, hi) = planes.split_at_mut(2);
+                ensure_plane(&mut self.planes, &present, &mut zeroed, 1);
+                ensure_plane(&mut self.planes, &present, &mut zeroed, 2);
+                let (lo, hi) = self.planes.split_at_mut(2);
                 butterflies(&mut lo[1][..nsamples], &mut hi[0][..nsamples]);
             }
             if self.header.sumdiff_surround && self.audio_mode >= 8 {
-                let (lo, hi) = planes.split_at_mut(4);
+                ensure_plane(&mut self.planes, &present, &mut zeroed, 3);
+                ensure_plane(&mut self.planes, &present, &mut zeroed, 4);
+                let (lo, hi) = self.planes.split_at_mut(4);
                 butterflies(&mut lo[3][..nsamples], &mut hi[0][..nsamples]);
             }
         }
@@ -1707,7 +1762,7 @@ impl CoreDecoder {
                 continue;
             };
             for n in 0..nsamples {
-                out[n * out_channels + c] = planes[spkr][n];
+                out[n * out_channels + c] = self.planes[spkr][n];
             }
             c += 1;
         }
@@ -1978,5 +2033,16 @@ pub fn normalize(data: &[u8]) -> Option<Vec<u8>> {
             Some(out)
         }
         _ => None,
+    }
+}
+
+pub(crate) fn normalize_cow(data: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if data.len() < 4 {
+        return None;
+    }
+    let marker = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    match marker {
+        CORE_SYNC | SUBSTREAM_SYNC => Some(std::borrow::Cow::Borrowed(data)),
+        _ => normalize(data).map(std::borrow::Cow::Owned),
     }
 }

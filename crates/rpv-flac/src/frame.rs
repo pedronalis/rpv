@@ -19,6 +19,7 @@ pub struct DecodedFrame {
 
 pub(crate) struct FrameDecoder {
     info: StreamInfo,
+    channels: [Vec<i64>; 8],
 }
 
 pub(crate) fn is_sync(data: &[u8]) -> bool {
@@ -49,25 +50,28 @@ impl FrameDecoder {
         if !(4..=32).contains(&info.bits_per_sample) {
             return Err(Error::Invalid("FLAC bit depth".into()));
         }
-        Ok(Self { info })
+        Ok(Self {
+            info,
+            channels: std::array::from_fn(|_| Vec::new()),
+        })
     }
 
     /// Decodes the frame at the start of `data` and reports how many bytes it occupied.
-    pub(crate) fn decode(&self, data: &[u8]) -> Result<(DecodedFrame, usize)> {
+    pub(crate) fn decode(&mut self, data: &[u8]) -> Result<(DecodedFrame, usize)> {
         let mut bits = Bits::new(data);
         let header = self.header(&mut bits, data)?;
 
-        let mut channels = Vec::with_capacity(header.channels);
         for channel in 0..header.channels {
             let extra = match (header.assignment, channel) {
                 (8, 1) | (9, 0) | (10, 1) => 1,
                 _ => 0,
             };
-            channels.push(subframe(
+            self.channels[channel].resize(header.block_size, 0);
+            subframe(
                 &mut bits,
-                header.block_size,
                 header.bits_per_sample + extra,
-            )?);
+                &mut self.channels[channel][..header.block_size],
+            )?;
         }
         bits.align();
         let crc_position = bits.position() / 8;
@@ -78,10 +82,11 @@ impl FrameDecoder {
         let crc_ok = bits::crc16(&data[..crc_position]) == stored;
 
         let mut samples = Vec::with_capacity(header.block_size * header.channels);
+        let channels = &self.channels[..header.channels];
         match header.assignment {
             0..=7 => {
                 for index in 0..header.block_size {
-                    for channel in &channels {
+                    for channel in channels {
                         samples.push(channel[index] as i32);
                     }
                 }
@@ -215,7 +220,8 @@ impl FrameDecoder {
     }
 }
 
-fn subframe(bits: &mut Bits, block_size: usize, bits_per_sample: u32) -> Result<Vec<i64>> {
+fn subframe(bits: &mut Bits, bits_per_sample: u32, samples: &mut [i64]) -> Result<()> {
+    let block_size = samples.len();
     if bits.read(1)? != 0 {
         return Err(Error::Invalid("invalid FLAC subframe padding".into()));
     }
@@ -230,14 +236,13 @@ fn subframe(bits: &mut Bits, block_size: usize, bits_per_sample: u32) -> Result<
         wasted = (zeros + 1) as u32;
         depth -= wasted;
     }
-    let mut samples = vec![0i64; block_size];
     match kind {
         0 => {
             let value = bits.read_signed(depth)?;
             samples.fill(value);
         }
         1 => {
-            for sample in &mut samples {
+            for sample in &mut *samples {
                 *sample = bits.read_signed(depth)?;
             }
         }
@@ -249,7 +254,7 @@ fn subframe(bits: &mut Bits, block_size: usize, bits_per_sample: u32) -> Result<
             for sample in &mut samples[..order] {
                 *sample = bits.read_signed(depth)?;
             }
-            residual(bits, &mut samples, order)?;
+            residual(bits, samples, order)?;
             const COEFFICIENTS: [[i64; 4]; 5] = [
                 [0; 4],
                 [1, 0, 0, 0],
@@ -282,11 +287,12 @@ fn subframe(bits: &mut Bits, block_size: usize, bits_per_sample: u32) -> Result<
             if shift.unsigned_abs() >= 32 {
                 return Err(Error::Invalid("FLAC LPC shift out of range".into()));
             }
-            let mut coefficients = vec![0i64; order];
-            for coefficient in &mut coefficients {
+            let mut coeff_buf = [0i64; 32];
+            let coefficients = &mut coeff_buf[..order];
+            for coefficient in &mut *coefficients {
                 *coefficient = bits.read_signed(precision)?;
             }
-            residual(bits, &mut samples, order)?;
+            residual(bits, samples, order)?;
             for index in order..block_size {
                 let mut sum = 0i64;
                 for (back, coefficient) in coefficients.iter().enumerate() {
@@ -303,11 +309,11 @@ fn subframe(bits: &mut Bits, block_size: usize, bits_per_sample: u32) -> Result<
         _ => return Err(Error::Invalid("invalid FLAC subframe type".into())),
     }
     if wasted > 0 {
-        for sample in &mut samples {
+        for sample in samples {
             *sample = sample.wrapping_shl(wasted);
         }
     }
-    Ok(samples)
+    Ok(())
 }
 
 fn residual(bits: &mut Bits, samples: &mut [i64], predictor_order: usize) -> Result<()> {

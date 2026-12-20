@@ -117,13 +117,28 @@ return feat{k}s[(((y >> 1u) + (y & 1u)) * (p.pw / 2u + 1u) + (x >> 1u) + (x & 1u
             );
         }
     }
+    if features {
+        s += "struct Pf { pic: vec4<f32>, feat: vec4<f32> }\n";
+        for k in 0..2 {
+            s += &format!(
+                "fn bil_pf{k}(px: f32, py: f32) -> Pf {{
+{}return Pf(
+  mix4(mix4(pic{k}(x0, y0), pic{k}(x1, y0), tx), mix4(pic{k}(x0, y1), pic{k}(x1, y1), tx), ty),
+  mix4(mix4(feat{k}(x0, y0), feat{k}(x1, y0), tx), mix4(feat{k}(x0, y1), feat{k}(x1, y1), tx), ty)
+);
+}}
+",
+                corners("px", "py", "p.pw", "p.ph")
+            );
+        }
+    }
     s
 }
 
 /// Block j's decoded values on its grid (`at{j}`), with `shared` reading SMEM preloaded 6x6 workgroup
 /// bounding boxes instead of global memory (`upflow{j}`, and when `full`, `upm{j}`). Block 4 uses
 /// stride 20 (`p.hold & 2 != 0`) when the dead feature channels are pruned, else 52.
-fn block_planes(j: usize, full: bool, shared: bool) -> String {
+fn block_planes_cap(j: usize, full: bool, shared: bool, sm_cap: usize) -> String {
     let s = SCALES[j];
     let (w, h) = (format!("(p.pw / {s}u)"), format!("(p.ph / {s}u)"));
     let (cx, cy) = (
@@ -156,7 +171,7 @@ fn gflow{j}(x: u32, y: u32) -> vec4<f32> {{ let q = at{j}(x, y); return tmp{j}[q
     );
     if shared {
         out += &format!(
-            "var<workgroup> sm_flow{j}: array<vec4<f32>, 36>;
+            "var<workgroup> sm_flow{j}: array<vec4<f32>, {sm_cap}>;
 var<workgroup> sm_box{j}: vec3<u32>;
 fn flow{j}(x: u32, y: u32) -> vec4<f32> {{
 return sm_flow{j}[(y - sm_box{j}.y) * sm_box{j}.z + (x - sm_box{j}.x)];
@@ -178,9 +193,9 @@ return M{j}(tmp{j}[q.x + 4u][q.y], tmp{j}[q.x + 5u + 2u * q.y], tmp{j}[q.x + 6u 
         );
         if shared {
             out += &format!(
-                "var<workgroup> sm_m{j}: array<f32, 36>;
-var<workgroup> sm_fa{j}: array<vec4<f32>, 36>;
-var<workgroup> sm_fb{j}: array<vec4<f32>, 36>;
+                "var<workgroup> sm_m{j}: array<f32, {sm_cap}>;
+var<workgroup> sm_fa{j}: array<vec4<f32>, {sm_cap}>;
+var<workgroup> sm_fb{j}: array<vec4<f32>, {sm_cap}>;
 fn mf{j}(x: u32, y: u32) -> M{j} {{
 let k = (y - sm_box{j}.y) * sm_box{j}.z + (x - sm_box{j}.x);
 return M{j}(sm_m{j}[k], sm_fa{j}[k], sm_fb{j}[k]);
@@ -191,12 +206,19 @@ return M{j}(sm_m{j}[k], sm_fa{j}[k], sm_fb{j}[k]);
             out += &format!("fn mf{j}(x: u32, y: u32) -> M{j} {{ return gmf{j}(x, y); }}\n");
         }
         out += &format!(
-            "fn upm{j}(px: f32, py: f32) -> M{j} {{
-{}let v00 = mf{j}(x0, y0);
+            "struct FlowM{j} {{ flow: vec4<f32>, m: f32, fa: vec4<f32>, fb: vec4<f32> }}
+fn upflow_m{j}(px: f32, py: f32) -> FlowM{j} {{
+{}let f00 = flow{j}(x0, y0);
+let f01 = flow{j}(x1, y0);
+let f10 = flow{j}(x0, y1);
+let f11 = flow{j}(x1, y1);
+let v00 = mf{j}(x0, y0);
 let v01 = mf{j}(x1, y0);
 let v10 = mf{j}(x0, y1);
 let v11 = mf{j}(x1, y1);
-return M{j}(mix1(mix1(v00.m, v01.m, tx), mix1(v10.m, v11.m, tx), ty),
+return FlowM{j}(
+  mix4(mix4(f00, f01, tx), mix4(f10, f11, tx), ty),
+  mix1(mix1(v00.m, v01.m, tx), mix1(v10.m, v11.m, tx), ty),
   mix4(mix4(v00.fa, v01.fa, tx), mix4(v10.fa, v11.fa, tx), ty),
   mix4(mix4(v00.fb, v01.fb, tx), mix4(v10.fb, v11.fb, tx), ty));
 }}
@@ -205,6 +227,10 @@ return M{j}(mix1(mix1(v00.m, v01.m, tx), mix1(v10.m, v11.m, tx), ty),
         );
     }
     out
+}
+
+fn block_planes(j: usize, full: bool, shared: bool) -> String {
+    block_planes_cap(j, full, shared, 36)
 }
 
 /// WGSL block-coordinate preload into `sm_*` for `block j` across `[px_lo .. px_hi]`.
@@ -222,8 +248,8 @@ fn preload_block(
         "{{
 let lx = u32(clamp(i32(floor((f32({px_lo}) + 0.5) / {s}.0 - 0.5)), 0, i32({w} - 1u)));
 let ly = u32(clamp(i32(floor((f32({py_lo}) + 0.5) / {s}.0 - 0.5)), 0, i32({h} - 1u)));
-let hx = u32(min(max(i32(floor((f32({px_hi}) + 0.5) / {s}.0 - 0.5)) + 1, 0), i32({w} - 1u)));
-let hy = u32(min(max(i32(floor((f32({py_hi}) + 0.5) / {s}.0 - 0.5)) + 1, 0), i32({h} - 1u)));
+let hx = u32(min(max(i32(floor((f32({px_hi}) + 0.5) / {s}.0 - 0.5)), 0) + 1, i32({w} - 1u)));
+let hy = u32(min(max(i32(floor((f32({py_hi}) + 0.5) / {s}.0 - 0.5)), 0) + 1, i32({h} - 1u)));
 let ew = hx - lx + 1u;
 let cnt = ew * (hy - ly + 1u);
 if (li == 0u) {{ sm_box{j} = vec3<u32>(lx, ly, ew); }}
@@ -343,13 +369,111 @@ dst[id.y * p.pw + id.x] = o;
     )
 }
 
+/// Fused colour_yuv + head.0 (cin=3, cout=16, k=3, stride=2, Lrelu + int8 quant) in 33x17 SMEM.
+/// Writes `RGB[k]` to binding 10 and packed `head.0` output to binding 3 using exact `wgsl_first_s2` fma order.
+pub fn colour_yuv_head0_wgsl() -> String {
+    let mut s = format!(
+        "{}@group(0) @binding(0) var luma: texture_2d<f32>;
+@group(0) @binding(1) var chroma: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> wts: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> pdst: array<u32>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+var<workgroup> sm_wt: array<vec4<f32>, 108>;
+var<workgroup> sm_b: array<vec4<f32>, 4>;
+var<workgroup> sm_rgb: array<vec4<f32>, 561>;
+@compute @workgroup_size(16, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {{
+ if (li < 108u) {{ sm_wt[li] = wts[p.w_off / 4u + li]; }}
+ if (li < 4u) {{ sm_b[li] = wts[p.b_off / 4u + li]; }}
+ let tile_x0 = i32(wg_id.x * 32u) - 1;
+ let tile_y0 = i32(wg_id.y * 16u) - 1;
+ for (var i = li; i < 561u; i += 128u) {{
+  let tx = i % 33u;
+  let ty = i / 33u;
+  let gx = tile_x0 + i32(tx);
+  let gy = tile_y0 + i32(ty);
+  var sm_v = vec4<f32>(0.0);
+  if (gx >= 0 && gx < i32(p.pw) && gy >= 0 && gy < i32(p.ph)) {{
+   let sx = min(u32(gx), p.w - 1u);
+   let sy = min(u32(gy), p.h - 1u);
+   let ly = textureLoad(luma, vec2<u32>(p.cx + sx, p.cy + sy), 0).x;
+   let lc = textureLoad(chroma, vec2<u32>(p.cx / 2u + sx / 2u, p.cy / 2u + sy / 2u), 0).xy;
+   let c = vec4<f32>(round(vec3<f32>(ly, lc.x, lc.y) * p.scale) / p.unit, 0.0);
+   {}
+   sm_v = o;
+   if (tx >= 1u && tx <= 32u && ty >= 1u && ty <= 16u) {{
+    dst[u32(gy) * p.pw + u32(gx)] = o;
+   }}
+  }}
+  sm_rgb[i] = sm_v;
+ }}
+ workgroupBarrier();
+ let ow = p.pw / 2u;
+ let oh = p.ph / 2u;
+ if (id.x >= ow || id.y >= oh) {{ return; }}
+ let bx = l.x * 2u;
+ let by = l.y * 2u;
+ var a0 = vec4<f32>(0.0);
+ var a1 = vec4<f32>(0.0);
+ var a2 = vec4<f32>(0.0);
+ var a3 = vec4<f32>(0.0);
+",
+        header_with_extra(
+            ", cx: u32, cy: u32, scale: f32, unit: f32, w_off: u32, b_off: u32, out_scale: f32, slope: u32"
+        ),
+        ycc_to_rgb_expr()
+    );
+    for (ci, lane) in ["x", "y", "z"].iter().enumerate() {
+        for row in 0..3usize {
+            for col in 0..3usize {
+                let wi = ((row * 3 + col) * 3 + ci) * 4;
+                s += &format!(
+                    "{{\nlet v = vec4<f32>(sm_rgb[(by + {row}u) * 33u + (bx + {col}u)].{lane});
+a0 = fma(v, sm_wt[{wi}u], a0);
+a1 = fma(v, sm_wt[{}u], a1);
+a2 = fma(v, sm_wt[{}u], a2);
+a3 = fma(v, sm_wt[{}u], a3);
+}}\n",
+                    wi + 1,
+                    wi + 2,
+                    wi + 3,
+                );
+            }
+        }
+    }
+    s += "let o = (id.y * ow + id.x) * 4u;\nlet slope = bitcast<f32>(p.slope);\n";
+    for j in 0..4u32 {
+        s += &format!(
+            "{{
+var y = a{j} + sm_b[{j}u];
+y = select(y * slope, y, y > vec4<f32>());
+pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));
+}}\n"
+        );
+    }
+    s + "}\n"
+}
+
 /// Block `i`'s input pass: per block-grid pixel the average of its full-size points (one at s = 1), the
 /// channels in the order of `kinds(i)`, as int8 codes `clamp(roundeven(x gain / s_quad), -127, 127)`, packed four
-/// per word (the first channel in the lowest byte), `ceil(cin / 4)` words per pixel.
-#[allow(clippy::needless_range_loop)]
+/// per word (the first channel in the lowest byte), `ceil(cin / 4)` words per pixel (or `2 vec4<u32>` when
+/// `pad32` is true on blocks `1..=4`, and `1 vec4<u32>` on `i == 0` for `STG.E.128`).
 pub fn input_wgsl(i: usize) -> String {
+    input_wgsl_mode(i, false)
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn input_wgsl_mode(i: usize, pad32: bool) -> String {
+    assert!(!(i == 0 && pad32));
     let s = SCALES[i];
-    let mut out = header_with_extra(", ten: u32, uv: u32, t: f32") + &bindings(i, "u32");
+    let use_v4 = i == 0 || pad32;
+    let dst_ty = if use_v4 { "vec4<u32>" } else { "u32" };
+    let mut out = header_with_extra(", ten: u32, uv: u32, t: f32") + &bindings(i, dst_ty);
     out += "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> feat0s: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> feat1s: array<vec4<f32>>;
@@ -427,28 +551,32 @@ wf1 = wf1 + {wt} * feat1(x{n}, y{n});
         out += &format!(
             "let px{n} = f32(x{n});\nlet py{n} = f32(y{n});\nvar fl{n} = vec4<f32>(0.0);\n"
         );
-        for j in 0..i {
+        for j in 0..i - 1 {
             out += &format!(
                 "fl{n} = fl{n} + upflow{j}(px{n}, py{n}) * {}.0;\n",
                 SCALES[j]
             );
         }
         out += &format!(
-            "let m{n} = upm{}(px{n}, py{n});
+            "let fm{n} = upflow_m{}(px{n}, py{n});
+fl{n} = fl{n} + fm{n}.flow * {}.0;
 let ax{n} = px{n} + fl{n}.x;
 let ay{n} = py{n} + fl{n}.y;
 let bx{n} = px{n} + fl{n}.z;
 let by{n} = py{n} + fl{n}.w;
-img0 = img0 + {wt} * bil_pic0(ax{n}, ay{n});
-img1 = img1 + {wt} * bil_pic1(bx{n}, by{n});
-wf0 = wf0 + {wt} * bil_feat0(ax{n}, ay{n});
-wf1 = wf1 + {wt} * bil_feat1(bx{n}, by{n});
-mask = mask + {wt} * m{n}.m;
-fa = fa + {wt} * m{n}.fa;
-fb = fb + {wt} * m{n}.fb;
+let pf0_{n} = bil_pf0(ax{n}, ay{n});
+let pf1_{n} = bil_pf1(bx{n}, by{n});
+img0 = img0 + {wt} * pf0_{n}.pic;
+img1 = img1 + {wt} * pf1_{n}.pic;
+wf0 = wf0 + {wt} * pf0_{n}.feat;
+wf1 = wf1 + {wt} * pf1_{n}.feat;
+mask = mask + {wt} * fm{n}.m;
+fa = fa + {wt} * fm{n}.fa;
+fb = fb + {wt} * fm{n}.fb;
 flow = flow + {wt} * (fl{n} / {s}.0);
 ",
-            i - 1
+            i - 1,
+            SCALES[i - 1]
         );
     }
     // The channels by kind, the j-th channel of a kind taking that kind's j-th value.
@@ -473,12 +601,42 @@ flow = flow + {wt} * (fl{n} / {s}.0);
         })
         .collect();
     let quads = kinds.len().div_ceil(4);
-    out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
-    for q in 0..quads {
+    if i == 0 {
+        let words: Vec<String> = (0..4)
+            .map(|q| {
+                format!(
+                    "pk(vec4<f32>({}), {q}u)",
+                    values[4 * q..4 * q + 4].join(", ")
+                )
+            })
+            .collect();
+        out += &format!("dst[id.y * gw + id.x] = vec4<u32>({});\n", words.join(", "));
+    } else if pad32 {
+        out += "let o = (id.y * gw + id.x) * 2u;\n";
+        let words: Vec<String> = (0..quads)
+            .map(|q| {
+                format!(
+                    "pk(vec4<f32>({}), {q}u)",
+                    values[4 * q..4 * q + 4].join(", ")
+                )
+            })
+            .collect();
         out += &format!(
-            "dst[o + {q}u] = pk(vec4<f32>({}), {q}u);\n",
-            values[4 * q..4 * q + 4].join(", ")
+            "dst[o] = vec4<u32>({}, {}, {}, {});\n",
+            words[0], words[1], words[2], words[3]
         );
+        out += &format!(
+            "dst[o + 1u] = vec4<u32>({}, {}, {}, 0u);\n",
+            words[4], words[5], words[6]
+        );
+    } else {
+        out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
+        for q in 0..quads {
+            out += &format!(
+                "dst[o + {q}u] = pk(vec4<f32>({}), {q}u);\n",
+                values[4 * q..4 * q + 4].join(", ")
+            );
+        }
     }
     out + "}\n"
 }
@@ -512,29 +670,28 @@ fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4
 "
 }
 
-fn warp_planes_extra(extra: &str, dst: &str) -> String {
+fn warp_planes_extra(extra: &str, dst: &str, sm_cap: usize) -> String {
     let mut out = header_with_extra(extra) + &bindings(5, dst) + &planes(false);
     for j in 0..5 {
-        out += &block_planes(j, false, j < 4);
+        out += &block_planes_cap(j, false, j < 4, sm_cap);
     }
     out + "fn mask4(x: u32, y: u32) -> f32 { let q = at4(x, y); return tmp4[q.x + 4u][q.y]; }
 fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0); }
 "
 }
 
-fn preload_warp_coarse() -> String {
+fn preload_warp_coarse_w(wg_w: u32) -> String {
+    let hi = format!("(wg_id.x * {wg_w}u + {}u)", wg_w - 1);
+    let lo = format!("(wg_id.x * {wg_w}u)");
     let mut s = String::new();
     for j in 0..4 {
-        s += &preload_block(
-            j,
-            false,
-            "(wg_id.x * 8u)",
-            "(wg_id.x * 8u + 7u)",
-            "(wg_id.y * 8u)",
-            "(wg_id.y * 8u + 7u)",
-        );
+        s += &preload_block(j, false, &lo, &hi, "(wg_id.y * 8u)", "(wg_id.y * 8u + 7u)");
     }
     s
+}
+
+fn preload_warp_coarse() -> String {
+    preload_warp_coarse_w(8)
 }
 
 /// Fit pass (FORMAT, "Fit pass"): one workgroup per 8x8 pixel cell of the padded size, four quads per cell (the
@@ -555,6 +712,9 @@ var<workgroup> row1: array<f32, 96>;
 var<workgroup> ev_tile: array<f32, 64>;
 var<workgroup> bal_tile: array<f32, 64>;
 var<workgroup> stroke: array<f32, 64>;
+var<workgroup> row_ev: array<f32, 8>;
+var<workgroup> row_bal: array<f32, 8>;
+var<workgroup> row_stroke: array<f32, 8>;
 var<workgroup> diff: array<vec4<f32>, 16>;
 var<workgroup> gray: array<f32, 16>;
 @compute @workgroup_size(8, 8, 1)
@@ -576,14 +736,15 @@ gray1[i] = lb.x + 2.0 * lb.y + lb.z;
         + "workgroupBarrier();
 let gx = wg_id.x * 8u + l.x;
 let gy = wg_id.y * 8u + l.y;
-if ((l.x & 1u) == 0u && (l.y & 1u) == 0u) {
+if (li < 16u) {
+let wx = wg_id.x * 8u + (li & 3u) * 2u;
+let wy = wg_id.y * 8u + (li >> 2u) * 2u;
 "
-        + &warps("gx", "gy")
+        + &warps("wx", "wy")
         + "let d = nc4((w0 - w1) * 255.0);
 let s = w0 + w1;
-let k = (l.y / 2u) * 4u + l.x / 2u;
-diff[k] = vec4<f32>(d.x, d.y, d.z, nc((4.0 * m) * (1.0 - m)));
-gray[k] = nc(((s.x + s.y) + s.z) * 255.0);
+diff[li] = vec4<f32>(d.x, d.y, d.z, nc((4.0 * m) * (1.0 - m)));
+gray[li] = nc(((s.x + s.y) + s.z) * 255.0);
 }
 for (var i = li; i < 96u; i += 64u) {
 let o = (i / 8u) * 12u + i % 8u;
@@ -608,6 +769,21 @@ ev_tile[li] = ev;
 bal_tile[li] = bal;
 stroke[li] = floor(min(2.0 * ev, 1.0) * 3.0 + 0.5);
 workgroupBarrier();
+if (li < 8u) {
+var se_r = 0.0;
+var sb_r = 0.0;
+for (var x = 0u; x < 8u; x++) {
+let idx = li * 8u + x;
+se_r += ev_tile[idx];
+sb_r += bal_tile[idx];
+}
+row_ev[li] = se_r;
+row_bal[li] = sb_r;
+var r = 0.0;
+for (var x = 8u; x > 0u; x--) { r = r * 4.0 + stroke[li * 8u + x - 1u]; }
+row_stroke[li] = r;
+}
+workgroupBarrier();
 if (li != 0u) { return; }
 var sum = vec4<f32>(0.0);
 var gsum = 0.0;
@@ -626,21 +802,15 @@ tex = tex + abs(gray[k] - gm);
 }
 var se = 0.0;
 var sb = 0.0;
-for (var i = 0u; i < 64u; i++) {
-se += ev_tile[i];
-sb += bal_tile[i];
-}
-var rows: array<f32, 8>;
 for (var y = 0u; y < 8u; y++) {
-var r = 0.0;
-for (var x = 8u; x > 0u; x--) { r = r * 4.0 + stroke[y * 8u + x - 1u]; }
-rows[y] = r;
+se += row_ev[y];
+sb += row_bal[y];
 }
 let o = (wg_id.y * (p.pw / 8u) + wg_id.x) * 4u;
 dst[o] = mean;
 dst[o + 1u] = vec4<f32>(dev, tex, se, sb);
-dst[o + 2u] = vec4<f32>(rows[0], rows[1], rows[2], rows[3]);
-dst[o + 3u] = vec4<f32>(rows[4], rows[5], rows[6], rows[7]);
+dst[o + 2u] = vec4<f32>(row_stroke[0], row_stroke[1], row_stroke[2], row_stroke[3]);
+dst[o + 3u] = vec4<f32>(row_stroke[4], row_stroke[5], row_stroke[6], row_stroke[7]);
 }
 "
 }
@@ -871,12 +1041,17 @@ return (nc2(r[0] * wy.x) + nc2(r[1] * wy.y)) + nc2(r[2] * wy.z);
 ///
 /// The workgroup shares the 10x10 tile of level differences its 3x3 maxima read.
 fn final_impl(fused_420: bool) -> String {
+    let (wg_w, sm_cap, diff_w, diff_len, border_cnt) = if fused_420 {
+        (16u32, 64usize, 18u32, 180u32, 52u32)
+    } else {
+        (8u32, 36usize, 10u32, 100u32, 36u32)
+    };
     let extra = ", ten: u32, uv: u32, t: f32";
     let dst_ty = if fused_420 { "u32" } else { "vec4<f32>" };
     let smem_420 = if fused_420 {
-        "var<workgroup> out_y: array<f32, 64>;
-var<workgroup> out_cb: array<f32, 64>;
-var<workgroup> out_cr: array<f32, 64>;
+        "var<workgroup> out_y: array<f32, 128>;
+var<workgroup> out_cb: array<f32, 128>;
+var<workgroup> out_cr: array<f32, 128>;
 fn pack_code(v: f32) -> u32 {
 if (p.ten == 1u) { return u32(clamp(round(v * 1020.0), 0.0, 1023.0)) << 6u; }
 return u32(clamp(round(v * 255.0), 0.0, 255.0));
@@ -893,7 +1068,7 @@ out_cr[li] = ycc.z;
 }
 workgroupBarrier();
 if (!in_pic) { return; }
-let base_li = l.y * 8u + l.x;
+let base_li = l.y * 16u + l.x;
 if (p.ten == 1u) {
  if ((l.x & 1u) == 0u) {
   let y0 = pack_code(out_y[base_li]);
@@ -905,8 +1080,8 @@ if (p.ten == 1u) {
    s += vec2<f32>(out_cb[base_li + 1u], out_cr[base_li + 1u]);
    var n = 2.0;
    if (id.y + 1u < p.h) {
-    s += vec2<f32>(out_cb[base_li + 8u], out_cr[base_li + 8u]);
-    s += vec2<f32>(out_cb[base_li + 9u], out_cr[base_li + 9u]);
+    s += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]);
+    s += vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
     n += 2.0;
    }
    s /= n;
@@ -929,10 +1104,10 @@ if (p.ten == 1u) {
    s1 += vec2<f32>(out_cb[base_li + 3u], out_cr[base_li + 3u]);
    var n = 2.0;
    if (id.y + 1u < p.h) {
-    s0 += vec2<f32>(out_cb[base_li + 8u], out_cr[base_li + 8u]);
-    s0 += vec2<f32>(out_cb[base_li + 9u], out_cr[base_li + 9u]);
-    s1 += vec2<f32>(out_cb[base_li + 10u], out_cr[base_li + 10u]);
-    s1 += vec2<f32>(out_cb[base_li + 11u], out_cr[base_li + 11u]);
+    s0 += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]);
+    s0 += vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
+    s1 += vec2<f32>(out_cb[base_li + 18u], out_cr[base_li + 18u]);
+    s1 += vec2<f32>(out_cb[base_li + 19u], out_cr[base_li + 19u]);
     n += 2.0;
    }
    s0 /= n;
@@ -956,7 +1131,7 @@ if (in_pic) {
     };
     let close_guard = if fused_420 { "}\n" } else { "" };
 
-    warp_planes_extra(extra, dst_ty)
+    warp_planes_extra(extra, dst_ty, sm_cap)
         + "@group(0) @binding(2) var<storage, read> fit: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> hold: array<vec4<f32>>;
 fn nc2(x: vec2<f32>) -> vec2<f32> { return bitcast<vec2<f32>>(bitcast<vec2<u32>>(x) ^ vec2<u32>(p.zero)); }
@@ -977,75 +1152,110 @@ fn held(x: i32, y: i32) -> vec2<f32> {
 "
         + &spline("cells", "cell", 8)
         + &spline("holds", "held", 32)
-        + "var<workgroup> diff_tile: array<f32, 100>;
-"
+        + &format!("var<workgroup> diff_tile: array<f32, {diff_len}>;\n")
         + smem_420
-        + "@compute @workgroup_size(8, 8, 1)
+        + &format!(
+            "@compute @workgroup_size({wg_w}, 8, 1)
 fn main(
  @builtin(global_invocation_id) id: vec3<u32>,
  @builtin(workgroup_id) wg_id: vec3<u32>,
  @builtin(local_invocation_id) l: vec3<u32>,
  @builtin(local_invocation_index) li: u32
-) {
-for (var i = li; i < 100u; i += 64u) {
-let gx = i32(wg_id.x * 8u + i % 10u) - 1;
-let gy = i32(wg_id.y * 8u + i / 10u) - 1;
-var em = 0.0;
-if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) {
-let e = abs(level(pic0(u32(gx), u32(gy))) - level(pic1(u32(gx), u32(gy))));
-em = max(e.x, max(e.y, e.z));
-}
-diff_tile[i] = em;
-}
-"
-        + &preload_warp_coarse()
-        + "{
+) {{
+var p0_self = vec4<f32>(0.0);
+var p1_self = vec4<f32>(0.0);
+var em_self = 0.0;
+if (id.x < p.w && id.y < p.h) {{
+ p0_self = pic0(id.x, id.y);
+ p1_self = pic1(id.x, id.y);
+ let e = abs(level(p0_self) - level(p1_self));
+ em_self = max(e.x, max(e.y, e.z));
+}}
+diff_tile[(l.y + 1u) * {diff_w}u + (l.x + 1u)] = em_self;
+if (li < {border_cnt}u) {{
+ var tx: u32;
+ var ty: u32;
+ if (li < {diff_w}u) {{
+  tx = li;
+  ty = 0u;
+ }} else if (li < {two_w}u) {{
+  tx = li - {diff_w}u;
+  ty = 9u;
+ }} else if (li < {left_end}u) {{
+  tx = 0u;
+  ty = 1u + (li - {two_w}u);
+ }} else {{
+  tx = {last_col}u;
+  ty = 1u + (li - {left_end}u);
+ }}
+ let gx = i32(wg_id.x * {wg_w}u + tx) - 1;
+ let gy = i32(wg_id.y * 8u + ty) - 1;
+ var em = 0.0;
+ if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) {{
+  let e = abs(level(pic0(u32(gx), u32(gy))) - level(pic1(u32(gx), u32(gy))));
+  em = max(e.x, max(e.y, e.z));
+ }}
+ diff_tile[ty * {diff_w}u + tx] = em;
+}}
+",
+            two_w = 2 * diff_w,
+            left_end = 2 * diff_w + 8,
+            last_col = diff_w - 1,
+        )
+        + &preload_warp_coarse_w(wg_w)
+        + &format!(
+            "{{
 let max_c = vec2<i32>(i32((p.w + 7u) / 8u) - 1, i32((p.h + 7u) / 8u) - 1);
-let c_lo = clamp(vec2<i32>(floor((vec2<f32>(wg_id.xy * 8u) + 0.5) * 0.125 - 0.5 + 0.5)) - 1, vec2<i32>(0), max_c);
-let c_hi = clamp(vec2<i32>(floor((vec2<f32>(wg_id.xy * 8u + 7u) + 0.5) * 0.125 - 0.5 + 0.5)) + 1, vec2<i32>(0), max_c);
+let c_lo = clamp(vec2<i32>(floor((vec2<f32>(vec2<u32>(wg_id.x * {wg_w}u, wg_id.y * 8u)) + 0.5) * 0.125 - 0.5 + 0.5)) - 1, vec2<i32>(0), max_c);
+let c_hi = clamp(vec2<i32>(floor((vec2<f32>(vec2<u32>(wg_id.x * {wg_w}u + {wg_w_m1}u, wg_id.y * 8u + 7u)) + 0.5) * 0.125 - 0.5 + 0.5)) + 1, vec2<i32>(0), max_c);
 let cw_b = c_hi.x - c_lo.x + 1;
 let cnt = u32(cw_b * (c_hi.y - c_lo.y + 1));
-if (li == 0u) { sm_cell_box = vec3<i32>(c_lo.x, c_lo.y, cw_b); }
-if (li < cnt) {
+if (li == 0u) {{ sm_cell_box = vec3<i32>(c_lo.x, c_lo.y, cw_b); }}
+if (li < cnt) {{
  let cx = c_lo.x + i32(li) % cw_b;
  let cy = c_lo.y + i32(li) / cw_b;
  sm_cell[li] = fit[u32(cy * i32(p.pw / 8u) + cx) * 4u + 1u].zw;
-}
-}
-if ((p.hold & 1u) != 0u) {
+}}
+}}
+if ((p.hold & 1u) != 0u) {{
 let max_h = vec2<i32>(i32((p.w + 31u) / 32u) - 1, i32((p.h + 31u) / 32u) - 1);
-let h_lo = clamp(vec2<i32>(floor((vec2<f32>(wg_id.xy * 8u) + 0.5) * 0.03125 - 0.5 + 0.5)) - 1, vec2<i32>(0), max_h);
-let h_hi = clamp(vec2<i32>(floor((vec2<f32>(wg_id.xy * 8u + 7u) + 0.5) * 0.03125 - 0.5 + 0.5)) + 1, vec2<i32>(0), max_h);
+let h_lo = clamp(vec2<i32>(floor((vec2<f32>(vec2<u32>(wg_id.x * {wg_w}u, wg_id.y * 8u)) + 0.5) * 0.03125 - 0.5 + 0.5)) - 1, vec2<i32>(0), max_h);
+let h_hi = clamp(vec2<i32>(floor((vec2<f32>(vec2<u32>(wg_id.x * {wg_w}u + {wg_w_m1}u, wg_id.y * 8u + 7u)) + 0.5) * 0.03125 - 0.5 + 0.5)) + 1, vec2<i32>(0), max_h);
 let hw_b = h_hi.x - h_lo.x + 1;
 let cnt = u32(hw_b * (h_hi.y - h_lo.y + 1));
-if (li == 0u) { sm_held_box = vec3<i32>(h_lo.x, h_lo.y, hw_b); }
-if (li < cnt) {
+if (li == 0u) {{ sm_held_box = vec3<i32>(h_lo.x, h_lo.y, hw_b); }}
+if (li < cnt) {{
  let hx = h_lo.x + i32(li) % hw_b;
  let hy = h_lo.y + i32(li) / hw_b;
  sm_held[li] = hold[u32(hy * i32(p.pw / 32u) + hx)].zw;
-}
-}
+}}
+}}
 workgroupBarrier();
-"
+",
+            wg_w_m1 = wg_w - 1,
+        )
         + guard_px
         + &warps("id.x", "id.y")
-        + "let rife = nc4(w0 * m) + nc4(w1 * (1.0 - m));
+        + &format!(
+            "let rife = nc4(w0 * m) + nc4(w1 * (1.0 - m));
 var wg = 0.0;
 let mv = sqrt(max(nc(fl.x * fl.x) + nc(fl.y * fl.y), nc(fl.z * fl.z) + nc(fl.w * fl.w)));
 let u = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
-if (u < 1.0) {
+if (u < 1.0) {{
 var d = 0.0;
-for (var dy = 0u; dy < 3u; dy++) {
-let row = (l.y + dy) * 10u + l.x;
+for (var dy = 0u; dy < 3u; dy++) {{
+let row = (l.y + dy) * {diff_w}u + l.x;
 d = max(d, max(diff_tile[row], max(diff_tile[row + 1u], diff_tile[row + 2u])));
-}
+}}
 let t = clamp((d - 1.0) / 2.0, 0.0, 1.0);
 wg = nc((1.0 - nc(nc(t * t) * (3.0 - 2.0 * t))) * (1.0 - nc(nc(u * u) * (3.0 - 2.0 * u))));
-}
-let a = pic0(id.x, id.y);
+}}
+"
+        )
+        + "let a = p0_self;
 var o = rife;
 if (wg > 0.0) {
-let b = pic1(id.x, id.y);
+let b = p1_self;
 o = nc4(rife * (1.0 - wg)) + nc4(mix4(a, b, p.t) * wg);
 }
 let eq = cells(px, py);
@@ -1073,7 +1283,7 @@ n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
 }
 }
 let fr = nc(clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock);
-if (fr > 0.0) { o = nc4(o * (1.0 - fr)) + nc4(mix4(a, pic1(id.x, id.y), p.t) * fr); }
+if (fr > 0.0) { o = nc4(o * (1.0 - fr)) + nc4(mix4(a, p1_self, p.t) * fr); }
 }
 let h = max(clamp(nc((hs.x - 0.34) * 10.0), 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
 if (h > 0.0) { o = nc4(o * (1.0 - h)) + nc4(a * h); }
@@ -1120,15 +1330,17 @@ pub fn final_420_wgsl() -> String {
     final_impl(true)
 }
 
-/// The twelve passes: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420.
-pub fn passes() -> [(String, String); 12] {
+/// The seventeen passes: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420, input 1..=4 padded to 32 B, colour_yuv_head0.
+pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
-    v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl(i))));
+    v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
     v.push(("final".into(), final_wgsl()));
     v.push(("fit".into(), fit_wgsl()));
     v.push(("hold".into(), hold_wgsl()));
     v.push(("close".into(), close_wgsl()));
     v.push(("colour_yuv".into(), colour_yuv_wgsl()));
     v.push(("final_420".into(), final_420_wgsl()));
-    v.try_into().unwrap()
+    v.extend((1..5).map(|i| (format!("input{i}_p32"), input_wgsl_mode(i, true))));
+    v.push(("colour_yuv_head0".into(), colour_yuv_head0_wgsl()));
+    v
 }

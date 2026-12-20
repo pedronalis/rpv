@@ -20,9 +20,9 @@ use rpv_image_vk::production::DeviceOwner;
 use serde_json::Value;
 use std::{ops::Range, path::Path, sync::Arc};
 
-/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420
-/// (`rife_wgsl::passes`).
-static PASSES: [&[u8]; 12] = [
+/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420,
+/// input 1..=4 padded to 32 B, colour_yuv_head0 (`rife_wgsl::passes`).
+static PASSES: [&[u8]; 17] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -35,6 +35,11 @@ static PASSES: [&[u8]; 12] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-close.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_420.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv_head0.spv.z")),
 ];
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, `ten` and `uv` for
@@ -42,6 +47,8 @@ const BINDINGS: u32 = 12;
 const PUSH_BYTES: usize = 44;
 /// `colour_yuv` push constants: 8 shared `HEADER` words + `cx`, `cy`, `scale`, `unit`.
 const PUSH_BYTES_YUV: usize = 48;
+/// `colour_yuv_head0` push constants: `PUSH_BYTES_YUV` + `w_off`, `b_off`, `out_scale`, `slope`.
+const PUSH_BYTES_YUV_HEAD0: usize = 64;
 
 /// Build-time/runner options for [`Rife`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,9 +422,19 @@ pub(crate) enum Step {
 
 /// The steps for a head of `head` steps and blocks of `blocks` steps, and how many of them a pushed picture alone
 /// runs (colour, head); the rest is the pair.
+#[cfg(test)]
 pub(crate) fn step_list(head: usize, blocks: [usize; 5], hold: bool) -> (Vec<Step>, usize) {
+    step_list_from(0, head, blocks, hold)
+}
+
+pub(crate) fn step_list_from(
+    head_start: usize,
+    head: usize,
+    blocks: [usize; 5],
+    hold: bool,
+) -> (Vec<Step>, usize) {
     let mut v = vec![Step::Pass(0)];
-    v.extend((0..head).map(Step::Head));
+    v.extend((head_start..head).map(Step::Head));
     let push = v.len();
     for (i, &n) in blocks.iter().enumerate() {
         v.push(Step::Pass(1 + i));
@@ -443,7 +460,9 @@ struct YuvInputPass {
     next: [usize; 2],
     pending_views: Option<[vk::ImageView; 2]>,
     pending_layout: vk::ImageLayout,
-    push: [u8; PUSH_BYTES_YUV],
+    push: [u8; PUSH_BYTES_YUV_HEAD0],
+    push_len: usize,
+    groups: [u32; 3],
 }
 
 impl Drop for YuvInputPass {
@@ -508,6 +527,7 @@ pub struct Rife {
     /// Per pass (`0..=8`), one set per slot of the newest picture (`[0]` unused when `fused_frame_in`).
     sets: Vec<[vk::DescriptorSet; 2]>,
     yuv_in: Option<YuvInputPass>,
+    head_start: usize,
     fused_frame_out: bool,
     ten: bool,
     groups: Vec<[u32; 3]>,
@@ -677,6 +697,7 @@ impl Rife {
         }
 
         let mut block_preps = Vec::with_capacity(5);
+        let mut block_pad32 = [false; 5];
         for (i, &s) in SCALES.iter().enumerate() {
             let (gw, gh) = (pw / s, ph / s);
             let mut model = load(&parts[1 + i])?;
@@ -686,17 +707,21 @@ impl Rife {
             } else {
                 208
             };
-            let prep = Plan::prepare(&*owner, &model, [gw, gh], Precision::Int8, budget, false)?;
+            let prep =
+                Plan::prepare_pad32(&*owner, &model, [gw, gh], Precision::Int8, budget, false)?;
             let cin = rife_wgsl::kinds(i).len() as u32;
+            let input_cin = if prep.pad_input_32 { 32 } else { cin };
             if !prep.input_packed
                 || prep.input_shape != [cin, gh, gw]
-                || prep.layout.buffer_bytes[prep.layout.packed_of[0]] != u64::from(gw * gh * cin)
+                || prep.layout.buffer_bytes[prep.layout.packed_of[0]]
+                    != u64::from(gw * gh * input_cin)
                 || prep.output_size != [expected_cout, gh / 4 + 1, gw / 4 + 1]
             {
                 return Err(inv(format!(
                     "block {i}: plan shapes differ from the passes"
                 )));
             }
+            block_pad32[i] = prep.pad_input_32;
             block_preps.push(prep);
         }
 
@@ -863,17 +888,56 @@ impl Rife {
             }
         }
 
+        let unfused_head =
+            std::env::var_os("RPV_RIFE_UNFUSED_HEAD").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let head_has_scratch = |idx: usize| head_scratch.iter().any(|&(s_idx, _)| s_idx == idx);
+        let can_fuse_head0 = options.fused_frame_in
+            && !unfused_head
+            && head_prep.generic == 0
+            && matches!(
+                head_model.nodes.first().map(|n| &n.op),
+                Some(crate::Op::Conv2d {
+                    cin: 3,
+                    cout: 16,
+                    k: 3,
+                    stride: 2,
+                    pad: 1,
+                    dilation: 1,
+                    groups: 1
+                })
+            )
+            && matches!(
+                head_model.nodes.get(1).map(|n| &n.op),
+                Some(crate::Op::Act(crate::Activation::Lrelu(_)))
+            )
+            && head_prep.step_count() >= 3
+            && head_prep.step_src_buf(1).is_none()
+            && head_prep.step_pdst_and_conv_push(0).is_some_and(
+                |(dst_idx, [w_off, b_off, _, _])| {
+                    head_has_scratch(dst_idx) && w_off.is_multiple_of(4) && b_off.is_multiple_of(4)
+                },
+            );
+        let head_start = usize::from(can_fuse_head0);
+
         let scratch = Arc::new(scratch);
         let head_wt = owned_weights.bufs.remove(0);
+        let head_wt_buf = head_wt.0;
         let mut head_bindings =
             vec![[vk::Buffer::null(); 2]; head_prep.layout.buffer_bytes.len() + 1];
-        head_bindings[head_prep.weights] = [head_wt.0, head_wt.0];
+        head_bindings[head_prep.weights] = [head_wt_buf, head_wt_buf];
         head_bindings[head_in_idx] = [rife_bufs.bufs[RGB].0, rife_bufs.bufs[RGB + 1].0];
         head_bindings[head_prep.output_idx] = [rife_bufs.bufs[FEAT].0, rife_bufs.bufs[FEAT + 1].0];
         for (slot, &(idx, _)) in head_scratch.iter().enumerate() {
             let b = scratch.buffer(slot);
             head_bindings[idx] = [b, b];
         }
+        let head0_meta = if can_fuse_head0 {
+            head_prep
+                .step_pdst_and_conv_push(0)
+                .map(|(dst_idx, push4)| (head_bindings[dst_idx][0], push4))
+        } else {
+            None
+        };
         let head = Plan::finalize(
             owner.clone(),
             bank.clone(),
@@ -931,8 +995,12 @@ impl Rife {
             head.steps(),
             blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
         );
-        let (steps, push_steps) =
-            step_list(head_steps, block_steps.try_into().unwrap(), options.hold);
+        let (steps, push_steps) = step_list_from(
+            head_start,
+            head_steps,
+            block_steps.try_into().unwrap(),
+            options.hold,
+        );
         let g = |a: u32, b: u32| [a.div_ceil(8), b.div_ceil(8), 1];
 
         let mut r = Rife {
@@ -946,12 +1014,17 @@ impl Rife {
             pool: vk::DescriptorPool::null(),
             sets: Vec::with_capacity(10),
             yuv_in: None,
+            head_start,
             fused_frame_out,
             ten: false,
             groups: std::iter::once(g(pw, ph))
                 .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
                 .chain([
-                    g(w, h),
+                    if fused_frame_out {
+                        [w.div_ceil(16), h.div_ceil(8), 1]
+                    } else {
+                        g(w, h)
+                    },
                     [pw / 8, ph / 8, 1],
                     g(pw / 32, ph / 32),
                     g(pw / 32, ph / 32),
@@ -993,6 +1066,7 @@ impl Rife {
             for (pass, &code) in PASSES.iter().enumerate().take(10usize) {
                 let selected = match pass {
                     0 if options.fused_frame_in => None,
+                    p @ 2..=5 if block_pad32[p - 1] => Some(PASSES[10 + p]),
                     6 if fused_frame_out => Some(PASSES[11]),
                     8 | 9 if !options.hold => None,
                     _ => Some(code),
@@ -1090,7 +1164,7 @@ impl Rife {
             if options.fused_frame_in {
                 let image = vk::DescriptorType::SAMPLED_IMAGE;
                 let storage = vk::DescriptorType::STORAGE_BUFFER;
-                let yuv_bindings = [
+                let mut yuv_bindings = vec![
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(0)
                         .descriptor_type(image)
@@ -1101,16 +1175,42 @@ impl Rife {
                         .descriptor_type(image)
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                ];
+                if head0_meta.is_some() {
+                    yuv_bindings.extend([
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(2)
+                            .descriptor_type(storage)
+                            .descriptor_count(1)
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(3)
+                            .descriptor_type(storage)
+                            .descriptor_count(1)
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    ]);
+                }
+                yuv_bindings.push(
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(10)
                         .descriptor_type(storage)
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::COMPUTE),
-                ];
+                );
                 let set_layout = d.create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&yuv_bindings),
                     None,
                 )?;
+                let push_len = if head0_meta.is_some() {
+                    PUSH_BYTES_YUV_HEAD0
+                } else {
+                    PUSH_BYTES_YUV
+                };
+                let groups = if head0_meta.is_some() {
+                    [(pw / 2).div_ceil(16), (ph / 2).div_ceil(8), 1]
+                } else {
+                    [pw.div_ceil(8), ph.div_ceil(8), 1]
+                };
                 let mut yuv = YuvInputPass {
                     owner: owner.clone(),
                     pipeline: vk::Pipeline::null(),
@@ -1121,18 +1221,31 @@ impl Rife {
                     next: [0; 2],
                     pending_views: None,
                     pending_layout: vk::ImageLayout::GENERAL,
-                    push: [0u8; PUSH_BYTES_YUV],
+                    push: [0u8; PUSH_BYTES_YUV_HEAD0],
+                    push_len,
+                    groups,
                 };
                 yuv.push[..32].copy_from_slice(&r.push[..32]);
+                if let Some((_, push4)) = head0_meta {
+                    for (i, &w) in push4.iter().enumerate() {
+                        yuv.push[PUSH_BYTES_YUV + 4 * i..PUSH_BYTES_YUV + 4 * (i + 1)]
+                            .copy_from_slice(&w.to_le_bytes());
+                    }
+                }
                 yuv.layout = d.create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
                         .set_layouts(&[yuv.set_layout])
                         .push_constant_ranges(&[vk::PushConstantRange::default()
                             .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                            .size(PUSH_BYTES_YUV as u32)]),
+                            .size(push_len as u32)]),
                     None,
                 )?;
-                let yuv_words = crate::decode_spv(PASSES[10])?;
+                let pass_spv = if head0_meta.is_some() {
+                    PASSES[16]
+                } else {
+                    PASSES[10]
+                };
+                let yuv_words = crate::decode_spv(pass_spv)?;
                 yuv.pipeline = rpv_image_vk::production::compile_compute_pipelines_cached(
                     &*r.owner,
                     &[rpv_image_vk::production::ComputePipelineSpec {
@@ -1145,6 +1258,7 @@ impl Rife {
                     false,
                 )?[0];
                 let yuv_sets = 2 * FRAME_IN_SETS as u32;
+                let storage_per_set = if head0_meta.is_some() { 3 } else { 1 };
                 yuv.pool = d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .max_sets(yuv_sets)
@@ -1154,7 +1268,7 @@ impl Rife {
                                 .descriptor_count(2 * yuv_sets),
                             vk::DescriptorPoolSize::default()
                                 .ty(storage)
-                                .descriptor_count(yuv_sets),
+                                .descriptor_count(storage_per_set * yuv_sets),
                         ]),
                     None,
                 )?;
@@ -1165,16 +1279,42 @@ impl Rife {
                 )?;
                 let mut it = alloc.into_iter();
                 for (k, slot_sets) in yuv.sets.iter_mut().enumerate() {
-                    let info = [vk::DescriptorBufferInfo::default()
+                    let info_rgb = [vk::DescriptorBufferInfo::default()
                         .buffer(r.buffers[RGB + k].0)
                         .range(vk::WHOLE_SIZE)];
+                    let info_wt = [vk::DescriptorBufferInfo::default()
+                        .buffer(head_wt_buf)
+                        .range(vk::WHOLE_SIZE)];
+                    let info_head0 = head0_meta.map(|(buf, _)| {
+                        [vk::DescriptorBufferInfo::default()
+                            .buffer(buf)
+                            .range(vk::WHOLE_SIZE)]
+                    });
                     for s in slot_sets.iter_mut() {
                         *s = it.next().unwrap();
-                        let w = [vk::WriteDescriptorSet::default()
-                            .dst_set(*s)
-                            .dst_binding(10)
-                            .descriptor_type(storage)
-                            .buffer_info(&info)];
+                        let mut w = vec![
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(*s)
+                                .dst_binding(10)
+                                .descriptor_type(storage)
+                                .buffer_info(&info_rgb),
+                        ];
+                        if let Some(ref info_h0) = info_head0 {
+                            w.push(
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(*s)
+                                    .dst_binding(2)
+                                    .descriptor_type(storage)
+                                    .buffer_info(&info_wt),
+                            );
+                            w.push(
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(*s)
+                                    .dst_binding(3)
+                                    .descriptor_type(storage)
+                                    .buffer_info(info_h0),
+                            );
+                        }
                         d.update_descriptor_sets(&w, &[]);
                     }
                 }
@@ -1323,7 +1463,8 @@ impl Rife {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let (steps, push_steps) = step_list(self.head.steps(), block_steps, self.hold());
+        let (steps, push_steps) =
+            step_list_from(self.head_start, self.head.steps(), block_steps, self.hold());
         self.steps = steps;
         self.push_steps = push_steps;
         Ok(())
@@ -1573,9 +1714,9 @@ impl Rife {
                             yuv.layout,
                             vk::ShaderStageFlags::COMPUTE,
                             0,
-                            &yuv.push,
+                            &yuv.push[..yuv.push_len],
                         );
-                        let [x, y, z] = self.groups[0];
+                        let [x, y, z] = yuv.groups;
                         d.cmd_dispatch(cb, x, y, z);
                     }
                     Step::Pass(p) => {

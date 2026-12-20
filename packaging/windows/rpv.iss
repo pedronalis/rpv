@@ -42,7 +42,8 @@ Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 [Files]
 Source: "{#Stage}\rpv.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#Stage}\models\*"; DestDir: "{app}\share\rpv\models"; Flags: ignoreversion recursesubdirs createallsubdirs
-; The tested defaults; a config the person already has is never replaced.
+; Refresh the packaged base on upgrade and leave the user's overrides intact.
+Source: "{#Stage}\rpv.conf"; DestDir: "{app}\share\rpv"; Flags: ignoreversion
 Source: "{#Stage}\rpv.conf"; DestDir: "{userappdata}\rpv"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [InstallDelete]
@@ -71,7 +72,7 @@ Root: HKA; Subkey: "Software\rpv\Capabilities"; ValueType: string; ValueName: "A
 Root: HKA; Subkey: "Software\rpv\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "rpv"
 Root: HKA; Subkey: "Software\rpv\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\bin\rpv.exe,0"
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "rpv"; ValueData: "Software\rpv\Capabilities"; Flags: uninsdeletevalue
-#emit Ext(".mkv") + Ext(".webm") + Ext(".mp4") + Ext(".m4v") + Ext(".mov") + Ext(".avi") + Ext(".wmv") + Ext(".asf") + Ext(".flv") + Ext(".ogv") + Ext(".ts") + Ext(".m2ts") + Ext(".mts") + Ext(".mpg") + Ext(".mpeg") + Ext(".vob")
+#emit Ext(".mkv") + Ext(".mp4") + Ext(".m4v") + Ext(".avi") + Ext(".mov") + Ext(".webm") + Ext(".ts") + Ext(".m2ts") + Ext(".mts") + Ext(".mpg") + Ext(".mpeg") + Ext(".vob") + Ext(".wmv") + Ext(".asf") + Ext(".flv") + Ext(".ogv") + Ext(".mka") + Ext(".mp3") + Ext(".flac") + Ext(".ogg") + Ext(".oga") + Ext(".opus") + Ext(".m4a") + Ext(".m4b") + Ext(".aac") + Ext(".wav") + Ext(".ape") + Ext(".wv") + Ext(".tta") + Ext(".dsf") + Ext(".dff") + Ext(".amr") + Ext(".awb") + Ext(".wma") + Ext(".aif") + Ext(".aiff") + Ext(".ac3") + Ext(".dts") + Ext(".mp2") + Ext(".3gp") + Ext(".eac3")
 
 [Code]
 var

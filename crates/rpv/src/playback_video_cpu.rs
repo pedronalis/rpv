@@ -17,11 +17,47 @@ trait Native: VideoDecoder {
     /// later frame at or before it replaces need not be output.
     fn set_seek_target(&mut self, _target: Option<i64>) {}
 }
+struct Mjpeg(Option<VideoFrame>);
+impl Native for Mjpeg {}
+impl VideoDecoder for Mjpeg {
+    fn send(&mut self, packet: &Packet) -> Result<()> {
+        if !packet.data.starts_with(&[0xff, 0xd8]) {
+            return Err(Error::Invalid("MJPEG packet has no JPEG header".into()));
+        }
+        let mut frame = rpv_still::mjpeg(&packet.data)?;
+        frame.pts = packet.pts.or(packet.dts).unwrap_or_default();
+        self.0 = Some(frame);
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<Option<VideoFrame>> {
+        Ok(self.0.take())
+    }
+    fn flush(&mut self) {
+        self.0 = None
+    }
+}
 impl Native for rpv_vp8::Decoder {}
 impl Native for rpv_theora::Decoder {}
 impl Native for rpv_prores::Decoder {}
 impl Native for rpv_dnxhd::Decoder {}
-impl Native for rpv_vp9sw::Decoder {}
+impl Native for rpv_vp9sw::Decoder {
+    fn finish(&mut self) -> Result<()> {
+        self.drain()
+    }
+    fn error_delay(&self) -> usize {
+        VP9_SEEK_THREADS + 2
+    }
+    fn set_seeking(&mut self, seeking: bool) {
+        self.set_threads(if seeking {
+            VP9_SEEK_THREADS
+        } else {
+            VP9_THREADS
+        });
+    }
+    fn set_seek_target(&mut self, target: Option<i64>) {
+        rpv_vp9sw::Decoder::set_seek_target(self, target);
+    }
+}
 impl Native for rpv_av1sw::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
@@ -29,7 +65,17 @@ impl Native for rpv_av1sw::Decoder {
     /// Up to `threads` reconstruction jobs run concurrently before the oldest is joined;
     /// surfacing a worker error can lag by at most `threads + 1` packets.
     fn error_delay(&self) -> usize {
-        self.threads() + 1
+        AV1_SEEK_THREADS + 2
+    }
+    fn set_seeking(&mut self, seeking: bool) {
+        self.set_threads(if seeking {
+            AV1_SEEK_THREADS
+        } else {
+            AV1_THREADS
+        });
+    }
+    fn set_seek_target(&mut self, target: Option<i64>) {
+        rpv_av1sw::Decoder::set_seek_target(self, target);
     }
 }
 impl Native for rpv_h264sw::Decoder {
@@ -206,12 +252,19 @@ impl Native for HevcBatch {
         };
         let _ = self.inner.set_threads(threads);
     }
+    fn set_seek_target(&mut self, target: Option<i64>) {
+        self.inner.set_seek_target(target);
+    }
 }
 
 /// Fixed like VP9: the player must not depend on `RPV_THREADS`.
 const HEVC_THREADS: usize = 4;
 /// Extra threads while seeking toward a target in software HEVC; playback keeps 4.
 const HEVC_SEEK_THREADS: usize = 8;
+const VP9_THREADS: usize = 4;
+const VP9_SEEK_THREADS: usize = 8;
+const AV1_THREADS: usize = 4;
+const AV1_SEEK_THREADS: usize = 8;
 /// Frame threads of `rpv-h264sw`: the Hi10p real-time acceptance (77 fps on
 /// a 1440x1080 episode) was measured with 4; the output equals one thread.
 const H264_THREADS: usize = 4;
@@ -258,8 +311,11 @@ impl Software {
     }
     pub fn new(info: &StreamInfo) -> Result<Self> {
         let decoder: Box<dyn Native> = match &info.codec {
+            Codec::Other(codec) if codec == "mjpeg" => Box::new(Mjpeg(None)),
             Codec::Vp8 => Box::new(rpv_vp8::Decoder::new()),
-            Codec::Mpeg1 | Codec::Mpeg2 => Box::new(rpv_mpeg2v::Decoder::new()),
+            Codec::Mpeg1 | Codec::Mpeg2 => {
+                Box::new(rpv_mpeg2v::Decoder::with_time_base(info.time_base))
+            }
             Codec::Mpeg4Asp => Box::new(rpv_mpeg4v::Decoder::new()),
             Codec::Theora => match rpv_theora::Decoder::new(&info.extradata) {
                 Ok(d) => Box::new(d),
@@ -279,7 +335,7 @@ impl Software {
             Codec::ProRes => Box::new(rpv_prores::Decoder::new()),
             Codec::Vp9 => {
                 let mut decoder = rpv_vp9sw::Decoder::new();
-                decoder.set_threads(4);
+                decoder.set_threads(VP9_THREADS);
                 Box::new(decoder)
             }
             // Progressive 4:2:0/4:2:2/4:4:4 8/10 bit; interlaced or other
@@ -302,13 +358,14 @@ impl Software {
             },
             Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
                 Ok(mut d) => {
-                    d.set_threads(4);
+                    d.set_threads(AV1_THREADS);
                     Box::new(d)
                 }
                 Err(Error::Unsupported(reason)) => return Self::refused(info, &reason),
                 Err(e) => return Err(e),
             },
             Codec::Other(name) if name == "dnxhd" => Box::new(rpv_dnxhd::Decoder::new()),
+            Codec::Other(name) if name == "flv1" => Box::new(rpv_mpeg4v::Decoder::spark()),
             Codec::Other(name) if matches!(name.as_str(), "h263" | "h263p") => {
                 Box::new(rpv_mpeg4v::Decoder::new())
             }

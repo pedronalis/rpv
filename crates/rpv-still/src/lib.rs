@@ -130,28 +130,85 @@ impl Image {
 /// Area-average downscale of `size`-byte pixels from `sw` x `sh` to `dw` x `dh`.
 fn shrink(data: &[u8], sw: usize, sh: usize, size: usize, dw: usize, dh: usize) -> Vec<u8> {
     let span = |o: usize, s: usize, d: usize| (o * s / d, ((o + 1) * s / d).max(o * s / d + 1));
-    // Horizontal pass into u32 sums with their counts, then vertical.
-    let mut rows = vec![0u32; dw * sh * size];
-    let mut counts = vec![0u32; dw];
-    for (ox, count) in counts.iter_mut().enumerate() {
-        let (x0, x1) = span(ox, sw, dw);
-        *count = (x1 - x0) as u32;
-        for y in 0..sh {
-            for x in x0..x1 {
-                for c in 0..size {
-                    rows[(y * dw + ox) * size + c] += u32::from(data[(y * sw + x) * size + c]);
-                }
-            }
-        }
-    }
+    let x_spans: Vec<(usize, usize)> = (0..dw).map(|ox| span(ox, sw, dw)).collect();
+    let mut acc = vec![0u32; dw * size];
     let mut out = vec![0u8; dw * dh * size];
+    let row_stride = sw * size;
     for oy in 0..dh {
         let (y0, y1) = span(oy, sh, dh);
-        for ox in 0..dw {
-            let n = counts[ox] * (y1 - y0) as u32;
-            for c in 0..size {
-                let sum: u32 = (y0..y1).map(|y| rows[(y * dw + ox) * size + c]).sum();
-                out[(oy * dw + ox) * size + c] = ((sum + n / 2) / n) as u8;
+        let yh = (y1 - y0) as u32;
+        acc.fill(0);
+        match size {
+            1 => {
+                for y in y0..y1 {
+                    let src_row = &data[y * row_stride..(y + 1) * row_stride];
+                    for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
+                        let mut sum = 0u32;
+                        for &px in &src_row[x0..x1] {
+                            sum += u32::from(px);
+                        }
+                        acc[ox] += sum;
+                    }
+                }
+                let out_row = &mut out[oy * dw..(oy + 1) * dw];
+                for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let n = (x1 - x0) as u32 * yh;
+                    out_row[ox] = ((acc[ox] + n / 2) / n) as u8;
+                }
+            }
+            4 => {
+                for y in y0..y1 {
+                    let src_row = &data[y * row_stride..(y + 1) * row_stride];
+                    for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
+                        let (mut s0, mut s1, mut s2, mut s3) = (0u32, 0u32, 0u32, 0u32);
+                        for px in src_row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                            s0 += u32::from(px[0]);
+                            s1 += u32::from(px[1]);
+                            s2 += u32::from(px[2]);
+                            s3 += u32::from(px[3]);
+                        }
+                        let dst = &mut acc[ox * 4..ox * 4 + 4];
+                        dst[0] += s0;
+                        dst[1] += s1;
+                        dst[2] += s2;
+                        dst[3] += s3;
+                    }
+                }
+                let out_row = &mut out[oy * dw * 4..(oy + 1) * dw * 4];
+                for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let n = (x1 - x0) as u32 * yh;
+                    let half = n / 2;
+                    let a = &acc[ox * 4..ox * 4 + 4];
+                    let o = &mut out_row[ox * 4..ox * 4 + 4];
+                    o[0] = ((a[0] + half) / n) as u8;
+                    o[1] = ((a[1] + half) / n) as u8;
+                    o[2] = ((a[2] + half) / n) as u8;
+                    o[3] = ((a[3] + half) / n) as u8;
+                }
+            }
+            _ => {
+                for y in y0..y1 {
+                    let src_row = &data[y * row_stride..(y + 1) * row_stride];
+                    for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
+                        let dst = &mut acc[ox * size..(ox + 1) * size];
+                        for x in x0..x1 {
+                            let px = &src_row[x * size..(x + 1) * size];
+                            for c in 0..size {
+                                dst[c] += u32::from(px[c]);
+                            }
+                        }
+                    }
+                }
+                let out_row = &mut out[oy * dw * size..(oy + 1) * dw * size];
+                for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let n = (x1 - x0) as u32 * yh;
+                    let half = n / 2;
+                    let a = &acc[ox * size..(ox + 1) * size];
+                    let o = &mut out_row[ox * size..(ox + 1) * size];
+                    for c in 0..size {
+                        o[c] = ((a[c] + half) / n) as u8;
+                    }
+                }
             }
         }
     }
@@ -171,7 +228,13 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
 /// The picture as a full-range BT.601 4:4:4 frame no larger than `max_side` on a side: the
 /// same frame format, colour description and scaling rule as `rpv_bridge::decode_picture`.
 pub fn picture(data: &[u8], max_side: u32) -> Result<VideoFrame> {
-    let image = decode(data, &Limits::default())?.fit(max_side);
+    as_frame(decode(data, &Limits::default())?.fit(max_side))
+}
+/// One independently coded Motion JPEG picture, including abbreviated AVI frames.
+pub fn mjpeg(data: &[u8]) -> Result<VideoFrame> {
+    as_frame(jpeg::mjpeg(data)?)
+}
+fn as_frame(image: Image) -> Result<VideoFrame> {
     let (width, height) = (image.width, image.height);
     let color = ColorInfo {
         matrix: 6,
@@ -201,6 +264,21 @@ pub fn picture(data: &[u8], max_side: u32) -> Result<VideoFrame> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn abbreviated_mjpeg_matches_the_complete_pixels() {
+        let original = include_bytes!("../tests/data/baseline-420.jpg");
+        let mut abbreviated = original.to_vec();
+        while let Some(i) = abbreviated.windows(2).position(|m| m == [255, 196]) {
+            let len = u16::from_be_bytes([abbreviated[i + 2], abbreviated[i + 3]]) as usize;
+            abbreviated.drain(i..i + 2 + len);
+        }
+        assert_eq!(original.len() - abbreviated.len(), 432);
+        let expected = picture(original, 16384).unwrap();
+        let actual = mjpeg(&abbreviated).unwrap();
+        for (got, want) in actual.planes.iter().zip(expected.planes) {
+            assert_eq!(got.data, want.data);
+        }
+    }
     #[test]
     fn primaries_convert_to_the_bridge_quadrant_values() {
         assert_eq!(rgb_to_ycbcr(255, 0, 0), [76, 85, 255]);
