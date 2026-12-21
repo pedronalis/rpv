@@ -335,6 +335,7 @@ pub(super) struct Decoder {
     decoded_audio_end: f64,
     // The clock can run while the display is still before the first picture.
     leading_audio: bool,
+    startup_video_probe: Option<std::path::PathBuf>,
     last_video_pts: Option<f64>,
     frame_step: f64,
     /// `cadence-dedup`: pictures pass through it before they get a place in `pending`.
@@ -542,6 +543,7 @@ impl Decoder {
             decoded_end: 0.0,
             decoded_audio_end: 0.0,
             leading_audio: false,
+            startup_video_probe: None,
             last_video_pts: None,
             frame_step: 1.0 / 24.0,
             cadence: None,

@@ -653,6 +653,53 @@ impl Gpu {
             }
         }
     }
+    /// Instantiate the first picture's pipelines without uploading or presenting that picture.
+    pub fn prepare_video_start(&mut self, frame: &Frame, allow_gentle_cleanup: bool) -> Res<()> {
+        if self.quality_enabled && frame.rotation_degrees() == 0 {
+            if let Err(error) = self.prepare_quality_start(frame, allow_gentle_cleanup) {
+                if super::quality::is_fatal_quality_error(&error) {
+                    return Err(error.into());
+                }
+                // The ordinary draw still owns the recoverable quality fallback.
+                eprintln!("rpv: intro picture preparation: {error}");
+            }
+            return Ok(());
+        }
+        self.prepare_classic_video(frame)
+    }
+
+    fn prepare_classic_video(&mut self, frame: &Frame) -> Res<()> {
+        let rotation = frame.rotation_degrees();
+        let [width, height] =
+            rpv::display_shape::rotated_dimensions([frame.width(), frame.height()], rotation);
+        let shape = frame
+            .display_shape()
+            .map(|d| rpv::display_shape::rotated_dimensions(d, rotation));
+        if self.video.as_ref().is_none_or(|v| {
+            v.width != width || v.height != height || v.shape != shape || v.rotation != rotation
+        }) {
+            self.wait_all_fences()?;
+            self.destroy_video();
+            let mut video = self.create_video(width, height)?;
+            video.shape = shape;
+            video.rotation = rotation;
+            self.video = Some(video);
+        }
+        let video = self.video.as_mut().unwrap();
+        if video
+            .composition
+            .as_ref()
+            .is_none_or(|c| c.extent != self.sc.extent || c.format != self.sc.format)
+        {
+            self.wait_all_fences()?;
+            if let Some(old) = self.video.as_mut().unwrap().composition.take() {
+                self.destroy_composition(old);
+            }
+            let composition = self.create_composition()?;
+            self.video.as_mut().unwrap().composition = Some(composition);
+        }
+        Ok(())
+    }
     pub fn draw_video(
         &mut self,
         frame: &Frame,
@@ -696,41 +743,14 @@ impl Gpu {
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         let rotation = frame.rotation_degrees();
         let [disp_w, disp_h] = rpv::display_shape::rotated_dimensions([width, height], rotation);
-        let shape = frame
-            .display_shape()
-            .map(|d| rpv::display_shape::rotated_dimensions(d, rotation));
-        // A new shape or rotation redraws the picture in another rectangle: start over as for a new size.
-        if self.video.as_ref().is_none_or(|v| {
-            v.width != disp_w || v.height != disp_h || v.shape != shape || v.rotation != rotation
-        }) {
-            self.wait_all_fences()?;
-            self.destroy_video();
-            let mut video = self.create_video(disp_w, disp_h)?;
-            video.shape = shape;
-            video.rotation = rotation;
-            self.video = Some(video);
-        }
+        self.prepare_classic_video(frame)?;
+        let shape = self.video.as_ref().unwrap().shape;
         let picture = (frame.identity(), matches!(frame, Frame::Gpu(_)));
         let upload = needs_upload(
             self.video.as_ref().unwrap().picture,
             picture,
             self.video_pts.is_none(),
         );
-        if self
-            .video
-            .as_ref()
-            .unwrap()
-            .composition
-            .as_ref()
-            .is_none_or(|c| c.extent != self.sc.extent || c.format != self.sc.format)
-        {
-            self.wait_all_fences()?;
-            if let Some(old) = self.video.as_mut().unwrap().composition.take() {
-                self.destroy_composition(old);
-            }
-            let composition = self.create_composition()?;
-            self.video.as_mut().unwrap().composition = Some(composition);
-        }
         let need_shifted = self.lock_shift.is_some()
             && self
                 .video

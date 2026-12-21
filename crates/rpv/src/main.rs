@@ -1724,10 +1724,10 @@ impl App {
         if self.paused {
             self.seek_resume_pending = false;
         }
-        // A seek in flight or initial video preroll owns the clock until it is ready.
+        // The redraw also prepares the first picture before resuming a paused introduction.
         if let Some(media) = &mut self.playback
             && media.seeking().is_none()
-            && (!self.preroll || media.leading_audio())
+            && (!self.preroll || self.paused && media.leading_audio())
         {
             media.audio.pause(self.paused);
         }
@@ -2682,7 +2682,13 @@ impl App {
         self.info_panel = None;
         self.rate = Default::default();
         self.last_picture = None;
-        playback.start_buffering().map_err(e)?;
+        if position.is_none() && !is_still {
+            playback
+                .start_buffering_with_intro_probe(&path)
+                .map_err(e)?;
+        } else {
+            playback.start_buffering().map_err(e)?;
+        }
         if let Some(mut saved) = position {
             saved.sub_idx = playback.restore_subtitle(saved.sub_idx);
             playback.subtitles_visible &= subtitles;
@@ -2874,7 +2880,11 @@ impl App {
         self.info_panel = None;
         self.rate = Default::default();
         self.last_picture = None;
-        p.start_buffering().map_err(e)?;
+        if position.is_none() && !is_still {
+            p.start_buffering_with_intro_probe(&path).map_err(e)?;
+        } else {
+            p.start_buffering().map_err(e)?;
+        }
         if let Some(cache) = rpv::grain_scan::cache_dir() {
             p.start_grain_scan(&path, cache);
         } else {
@@ -4069,8 +4079,14 @@ impl App {
                     }
                 }
             }
-            if !self.paused && !self.seek_resume_pending {
-                media.start_leading_audio();
+            if !self.paused
+                && !self.seek_resume_pending
+                && let Err(error) = media.start_leading_audio(|media, picture| {
+                    gpu.set_upscaled_master(media.upscaled_master());
+                    gpu.prepare_video_start(picture, self.settings.interp == rpv::interp::Mode::Off)
+                })
+            {
+                return self.fail(el, error);
             }
             let held = self.paused
                 || (self.preroll && !media.leading_audio())

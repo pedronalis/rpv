@@ -171,10 +171,14 @@ impl Snapshot {
     }
 }
 type CueSlot = Arc<std::sync::Mutex<Option<(u64, u64, u64, Vec<crate::subtitle::Cue>)>>>;
+enum StartupPicture {
+    Queued,
+    Probed(Frame),
+}
 enum Output {
     Cues(CueSlot),
     End(u64, Option<Duration>),
-    LeadingAudio(u64),
+    LeadingAudio(u64, Option<StartupPicture>),
     Tracks(u64, u64, Option<u32>, Option<u32>),
     Reply(u64, Result<Snapshot>),
     /// The first picture after a seek's reposition, sent once while it decodes to its target.
@@ -244,6 +248,7 @@ pub struct Playback {
     pub demux: Metadata,
     pub audio: crate::audio::AudioControl,
     leading_audio: bool,
+    startup_picture: Option<StartupPicture>,
     pub current: Option<Frame>,
     pending: VecDeque<Frame>,
     pub time_base: Rational,
@@ -383,6 +388,7 @@ impl Playback {
             },
             audio: media.audio.control(),
             leading_audio: media.leading_audio,
+            startup_picture: None,
             current: media.current.take(),
             pending: VecDeque::new(),
             time_base: media.time_base,
@@ -514,6 +520,18 @@ impl Playback {
         self.cadence_scan = open.scan;
         Ok(())
     }
+    /// Allow the worker to supply a video picture for graphics initialization before intro audio.
+    pub fn start_buffering_with_intro_probe(&mut self, path: &Path) -> Result<()> {
+        if let Some(media) = &mut self.direct
+            && self.generation == 0
+            && media.video.is_some()
+            && media.audio_index.is_some()
+        {
+            media.startup_video_probe = Some(path.to_owned());
+            self.leading_audio = false;
+        }
+        self.start_buffering()
+    }
     /// Call after preroll/restore, while the media clock is paused.
     pub fn start_buffering(&mut self) -> Result<()> {
         let Some(media) = self.direct.take() else {
@@ -572,8 +590,9 @@ impl Playback {
     fn notice(&mut self, output: Output) -> Result<()> {
         match output {
             Output::Cues(slot) => self.cue_slot = Some(slot),
-            Output::LeadingAudio(generation) if generation == self.generation => {
+            Output::LeadingAudio(generation, startup_picture) if generation == self.generation => {
                 self.leading_audio = true;
+                self.startup_picture = startup_picture;
             }
             Output::End(generation, duration) if generation == self.generation => {
                 self.eof = true;
@@ -654,10 +673,24 @@ impl Playback {
     }
     /// The audio buffer is full before the first picture. Start sound against the same clock
     /// used to select video, so that demux can continue without filling unbounded memory.
-    pub fn start_leading_audio(&mut self) {
-        if self.leading_audio && self.seeking.is_none() && self.audio.paused() {
-            self.audio.resume_after(0.0);
+    pub fn start_leading_audio<E>(
+        &mut self,
+        prepare: impl FnOnce(&Self, &Frame) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if !self.leading_audio || self.seeking.is_some() || !self.audio.paused() {
+            return Ok(());
         }
+        if let Some(picture) = &self.startup_picture {
+            let frame = match picture {
+                StartupPicture::Queued => self.current.as_ref().or_else(|| self.upcoming().next()),
+                StartupPicture::Probed(frame) => Some(frame),
+            };
+            let Some(frame) = frame else { return Ok(()) };
+            prepare(self, frame)?;
+            self.startup_picture = None;
+        }
+        self.audio.resume_after(0.0);
+        Ok(())
     }
     pub fn leading_audio(&self) -> bool {
         self.leading_audio
@@ -726,6 +759,7 @@ impl Playback {
         let was_paused = self.audio.paused();
         self.audio.hold_for_seek();
         self.leading_audio = false;
+        self.startup_picture = None;
         self.pending.clear();
         self.current = None;
         // A seek this replaces never lands: the window still settles its clock and pacing.
@@ -833,6 +867,7 @@ impl Playback {
         }
         self.audio.hold_for_seek();
         self.leading_audio = false;
+        self.startup_picture = None;
         let worker = self.worker.as_ref().unwrap();
         worker
             .cancel
@@ -1516,7 +1551,26 @@ fn decode(
             return;
         }
         if media.leading_audio && leading_audio_generation != Some(generation) {
-            if output.send(Output::LeadingAudio(generation)).is_err() {
+            let startup_picture = media.startup_video_probe.take().and_then(|path| {
+                // A new command owns the clock and its own landing picture.
+                if generation != 0 || media.current.is_some() {
+                    return None;
+                }
+                if !media.pending.is_empty() {
+                    return Some(StartupPicture::Queued);
+                }
+                video::startup_picture(
+                    &path,
+                    media.video_index,
+                    media.video.as_ref().and_then(Video::cleanup_codec),
+                    || cancel.load(std::sync::atomic::Ordering::Acquire) == media.cancel_epoch,
+                )
+                .map(StartupPicture::Probed)
+            });
+            if output
+                .send(Output::LeadingAudio(generation, startup_picture))
+                .is_err()
+            {
                 return;
             }
             leading_audio_generation = Some(generation);

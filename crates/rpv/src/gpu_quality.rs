@@ -3894,6 +3894,25 @@ impl Gpu {
         };
         Ok((key, wanted_net))
     }
+    pub(super) fn prepare_quality_start(
+        &mut self,
+        frame: &Frame,
+        allow_gentle_cleanup: bool,
+    ) -> ImageResult<()> {
+        let (mut key, net) = self.inspect_quality_key(frame, 0, allow_gentle_cleanup)?;
+        if self
+            .quality
+            .as_ref()
+            .is_some_and(|q| !key.requires_pipeline(q.pipeline.settings()))
+        {
+            return Ok(());
+        }
+        let upload = match frame {
+            Frame::Cpu(frame) => image_quality::canonical_len(frame)?,
+            Frame::Gpu(_) => 0,
+        };
+        self.rebuild_quality_for(&mut key, net, upload)
+    }
     /// Computes a full key for `frame`, advancing compression/grain ramps in display order.
     fn prepare_quality_key(
         &mut self,
@@ -5836,7 +5855,7 @@ fn is_oom(error: &rpv_image_vk::Error) -> bool {
 }
 
 /// Fatal Vulkan/guard errors (`ERROR_DEVICE_LOST`, etc.) still propagate; OOM degrades gracefully.
-fn is_fatal_quality_error(error: &rpv_image_vk::Error) -> bool {
+pub(super) fn is_fatal_quality_error(error: &rpv_image_vk::Error) -> bool {
     matches!(error, rpv_image_vk::Error::Guard(_))
         || (matches!(error, rpv_image_vk::Error::Vulkan(_)) && !is_oom(error))
 }

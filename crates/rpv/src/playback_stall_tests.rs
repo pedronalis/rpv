@@ -117,10 +117,12 @@ impl Demuxer for LeadingAudio {
     }
 }
 
+fn leading_audio_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/start-offset/start-10.mkv")
+}
+
 fn leading_audio_fixture(first_picture: i64) -> Playback {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/start-offset/start-10.mkv");
-    let mut decoder = Decoder::open(&path).unwrap();
+    let mut decoder = Decoder::open(&leading_audio_path()).unwrap();
     decoder.audio.enable_test_buffer();
     decoder.audio.pause(true);
     decoder.audio.reset(0.0);
@@ -138,7 +140,9 @@ fn a_full_audio_buffer_before_the_first_picture_can_start_playing() {
     let mut media = leading_audio_fixture(5);
     media.advance(0.0).unwrap();
     assert!(media.audio.queued_duration() > 1.9);
-    media.start_buffering().unwrap();
+    media
+        .start_buffering_with_intro_probe(&leading_audio_path())
+        .unwrap();
     until(|| {
         media.advance(0.0).unwrap();
         media.leading_audio()
@@ -146,7 +150,30 @@ fn a_full_audio_buffer_before_the_first_picture_can_start_playing() {
     assert!(media.audio.paused());
     assert!(media.current.is_none());
     assert!((1.9..2.1).contains(&media.audio.queued_duration()));
-    media.start_leading_audio();
+    assert_eq!(media.next_pts(), None);
+    assert_eq!(
+        media.start_leading_audio(|_, _| Err("device lost")),
+        Err("device lost")
+    );
+    assert!(
+        media.audio.paused(),
+        "failed preparation released the audio clock"
+    );
+    let mut prepared = false;
+    media
+        .start_leading_audio(|media, frame| {
+            assert!(media.audio.paused());
+            assert!(media.current.is_none());
+            assert_eq!(media.next_pts(), None);
+            assert_eq!([frame.width(), frame.height()], [64, 48]);
+            prepared = true;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    assert!(
+        prepared,
+        "the original decode queue still had no picture to prepare"
+    );
     let mut block = [0.0_f32; 960];
     media.audio.test_fill(&mut block);
     assert!(block.iter().any(|sample| sample.abs() > 0.001));
@@ -173,7 +200,9 @@ fn a_full_audio_buffer_before_the_first_picture_can_start_playing() {
 #[test]
 fn a_short_audio_intro_and_a_seek_into_it_wait_for_the_first_picture_pts() {
     let mut media = leading_audio_fixture(1);
-    media.start_buffering().unwrap();
+    media
+        .start_buffering_with_intro_probe(&leading_audio_path())
+        .unwrap();
     until(|| {
         media.advance(0.0).unwrap();
         media.leading_audio() && media.next_pts().is_some()
@@ -181,6 +210,19 @@ fn a_short_audio_intro_and_a_seek_into_it_wait_for_the_first_picture_pts() {
     assert!(media.audio.paused());
     assert!(media.current.is_none());
     assert_eq!(media.next_pts(), Some(1.0));
+    let mut prepared = false;
+    media
+        .start_leading_audio(|media, frame| {
+            assert!(media.audio.paused());
+            assert!(media.current.is_none());
+            assert_eq!(media.audio.clock(), 0.0);
+            assert_eq!(seconds(frame.pts(), media.time_base), 1.0);
+            prepared = true;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    assert!(prepared);
+    assert!(!media.audio.paused());
     media.advance(1.0).unwrap();
     assert!(media.current.is_some());
 
@@ -194,7 +236,9 @@ fn a_short_audio_intro_and_a_seek_into_it_wait_for_the_first_picture_pts() {
     assert!(media.current.is_none());
     media.advance(media.audio.clock()).unwrap();
     assert!(media.current.is_none());
-    media.start_leading_audio();
+    media
+        .start_leading_audio::<Error>(|_, _| panic!("a seek must not prepare the startup picture"))
+        .unwrap();
     assert!(!media.audio.paused());
     assert!((0.5..0.55).contains(&media.audio.clock()));
     media.audio.pause(true);
@@ -229,14 +273,21 @@ fn a_real_file_with_leading_audio_reaches_its_first_picture() {
     }
     let baseline = std::env::var_os("RPV_PREROLL_BASELINE").is_some();
     let require_sound = std::env::var_os("RPV_PREROLL_REQUIRE_SOUND").is_some();
+    let expect_prepare = std::env::var_os("RPV_PREROLL_EXPECT_PREPARE").is_some();
     let mut decoder = Decoder::open_with(Path::new(&path), &prefs).unwrap();
-    if require_sound {
+    if require_sound || expect_prepare {
         decoder.audio.enable_test_buffer();
     }
     let mut media = Playback::from_decoder(decoder);
     media.audio.pause(true);
     media.audio.reset(0.0);
-    media.start_buffering().unwrap();
+    if expect_prepare {
+        media
+            .start_buffering_with_intro_probe(Path::new(&path))
+            .unwrap();
+    } else {
+        media.start_buffering().unwrap();
+    }
     if let Ok(target) = std::env::var("RPV_PREROLL_SEEK") {
         let target = target.parse::<f64>().unwrap();
         media.seek_async(target).unwrap();
@@ -248,22 +299,44 @@ fn a_real_file_with_leading_audio_reaches_its_first_picture() {
         assert!((media.audio.clock() - target).abs() < 0.002);
     }
     let mut block = [0.0_f32; 960];
-    if require_sound {
+    if require_sound || expect_prepare {
         until(|| {
             media.advance(media.audio.clock()).unwrap();
             media.leading_audio() && media.audio.queued_duration() > 0.05
         });
-        media.start_leading_audio();
-        media.audio.test_fill(&mut block);
+        let mut prepared = false;
+        media
+            .start_leading_audio(|media, frame| {
+                assert!(media.audio.paused());
+                assert!(media.current.is_none());
+                assert_eq!(media.audio.clock(), 0.0);
+                assert!(seconds(frame.pts(), media.time_base) > 2.0);
+                prepared = true;
+                Ok::<_, Error>(())
+            })
+            .unwrap();
         assert!(
-            block.iter().any(|sample| sample.abs() > 0.001),
+            !expect_prepare || prepared,
+            "no video preparation before intro audio"
+        );
+        media.audio.test_fill(&mut block);
+        let audible = block.iter().any(|sample| sample.abs() > 0.001);
+        // Some codecs begin with a short priming ramp. Keep REQUIRE_SOUND's immediate check.
+        let audible = audible
+            || !require_sound
+                && (1..10).any(|_| {
+                    media.audio.test_fill(&mut block);
+                    block.iter().any(|sample| sample.abs() > 0.001)
+                });
+        assert!(
+            audible,
             "leading audio samples were missing at {:.3}",
             media.audio.clock(),
         );
     }
     let started = std::time::Instant::now();
     loop {
-        if require_sound {
+        if require_sound || expect_prepare {
             media.audio.test_fill(&mut block);
         }
         let time = media.audio.clock();
@@ -287,7 +360,9 @@ fn a_real_file_with_leading_audio_reaches_its_first_picture() {
             );
             break;
         }
-        media.start_leading_audio();
+        media
+            .start_leading_audio(|_, _| Ok::<_, Error>(()))
+            .unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "first video picture missing after 8 s (clock {time:.3}, next picture {:?})",
