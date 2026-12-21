@@ -860,6 +860,15 @@ impl Playback {
             time,
         )
     }
+    /// Seeks out of calibration and restores the mute setting from before it.
+    pub fn seek_async_after_fit(&mut self, time: f64, was_muted: bool) -> Result<()> {
+        // Holding the seek flushes the old queue. Its fade must be captured while muted.
+        let result = self.seek_async(time);
+        if !was_muted && self.audio.level().1 {
+            self.audio.mute();
+        }
+        result
+    }
     /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
     fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
         if self.worker.is_none() {

@@ -121,6 +121,60 @@ fn leading_audio_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/start-offset/start-10.mkv")
 }
 
+#[test]
+fn leaving_calibration_never_plays_audio_from_before_the_seek() {
+    for was_muted in [false, true] {
+        let mut decoder = Decoder::open(&leading_audio_path()).unwrap();
+        decoder.audio = crate::audio::Audio::new(true);
+        decoder.audio.enable_test_buffer();
+        decoder.audio.reset(1.0);
+        decoder.audio.mute();
+        decoder.audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 2,
+                samples: vec![0.75; 4800],
+            },
+            1.0,
+        );
+        // The muted callback has a full ramp and old audio still queued when the seek starts.
+        let mut pcm = [0.0_f32; 960];
+        decoder.audio.test_fill(&mut pcm);
+        assert!(pcm.iter().all(|&sample| sample == 0.0));
+        assert!(decoder.audio.queued_duration() > 0.03);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        decoder.demux = Box::new(GatedDemux {
+            inner: decoder.demux,
+            entered: Some(entered_tx),
+            release: release_rx,
+        });
+        let mut media = Playback::from_decoder(decoder);
+        media.start_buffering().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let seek = media.seek_async_after_fit(0.0, was_muted);
+        media.audio.test_fill(&mut pcm);
+        release_tx.send(()).unwrap();
+        seek.unwrap();
+        assert!(media.audio.paused());
+        assert_eq!(media.audio.level().1, was_muted);
+        assert!(
+            pcm.iter().all(|&sample| sample == 0.0),
+            "queued calibration audio escaped during the seek"
+        );
+
+        until(|| {
+            media.advance(0.0).unwrap();
+            media.seeking().is_none() && media.audio.queued_duration() >= 0.01
+        });
+        assert!(media.audio.paused());
+        media.audio.resume_after(0.0);
+        media.audio.test_fill(&mut pcm);
+        assert_eq!(pcm.iter().all(|&sample| sample == 0.0), was_muted);
+    }
+}
+
 fn leading_audio_fixture(first_picture: i64) -> Playback {
     let mut decoder = Decoder::open(&leading_audio_path()).unwrap();
     decoder.audio.enable_test_buffer();

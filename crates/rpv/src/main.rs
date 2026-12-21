@@ -1695,18 +1695,32 @@ impl App {
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
         self.clear_arrow_seek();
         // The viewer's own seek ends the measuring screen where they chose.
-        self.fit_screen_off(el, false);
+        let screen = self.fit_screen.take();
         self.bg_click.clear_pending_pause();
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
         self.info_panel = None;
         self.seek_resume_pending = false;
-        if let Some(p) = &mut self.playback {
+        let time = time.max(0.0);
+        let seek = self.playback.as_mut().map(|p| {
             // An audio seek resets its clock before landing, while the cover keeps the same PTS.
             self.stable_seek_us = stable_seek_position(p, None).or(self.stable_seek_us);
-            let time = time.max(0.0);
-            if let Err(e) = p.seek_async(time) {
+            if let Some(screen) = &screen {
+                p.seek_async_after_fit(time, screen.muted)
+            } else {
+                p.seek_async(time)
+            }
+        });
+        if let Some(screen) = screen {
+            eprintln!(
+                "rpv: fit: screen off at {:.1} s, muted={}",
+                screen.since.elapsed().as_secs_f64(),
+                self.playback.as_ref().is_some_and(|p| p.audio.level().1)
+            );
+        }
+        if let Some(seek) = seek {
+            if let Err(e) = seek {
                 self.fail(el, e);
             } else {
                 eprintln!("rpv: busca={time:.3}");
@@ -2470,16 +2484,14 @@ impl App {
             gpu.set_anime_shelf(false);
             gpu.neural_new_file();
         }
-        if let (Some(screen), Some(p)) = (self.fit_screen.take(), &mut self.playback)
-            && !screen.muted
-            && p.audio.level().1
-        {
-            p.audio.mute();
-        }
+        let fit_screen = self.fit_screen.take();
         let Some(p) = self.playback.take() else {
             return;
         };
-        self.level = Some(p.audio.level());
+        let (volume, muted) = p.audio.level();
+        // Carry the viewer's setting forward while the old calibration audio stays silent.
+        let muted = muted && fit_screen.is_none_or(|screen| screen.muted);
+        self.level = Some((volume, muted));
         if let Some(gpu) = &self.gpu
             && let Err(e) = gpu.wait_idle()
         {
@@ -3296,7 +3308,7 @@ impl App {
                 || self.paused
                 || (self.speed - 1.0).abs() > 1e-3
         }) {
-            self.fit_screen_off(el, true);
+            self.fit_screen_rewind(el);
         }
         if let (Some(screen), Some(gpu)) = (&mut self.fit_screen, &mut self.gpu) {
             screen.sample(Instant::now(), || {
@@ -3389,29 +3401,14 @@ impl App {
             self.fit = None;
         }
     }
-    /// Takes the measuring screen away and gives the sound back; `back`: the video starts again
-    /// where it opened.
-    fn fit_screen_off(&mut self, el: &ActiveEventLoop, back: bool) {
-        let Some(screen) = self.fit_screen.take() else {
+    /// Ends calibration by seeking back to where the file opened.
+    fn fit_screen_rewind(&mut self, el: &ActiveEventLoop) {
+        let Some(start) = self.fit_screen.as_ref().map(|s| s.start) else {
             return;
         };
-        // The sound comes back only if the screen took it and the viewer has not since.
-        if let Some(p) = &mut self.playback
-            && !screen.muted
-            && p.audio.level().1
-        {
-            p.audio.mute();
-        }
-        eprintln!(
-            "rpv: fit: screen off at {:.1} s, muted={}",
-            screen.since.elapsed().as_secs_f64(),
-            self.playback.as_ref().is_some_and(|p| p.audio.level().1)
-        );
-        if back {
-            self.seek_to(el, screen.start);
-            // The line fell onto the seek bar: the bar stays a moment where it landed.
-            self.ui.visible_until = Some(Instant::now() + rpv::ui::data::IDLE);
-        }
+        self.seek_to(el, start);
+        // The line fell onto the seek bar: the bar stays a moment where it landed.
+        self.ui.visible_until = Some(Instant::now() + rpv::ui::data::IDLE);
     }
     /// Ends the fit and marks the card: the settings on now are the ones it keeps.
     fn fit_done(&mut self) {
@@ -3785,7 +3782,7 @@ impl App {
     fn at_end(&mut self, el: &ActiveEventLoop) {
         // A file shorter than the measure ended under the screen: unseen, it starts over.
         if self.fit_screen.is_some() {
-            return self.fit_screen_off(el, true);
+            return self.fit_screen_rewind(el);
         }
         let now = Instant::now();
         if let Some(countdown) = &mut self.ui.next {
