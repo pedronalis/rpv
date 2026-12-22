@@ -5,7 +5,10 @@ use super::*;
 use rpv::playback::Frame;
 use rpv_core::PixelFormat;
 use rpv_image_vk::production::DeviceOwner;
-use rpv_nn::{ChromaLayout, ColorMatrix, RifeCanvasTarget, RifeFrameIn, RifeOptions, RifePanParams, RifeYuvTarget, Transfer};
+use rpv_nn::{
+    ChromaLayout, ColorMatrix, RifeCanvasTarget, RifeFrameIn, RifeOptions, RifePanParams,
+    RifeYuvTarget, Transfer,
+};
 use rpv_vkvideo::GpuFrame;
 use rpv_vkvideo::pan_detect::{CoarseCell, PanConfig, PanDetector, PanEstimate};
 use std::collections::VecDeque;
@@ -119,7 +122,12 @@ pub(super) fn frame_spec(frame: &Frame) -> RifeSrcSpec {
         Frame::Gpu(g) => {
             let ten = g.format == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
             let depth = if ten { 10 } else { 8 };
-            let resolved = g.metadata().resolve_for(depth, g.height).metadata.color.value;
+            let resolved = g
+                .metadata()
+                .resolve_for(depth, g.height)
+                .metadata
+                .color
+                .value;
             RifeSrcSpec {
                 extent: g.extent(),
                 crop: g.crop,
@@ -515,10 +523,8 @@ fn create_planar_slot(
                     None,
                 )?;
                 let ireq = device.get_image_memory_requirements(slot.images[i]);
-                let imem_idx = memory_type(
-                    ireq.memory_type_bits,
-                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                )?;
+                let imem_idx =
+                    memory_type(ireq.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
                 slot.memories[i] = device.allocate_memory(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(ireq.size)
@@ -584,7 +590,10 @@ fn copy_cpu_frame_to_staging(
     match cpu.format {
         PixelFormat::Nv12 | PixelFormat::P010 => {
             copy_plane(0, 0)?;
-            let uv = cpu.planes.get(1).ok_or("rife planar upload: missing UV plane")?;
+            let uv = cpu
+                .planes
+                .get(1)
+                .ok_or("rife planar upload: missing UV plane")?;
             let cw = dims[1][0] as usize;
             let ch = dims[1][1] as usize;
             let row_bytes = cw * bpp;
@@ -816,52 +825,53 @@ fn create_synth_yuv_slot(
     dst_ten: bool,
     memory_type: impl Fn(u32, vk::MemoryPropertyFlags) -> Res<u32>,
 ) -> Res<SynthYuvSlot> {
-    let make = |w: u32, h: u32, fmt: vk::Format| -> Res<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
-        unsafe {
-            let img = device.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(fmt)
-                    .extent(vk::Extent3D {
-                        width: w,
-                        height: h,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let req = device.get_image_memory_requirements(img);
-            let mem = device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(memory_type(
-                        req.memory_type_bits,
-                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                    )?),
-                None,
-            )?;
-            device.bind_image_memory(img, mem, 0)?;
-            let view = device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(img)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(fmt)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(1)
-                            .layer_count(1),
-                    ),
-                None,
-            )?;
-            Ok((img, mem, view))
-        }
-    };
+    let make =
+        |w: u32, h: u32, fmt: vk::Format| -> Res<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+            unsafe {
+                let img = device.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(fmt)
+                        .extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )?;
+                let req = device.get_image_memory_requirements(img);
+                let mem = device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(memory_type(
+                            req.memory_type_bits,
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                        )?),
+                    None,
+                )?;
+                device.bind_image_memory(img, mem, 0)?;
+                let view = device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(fmt)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .level_count(1)
+                                .layer_count(1),
+                        ),
+                    None,
+                )?;
+                Ok((img, mem, view))
+            }
+        };
     let y_fmt = if dst_ten {
         vk::Format::R16_UNORM
     } else {
@@ -929,13 +939,20 @@ pub(super) enum PairStage {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum PendingSliceKind {
-    PrimeA { a_id: u64 },
+    PrimeA {
+        a_id: u64,
+    },
     Detect {
         pair: (u64, u64),
         bundled_anchor: bool,
     },
-    FinishAnchor { pair: (u64, u64) },
-    InstantHalf1 { pair: (u64, u64), t: f32 },
+    FinishAnchor {
+        pair: (u64, u64),
+    },
+    InstantHalf1 {
+        pair: (u64, u64),
+        t: f32,
+    },
 }
 
 pub(super) struct CoarseReadback {
@@ -960,8 +977,11 @@ impl CoarseReadback {
                 None,
             )?;
             let req = device.get_buffer_memory_requirements(buffer);
-            let mem_idx = memory_type(req.memory_type_bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|_| memory_type(req.memory_type_bits, host))?;
+            let mem_idx = memory_type(
+                req.memory_type_bits,
+                host | vk::MemoryPropertyFlags::HOST_CACHED,
+            )
+            .or_else(|_| memory_type(req.memory_type_bits, host))?;
             let memory = device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
@@ -1334,15 +1354,9 @@ impl CameraRife {
             .dst_access_mask(vk::AccessFlags2::HOST_READ)];
         let region = [vk::BufferCopy::default().size(bytes.min(dst.bytes))];
         unsafe {
-            device.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().memory_barriers(&pre),
-            );
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&pre));
             device.cmd_copy_buffer(cb, src, dst.buffer, &region);
-            device.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().memory_barriers(&post),
-            );
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&post));
         }
         Ok(())
     }
@@ -1382,11 +1396,7 @@ pub(super) unsafe fn resolve_pair_ep(
 }
 
 /// Helper to build `RifeYuvTarget` from two resolved pair endpoints.
-pub(super) fn yuv_target_from_pair(
-    a: &PairEp,
-    b: Option<&PairEp>,
-    dst_ten: bool,
-) -> RifeYuvTarget {
+pub(super) fn yuv_target_from_pair(a: &PairEp, b: Option<&PairEp>, dst_ten: bool) -> RifeYuvTarget {
     let (planes1, layout1, has_b) = match b {
         Some(b) => (b.views, b.layout, true),
         None => (a.views, a.layout, false),
@@ -1487,27 +1497,88 @@ mod tests {
 
     #[test]
     fn should_handover_when_not_pan_or_last_refresh() {
-        assert!(should_handover(false, 0, 6_000_000, 41_700_000, 1, None, true));
+        assert!(should_handover(
+            false, 0, 6_000_000, 41_700_000, 1, None, true
+        ));
         // Exact pacing switches at b_ns.
-        assert!(!should_handover(true, 10_000_000, 6_000_000, 41_700_000, 1, None, false));
-        assert!(should_handover(true, 36_000_000, 6_000_000, 41_700_000, 1, None, false));
+        assert!(!should_handover(
+            true, 10_000_000, 6_000_000, 41_700_000, 1, None, false
+        ));
+        assert!(should_handover(
+            true, 36_000_000, 6_000_000, 41_700_000, 1, None, false
+        ));
         // Nearest pacing switches at b_ns - interval/2 (38.7 ms).
-        assert!(!should_handover(true, 32_000_000, 6_000_000, 41_700_000, 1, Some(0), true));
-        assert!(should_handover(true, 33_000_000, 6_000_000, 41_700_000, 1, Some(0), true));
+        assert!(!should_handover(
+            true,
+            32_000_000,
+            6_000_000,
+            41_700_000,
+            1,
+            Some(0),
+            true
+        ));
+        assert!(should_handover(
+            true,
+            33_000_000,
+            6_000_000,
+            41_700_000,
+            1,
+            Some(0),
+            true
+        ));
         // Stride 2 with built_ago=0 hands over early since next synth is 2 refreshes away (12 ms).
-        assert!(!should_handover(true, 26_000_000, 6_000_000, 41_700_000, 2, Some(0), true));
-        assert!(should_handover(true, 27_000_000, 6_000_000, 41_700_000, 2, Some(0), true));
+        assert!(!should_handover(
+            true,
+            26_000_000,
+            6_000_000,
+            41_700_000,
+            2,
+            Some(0),
+            true
+        ));
+        assert!(should_handover(
+            true,
+            27_000_000,
+            6_000_000,
+            41_700_000,
+            2,
+            Some(0),
+            true
+        ));
         // Stride 2 with built_ago=1 only waits 1 refresh.
-        assert!(!should_handover(true, 32_000_000, 6_000_000, 41_700_000, 2, Some(1), true));
+        assert!(!should_handover(
+            true,
+            32_000_000,
+            6_000_000,
+            41_700_000,
+            2,
+            Some(1),
+            true
+        ));
     }
 
     #[test]
     fn plane_dims_cover_all_chroma_layouts() {
-        assert_eq!(plane_dims(ChromaLayout::Planar420, [1920, 1080]), [[1920, 1080], [960, 540], [960, 540]]);
-        assert_eq!(plane_dims(ChromaLayout::Planar422, [1920, 1080]), [[1920, 1080], [960, 1080], [960, 1080]]);
-        assert_eq!(plane_dims(ChromaLayout::Planar440, [1920, 1080]), [[1920, 1080], [1920, 540], [1920, 540]]);
-        assert_eq!(plane_dims(ChromaLayout::Planar444, [1920, 1080]), [[1920, 1080], [1920, 1080], [1920, 1080]]);
-        assert_eq!(plane_dims(ChromaLayout::Gbr, [1920, 1080]), [[1920, 1080], [1920, 1080], [1920, 1080]]);
+        assert_eq!(
+            plane_dims(ChromaLayout::Planar420, [1920, 1080]),
+            [[1920, 1080], [960, 540], [960, 540]]
+        );
+        assert_eq!(
+            plane_dims(ChromaLayout::Planar422, [1920, 1080]),
+            [[1920, 1080], [960, 1080], [960, 1080]]
+        );
+        assert_eq!(
+            plane_dims(ChromaLayout::Planar440, [1920, 1080]),
+            [[1920, 1080], [1920, 540], [1920, 540]]
+        );
+        assert_eq!(
+            plane_dims(ChromaLayout::Planar444, [1920, 1080]),
+            [[1920, 1080], [1920, 1080], [1920, 1080]]
+        );
+        assert_eq!(
+            plane_dims(ChromaLayout::Gbr, [1920, 1080]),
+            [[1920, 1080], [1920, 1080], [1920, 1080]]
+        );
     }
 
     #[test]

@@ -3699,4 +3699,3 @@ fn estimator_vectors_on_one_pair() {
         }
     }
 }
-

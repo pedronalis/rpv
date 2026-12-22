@@ -2637,8 +2637,12 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
         .unwrap_or_else(|e| panic!("{name} wgsl validate: {e:?}"));
     }
     let fc = super::rife_wgsl::final_canvas_wgsl(true);
-    let barrier_pos = fc.find("workgroupBarrier()").expect("barrier in final_canvas");
-    let ret_pos = fc.find("if (!in_canvas) { return; }").expect("in_canvas return");
+    let barrier_pos = fc
+        .find("workgroupBarrier()")
+        .expect("barrier in final_canvas");
+    let ret_pos = fc
+        .find("if (!in_canvas) { return; }")
+        .expect("in_canvas return");
     assert!(
         ret_pos > barrier_pos,
         "letterbox/oob threads must stay alive past workgroupBarrier()"
@@ -2646,12 +2650,30 @@ fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
     let hold = super::rife_wgsl::hold_wgsl();
     assert!(hold.contains("hist_bin") && hold.contains("sigma_bg"));
 
-    assert_eq!(super::rife::resolve_internal_scale([1920, 1080], 0).unwrap(), 1);
-    assert_eq!(super::rife::resolve_internal_scale([1280, 720], 0).unwrap(), 1);
-    assert_eq!(super::rife::resolve_internal_scale([2560, 1440], 0).unwrap(), 2);
-    assert_eq!(super::rife::resolve_internal_scale([3840, 2160], 0).unwrap(), 2);
-    assert_eq!(super::rife::resolve_internal_scale([3840, 2160], 1).unwrap(), 1);
-    assert_eq!(super::rife::resolve_internal_scale([1280, 720], 2).unwrap(), 2);
+    assert_eq!(
+        super::rife::resolve_internal_scale([1920, 1080], 0).unwrap(),
+        1
+    );
+    assert_eq!(
+        super::rife::resolve_internal_scale([1280, 720], 0).unwrap(),
+        1
+    );
+    assert_eq!(
+        super::rife::resolve_internal_scale([2560, 1440], 0).unwrap(),
+        2
+    );
+    assert_eq!(
+        super::rife::resolve_internal_scale([3840, 2160], 0).unwrap(),
+        2
+    );
+    assert_eq!(
+        super::rife::resolve_internal_scale([3840, 2160], 1).unwrap(),
+        1
+    );
+    assert_eq!(
+        super::rife::resolve_internal_scale([1280, 720], 2).unwrap(),
+        2
+    );
     assert!(super::rife::resolve_internal_scale([1280, 720], 3).is_err());
 
     let (steps_full, push) = super::rife::step_list_full(0, 3, [2, 1, 1, 1, 4], true, true);

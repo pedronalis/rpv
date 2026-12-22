@@ -2880,7 +2880,12 @@ impl Gpu {
         // Alone, the pairs after a drawing held on twos or threes invent three instants.
         let replays = restore_ready
             .is_none()
-            .then(|| self.quality_neural.shared_rife.as_ref().map(|s| s.rife.pair_steps()))
+            .then(|| {
+                self.quality_neural
+                    .shared_rife
+                    .as_ref()
+                    .map(|s| s.rife.pair_steps())
+            })
             .flatten();
         p.scheduler.set_replays(replays);
         Some(p as &mut dyn rpv::interp::Invented)
@@ -3377,9 +3382,7 @@ impl Gpu {
             }
             shared.rife.set_timestep(step.eighths)?;
             if step.replay {
-                shared
-                    .rife
-                    .replay(step.generation, cb, step.rife.clone())?;
+                shared.rife.replay(step.generation, cb, step.rife.clone())?;
             } else {
                 shared
                     .rife
@@ -3591,7 +3594,12 @@ impl Gpu {
                     device.free_memory(host_mem, None);
                     return Err(e.into());
                 }
-                let ptr = match device.map_memory(host_mem, 0, total_bytes, vk::MemoryMapFlags::empty()) {
+                let ptr = match device.map_memory(
+                    host_mem,
+                    0,
+                    total_bytes,
+                    vk::MemoryMapFlags::empty(),
+                ) {
                     Ok(p) => p.cast::<u8>(),
                     Err(e) => {
                         device.destroy_buffer(host_buf, None);
@@ -3626,9 +3634,15 @@ impl Gpu {
                 Ok((run_gen, finished_anchor, host_buf, host_mem, ptr))
             })();
             match res {
-                Ok((run_gen, finished_anchor, host_buf, host_mem, ptr)) => {
-                    (shared_size, run_gen, finished_anchor, total_bytes, host_buf, host_mem, ptr)
-                }
+                Ok((run_gen, finished_anchor, host_buf, host_mem, ptr)) => (
+                    shared_size,
+                    run_gen,
+                    finished_anchor,
+                    total_bytes,
+                    host_buf,
+                    host_mem,
+                    ptr,
+                ),
                 Err(e) => {
                     unsafe {
                         let _ = device.end_command_buffer(cb);
@@ -3643,7 +3657,8 @@ impl Gpu {
                 waits.push(decode_wait(g));
             }
         }
-        if let Err(e) = unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::CameraRife) } {
+        if let Err(e) = unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::CameraRife) }
+        {
             unsafe {
                 self.device.unmap_memory(host_mem);
                 self.device.destroy_buffer(host_buf, None);
@@ -3726,9 +3741,11 @@ impl Gpu {
     }
 
     pub fn camera_rife_reset(&mut self) {
-        let has_pending = self.quality_neural.slices.as_ref().is_some_and(|s| {
-            matches!(s.pending, Some((_, SliceOwner::CameraRife)))
-        });
+        let has_pending = self
+            .quality_neural
+            .slices
+            .as_ref()
+            .is_some_and(|s| matches!(s.pending, Some((_, SliceOwner::CameraRife))));
         if has_pending {
             self.wait_slices();
         }
@@ -3788,9 +3805,10 @@ impl Gpu {
                 self.quality_neural.camera_rife.engaged = false;
                 if self.paired_engaged() || rife2x || setting == rpv::interp::Mode::All {
                     // Retain `shared_rife` for `Completa` when same size.
-                    let has_pending = self.quality_neural.slices.as_ref().is_some_and(|s| {
-                        matches!(s.pending, Some((_, SliceOwner::CameraRife)))
-                    });
+                    let has_pending =
+                        self.quality_neural.slices.as_ref().is_some_and(|s| {
+                            matches!(s.pending, Some((_, SliceOwner::CameraRife)))
+                        });
                     if has_pending {
                         self.wait_slices();
                     }
@@ -3960,10 +3978,7 @@ impl Gpu {
         let Some(q) = self.quality.as_ref() else {
             return false;
         };
-        if q.saved_disabled
-            || q.dual_slot_frame.is_some()
-            || q.pipeline.shared_dual_slot(cpu)
-        {
+        if q.saved_disabled || q.dual_slot_frame.is_some() || q.pipeline.shared_dual_slot(cpu) {
             return false;
         }
         if let Frame::Gpu(g) = cand {
@@ -4172,8 +4187,8 @@ impl Gpu {
                     && cr
                         .last_pan
                         .is_none_or(|r| r.pair.map(|p| p.1) != Some(target_pair.1))));
-        let want_finish = !want_prime_or_detect
-            && cr.stage == camera_rife::PairStage::NeedFinishAnchor;
+        let want_finish =
+            !want_prime_or_detect && cr.stage == camera_rife::PairStage::NeedFinishAnchor;
         let want_half1 = !want_prime_or_detect
             && !want_finish
             && cr.stage == camera_rife::PairStage::Ready
@@ -4253,10 +4268,9 @@ impl Gpu {
                             waits.push(decode_wait(g));
                             cr.retained_gpu.push(g.clone());
                         }
-                        shared.rife.set_color(
-                            ep_a.spec.matrix,
-                            ep_a.spec.full_range,
-                        );
+                        shared
+                            .rife
+                            .set_color(ep_a.spec.matrix, ep_a.spec.full_range);
                         camera_rife::bind_rife_frame_in(
                             &mut shared.rife,
                             ep_a.views,
@@ -4267,7 +4281,9 @@ impl Gpu {
                         let (run_gen, steps) = shared.rife.push(true);
                         let push_end = steps.start + shared.rife.pair_steps().start;
                         unsafe {
-                            shared.rife.record(run_gen, cb, steps.start..push_end, None)?;
+                            shared
+                                .rife
+                                .record(run_gen, cb, steps.start..push_end, None)?;
                         }
                         cr.generation = run_gen;
                         cr.pair_a = Some(ep_a.clone());
@@ -4297,10 +4313,9 @@ impl Gpu {
                         cr.ensure_coarse_buffer(&device, &shared.rife, mem_type)?;
                         cr.active_coarse_size = shared.rife.coarse_flow_size();
                         cr.active_internal_size = shared.rife.internal_size();
-                        shared.rife.set_color(
-                            ep_b.spec.matrix,
-                            ep_b.spec.full_range,
-                        );
+                        shared
+                            .rife
+                            .set_color(ep_b.spec.matrix, ep_b.spec.full_range);
                         camera_rife::bind_rife_frame_in(
                             &mut shared.rife,
                             ep_b.views,
@@ -4445,7 +4460,9 @@ impl Gpu {
                 && (t_pred - cs.t).abs() <= 0.03
             {
                 let (_, half2) = shared.rife.instant_flow_split_steps();
-                shared.rife.record_instant_range(run_gen, cb, t_pred, half2)?;
+                shared
+                    .rife
+                    .record_instant_range(run_gen, cb, t_pred, half2)?;
             } else {
                 shared.rife.record_instant(run_gen, cb, cs.t)?;
             }
@@ -6488,11 +6505,7 @@ impl Gpu {
                 }
                 let can_reuse_blit = !reset_peak
                     && self.pending_2x.is_none()
-                    && self
-                        .quality_neural
-                        .camera_rife
-                        .last_drawn_synth_id
-                        == Some(cs.id)
+                    && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id)
                     && self
                         .quality
                         .as_ref()
@@ -6768,9 +6781,7 @@ impl Gpu {
                         (None, Some(sb)) => {
                             Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[sb], true)))
                         }
-                        (None, None) => {
-                            Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[], true)))
-                        }
+                        (None, None) => Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[], true))),
                         (Some(sa), None) if need_b || stores => {
                             Some((frame_b, raw_b, q.pick_saved_slot(raw_b, &[sa], true)))
                         }
@@ -6832,12 +6843,8 @@ impl Gpu {
                     }
                 }
                 let fresh = dual_cold || prepared_miss.is_some();
-                let reused_synth = !fresh
-                    && self
-                        .quality_neural
-                        .camera_rife
-                        .last_drawn_synth_id
-                        == Some(cs.id);
+                let reused_synth =
+                    !fresh && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id);
                 let need_encode = !reused_synth
                     || self
                         .quality
@@ -6898,9 +6905,7 @@ impl Gpu {
                             self.quality.as_mut().unwrap().pipeline.set_slot(f);
                             self.update_quality_key(&mut base_b, source_ns, false, true);
                             let r_b = self
-                                .prepare_saved_restore(
-                                    frame_b, raw_b, 1, base_b, source_ns, false,
-                                )
+                                .prepare_saved_restore(frame_b, raw_b, 1, base_b, source_ns, false)
                                 .map_err(|e| format!("dual endpoint B prepare: {e}"))?;
                             self.record_restore(cb, &r_b)?;
                             dual_restored = Some((r_a, r_b));
@@ -6946,7 +6951,9 @@ impl Gpu {
                                 && (t_pred - cs.t).abs() <= 0.03
                             {
                                 let (_, half2) = shared.rife.instant_flow_split_steps();
-                                shared.rife.record_instant_range(run_gen, cb, t_pred, half2)?;
+                                shared
+                                    .rife
+                                    .record_instant_range(run_gen, cb, t_pred, half2)?;
                                 cr.last_was_sliced = true;
                             } else {
                                 shared.rife.record_instant(run_gen, cb, cs.t)?;
@@ -7265,9 +7272,11 @@ impl Gpu {
         } else {
             let q = self.quality.as_ref().unwrap();
             match (slot_a, slot_b) {
-                (None, Some(sb)) => {
-                    Some((ep_a_pref.clone(), raw_a, q.pick_saved_slot(raw_a, &[sb], false)))
-                }
+                (None, Some(sb)) => Some((
+                    ep_a_pref.clone(),
+                    raw_a,
+                    q.pick_saved_slot(raw_a, &[sb], false),
+                )),
                 (None, None) => {
                     let kept = q.kept();
                     Some((
@@ -7276,9 +7285,11 @@ impl Gpu {
                         neural_slices::slot_for(kept, raw_a),
                     ))
                 }
-                (Some(sa), None) if need_b || stores => {
-                    Some((ep_b_pref.clone(), raw_b, q.pick_saved_slot(raw_b, &[sa], false)))
-                }
+                (Some(sa), None) if need_b || stores => Some((
+                    ep_b_pref.clone(),
+                    raw_b,
+                    q.pick_saved_slot(raw_b, &[sa], false),
+                )),
                 _ => None,
             }
         };
@@ -7960,7 +7971,12 @@ mod tests {
         );
         // Respects allow_third=false and never underflows when exclude contains 2.
         assert_eq!(
-            pick_saved_slot_for([k(1, Some(5)), k(2, Some(3)), k(3, Some(1))], 9, &[2], false),
+            pick_saved_slot_for(
+                [k(1, Some(5)), k(2, Some(3)), k(3, Some(1))],
+                9,
+                &[2],
+                false
+            ),
             1
         );
     }
@@ -8736,7 +8752,8 @@ pub fn frame_to_yuv420_bytes(frame: &Frame) -> (Vec<u8>, u32, u32) {
                     for x in 0..cw {
                         let px = if is_16 {
                             let at = y * uv.stride + (x * 2 + ch_idx) * 2;
-                            let raw = u16::from_le_bytes([uv.data[at], uv.data[at + 1]]) >> high_shift;
+                            let raw =
+                                u16::from_le_bytes([uv.data[at], uv.data[at + 1]]) >> high_shift;
                             ((f32::from(raw) * 255.0 / max_val).round()).clamp(0.0, 255.0) as u8
                         } else {
                             uv.data[y * uv.stride + x * 2 + ch_idx]

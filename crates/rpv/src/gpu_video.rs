@@ -997,9 +997,7 @@ impl Gpu {
                         false,
                     );
                 }
-                if upload
-                    && let Some((cs, frame_a, frame_b)) = cr_synth
-                {
+                if upload && let Some((cs, frame_a, frame_b)) = cr_synth {
                     let (views, _, _) =
                         self.camera_rife_synth_target_video(cb, cs, frame_a, frame_b)?;
                     let v = self.video.as_mut().unwrap();

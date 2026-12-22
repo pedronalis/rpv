@@ -294,7 +294,8 @@ impl PanDetector {
                         if lt_rem == 0 {
                             lt_rem = lt_stride;
                             lowtex_valid += 1;
-                            if mag2 < 0.25 && c.diff_mad < 1.5 && self.lowtex_still_xy.len() < 2048 {
+                            if mag2 < 0.25 && c.diff_mad < 1.5 && self.lowtex_still_xy.len() < 2048
+                            {
                                 self.lowtex_still_xy.push((x, y));
                             }
                         }
@@ -412,9 +413,8 @@ impl PanDetector {
             return out;
         }
         if self.tex_buf.len() < 16 {
-            (mad, valid_cnt, lowtex_valid) = self.scan_grid(
-                cells, gwu, ghu, cx0, cy0, inv_hx, inv_hy, 1, cell_step, 1.0,
-            );
+            (mad, valid_cnt, lowtex_valid) =
+                self.scan_grid(cells, gwu, ghu, cx0, cy0, inv_hx, inv_hy, 1, cell_step, 1.0);
             out.mad = mad;
             if valid_cnt == 0 {
                 self.reset();
@@ -757,28 +757,23 @@ impl PanDetector {
         // Guarded 6-DOF affine polish on similarity inliers -> pixel-space h_cam.
         let (mut txn, mut a11n, mut a12n, mut tyn, mut a21n, mut a22n) = (tx, s, -r, ty, r, s);
         if inl25 >= 6 {
-            let det = a00 * (a11 * a22 - a12 * a12)
-                - a01 * (a01 * a22 - a12 * a02)
+            let det = a00 * (a11 * a22 - a12 * a12) - a01 * (a01 * a22 - a12 * a02)
                 + a02 * (a01 * a12 - a11 * a02);
             if det.abs() > 1e-4 {
                 let inv_det = 1.0 / det;
                 let solve = |b0: f64, b1: f64, b2: f64| -> (f64, f64, f64) {
-                    let d0 = b0 * (a11 * a22 - a12 * a12)
-                        - a01 * (b1 * a22 - a12 * b2)
+                    let d0 = b0 * (a11 * a22 - a12 * a12) - a01 * (b1 * a22 - a12 * b2)
                         + a02 * (b1 * a12 - a11 * b2);
-                    let d1 = a00 * (b1 * a22 - a12 * b2)
-                        - b0 * (a01 * a22 - a12 * a02)
+                    let d1 = a00 * (b1 * a22 - a12 * b2) - b0 * (a01 * a22 - a12 * a02)
                         + a02 * (a01 * b2 - b1 * a02);
-                    let d2 = a00 * (a11 * b2 - b1 * a12)
-                        - a01 * (a01 * b2 - b1 * a02)
+                    let d2 = a00 * (a11 * b2 - b1 * a12) - a01 * (a01 * b2 - b1 * a02)
                         + b0 * (a01 * a12 - a11 * a02);
                     (d0 * inv_det, d1 * inv_det, d2 * inv_det)
                 };
                 let (ptx, p11, p12) = solve(bu0, bu1, bu2);
                 let (pty, p21, p22) = solve(bv0, bv1, bv2);
-                let non_sim =
-                    ((p11 - p22) * (p11 - p22) + (p12 + p21) * (p12 + p21)).sqrt() as f32
-                        / m_cam.max(1.0);
+                let non_sim = ((p11 - p22) * (p11 - p22) + (p12 + p21) * (p12 + p21)).sqrt() as f32
+                    / m_cam.max(1.0);
                 if non_sim <= 0.40
                     && ptx.is_finite()
                     && p11.is_finite()
@@ -944,7 +939,16 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sim_cell(tx: f32, ty: f32, s: f32, r: f32, xn: f32, yn: f32, mad: f32, wd: f32) -> CoarseCell {
+    fn sim_cell(
+        tx: f32,
+        ty: f32,
+        s: f32,
+        r: f32,
+        xn: f32,
+        yn: f32,
+        mad: f32,
+        wd: f32,
+    ) -> CoarseCell {
         let u = tx + s * xn - r * yn;
         let v = ty + r * xn + s * yn;
         CoarseCell {
@@ -974,7 +978,12 @@ mod tests {
         assert!(e1.pair_pan && !e1.is_pan && e1.run == 1);
         let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
         assert!(e2.is_pan && e2.run == 2);
-        for (sx, sy) in [(0.0f32, 0.0), (1919.0, 0.0), (0.0, 1079.0), (1919.0, 1079.0)] {
+        for (sx, sy) in [
+            (0.0f32, 0.0),
+            (1919.0, 0.0),
+            (0.0, 1079.0),
+            (1919.0, 1079.0),
+        ] {
             let du = e2.h_cam[0] * sx + e2.h_cam[1] * sy + e2.h_cam[2];
             let dv = e2.h_cam[3] * sx + e2.h_cam[4] * sy + e2.h_cam[5];
             assert!((du - 6.0).abs() < 1e-3, "du={du}");
@@ -1034,7 +1043,11 @@ mod tests {
         let _ = det.detect_pair(&cells, gw, gh, iw, ih);
         let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
         assert!(e2.is_pan, "credits overlay should still pass: {e2:?}");
-        assert!((e2.sim4[0] - 5.0).abs() < 0.1 && (e2.sim4[1] - 1.0).abs() < 0.1, "sim4={:?}", e2.sim4);
+        assert!(
+            (e2.sim4[0] - 5.0).abs() < 0.1 && (e2.sim4[1] - 1.0).abs() < 0.1,
+            "sim4={:?}",
+            e2.sim4
+        );
     }
 
     #[test]
@@ -1051,7 +1064,10 @@ mod tests {
         let mut det = PanDetector::new(PanConfig::default());
         for _ in 0..4 {
             let e = det.detect_pair(&cells, gw, gh, iw, ih);
-            assert!(!e.is_pan && !e.pair_pan, "shear trap must be rejected: {e:?}");
+            assert!(
+                !e.is_pan && !e.pair_pan,
+                "shear trap must be rejected: {e:?}"
+            );
         }
     }
 
@@ -1069,7 +1085,10 @@ mod tests {
         let mut det = PanDetector::new(PanConfig::default());
         for _ in 0..4 {
             let e = det.detect_pair(&cells, gw, gh, iw, ih);
-            assert!(!e.is_pan && !e.pair_pan, "roll beside still must fail: {e:?}");
+            assert!(
+                !e.is_pan && !e.pair_pan,
+                "roll beside still must fail: {e:?}"
+            );
         }
     }
 
@@ -1231,13 +1250,20 @@ mod tests {
         let ec = det_cmp.detect_pair(&compact, cgw, cgh, iw, ih);
 
         assert!(ef.is_pan && ec.is_pan, "ef={ef:?} ec={ec:?}");
-        for (sx, sy) in [(0.0f32, 0.0), (1919.0, 0.0), (0.0, 1079.0), (1919.0, 1079.0)] {
+        for (sx, sy) in [
+            (0.0f32, 0.0),
+            (1919.0, 0.0),
+            (0.0, 1079.0),
+            (1919.0, 1079.0),
+        ] {
             let duf = ef.h_cam[0] * sx + ef.h_cam[1] * sy + ef.h_cam[2];
             let dvf = ef.h_cam[3] * sx + ef.h_cam[4] * sy + ef.h_cam[5];
             let duc = ec.h_cam[0] * sx + ec.h_cam[1] * sy + ec.h_cam[2];
             let dvc = ec.h_cam[3] * sx + ec.h_cam[4] * sy + ec.h_cam[5];
-            assert!((duf - duc).abs() < 1e-2 && (dvf - dvc).abs() < 1e-2,
-                "corner ({sx},{sy}): full=({duf},{dvf}) compact=({duc},{dvc})");
+            assert!(
+                (duf - duc).abs() < 1e-2 && (dvf - dvc).abs() < 1e-2,
+                "corner ({sx},{sy}): full=({duf},{dvf}) compact=({duc},{dvc})"
+            );
         }
     }
 
@@ -1259,6 +1285,10 @@ mod tests {
         let e1 = det.detect_pair(&cells, gw, gh, iw, ih);
         let e2 = det.detect_pair(&cells, gw, gh, iw, ih);
         assert!(e1.pair_pan && e2.is_pan, "e1={e1:?} e2={e2:?}");
-        assert!((e2.sim4[0] - 2.0).abs() < 0.15 && e2.sim4[1].abs() < 0.15, "sim4={:?}", e2.sim4);
+        assert!(
+            (e2.sim4[0] - 2.0).abs() < 0.15 && e2.sim4[1].abs() < 0.15,
+            "sim4={:?}",
+            e2.sim4
+        );
     }
 }

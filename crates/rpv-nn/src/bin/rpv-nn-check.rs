@@ -15,9 +15,8 @@
 use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
 use rpv_nn::{
-    ChromaLayout, Error, Model, NN_BUDGET, Plan, Precision, Rife, RifeCanvasTarget,
-    RifeFrameIn, RifeOptions, RifePanParams, RifeYuvTarget, SampleProbe, Transfer, download,
-    sha256, upload,
+    ChromaLayout, Error, Model, NN_BUDGET, Plan, Precision, Rife, RifeCanvasTarget, RifeFrameIn,
+    RifeOptions, RifePanParams, RifeYuvTarget, SampleProbe, Transfer, download, sha256, upload,
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -1389,7 +1388,8 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             &manifest,
             &sha256(&bytes),
             [w, h],
-            src.as_ref().map(|s| (s.1, u64::from(r_internal_px(w, h, scale)) * 16)),
+            src.as_ref()
+                .map(|s| (s.1, u64::from(r_internal_px(w, h, scale)) * 16)),
             NN_BUDGET,
             RifeOptions {
                 hold: std::env::var_os("RPV_RIFE_HOLD").as_deref()
@@ -1610,11 +1610,13 @@ fn run_cb(gpu: &Gpu, f: impl FnOnce(vk::CommandBuffer) -> Res<()>) -> Res<()> {
 fn staging_buf(gpu: &Gpu, bytes: u64, usage: vk::BufferUsageFlags) -> Res<Owned<'_>> {
     let d = &gpu.device;
     unsafe {
-        let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(usage), None)?;
+        let buf = d.create_buffer(
+            &vk::BufferCreateInfo::default().size(bytes).usage(usage),
+            None,
+        )?;
         let req = d.get_buffer_memory_requirements(buf);
         let mem = gpu.memory();
-        let want =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let ty = (0..mem.memory_type_count)
             .find(|&i| {
                 req.memory_type_bits & (1 << i) != 0
@@ -1762,7 +1764,13 @@ impl<'a> TestImg<'a> {
         final_layout: vk::ImageLayout,
         data: &[u8],
     ) -> Res<Self> {
-        let img = Self::create(gpu, width, height, format, usage | vk::ImageUsageFlags::TRANSFER_DST)?;
+        let img = Self::create(
+            gpu,
+            width,
+            height,
+            format,
+            usage | vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
         let stage = staging_buf(gpu, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
         let d = &gpu.device;
         unsafe {
@@ -1991,7 +1999,9 @@ fn synthetic_ycc(w: u32, h: u32, shift_x: f32, shift_y: f32, noise_sigma: f32) -
     let mut rng: u64 = 0x9e37_79b9_7f4a_7c15 ^ (shift_x.to_bits() as u64) << 17;
     let mut next_gauss = || -> f32 {
         let mut u = || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (((rng >> 40) as u32) as f32 + 0.5) / 16777216.0
         };
         let u1 = u().max(1e-6);
@@ -2069,8 +2079,7 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let dir = std::path::PathBuf::from(dump_dir);
         std::fs::create_dir_all(&dir)?;
         let [w, h] = size_arg(option(args, "--size")?)?;
-        let [cw, ch] = option(args, "--canvas")
-            .map_or(Ok([w, h]), size_arg)?;
+        let [cw, ch] = option(args, "--canvas").map_or(Ok([w, h]), size_arg)?;
         let t: f32 = option(args, "--t")
             .ok()
             .map(|s| s.parse())
@@ -2082,7 +2091,10 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             .transpose()?
             .unwrap_or(-1.0);
         let h_cam: [f32; 6] = if let Ok(s) = option(args, "--h-cam") {
-            let vals: Vec<f32> = s.split(',').map(|x| x.parse()).collect::<std::result::Result<_, _>>()?;
+            let vals: Vec<f32> = s
+                .split(',')
+                .map(|x| x.parse())
+                .collect::<std::result::Result<_, _>>()?;
             if vals.len() != 6 {
                 return Err("--h-cam expects 6 comma-separated floats".into());
             }
@@ -2094,7 +2106,9 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let f1_rgb = floats(std::path::Path::new(option(args, "--frame1")?))?;
         let px = (w * h) as usize;
         if f0_rgb.len() != px * 3 || f1_rgb.len() != px * 3 {
-            return Err("frame0/frame1 must be planar/interleaved RGB float32 matching 3*W*H".into());
+            return Err(
+                "frame0/frame1 must be planar/interleaved RGB float32 matching 3*W*H".into(),
+            );
         }
         // Input files are interleaved HWC linear RGB [0, 1].
         let make_canvas = |rgb: &[f32]| -> Vec<u8> {
@@ -2358,7 +2372,13 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         )?;
         r_stock.set_timestep_f32(t)?;
         for (i, ycc) in [&ycc0, &ycc1].iter().enumerate() {
-            upload(&*owner, q, f, src_s.1, &to_quads(ycc, [3, h as usize, w as usize]))?;
+            upload(
+                &*owner,
+                q,
+                f,
+                src_s.1,
+                &to_quads(ycc, [3, h as usize, w as usize]),
+            )?;
             let (gs, ss) = r_stock.push(i == 0);
             r_stock.run(q, f, gs, ss)?;
         }
@@ -2376,10 +2396,17 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             -1.0
         };
         let (ob, ol) = r_stock.output();
-        let stock_ycc = from_quads(&download(&*owner, q, f, ob, ol)?, [3, h as usize, w as usize], false);
+        let stock_ycc = from_quads(
+            &download(&*owner, q, f, ob, ol)?,
+            [3, h as usize, w as usize],
+            false,
+        );
         std::fs::write(
             dir.join("stock_ycc.f32"),
-            stock_ycc.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            stock_ycc
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
         )?;
         std::fs::write(
             dir.join("meta.json"),
@@ -2450,7 +2477,10 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 0.0
             };
             let (ob, ol) = r.output();
-            Ok((from_quads(&download(&*owner, q, f, ob, ol)?, shape, false), hold_pct))
+            Ok((
+                from_quads(&download(&*owner, q, f, ob, ol)?, shape, false),
+                hold_pct,
+            ))
         };
         let (ssbo, _) = run_mode(false)?;
         let (tmu, tmu_hold_pct) = run_mode(true)?;
@@ -2472,12 +2502,22 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let y_bytes = encode_plane_u8(&vec![0.5; (w * h) as usize]);
         let uv_bytes = encode_plane_u8(&vec![0.5; (w / 2 * h / 2 * 2) as usize]);
         let y_img = TestImg::create_uploaded(
-            gpu, w, h, vk::Format::R8_UNORM, vk::ImageUsageFlags::SAMPLED,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &y_bytes,
+            gpu,
+            w,
+            h,
+            vk::Format::R8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &y_bytes,
         )?;
         let uv_img = TestImg::create_uploaded(
-            gpu, w / 2, h / 2, vk::Format::R8G8_UNORM, vk::ImageUsageFlags::SAMPLED,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &uv_bytes,
+            gpu,
+            w / 2,
+            h / 2,
+            vk::Format::R8G8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &uv_bytes,
         )?;
         let mut r = Rife::new_with_options(
             owner.clone(),
@@ -2495,22 +2535,32 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 ..RifeOptions::default()
             },
         )?;
-        r.set_frame_in(y_img.view, uv_img.view, [w, h], vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, false, [0, 0])?;
+        r.set_frame_in(
+            y_img.view,
+            uv_img.view,
+            [w, h],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            false,
+            [0, 0],
+        )?;
         let (g0, s0) = r.push(true);
         r.run(q, f, g0, s0)?;
         r.confirm(g0);
-        r.set_frame_in(y_img.view, uv_img.view, [w, h], vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, false, [0, 0])?;
+        r.set_frame_in(
+            y_img.view,
+            uv_img.view,
+            [w, h],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            false,
+            [0, 0],
+        )?;
         let (g1, s1) = r.push(false);
         r.run(q, f, g1, s1)?;
         r.confirm(g1);
         let (inst_samples, _) = timed(gpu, 1, 20, 100, false, &mut |cb, queries| {
             unsafe {
-                gpu.device.cmd_write_timestamp(
-                    cb,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    queries,
-                    0,
-                );
+                gpu.device
+                    .cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
                 r.record_instant(g1, cb, 0.5)?;
                 gpu.device.cmd_write_timestamp(
                     cb,
@@ -2551,15 +2601,28 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 let bpp = if fp16 { 8 } else { 16 };
                 let z = vec![0u8; (w * h * bpp) as usize];
                 let c0 = TestImg::create_uploaded(
-                    gpu, w, h, fmt, vk::ImageUsageFlags::SAMPLED,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &z,
+                    gpu,
+                    w,
+                    h,
+                    fmt,
+                    vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    &z,
                 )?;
                 let c1 = TestImg::create_uploaded(
-                    gpu, w, h, fmt, vk::ImageUsageFlags::SAMPLED,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &z,
+                    gpu,
+                    w,
+                    h,
+                    fmt,
+                    vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    &z,
                 )?;
                 let dst = TestImg::create(
-                    gpu, cw, ch, fmt,
+                    gpu,
+                    cw,
+                    ch,
+                    fmt,
                     vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
                 )?;
                 dst.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;
@@ -2643,7 +2706,10 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             if pass { "pass" } else { "FAIL" },
             r4k.internal_scale()
         );
-        report.insert("vram_4k".into(), json!({"internal_scale": r4k.internal_scale(), "allocated_bytes": bytes, "pass": pass}));
+        report.insert(
+            "vram_4k".into(),
+            json!({"internal_scale": r4k.internal_scale(), "allocated_bytes": bytes, "pass": pass}),
+        );
     }
 
     // 4. Input formats + HDR via set_frame_in_ext
@@ -2676,18 +2742,95 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             },
         )?;
         let cases: Vec<(&str, ChromaLayout, u8, bool, Transfer, u8)> = vec![
-            ("nv12_8b", ChromaLayout::SemiPlanar420, 8, true, Transfer::Sdr, 2),
-            ("p010_10b_hi", ChromaLayout::SemiPlanar420, 10, true, Transfer::Sdr, 2),
-            ("i420_8b", ChromaLayout::Planar420, 8, true, Transfer::Sdr, 3),
-            ("i420_10b_lo", ChromaLayout::Planar420, 10, false, Transfer::Sdr, 3),
-            ("i420_12b_lo", ChromaLayout::Planar420, 12, false, Transfer::Sdr, 3),
-            ("i422_8b", ChromaLayout::Planar422, 8, true, Transfer::Sdr, 3),
-            ("i422_10b_lo", ChromaLayout::Planar422, 10, false, Transfer::Sdr, 3),
-            ("i444_8b", ChromaLayout::Planar444, 8, true, Transfer::Sdr, 3),
-            ("i444_10b_lo", ChromaLayout::Planar444, 10, false, Transfer::Sdr, 3),
+            (
+                "nv12_8b",
+                ChromaLayout::SemiPlanar420,
+                8,
+                true,
+                Transfer::Sdr,
+                2,
+            ),
+            (
+                "p010_10b_hi",
+                ChromaLayout::SemiPlanar420,
+                10,
+                true,
+                Transfer::Sdr,
+                2,
+            ),
+            (
+                "i420_8b",
+                ChromaLayout::Planar420,
+                8,
+                true,
+                Transfer::Sdr,
+                3,
+            ),
+            (
+                "i420_10b_lo",
+                ChromaLayout::Planar420,
+                10,
+                false,
+                Transfer::Sdr,
+                3,
+            ),
+            (
+                "i420_12b_lo",
+                ChromaLayout::Planar420,
+                12,
+                false,
+                Transfer::Sdr,
+                3,
+            ),
+            (
+                "i422_8b",
+                ChromaLayout::Planar422,
+                8,
+                true,
+                Transfer::Sdr,
+                3,
+            ),
+            (
+                "i422_10b_lo",
+                ChromaLayout::Planar422,
+                10,
+                false,
+                Transfer::Sdr,
+                3,
+            ),
+            (
+                "i444_8b",
+                ChromaLayout::Planar444,
+                8,
+                true,
+                Transfer::Sdr,
+                3,
+            ),
+            (
+                "i444_10b_lo",
+                ChromaLayout::Planar444,
+                10,
+                false,
+                Transfer::Sdr,
+                3,
+            ),
             ("gbr_8b", ChromaLayout::Gbr, 8, true, Transfer::Sdr, 3),
-            ("hdr_pq_10b_hi", ChromaLayout::SemiPlanar420, 10, true, Transfer::Pq, 2),
-            ("hdr_hlg_10b_hi", ChromaLayout::SemiPlanar420, 10, true, Transfer::Hlg, 2),
+            (
+                "hdr_pq_10b_hi",
+                ChromaLayout::SemiPlanar420,
+                10,
+                true,
+                Transfer::Pq,
+                2,
+            ),
+            (
+                "hdr_hlg_10b_hi",
+                ChromaLayout::SemiPlanar420,
+                10,
+                true,
+                Transfer::Hlg,
+                2,
+            ),
         ];
         let mut fmt_rows = Vec::new();
         for (fmt_idx, (name, chroma, bd, hi, tr, pc)) in cases.into_iter().enumerate() {
@@ -2697,24 +2840,82 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 _ => (w, h),
             };
             let is_16 = bd > 8;
-            let fmt1 = if is_16 { vk::Format::R16_UNORM } else { vk::Format::R8_UNORM };
-            let fmt2 = if is_16 { vk::Format::R16G16_UNORM } else { vk::Format::R8G8_UNORM };
-            let enc1 = |vals: &[f32]| if is_16 { encode_plane_u16(vals, bd, hi) } else { encode_plane_u8(vals) };
-            let p0 = TestImg::create_uploaded(gpu, w, h, fmt1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(&y_vals))?;
-            let p1 = if pc == 2 {
-                TestImg::create_uploaded(gpu, cw, ch, fmt2, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(&uv_inter))?
+            let fmt1 = if is_16 {
+                vk::Format::R16_UNORM
             } else {
-                let slice = if matches!(chroma, ChromaLayout::Planar422) { &uv422_p[..] } else { &u_vals[..(cw * ch) as usize] };
-                TestImg::create_uploaded(gpu, cw, ch, fmt1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(slice))?
+                vk::Format::R8_UNORM
+            };
+            let fmt2 = if is_16 {
+                vk::Format::R16G16_UNORM
+            } else {
+                vk::Format::R8G8_UNORM
+            };
+            let enc1 = |vals: &[f32]| {
+                if is_16 {
+                    encode_plane_u16(vals, bd, hi)
+                } else {
+                    encode_plane_u8(vals)
+                }
+            };
+            let p0 = TestImg::create_uploaded(
+                gpu,
+                w,
+                h,
+                fmt1,
+                vk::ImageUsageFlags::SAMPLED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                &enc1(&y_vals),
+            )?;
+            let p1 = if pc == 2 {
+                TestImg::create_uploaded(
+                    gpu,
+                    cw,
+                    ch,
+                    fmt2,
+                    vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    &enc1(&uv_inter),
+                )?
+            } else {
+                let slice = if matches!(chroma, ChromaLayout::Planar422) {
+                    &uv422_p[..]
+                } else {
+                    &u_vals[..(cw * ch) as usize]
+                };
+                TestImg::create_uploaded(
+                    gpu,
+                    cw,
+                    ch,
+                    fmt1,
+                    vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    &enc1(slice),
+                )?
             };
             let p2 = if pc == 3 {
-                let slice = if matches!(chroma, ChromaLayout::Planar422) { &uv422_p[..] } else { &v_vals[..(cw * ch) as usize] };
-                Some(TestImg::create_uploaded(gpu, cw, ch, fmt1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(slice))?)
+                let slice = if matches!(chroma, ChromaLayout::Planar422) {
+                    &uv422_p[..]
+                } else {
+                    &v_vals[..(cw * ch) as usize]
+                };
+                Some(TestImg::create_uploaded(
+                    gpu,
+                    cw,
+                    ch,
+                    fmt1,
+                    vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    &enc1(slice),
+                )?)
             } else {
                 None
             };
             let frame = RifeFrameIn {
-                planes: [p0.view, p1.view, p2.as_ref().map_or(vk::ImageView::null(), |x| x.view)],
+                planes: [
+                    p0.view,
+                    p1.view,
+                    p2.as_ref().map_or(vk::ImageView::null(), |x| x.view),
+                ],
                 plane_count: pc,
                 extent: [w, h],
                 layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -2742,7 +2943,10 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             let finite = vals.iter().all(|x| x.is_finite());
             let pass = finite && mean > 0.05 && mean < 0.99;
             all_ok &= pass;
-            println!("{} format {name}: mean_rgb={mean:.3} finite={finite}", if pass { "pass" } else { "FAIL" });
+            println!(
+                "{} format {name}: mean_rgb={mean:.3} finite={finite}",
+                if pass { "pass" } else { "FAIL" }
+            );
             fmt_rows.push(json!({"name": name, "mean_rgb": mean, "finite": finite, "pass": pass}));
         }
         report.insert("formats".into(), Value::Array(fmt_rows));
@@ -2780,14 +2984,68 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             ("p420_8b", ChromaLayout::Planar420, 8u8, false),
         ] {
             let is_16 = bd > 8;
-            let f1 = if is_16 { vk::Format::R16_UNORM } else { vk::Format::R8_UNORM };
-            let f2 = if is_16 { vk::Format::R16G16_UNORM } else { vk::Format::R8G8_UNORM };
-            let enc = |v: &[f32]| if is_16 { encode_plane_u16(v, bd, true) } else { encode_plane_u8(v) };
-            let py = TestImg::create_uploaded(gpu, w, h, f1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&y0))?;
-            let (pc, pu, pv) = if chroma == ChromaLayout::SemiPlanar420 {
-                (2u8, TestImg::create_uploaded(gpu, w / 2, h / 2, f2, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&uv0))?, None)
+            let f1 = if is_16 {
+                vk::Format::R16_UNORM
             } else {
-                (3u8, TestImg::create_uploaded(gpu, w / 2, h / 2, f1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&u0))?, Some(TestImg::create_uploaded(gpu, w / 2, h / 2, f1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&v0))?))
+                vk::Format::R8_UNORM
+            };
+            let f2 = if is_16 {
+                vk::Format::R16G16_UNORM
+            } else {
+                vk::Format::R8G8_UNORM
+            };
+            let enc = |v: &[f32]| {
+                if is_16 {
+                    encode_plane_u16(v, bd, true)
+                } else {
+                    encode_plane_u8(v)
+                }
+            };
+            let py = TestImg::create_uploaded(
+                gpu,
+                w,
+                h,
+                f1,
+                vk::ImageUsageFlags::SAMPLED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                &enc(&y0),
+            )?;
+            let (pc, pu, pv) = if chroma == ChromaLayout::SemiPlanar420 {
+                (
+                    2u8,
+                    TestImg::create_uploaded(
+                        gpu,
+                        w / 2,
+                        h / 2,
+                        f2,
+                        vk::ImageUsageFlags::SAMPLED,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        &enc(&uv0),
+                    )?,
+                    None,
+                )
+            } else {
+                (
+                    3u8,
+                    TestImg::create_uploaded(
+                        gpu,
+                        w / 2,
+                        h / 2,
+                        f1,
+                        vk::ImageUsageFlags::SAMPLED,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        &enc(&u0),
+                    )?,
+                    Some(TestImg::create_uploaded(
+                        gpu,
+                        w / 2,
+                        h / 2,
+                        f1,
+                        vk::ImageUsageFlags::SAMPLED,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        &enc(&v0),
+                    )?),
+                )
             };
             let pv_view = pv.as_ref().map_or(vk::ImageView::null(), |x| x.view);
             let fin = RifeFrameIn {
@@ -2854,11 +3112,18 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                     .sum::<f64>()
                     / px as f64
             } else {
-                raw[..uv_off].iter().map(|&b| f64::from(b) / 255.0).sum::<f64>() / px as f64
+                raw[..uv_off]
+                    .iter()
+                    .map(|&b| f64::from(b) / 255.0)
+                    .sum::<f64>()
+                    / px as f64
             };
             let pass = ol >= expected_len && nonzero && (mean_y - 0.5).abs() < 0.08;
             all_ok &= pass;
-            println!("{} final_yuv {name}: mean_y={mean_y:.3} len={ol}", if pass { "pass" } else { "FAIL" });
+            println!(
+                "{} final_yuv {name}: mean_y={mean_y:.3} len={ol}",
+                if pass { "pass" } else { "FAIL" }
+            );
             yuv_rows.push(json!({"name": name, "mean_y": mean_y, "len": ol, "pass": pass}));
         }
         report.insert("final_yuv".into(), Value::Array(yuv_rows));
@@ -2890,7 +3155,13 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 var_b_grain: true,
             });
             for (i, ycc) in [&ycc0, &ycc1].iter().enumerate() {
-                upload(&*owner, q, f, src.1, &to_quads(ycc, [3, h as usize, w as usize]))?;
+                upload(
+                    &*owner,
+                    q,
+                    f,
+                    src.1,
+                    &to_quads(ycc, [3, h as usize, w as usize]),
+                )?;
                 let (g, s) = r.push(i == 0);
                 r.run(q, f, g, s)?;
             }
@@ -2931,7 +3202,13 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 var_b_grain: true,
             });
             for (i, ycc) in [&ycc_clean, &ycc_cut].iter().enumerate() {
-                upload(&*owner, q, f, src.1, &to_quads(ycc, [3, h as usize, w as usize]))?;
+                upload(
+                    &*owner,
+                    q,
+                    f,
+                    src.1,
+                    &to_quads(ycc, [3, h as usize, w as usize]),
+                )?;
                 let (g, s) = r.push(i == 0);
                 r.run(q, f, g, s)?;
             }
@@ -2969,15 +3246,28 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let ycc0 = synthetic_ycc(w, h, 0.0, 0.0, 0.0);
         let ycc1 = synthetic_ycc(w, h, 5.0, -2.0, 0.0);
         let c0 = TestImg::create_uploaded(
-            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &ycc_planar_to_rgba16f(&ycc0, w, h),
+            gpu,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &ycc_planar_to_rgba16f(&ycc0, w, h),
         )?;
         let c1 = TestImg::create_uploaded(
-            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &ycc_planar_to_rgba16f(&ycc1, w, h),
+            gpu,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &ycc_planar_to_rgba16f(&ycc1, w, h),
         )?;
         let dst = TestImg::create(
-            gpu, cw, ch, vk::Format::R16G16B16A16_SFLOAT,
+            gpu,
+            cw,
+            ch,
+            vk::Format::R16G16B16A16_SFLOAT,
             vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
         dst.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;
@@ -2997,11 +3287,23 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 ..RifeOptions::default()
             },
         )?;
-        upload(&*owner, q, f, src.1, &to_quads(&ycc0, [3, h as usize, w as usize]))?;
+        upload(
+            &*owner,
+            q,
+            f,
+            src.1,
+            &to_quads(&ycc0, [3, h as usize, w as usize]),
+        )?;
         let (g0, s0) = r.push(true);
         r.run(q, f, g0, s0)?;
         r.confirm(g0);
-        upload(&*owner, q, f, src.1, &to_quads(&ycc1, [3, h as usize, w as usize]))?;
+        upload(
+            &*owner,
+            q,
+            f,
+            src.1,
+            &to_quads(&ycc1, [3, h as usize, w as usize]),
+        )?;
         let (g1, _) = r.push(false);
         run_cb(gpu, |cb| {
             unsafe { r.record_detect(g1, cb)? };
@@ -3014,7 +3316,8 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         })?;
         let (cfb, cfl) = r.coarse_flow_buffer().ok_or("no coarse_flow_buffer")?;
         let coarse = bytes_f32(&download(&*owner, q, f, cfb, cfl)?);
-        let coarse_ok = coarse.iter().all(|x| x.is_finite()) && coarse.iter().any(|&x| x.abs() > 1e-3);
+        let coarse_ok =
+            coarse.iter().all(|x| x.is_finite()) && coarse.iter().any(|&x| x.abs() > 1e-3);
         let (fb, fl) = r.buffer("fit").ok_or("no fit")?;
         let (hb, hl) = r.buffer("hold").ok_or("no hold")?;
         let fit_before = download(&*owner, q, f, fb, fl)?;
@@ -3085,15 +3388,28 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let c0_raw = ycc_planar_to_rgba16f(&ycc0, w, h);
         let c1_raw = ycc_planar_to_rgba16f(&ycc1, w, h);
         let c0_203 = TestImg::create_uploaded(
-            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &scale_rgba16f(&c0_raw),
+            gpu,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &scale_rgba16f(&c0_raw),
         )?;
         let c1_203 = TestImg::create_uploaded(
-            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &scale_rgba16f(&c1_raw),
+            gpu,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &scale_rgba16f(&c1_raw),
         )?;
         let dst_203 = TestImg::create(
-            gpu, cw, ch, vk::Format::R16G16B16A16_SFLOAT,
+            gpu,
+            cw,
+            ch,
+            vk::Format::R16G16B16A16_SFLOAT,
             vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
         dst_203.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;

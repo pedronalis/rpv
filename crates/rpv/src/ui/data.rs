@@ -1109,8 +1109,8 @@ pub fn pipeline(
             Some(crate::stats::InterpOff::Full(why)) => Some(full_off_text(why, lang)),
             _ => None,
         };
-        let step_label = (stats.interp_stride > 1)
-            .then(|| Msg::InterpStep.fill(lang, stats.interp_stride));
+        let step_label =
+            (stats.interp_stride > 1).then(|| Msg::InterpStep.fill(lang, stats.interp_stride));
         let why = match (stepped_reason, step_label) {
             (Some(a), Some(b)) => Some(format!("{a}, {b}")),
             (Some(a), None) => Some(a),
@@ -2300,7 +2300,10 @@ mod tests {
                 assert_ne!(expected, en_step, "InterpStep leaked English into {lang:?}");
             }
             let out_hz = st.out.as_ref().and_then(|c| c.per_second).unwrap();
-            assert!((out_hz - 82.5).abs() < 0.01, "expected 82.5 Hz, got {out_hz}");
+            assert!(
+                (out_hz - 82.5).abs() < 0.01,
+                "expected 82.5 Hz, got {out_hz}"
+            );
         }
     }
 }

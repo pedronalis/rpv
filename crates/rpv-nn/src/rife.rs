@@ -43,9 +43,15 @@ static PASSES: [&[u8]; 36] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv_head0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_tmu.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv_tmu.spv.z")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv_head0_tmu.spv.z")),
+    include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/nn-rife-colour_yuv_head0_tmu.spv.z"
+    )),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_general.spv.z")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_general_tmu.spv.z")),
+    include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/nn-rife-colour_general_tmu.spv.z"
+    )),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-feat_to_tex.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0_tmu.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1_tmu.spv.z")),
@@ -1102,7 +1108,10 @@ impl Rife {
             return Err(inv("internal_scale=2 requires fused_frame_in"));
         }
         let source_size = size;
-        let internal_size = [src_w.div_ceil(internal_scale), src_h.div_ceil(internal_scale)];
+        let internal_size = [
+            src_w.div_ceil(internal_scale),
+            src_h.div_ceil(internal_scale),
+        ];
         let [w, h] = internal_size;
         let quads = |a: u32, b: u32| u64::from(a) * u64::from(b) * 16;
         let fused_frame_out =
@@ -1301,7 +1310,9 @@ impl Rife {
         .collect();
         for (idx, bytes) in aux_sizes.into_iter().enumerate() {
             if bytes == 0 && (idx == OUT || idx == COARSE || idx == FEAT + 1) {
-                rife_bufs.bufs.push((vk::Buffer::null(), vk::DeviceMemory::null()));
+                rife_bufs
+                    .bufs
+                    .push((vk::Buffer::null(), vk::DeviceMemory::null()));
             } else {
                 create_checked(bytes, &mut rife_bufs, &mut used)?;
             }
@@ -2180,10 +2191,7 @@ impl Rife {
                             .collect();
                         let bufs: Vec<(u32, vk::Buffer)> = (0..i)
                             .map(|j| (4 + j as u32, r.blocks[j].output().0))
-                            .chain([
-                                (9u32, r.buffers[PRM + i].0),
-                                (10u32, r.blocks[i].input().0),
-                            ])
+                            .chain([(9u32, r.buffers[PRM + i].0), (10u32, r.blocks[i].input().0)])
                             .collect();
                         let buf_infos: Vec<_> = bufs
                             .iter()
@@ -2391,11 +2399,13 @@ impl Rife {
                     );
                     for s_idx in 0..FRAME_IN_SETS {
                         let slot_set = k * FRAME_IN_SETS + s_idx;
-                        let mut gw = vec![vk::WriteDescriptorSet::default()
-                            .dst_set(ext.colour_general.sets[slot_set])
-                            .dst_binding(10)
-                            .descriptor_type(storage)
-                            .buffer_info(&info_rgb_k)];
+                        let mut gw = vec![
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ext.colour_general.sets[slot_set])
+                                .dst_binding(10)
+                                .descriptor_type(storage)
+                                .buffer_info(&info_rgb_k),
+                        ];
                         let pic_info = r.tmu.as_ref().map(|t| {
                             [vk::DescriptorImageInfo::default()
                                 .image_view(t.pic_imgs[k].view)
@@ -2540,9 +2550,7 @@ impl Rife {
     /// Sets a continuous timestep `t` in `[1/128, 127/128]` for the blocks' steps recorded after it.
     pub fn set_timestep_f32(&mut self, t: f32) -> Result<()> {
         if !t.is_finite() || !(1.0 / 128.0..=127.0 / 128.0).contains(&t) {
-            return Err(inv(format!(
-                "timestep {t} is outside [1/128, 127/128]"
-            )));
+            return Err(inv(format!("timestep {t} is outside [1/128, 127/128]")));
         }
         self.push[40..44].copy_from_slice(&t.to_bits().to_le_bytes());
         Ok(())
@@ -2699,15 +2707,15 @@ impl Rife {
         crop: [u32; 2],
     ) -> Result<()> {
         if self.internal_scale > 1 {
-            let matrix = ColorMatrix::from_h273(match u32::from_le_bytes(
-                self.push[24..28].try_into().unwrap(),
-            ) {
-                1 => 5,
-                2 => 9,
-                3 => 7,
-                4 => 4,
-                _ => 1,
-            });
+            let matrix = ColorMatrix::from_h273(
+                match u32::from_le_bytes(self.push[24..28].try_into().unwrap()) {
+                    1 => 5,
+                    2 => 9,
+                    3 => 7,
+                    4 => 4,
+                    _ => 1,
+                },
+            );
             let full_range = u32::from_le_bytes(self.push[28..32].try_into().unwrap()) != 0;
             return self.set_frame_in_ext(&RifeFrameIn {
                 planes: [luma, chroma, chroma],
@@ -3170,9 +3178,8 @@ impl Rife {
         let [iw, ih] = self.size;
         let (pw, ph) = (iw.div_ceil(64) * 64, ih.div_ceil(64) * 64);
         let base_hold = u32::from_le_bytes(self.push[20..24].try_into().unwrap());
-        let flags = base_hold
-            | (u32::from(self.pan.var_b_grain) << 2)
-            | (u32::from(target.has_b) << 3);
+        let flags =
+            base_hold | (u32::from(self.pan.var_b_grain) << 2) | (u32::from(target.has_b) << 3);
         let t_bits = u32::from_le_bytes(self.push[40..44].try_into().unwrap());
         let peak_nits = if target.peak_nits > 0.0 {
             target.peak_nits
@@ -3229,7 +3236,14 @@ impl Rife {
             );
             barrier_compute(d, cb);
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, fc.pipeline);
-            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, fc.layout, 0, &[set], &[]);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                fc.layout,
+                0,
+                &[set],
+                &[],
+            );
             d.cmd_push_constants(cb, fc.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             d.cmd_dispatch(
                 cb,
@@ -3346,7 +3360,9 @@ impl Rife {
                 | ChromaLayout::Gbr
         );
         if is_planar_3 && target.plane_count != 3 {
-            return Err(inv("record_final_yuv: planar 3-plane format requires plane_count == 3"));
+            return Err(inv(
+                "record_final_yuv: planar 3-plane format requires plane_count == 3",
+            ));
         }
         let full_cx = matches!(
             target.chroma,
@@ -3404,7 +3420,14 @@ impl Rife {
             d.update_descriptor_sets(&writes, &[]);
             barrier_compute(d, cb);
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, fy.pipeline);
-            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, fy.layout, 0, &[set], &[]);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                fy.layout,
+                0,
+                &[set],
+                &[],
+            );
             d.cmd_push_constants(cb, fy.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             d.cmd_dispatch(cb, sw.div_ceil(16), sh.div_ceil(8), 1);
             barrier(d, cb);
@@ -3444,7 +3467,12 @@ impl Rife {
                 let mut end = at + 1;
                 match self.steps[at] {
                     Step::Pass(7..=9) if replay => {}
-                    Step::Pass(0) if self.ext.as_ref().is_some_and(|e| e.pending_general.is_some()) => {
+                    Step::Pass(0)
+                        if self
+                            .ext
+                            .as_ref()
+                            .is_some_and(|e| e.pending_general.is_some()) =>
+                    {
                         if let Some(tmu) = self.tmu.as_ref() {
                             img_barrier(
                                 d,
@@ -3459,8 +3487,7 @@ impl Rife {
                         let ext = self.ext.as_mut().unwrap();
                         let (frame, g_push) = ext.pending_general.unwrap();
                         let slot_idx = k * FRAME_IN_SETS + ext.colour_general.next;
-                        ext.colour_general.next =
-                            (ext.colour_general.next + 1) % FRAME_IN_SETS;
+                        ext.colour_general.next = (ext.colour_general.next + 1) % FRAME_IN_SETS;
                         let set = ext.colour_general.sets[slot_idx];
                         let infos: Vec<_> = frame
                             .planes

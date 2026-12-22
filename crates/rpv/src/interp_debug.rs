@@ -164,10 +164,7 @@ impl Debug {
         let _ = writeln!(
             self.dumps,
             "{a_ns},{b_ns},{q12},{:.3},{:.3},{},{},{w},{h}",
-            shift[0],
-            shift[1],
-            taps.0,
-            taps.1
+            shift[0], shift[1], taps.0, taps.1
         );
     }
 }

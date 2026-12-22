@@ -795,11 +795,16 @@ impl Interp {
             return (None, Kind::HoldGap);
         };
         let to_ns = |f: &Frame| (seconds(f.pts(), media.time_base) * 1e9).round() as i64;
-        let (a_ns, b_ns) = input.span.unwrap_or_else(|| (to_ns(frame_a), to_ns(frame_b)));
+        let (a_ns, b_ns) = input
+            .span
+            .unwrap_or_else(|| (to_ns(frame_a), to_ns(frame_b)));
         let t_ns = (t * 1e9).round() as i64;
-        let pair = input.pan_pair.unwrap_or((frame_a.identity(), frame_b.identity()));
+        let pair = input
+            .pan_pair
+            .unwrap_or((frame_a.identity(), frame_b.identity()));
         let pixels = f64::from(frame_a.width()) * f64::from(frame_a.height());
-        let min_floor = if input.no_coop || (pixels > 1920.0 * 1080.0 && interval_ns <= 10_000_000) {
+        let min_floor = if input.no_coop || (pixels > 1920.0 * 1080.0 && interval_ns <= 10_000_000)
+        {
             2
         } else {
             1
@@ -875,10 +880,9 @@ impl Interp {
         }
         let t_frac = ((t_ns - a_ns) as f64 / (b_ns - a_ns).max(1) as f64)
             .clamp(1.0 / 128.0, 127.0 / 128.0) as f32;
-        let pts = ((a_ns + ((b_ns - a_ns) as f64 * f64::from(t_frac)).round() as i64) as f64
-            / 1e9
+        let pts = ((a_ns + ((b_ns - a_ns) as f64 * f64::from(t_frac)).round() as i64) as f64 / 1e9
             * (media.time_base.den as f64 / media.time_base.num.max(1) as f64))
-        .round() as i64;
+            .round() as i64;
         if let Some(enc) = self.encoded_dump.as_mut()
             && enc.want(a_ns, b_ns, t_ns)
         {
@@ -1407,15 +1411,7 @@ impl Interp {
                 self.mode == Mode::All,
             );
             if let Ok(f) = built {
-                debug.save(
-                    &format!("{}-{q12}", a.ns),
-                    &f,
-                    a.ns,
-                    b.ns,
-                    q12,
-                    shift,
-                    taps,
-                );
+                debug.save(&format!("{}-{q12}", a.ns), &f, a.ns, b.ns, q12, shift, taps);
             }
         }
     }
@@ -1548,9 +1544,7 @@ impl Interp {
             self.reset();
         }
         // Leaving `rife2x` or `camera_rife` on a diff-only engine needs a full build before synthesis.
-        if self.motion.as_ref().is_some_and(|m| !m.has_flow())
-            && !self.rife2x
-            && !self.camera_rife
+        if self.motion.as_ref().is_some_and(|m| !m.has_flow()) && !self.rife2x && !self.camera_rife
         {
             self.motion = None;
             self.reset();
@@ -1658,13 +1652,9 @@ impl Interp {
         };
         if self.motion.is_none() || self.size != size {
             self.motion = None;
-            if self
-                .building
-                .as_ref()
-                .is_some_and(|(_, s, diff_only)| {
-                    *s != size || (*diff_only && !self.rife2x && !self.camera_rife)
-                })
-            {
+            if self.building.as_ref().is_some_and(|(_, s, diff_only)| {
+                *s != size || (*diff_only && !self.rife2x && !self.camera_rife)
+            }) {
                 self.drop_building();
             }
             // The flow's quality level follows the time between source pictures.
@@ -2428,9 +2418,18 @@ mod tests {
         // Sliced eff_synth (2.4 ms half2 + 1.0 ms half1 floor = 3.4 ms) exceeds room 3.16 ms -> stride 2.
         let slice_ns = 2_600_000;
         let s_unsliced = stride(hd, Some(3_000_000), Some(2_400_000), slice_ns, refresh);
-        let s_sliced = stride(hd, Some(3_000_000), Some(2_400_000 + 1_000_000), slice_ns, refresh);
+        let s_sliced = stride(
+            hd,
+            Some(3_000_000),
+            Some(2_400_000 + 1_000_000),
+            slice_ns,
+            refresh,
+        );
         assert_eq!(s_unsliced, 1);
-        assert!(s_sliced >= 2, "expected sliced eff_synth estimate to hold stride >= 2, got {s_sliced}");
+        assert!(
+            s_sliced >= 2,
+            "expected sliced eff_synth estimate to hold stride >= 2, got {s_sliced}"
+        );
     }
 
     #[test]
@@ -2463,10 +2462,19 @@ mod tests {
         let got = camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, false, false, false, false);
         assert_eq!(got.map(|(c, _)| c.id), Some(777));
         // Confirmed cut or duplicate never reuses the cached synthesis.
-        assert!(camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, true, false, false, false).is_none());
-        assert!(camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, false, true, false, false).is_none());
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, true, false, false, false)
+                .is_none()
+        );
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, false, true, false, false)
+                .is_none()
+        );
         // Cross-pair reuse blocks a confirmed non-panning new pair, allows pending rep_ready=false.
-        assert!(camera_rife_try_reuse(last.as_ref(), 101, Some(1), 2, false, false, true, false).is_none());
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 101, Some(1), 2, false, false, true, false)
+                .is_none()
+        );
         assert_eq!(
             camera_rife_try_reuse(last.as_ref(), 101, Some(1), 2, false, false, false, false)
                 .map(|(c, _)| c.id),
@@ -2492,8 +2500,14 @@ mod tests {
     fn target_for_image_allows_camera_on_original() {
         use crate::stats::QualityOff;
         let off = QualityOff::Setting;
-        assert_eq!(Target::for_image(Mode::Camera, None, true), Ok(Target::Canvas));
-        assert_eq!(Target::for_image(Mode::Camera, Some(&off), true), Ok(Target::Video));
+        assert_eq!(
+            Target::for_image(Mode::Camera, None, true),
+            Ok(Target::Canvas)
+        );
+        assert_eq!(
+            Target::for_image(Mode::Camera, Some(&off), true),
+            Ok(Target::Video)
+        );
         assert!(Target::for_image(Mode::All, Some(&off), true).is_err());
         assert!(Target::for_image(Mode::Camera, Some(&off), false).is_err());
     }
@@ -2769,14 +2783,8 @@ mod tests {
                     shift: [0.0, 0.0],
                 }
             ));
-            assert_eq!(
-                at(Mode::Steady, &repeats, end),
-                Choice::Hold(Kind::HoldGap)
-            );
-            assert_eq!(
-                at(Mode::All, &repeats, end),
-                Choice::Hold(Kind::HoldGap)
-            );
+            assert_eq!(at(Mode::Steady, &repeats, end), Choice::Hold(Kind::HoldGap));
+            assert_eq!(at(Mode::All, &repeats, end), Choice::Hold(Kind::HoldGap));
         }
         for repeats in [&[][..], &[42_000_000], &[30_000_000, 84_000_000]] {
             assert_eq!(

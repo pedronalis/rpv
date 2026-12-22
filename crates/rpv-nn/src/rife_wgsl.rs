@@ -1711,7 +1711,10 @@ var fa = vec4<f32>(0.0);
 var fb = vec4<f32>(0.0);
 var flow = vec4<f32>(0.0);
 ";
-        for (n, (oy, ox)) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)].into_iter().enumerate() {
+        for (n, (oy, ox)) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)]
+            .into_iter()
+            .enumerate()
+        {
             out += &format!(
                 "let px{n} = f32(id.x * {s}u + {}u);
 let py{n} = f32(id.y * {s}u + {}u);

@@ -6,7 +6,7 @@
 //!            [--quad-min N] [--dir-agree-min F] [--temp-cos-min F] [--mmad-max F]
 //!            [--min-mad F] [--dup-mad F] [--tex-min F] [--cut-mad F]
 
-use rpv_vkvideo::pan_detect::{coarse_flow_step, CoarseCell, PanConfig, PanDetector};
+use rpv_vkvideo::pan_detect::{CoarseCell, PanConfig, PanDetector, coarse_flow_step};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -244,7 +244,8 @@ fn main() -> ExitCode {
         let mut pred_pan = false;
 
         for p in paths {
-            let (iw, ih, gw, gh) = match read_cflow_into(Path::new(p), &mut raw_buf, &mut cells_buf) {
+            let (iw, ih, gw, gh) = match read_cflow_into(Path::new(p), &mut raw_buf, &mut cells_buf)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("pan_eval: {e}");
