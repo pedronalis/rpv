@@ -1041,8 +1041,9 @@ pub(super) struct CameraRife {
     pub(super) in_flight_video: [Vec<GpuFrame>; 2],
     /// Recent duplicate frame identities detected on 2s/3s animation holds.
     pub(super) dups: VecDeque<u64>,
-    /// Last non-pan pair checked so `camera_rife_submit` skips re-running `Detect` on it.
-    pub(super) checked_non_pan: Option<(u64, u64)>,
+    /// Last non-pan target frame `b_id` checked so `camera_rife_submit` skips re-running `Detect`
+    /// on duplicate `A1, A2, A3 -> B` holds.
+    pub(super) checked_non_pan_b: Option<u64>,
     /// Recent CPU frame `32x32` luma thumbnails `(id, thumb)` for fast duplicate skipping.
     pub(super) cpu_thumbs: VecDeque<(u64, [u16; 1024])>,
 }
@@ -1079,7 +1080,7 @@ impl Default for CameraRife {
             engaged: false,
             in_flight_video: [Vec::new(), Vec::new()],
             dups: VecDeque::new(),
-            checked_non_pan: None,
+            checked_non_pan_b: None,
             cpu_thumbs: VecDeque::new(),
         }
     }
@@ -1124,7 +1125,7 @@ impl CameraRife {
             slot.clear();
         }
         self.dups.clear();
-        self.checked_non_pan = None;
+        self.checked_non_pan_b = None;
         self.cpu_thumbs.clear();
     }
 
@@ -1187,6 +1188,13 @@ impl CameraRife {
         Some((self.pair_a.as_ref()?.id, self.pair_b.as_ref()?.id))
     }
 
+    pub(super) fn matches_active_pair(&self, pair: (u64, u64)) -> bool {
+        if self.active_pair() == Some(pair) {
+            return true;
+        }
+        self.pair_b.as_ref().is_some_and(|b| b.id == pair.1) && self.is_dup_id(pair.0)
+    }
+
     pub(super) fn protect_ids(&self) -> [Option<u64>; 2] {
         [
             self.pair_a.as_ref().map(|e| e.id),
@@ -1244,20 +1252,19 @@ impl CameraRife {
                         // `cache.newest` holds duplicate `B ≈ A`, so keeping `primed_id = Some(pair.0)` pairs cleanly with the next distinct frame `C`.
                         self.primed_id = Some(pair.0);
                         self.pair_b = None;
-                        self.checked_non_pan = None;
                         self.stage = PairStage::Idle;
                         self.half1_done = None;
                     } else {
                         self.primed_id = Some(pair.1);
                         if est.is_pan {
-                            self.checked_non_pan = None;
+                            self.checked_non_pan_b = None;
                             self.stage = if bundled_anchor {
                                 PairStage::Ready
                             } else {
                                 PairStage::NeedFinishAnchor
                             };
                         } else {
-                            self.checked_non_pan = Some(pair);
+                            self.checked_non_pan_b = Some(pair.1);
                             self.stage = PairStage::Idle;
                             self.half1_done = None;
                         }
@@ -1285,7 +1292,7 @@ impl CameraRife {
     }
 
     pub(super) fn can_synth_pair(&self, pair: (u64, u64)) -> bool {
-        self.active_pair() == Some(pair)
+        self.matches_active_pair(pair)
             && self.last_est.is_pan
             && matches!(self.stage, PairStage::Ready | PairStage::NeedFinishAnchor)
     }
@@ -1507,5 +1514,48 @@ mod tests {
         assert_eq!(plane_dims(ChromaLayout::Planar440, [1920, 1080]), [[1920, 1080], [1920, 540], [1920, 540]]);
         assert_eq!(plane_dims(ChromaLayout::Planar444, [1920, 1080]), [[1920, 1080], [1920, 1080], [1920, 1080]]);
         assert_eq!(plane_dims(ChromaLayout::Gbr, [1920, 1080]), [[1920, 1080], [1920, 1080], [1920, 1080]]);
+    }
+
+    #[test]
+    fn checked_non_pan_b_suppresses_dup_hold_re_detection() {
+        let cr = CameraRife {
+            checked_non_pan_b: Some(40),
+            ..CameraRife::default()
+        };
+        // Same distinct target frame B=40 across held duplicates A1=10, A2=20, A3=30.
+        assert_eq!(cr.checked_non_pan_b, Some(40));
+        assert_ne!(cr.checked_non_pan_b, Some(50));
+    }
+
+    #[test]
+    fn matches_active_pair_accepts_recorded_dup_source_only() {
+        let dummy_ep = |id: u64| PairEp {
+            id,
+            views: [vk::ImageView::null(); 3],
+            layout: vk::ImageLayout::GENERAL,
+            spec: RifeSrcSpec {
+                extent: [1920, 1080],
+                crop: [0, 0],
+                chroma: ChromaLayout::Planar420,
+                plane_count: 3,
+                bit_depth: 8,
+                high_aligned: false,
+                transfer: Transfer::Sdr,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+            },
+            is_cpu: false,
+            gpu: None,
+        };
+        let mut cr = CameraRife {
+            pair_a: Some(dummy_ep(10)),
+            pair_b: Some(dummy_ep(40)),
+            ..CameraRife::default()
+        };
+        cr.record_dup(20);
+        assert!(cr.matches_active_pair((10, 40)));
+        assert!(cr.matches_active_pair((20, 40)));
+        assert!(!cr.matches_active_pair((30, 40)));
+        assert!(!cr.matches_active_pair((20, 50)));
     }
 }

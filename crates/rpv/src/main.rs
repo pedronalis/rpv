@@ -5285,7 +5285,11 @@ impl App {
                                 na,
                                 nb,
                             );
+                        } else {
+                            gpu.camera_rife_pump_restore();
                         }
+                    } else {
+                        gpu.camera_rife_pump_restore();
                     }
                 } else {
                     // "rife2x": a slice that completed during the draw hands out its pair and the next
