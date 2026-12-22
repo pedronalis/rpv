@@ -1712,7 +1712,11 @@ impl Gpu {
             .as_ref()
             .filter(|_| chain)
             .and_then(|p| p.synth_ns());
-        (picture, synth, self.slice_peak_ns().unwrap_or(0))
+        let mut slice_ns = self.slice_peak_ns().unwrap_or(0);
+        if self.camera_rife_engaged() {
+            slice_ns = slice_ns.max(2_200_000);
+        }
+        (picture, synth, slice_ns)
     }
     /// The share of the wall clock since the last call the draws kept the card busy (warm draws
     /// only; the network's slices apart); none without timestamps or while the card is cold.

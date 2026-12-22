@@ -727,6 +727,30 @@ impl Interp {
         }
     }
 
+    /// Returns `true` when the next `CameraRife` refresh will reuse the previous synthesized frame
+    /// instead of synthesizing a new one (so pre-draw must not block on an in-flight pair slice).
+    pub fn will_reuse_camera_rife(
+        &self,
+        pair_a: u64,
+        rep_ready: bool,
+        is_pan: bool,
+        is_cut: bool,
+        is_dup: bool,
+    ) -> bool {
+        let next_built_ago = self.built_ago.map(|n| n + 1);
+        camera_rife_try_reuse(
+            self.last_camera_rife.as_ref(),
+            pair_a,
+            next_built_ago,
+            self.stride.current.max(1),
+            is_cut,
+            is_dup,
+            rep_ready,
+            is_pan,
+        )
+        .is_some()
+    }
+
     /// Convenience wrapper that polls, picks, and immediately submits lookahead (used by tests).
     /// The live player loop calls [`Self::poll_and_pick`] before drawing and
     /// [`Self::pump_after_draw`] after `present()` so lookahead never blocks `render_done`.
@@ -782,7 +806,7 @@ impl Interp {
         };
         let eff_synth_ns = self.synth_ns.map(|s| {
             if self.stride.current >= 2 && input.last_was_sliced {
-                s.saturating_add(self.stride.sliced_half1_est_ns.max(1_000_000))
+                s.saturating_add(self.stride.sliced_half1_est_ns.max(400_000))
             } else {
                 s
             }
@@ -3477,5 +3501,29 @@ mod rife2x_tests {
         assert_eq!(lookahead_gap(4, 6_060_606), 2);
         // 240 Hz (4.17 ms): 3 refreshes (~12.5 ms) once full.
         assert_eq!(lookahead_gap(4, 4_166_667), 3);
+    }
+
+    #[test]
+    fn will_reuse_camera_rife_matches_reuse_contract() {
+        let mut interp = Interp::new(Mode::Camera);
+        let cs = CameraRifeSynth {
+            id: 99,
+            pts: 1000,
+            pair: (10, 20),
+            t: 0.5,
+            stride: 2,
+            is_pan: true,
+            run: 3,
+        };
+        interp.last_camera_rife = Some((cs, 10, (0.5, [0.0, 0.0])));
+        interp.built_ago = Some(0);
+        interp.stride.current = 2;
+        assert!(interp.will_reuse_camera_rife(10, true, true, false, false));
+        assert!(interp.will_reuse_camera_rife(20, false, false, false, false));
+        assert!(!interp.will_reuse_camera_rife(20, true, false, false, false));
+        assert!(!interp.will_reuse_camera_rife(10, true, true, true, false));
+        assert!(!interp.will_reuse_camera_rife(10, true, true, false, true));
+        interp.stride.current = 1;
+        assert!(!interp.will_reuse_camera_rife(10, true, true, false, false));
     }
 }

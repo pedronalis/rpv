@@ -4253,7 +4253,16 @@ impl App {
                                 .camera_rife_resolve_distinct_pair(source, media.upcoming())
                                 .map(|(fa, fb)| (fa.identity(), fb.identity(), to_ns(fa), to_ns(fb)));
                             let pair_ids = dist_ids.map(|(a, b, _, _)| (a, b));
-                            if let Some(p) = pair_ids {
+                            let cur_rep = gpu.camera_rife_pan_report();
+                            if let Some(p) = pair_ids
+                                && !self.interp.will_reuse_camera_rife(
+                                    p.0,
+                                    cur_rep.is_some_and(|r| r.pair == Some(p)),
+                                    cur_rep.is_some_and(|r| r.is_pan),
+                                    cur_rep.is_some_and(|r| r.is_cut),
+                                    cur_rep.is_some_and(|r| r.is_dup),
+                                )
+                            {
                                 gpu.camera_rife_wait_pending_pair(p);
                             }
                             let rep = gpu.camera_rife_pan_report();
@@ -4990,7 +4999,7 @@ impl App {
                         gpu.neural_tracked_id(),
                     )
                 } else if self.interp.camera_rife && gpu.image_quality_enabled() {
-                    let saved_ids = gpu.saved_picture_ids();
+                    let saved_ids = gpu.saved_picture_ids_all();
                     let fb_id = gpu
                         .camera_rife_resolve_distinct_pair(source, media.upcoming())
                         .map(|(_, fb)| fb.identity());
@@ -5006,6 +5015,7 @@ impl App {
                                 .skip(1);
                             gpu.camera_rife_resolve_distinct_pair(fb, &mut after)
                                 .map(|(_, nb)| nb.identity())
+                                .filter(|nb_id| !saved_ids.contains(&Some(*nb_id)))
                                 .or_else(|| {
                                     media
                                         .upcoming()
@@ -5271,6 +5281,7 @@ impl App {
                             let is_cut = kind == rpv::interp::Kind::HoldCut;
                             let built_ago = self.interp.built_ago();
                             let nearest = self.settings.pacing != rpv::pacing::Mode::Exact;
+                            let next_b_ns = nb.map(to_ns);
                             gpu.camera_rife_submit(
                                 fa,
                                 fb,
@@ -5284,6 +5295,8 @@ impl App {
                                 is_cut,
                                 na,
                                 nb,
+                                self.settings.interp == rpv::interp::Mode::Off,
+                                next_b_ns,
                             );
                         } else {
                             gpu.camera_rife_pump_restore();

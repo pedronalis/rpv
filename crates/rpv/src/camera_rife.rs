@@ -1292,9 +1292,7 @@ impl CameraRife {
     }
 
     pub(super) fn can_synth_pair(&self, pair: (u64, u64)) -> bool {
-        self.matches_active_pair(pair)
-            && self.last_est.is_pan
-            && matches!(self.stage, PairStage::Ready | PairStage::NeedFinishAnchor)
+        self.matches_active_pair(pair) && self.last_est.is_pan && self.stage == PairStage::Ready
     }
 
     /// Ensures `coarse` host buffer matches `rife.coarse_flow_buffer()`.
@@ -1557,5 +1555,39 @@ mod tests {
         assert!(cr.matches_active_pair((20, 40)));
         assert!(!cr.matches_active_pair((30, 40)));
         assert!(!cr.matches_active_pair((20, 50)));
+    }
+
+    #[test]
+    fn can_synth_pair_requires_ready_stage() {
+        let dummy_ep = |id: u64| PairEp {
+            id,
+            views: [vk::ImageView::null(); 3],
+            layout: vk::ImageLayout::GENERAL,
+            spec: RifeSrcSpec {
+                extent: [1920, 1080],
+                crop: [0, 0],
+                chroma: ChromaLayout::Planar420,
+                plane_count: 3,
+                bit_depth: 8,
+                high_aligned: false,
+                transfer: Transfer::Sdr,
+                matrix: ColorMatrix::Bt709,
+                full_range: false,
+            },
+            is_cpu: false,
+            gpu: None,
+        };
+        let mut cr = CameraRife {
+            pair_a: Some(dummy_ep(10)),
+            pair_b: Some(dummy_ep(20)),
+            ..CameraRife::default()
+        };
+        cr.last_est.is_pan = true;
+        cr.stage = PairStage::NeedFinishAnchor;
+        assert!(!cr.can_synth_pair((10, 20)));
+        cr.stage = PairStage::FinishingAnchor;
+        assert!(!cr.can_synth_pair((10, 20)));
+        cr.stage = PairStage::Ready;
+        assert!(cr.can_synth_pair((10, 20)));
     }
 }
