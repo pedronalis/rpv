@@ -252,13 +252,30 @@ pub struct Pair {
     shot: u64,
 }
 
+const SYNTH_PACKED: usize = 2;
+const SYNTH_LUMA: usize = 24;
+const SYNTH_CHROMA: usize = 25;
+
+fn split_synth(width: u32, bytes: u32) -> bool {
+    width.is_multiple_of(2) && (width * bytes).is_multiple_of(4)
+}
+
+fn synth_pipeline_required(width: u32, index: usize) -> bool {
+    // The engine can receive both one- and two-byte samples at the same width.
+    match index {
+        SYNTH_PACKED => !split_synth(width, 1) || !split_synth(width, 2),
+        SYNTH_LUMA | SYNTH_CHROMA => split_synth(width, 1) || split_synth(width, 2),
+        _ => true,
+    }
+}
+
 /// Pipelines + layouts + descriptor pool.
 struct MotionPipelines {
     ctx: Arc<DeviceContext>,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     linear_sampler: vk::Sampler,
-    /// Fixed pipelines built at initialisation.
+    /// Fixed slots. Synthesis pipelines unreachable at this width are null.
     pipelines: [vk::Pipeline; 35],
     descriptors: vk::DescriptorPool,
 }
@@ -1198,7 +1215,7 @@ impl Motion {
         )?;
         let stats_readback =
             Buffer::new(ctx, stats_bytes, vk::BufferUsageFlags::TRANSFER_DST, None)?;
-        let resources = Self::create_pipelines(ctx)?;
+        let resources = Self::create_pipelines(ctx, width)?;
         let mut m = Self {
             ctx: ctx.clone(),
             of,
@@ -1305,7 +1322,7 @@ impl Motion {
         Ok(m)
     }
 
-    fn create_pipelines(ctx: &Arc<DeviceContext>) -> Result<Arc<MotionPipelines>> {
+    fn create_pipelines(ctx: &Arc<DeviceContext>, width: u32) -> Result<Arc<MotionPipelines>> {
         let linear_sampler = unsafe {
             ctx.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -1470,7 +1487,7 @@ impl Motion {
                     c"pair_diff",
                 ),
             ];
-            let jobs: Vec<(&[u8], &std::ffi::CStr, bool)> = pipelines_src
+            let mut jobs: Vec<_> = pipelines_src
                 .iter()
                 .map(|(b, n)| (*b, *n, false))
                 .chain([
@@ -1625,9 +1642,13 @@ impl Motion {
                         false,
                     ),
                 ])
+                .enumerate()
+                .filter(|&(index, _)| synth_pipeline_required(width, index))
                 .collect();
+            // These take the longest on a cold driver. Keep their dispatch slots unchanged.
+            jobs.sort_by_key(|&(index, _)| !matches!(index, SYNTH_LUMA | SYNTH_CHROMA));
             let mut decoded_words = Vec::with_capacity(jobs.len());
-            for &(bytes, _, patch_fp16) in &jobs {
+            for &(_, (bytes, _, patch_fp16)) in &jobs {
                 let mut words = rpv_image_vk::decompress_spv(bytes)
                     .map_err(|e| Error::Invalid(format!("motion shader decompress: {e}")))?;
                 if patch_fp16 {
@@ -1639,7 +1660,7 @@ impl Motion {
                 .iter()
                 .zip(&decoded_words)
                 .map(
-                    |(&(_, name, _), words)| rpv_image_vk::production::ComputePipelineSpec {
+                    |(&(_, (_, name, _)), words)| rpv_image_vk::production::ComputePipelineSpec {
                         layout: res.pipeline_layout,
                         words,
                         entry: name,
@@ -1654,8 +1675,8 @@ impl Motion {
                 true,
             )
             .map_err(|e| Error::Invalid(format!("motion pipeline build: {e}")))?;
-            for (i, p) in built.into_iter().enumerate() {
-                res.pipelines[i] = p;
+            for (&(index, _), pipeline) in jobs.iter().zip(built) {
+                res.pipelines[index] = pipeline;
             }
         }
         Ok(Arc::new(res))
@@ -4317,12 +4338,11 @@ impl Motion {
                     }
                 }
             }
-            if (self.width * p.bytes).is_multiple_of(4) && self.width.div_ceil(2) * 2 == self.width
-            {
+            if split_synth(self.width, p.bytes) {
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.resources.pipelines[24],
+                    self.resources.pipelines[SYNTH_LUMA],
                 );
                 d.cmd_bind_descriptor_sets(
                     cmd,
@@ -4350,14 +4370,14 @@ impl Motion {
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.resources.pipelines[25],
+                    self.resources.pipelines[SYNTH_CHROMA],
                 );
                 d.cmd_dispatch(cmd, cw.div_ceil(16), ch.div_ceil(16), 1);
             } else {
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.resources.pipelines[2],
+                    self.resources.pipelines[SYNTH_PACKED],
                 );
                 d.cmd_bind_descriptor_sets(
                     cmd,
@@ -5844,6 +5864,24 @@ fn pack_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn synth_pipelines_cover_both_sample_sizes_for_each_width() {
+        use super::{SYNTH_CHROMA, SYNTH_LUMA, SYNTH_PACKED, split_synth, synth_pipeline_required};
+
+        for (width, nv12, p010) in [
+            (1919, false, false),
+            (1920, true, true),
+            (1922, false, true),
+        ] {
+            assert_eq!(split_synth(width, 1), nv12);
+            assert_eq!(split_synth(width, 2), p010);
+            assert_eq!(synth_pipeline_required(width, SYNTH_PACKED), !nv12 || !p010);
+            assert_eq!(synth_pipeline_required(width, SYNTH_LUMA), nv12 || p010);
+            assert_eq!(synth_pipeline_required(width, SYNTH_CHROMA), nv12 || p010);
+            assert!(synth_pipeline_required(width, 9)); // pair_diff, also needed by new_diff_only
+        }
+    }
+
     #[test]
     fn redraw_requires_a_steady_pan_and_broken_matches() {
         let stats = |x, consistent, camera| super::PairStats {

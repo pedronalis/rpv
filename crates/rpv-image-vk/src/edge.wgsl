@@ -146,7 +146,7 @@ fn edge_uv(pos:vec2<f32>)->vec2<f32> {
 }
 // Chroma-from-luma (CfL) at a fractional luma position (matches recon.rs `chroma_cfl_at`),
 // with the enlarged 2x luma as the target guide and 2:1 tent-reduced source luma at chroma taps.
-fn edge_guided(place:vec2<f32>,guide_luma:f32)->vec2<f32> {
+fn edge_guided(place:vec2<f32>,guide_luma:f32,spatial_uv:vec2<f32>)->vec2<f32> {
  let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
  let center=(place-offset)*0.5;let base=vec2<i32>(floor(center));
  let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
@@ -175,7 +175,7 @@ fn edge_guided(place:vec2<f32>,guide_luma:f32)->vec2<f32> {
  let alpha=cov/vl;
  let predicted=(ref_uv+mc)+alpha*(guide_luma-(ref_l+ml));
  let r2=clamp(cov*cov/(vl*vc),vec2(0.0),vec2(1.0));
- let spatial=clamp(edge_uv(place),low,high);
+ let spatial=clamp(spatial_uv,low,high);
  return clamp(spatial+r2*(predicted-spatial),low,high);
 }
 // Measured grain at an enlarged pixel: the four nearest source grain samples, weighted
@@ -201,7 +201,7 @@ fn edge_convert(at:vec2<u32>) {
  let luma=unpack2x16unorm(word)[at.x%2u]*255.0*edge_scale();
  let place=vec2<f32>(at)*0.5-vec2(0.25)+vec2<f32>(f32(params[2u]),f32(params[3u]));
  var uv=edge_uv(place);
- if params[837u]!=0u {uv=edge_guided(place,luma);}
+ if params[837u]!=0u {uv=edge_guided(place,luma,uv);}
  var samples=mat3x2(wide(luma),wide(uv.x),wide(uv.y));
  if params[836u]!=0u {
   for(var plane=0;plane<3;plane++) {
@@ -210,15 +210,16 @@ fn edge_convert(at:vec2<u32>) {
   }
  }
  parameter_base=128u;let sig=wide_matrix(samples);
- var destination_at=at;
- if params[4u]==params[6u]&&params[5u]==params[7u] {
-  destination_at+=vec2<u32>(params[45u],params[46u]);
-  let rgb=wide_color_decode(sig);
+ let at_output_size=params[4u]==params[6u]&&params[5u]==params[7u];
+ if !at_output_size&&params[16u]!=0u {
+  textureStore(destination,vec2<i32>(at),polar_source_store(sig));
+  return;
+ }
+ let rgb=wide_color_decode(sig);
+ if at_output_size {
+  let destination_at=at+vec2<u32>(params[45u],params[46u]);
   textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));
- } else if params[16u]!=0u {
-  textureStore(destination,vec2<i32>(destination_at),polar_source_store(sig));
  } else {
-  let rgb=wide_color_decode(sig);
-  textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
+  textureStore(destination,vec2<i32>(at),wide_pack(rgb));
  }
 }

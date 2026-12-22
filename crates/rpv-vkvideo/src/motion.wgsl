@@ -1782,37 +1782,26 @@ fn synth_luma(
   if (px >= pc.w) { break; }
   var v = 0.0;
   let p = vec2<f32>(f32(px), f32(id.y)) + 0.5;
-  if (is_held) {
-   if (is_snap) {
-    v = textureLoad(a_y, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), lsize - 1), 0).x;
-   } else {
-    let lx_s = lid.x * 4u + sub;
-    var acc = 0.0;
-    for (var j = 0u; j < 8u; j++) { acc += sl_wy[j] * sl_horiz[(lid.y + j) * wg_pw + lx_s]; }
-    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
-    let n0 = sl_tile[b]; let n1 = sl_tile[b + 1u];
-    let n2 = sl_tile[b + tile_w]; let n3 = sl_tile[b + tile_w + 1u];
-    v = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
-   }
-  } else if (all_zero) {
-   v = textureLoad(a_y, vec2<i32>(i32(px), i32(id.y)), 0).x;
-  } else if (all_one) {
+  let stationary = !is_held && all_zero;
+  var use_general = !is_held && !stationary;
+  if (use_general && all_one) {
    let q = p + delta;
-   if (any(q < vec2<f32>(0.0)) || any(q > src_f)) {
-    v = synth_point(0u, p).x;
-   } else if (is_snap) {
-    v = textureLoad(a_y, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), lsize - 1), 0).x;
-   } else {
-    let lx_s = lid.x * 4u + sub;
-    var acc = 0.0;
-    for (var j = 0u; j < 8u; j++) { acc += sl_wy[j] * sl_horiz[(lid.y + j) * wg_pw + lx_s]; }
-    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
-    let n0 = sl_tile[b]; let n1 = sl_tile[b + 1u];
-    let n2 = sl_tile[b + tile_w]; let n3 = sl_tile[b + tile_w + 1u];
-    v = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
-   }
-  } else {
+   use_general = any(q < vec2<f32>(0.0)) || any(q > src_f);
+  }
+  if (use_general) {
    v = synth_point(0u, p).x;
+  } else if (stationary) {
+   v = textureLoad(a_y, vec2<i32>(i32(px), i32(id.y)), 0).x;
+  } else if (is_snap) {
+   v = textureLoad(a_y, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), lsize - 1), 0).x;
+  } else {
+   let lx_s = lid.x * 4u + sub;
+   var acc = 0.0;
+   for (var j = 0u; j < 8u; j++) { acc += sl_wy[j] * sl_horiz[(lid.y + j) * wg_pw + lx_s]; }
+   let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+   let n0 = sl_tile[b]; let n1 = sl_tile[b + 1u];
+   let n2 = sl_tile[b + tile_w]; let n3 = sl_tile[b + tile_w + 1u];
+   v = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
   }
   let pv = pack_out_sample(v);
   if (pc.bytes == 1u) {
@@ -1953,37 +1942,26 @@ fn synth_chroma(
   if (px >= cw) { break; }
   var res = vec2<f32>(0.0);
   let p = vec2<f32>(f32(px) * 2.0 + 0.5, f32(id.y) * 2.0 + 1.0);
-  if (is_held) {
-   if (is_snap) {
-    res = textureLoad(a_uv, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), csize - 1), 0).xy;
-   } else {
-    let lx_s = lid.x * 2u + sub;
-    var acc = vec2<f32>(0.0);
-    for (var j = 0u; j < 8u; j++) { acc += sch_wy[j] * sch_horiz[(lid.y + j) * wg_cw + lx_s]; }
-    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
-    let n0 = sch_tile[b]; let n1 = sch_tile[b + 1u];
-    let n2 = sch_tile[b + tile_w]; let n3 = sch_tile[b + tile_w + 1u];
-    res = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
-   }
-  } else if (all_zero) {
-   res = textureLoad(a_uv, vec2<i32>(i32(px), i32(id.y)), 0).xy;
-  } else if (all_one) {
+  let stationary = !is_held && all_zero;
+  var use_general = !is_held && !stationary;
+  if (use_general && all_one) {
    let q = p + delta;
-   if (any(q <= vec2<f32>(0.0)) || any(q > src_f)) {
-    res = synth_point(1u, p);
-   } else if (is_snap) {
-    res = textureLoad(a_uv, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), csize - 1), 0).xy;
-   } else {
-    let lx_s = lid.x * 2u + sub;
-    var acc = vec2<f32>(0.0);
-    for (var j = 0u; j < 8u; j++) { acc += sch_wy[j] * sch_horiz[(lid.y + j) * wg_cw + lx_s]; }
-    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
-    let n0 = sch_tile[b]; let n1 = sch_tile[b + 1u];
-    let n2 = sch_tile[b + tile_w]; let n3 = sch_tile[b + tile_w + 1u];
-    res = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
-   }
-  } else {
+   use_general = any(q <= vec2<f32>(0.0)) || any(q > src_f);
+  }
+  if (use_general) {
    res = synth_point(1u, p);
+  } else if (stationary) {
+   res = textureLoad(a_uv, vec2<i32>(i32(px), i32(id.y)), 0).xy;
+  } else if (is_snap) {
+   res = textureLoad(a_uv, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), csize - 1), 0).xy;
+  } else {
+   let lx_s = lid.x * 2u + sub;
+   var acc = vec2<f32>(0.0);
+   for (var j = 0u; j < 8u; j++) { acc += sch_wy[j] * sch_horiz[(lid.y + j) * wg_cw + lx_s]; }
+   let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+   let n0 = sch_tile[b]; let n1 = sch_tile[b + 1u];
+   let n2 = sch_tile[b + tile_w]; let n3 = sch_tile[b + tile_w + 1u];
+   res = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
   }
   let pu = pack_out_sample(res.x);
   let pv = pack_out_sample(res.y);

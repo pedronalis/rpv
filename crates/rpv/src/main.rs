@@ -380,6 +380,7 @@ struct App {
     paused: bool,
     preroll: bool,
     seek_resume_pending: bool,
+    fit_return_generation: Option<u64>,
     preroll_start_id: u64,
     /// When the first picture of the file was first presented, for the VRR wait.
     preroll_since: Option<Instant>,
@@ -588,7 +589,7 @@ fn stable_seek_position(
     media: &rpv::playback::Playback,
     shown_video_us: Option<i64>,
 ) -> Option<i64> {
-    if media.seeking().is_some() {
+    if media.seeking().is_some() && !media.preparing_fit_return() {
         None
     } else if media.video_index == u32::MAX || (media.current.is_none() && media.leading_audio()) {
         Some((media.audio.clock() * 1e6).round() as i64)
@@ -1558,7 +1559,7 @@ impl App {
         let (path, p) = (self.opts.file.as_ref()?, self.playback.as_ref()?);
         Some(rpv::controls::Position {
             path: path.clone(),
-            seconds: p.seeking().unwrap_or_else(|| p.audio.clock()).max(0.0),
+            seconds: p.presentation_position().max(0.0),
             audio_idx: p.audio_index.map_or(-1, |i| i as i32),
             sub_idx: p.saved_subtitle(),
         })
@@ -1656,7 +1657,7 @@ impl App {
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
         // Repeated arrows add up from the target still decoding, not from the old picture.
         let Some((origin, target)) = self.playback.as_ref().map(|p| {
-            let from = p.seeking().unwrap_or(p.audio.clock());
+            let from = p.presentation_position();
             // Like mpv's arrows: a CPU-decoded file lands on a keyframe instead of decoding a GOP.
             let target = p
                 .demux
@@ -1693,6 +1694,9 @@ impl App {
         }
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
+        self.seek_to_inner(el, time, false);
+    }
+    fn seek_to_inner(&mut self, el: &ActiveEventLoop, time: f64, use_prepared_fit_return: bool) {
         self.clear_arrow_seek();
         // The viewer's own seek ends the measuring screen where they chose.
         let screen = self.fit_screen.take();
@@ -1702,12 +1706,21 @@ impl App {
         self.interp.reset();
         self.info_panel = None;
         self.seek_resume_pending = false;
+        self.fit_return_generation = None;
         let time = time.max(0.0);
         let seek = self.playback.as_mut().map(|p| {
             // An audio seek resets its clock before landing, while the cover keeps the same PTS.
             self.stable_seek_us = stable_seek_position(p, None).or(self.stable_seek_us);
             if let Some(screen) = &screen {
-                p.seek_async_after_fit(time, screen.muted)
+                if use_prepared_fit_return {
+                    let result = p.rewind_after_fit(time, screen.muted);
+                    if result.is_ok() && p.seeking().is_some() {
+                        self.fit_return_generation = Some(p.command_generation());
+                    }
+                    result
+                } else {
+                    p.seek_async_after_fit(time, screen.muted)
+                }
             } else {
                 p.seek_async(time)
             }
@@ -2393,11 +2406,16 @@ impl App {
         let Some(p) = &mut self.playback else {
             return;
         };
-        let current_pts = p.current.as_ref().map_or(p.audio.clock(), |f| {
-            rpv::playback::seconds(f.pts(), p.time_base)
-        });
+        let current_pts = p.current.as_ref().map_or_else(
+            || p.presentation_clock(),
+            |f| rpv::playback::seconds(f.pts(), p.time_base),
+        );
         if dir > 0 {
             if let Some(next_pts) = p.next_pts() {
+                if p.preparing_fit_return() {
+                    self.seek_to(el, next_pts);
+                    return;
+                }
                 if let Err(e) = p.advance(next_pts + 0.0005) {
                     eprintln!("rpv: passo de quadro: {e}");
                 } else {
@@ -2419,7 +2437,7 @@ impl App {
         let Some(p) = &self.playback else {
             return;
         };
-        let pos = p.seeking().unwrap_or(p.audio.clock());
+        let pos = p.presentation_position();
         let target = if dir > 0 {
             p.demux
                 .chapters()
@@ -2475,6 +2493,10 @@ impl App {
         self.clear_arrow_seek();
         self.clear_audio_fallback();
         self.stable_seek_us = None;
+        self.fit_return_generation = None;
+        if let Some(fit) = &mut self.fit {
+            fit.media_closed();
+        }
         self.bg_click.clear_pending_pause();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
@@ -3286,14 +3308,8 @@ impl App {
         if let Some(profiles) = &mut self.profiles {
             profiles.current = Some(key.clone());
         }
-        self.fit = if !same && cached.is_some() {
-            None
-        } else {
-            let mut fit = rpv::fit::Fit::default();
-            fit.card = Some(key);
-            fit.screened = !initial;
-            Some(fit)
-        };
+        self.fit =
+            rpv::fit::Fit::for_profile(self.fit.take(), key, initial, !same && cached.is_some());
     }
     /// One refresh of the first video's fit (see [`rpv::fit`]): measures, steps a setting down
     /// the way the panel does, and marks the card once the settings fit.
@@ -3335,9 +3351,21 @@ impl App {
             && let Some(p) = &mut self.playback
             && !self.paused
         {
+            let intro_picture = p.current.as_ref().filter(|_| p.leading_audio()).map(|f| {
+                (
+                    p.command_generation(),
+                    rpv::playback::seconds(f.pts(), p.time_base),
+                )
+            });
+            let Some(start) = fit.screen_start(
+                p.seeking(),
+                p.audio.clock(),
+                intro_picture,
+                self.audio_delay_ms,
+            ) else {
+                return;
+            };
             fit.screened = true;
-            // The resume seek may still be landing: its target is where the video starts.
-            let start = p.seeking().unwrap_or(p.audio.clock());
             let muted = p.audio.level().1;
             if !muted {
                 p.audio.mute();
@@ -3406,9 +3434,38 @@ impl App {
         let Some(start) = self.fit_screen.as_ref().map(|s| s.start) else {
             return;
         };
-        self.seek_to(el, start);
+        self.seek_to_inner(el, start, true);
         // The line fell onto the seek bar: the bar stays a moment where it landed.
         self.ui.visible_until = Some(Instant::now() + rpv::ui::data::IDLE);
+    }
+    fn prepare_fit_return(&mut self, el: &ActiveEventLoop, now: Instant) {
+        let Some(screen) = &self.fit_screen else {
+            return;
+        };
+        let Some(left) = screen.return_due_in(now) else {
+            return;
+        };
+        if left.is_zero() {
+            self.fit_screen_rewind(el);
+        } else if left <= Duration::from_millis(100)
+            && !self.paused
+            && (self.speed - 1.0).abs() <= 1e-3
+            && !self.preroll
+            && self.pending_open.is_none()
+            && let Some(media) = &mut self.playback
+        {
+            let start = screen.start;
+            let video_lead = self.gpu.as_ref().map_or(Duration::ZERO, |gpu| {
+                let queued = gpu
+                    .presentation_target_ns()
+                    .saturating_sub(rpv_core::clock::monotonic_ns());
+                Duration::from_nanos(queued.max(VRR_LEAD_NS) + gpu.refresh_period_ns() / 2)
+            });
+            let audio_delay = Duration::from_millis(self.audio_delay_ms.max(0) as u64);
+            if let Err(error) = media.prepare_fit_return(start, left + video_lead + audio_delay) {
+                self.fail(el, error);
+            }
+        }
     }
     /// Ends the fit and marks the card: the settings on now are the ones it keeps.
     fn fit_done(&mut self) {
@@ -3845,7 +3902,9 @@ impl App {
             }
             self.settle_until = None;
         }
+        self.prepare_fit_return(el, Instant::now());
         let Some(gpu) = self.gpu.as_mut() else { return };
+        let accepted_before = gpu.accepted_present_id;
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
         if self.ui.notice.is_some_and(|(_, until)| t0 >= until) {
@@ -3959,17 +4018,19 @@ impl App {
         self.pace_screen = None;
         gpu.still = false;
         let media_step = if let Some(media) = self.playback.as_mut() {
+            let fit_return = self.fit_return_generation == Some(media.command_generation());
             let held = self.paused
                 || (self.preroll && !media.leading_audio())
-                || media.seeking().is_some();
+                || (self.seek_resume_pending && fit_return)
+                || (media.seeking().is_some() && !media.preparing_fit_return());
+            let clock = media.presentation_clock();
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.
-            let held_exact = held || media.audio.clock() <= 0.0;
+            let held_exact = held || clock <= 0.0;
             // The present's target, the media instant it shows, the audio clock then, the
             // instant whose frame it shows, and the steady instant an in-between picture shows.
             let (target, position, audio_at, select_at, shown_at) = if let Some(min) = exact {
                 let now = rpv_core::clock::monotonic_ns();
-                let clock = media.audio.clock();
                 let to_ns = |seconds: f64| (seconds * 1e9).round() as i64;
                 let frame = media.current.as_ref().map(|f| rpv::pacing::Span {
                     pts_ns: to_ns(rpv::playback::seconds(f.pts(), media.time_base)),
@@ -4005,7 +4066,6 @@ impl App {
                 (slot.target_ns, position, audio_at, select, position)
             } else {
                 let target = gpu.presentation_target_ns();
-                let clock = media.audio.clock();
                 let position = clock
                     + if held {
                         0.0
@@ -4087,7 +4147,8 @@ impl App {
             }
             let held = self.paused
                 || (self.preroll && !media.leading_audio())
-                || media.seeking().is_some();
+                || (self.seek_resume_pending && fit_return)
+                || (media.seeking().is_some() && !media.preparing_fit_return());
             decode_took = t0.elapsed();
             // Draws each source frame gets and the time between presents, for the network's
             // fit, from inputs that change only at discrete moments: the file's nominal step, the
@@ -5277,8 +5338,15 @@ impl App {
                         }
                     }
                 }
-                if self.seek_resume_pending {
+                if self.seek_resume_pending
+                    && (gpu.accepted_present_id != accepted_before
+                        || !has_current
+                        || self.playback.as_ref().is_none_or(|media| {
+                            self.fit_return_generation != Some(media.command_generation())
+                        }))
+                {
                     self.seek_resume_pending = false;
+                    self.fit_return_generation = None;
                     if let Some(media) = &mut self.playback
                         && !self.paused
                         && !self.preroll
@@ -6917,6 +6985,7 @@ fn main() -> ExitCode {
         paused: false,
         preroll: playback.is_some(),
         seek_resume_pending: false,
+        fit_return_generation: None,
         preroll_start_id: 1,
         preroll_since: None,
         settle_until: None,
