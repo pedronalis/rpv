@@ -39,8 +39,8 @@
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
-        "softwareVersion": "0.4.0",
-        "dateModified": "2026-12-19",
+        "softwareVersion": "0.5.0",
+        "dateModified": "2026-12-22",
         "fileSize": "42.7 MiB",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": [
@@ -50,7 +50,7 @@
           "ja"
         ],
         "url": "https://pedronalis.github.io/rpv/zh-CN/",
-        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.4.0",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.5.0",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
         "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
@@ -479,8 +479,8 @@
         <h1 class="tagline">适用于 Windows 和 Linux 的电影、剧集与动画 GPU 超分辨率和运镜插帧播放器（Vulkan 1.3）。</h1>
       </div>
       <div class="actions">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows 安装程序</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe">Windows 安装程序</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="https://github.com/pedronalis/rpv">GitHub 仓库</a>
         <a class="btn" href="https://ko-fi.com/pedronalis">在 Ko-fi 支持</a>
       </div>
@@ -536,17 +536,17 @@
         <article class="proof-card">
           <h3>24 fps 原片 vs RIFE 4.26 全插帧 vs rpv 运镜模式</h3>
           <a href="../vs/svp.html" hreflang="en"><img src="../assets/vs-motion-camera.webp" alt="运动对比：24 fps 原片、RIFE 4.26 抹糊 12 fps 手部作画、rpv 运镜模式保持原画清晰" width="1920" height="1180" loading="lazy"></a>
-          <p>全帧插帧会把 12 fps 角色手部原画合成残影，rpv 运镜模式（CamFlow v1，热态 0.77 ms）只平滑镜头平移，原画保持锐利。<a href="../vs/svp.html" hreflang="en">查看完整插帧对比</a></p>
+          <p>全帧插帧会把 12 fps 角色手部原画合成残影，rpv 运镜模式（基于 RIFE 4.26 的 RIFE-Canvas，1080p 热态每个插帧时刻 1.63 ms）只平滑镜头平移，原画保持锐利。<a href="../vs/svp.html" hreflang="en">查看完整插帧对比</a></p>
         </article>
       </div>
     </section>
 
     <section class="panel-section" aria-labelledby="specs-heading">
-      <h2 class="section-title" id="specs-heading">技术规格 (v0.4.0)</h2>
+      <h2 class="section-title" id="specs-heading">技术规格 (v0.5.0)</h2>
       <dl class="specs-grid">
         <div class="spec-item">
           <dt>版本与安装包</dt>
-          <dd>v0.4.0 (2026-12-19)，附 SHA256SUMS.txt 和 Ed25519 签名（<code>SHA256SUMS.txt.sig</code>）：Windows 安装程序 42.7 MiB，Windows 便携版 zip 37.6 MiB，Linux AppImage 38.9 MiB。</dd>
+          <dd>v0.5.0 (2026-12-22)，附 SHA256SUMS.txt 和 Ed25519 签名（<code>SHA256SUMS.txt.sig</code>）：Windows 安装程序 42.7 MiB，Windows 便携版 zip 37.6 MiB，Linux AppImage 38.9 MiB。</dd>
         </div>
         <div class="spec-item">
           <dt>封装与视频格式</dt>
@@ -558,7 +558,7 @@
         </div>
         <div class="spec-item">
           <dt>GPU 管线与实测速度</dt>
-          <dd>Vulkan 1.3 + 线性 rgba16f WGSL/SPIR-V 着色器（可选 INT8 协同矩阵）；在 RTX 3080 Ti（Linux Wayland）上实测热启动 0.6 至 1.0 秒，每次 2 倍修复 4.3 ms，CamFlow v1 运镜模式热态 0.77 ms（1080p，98 MiB 显存）。</dd>
+          <dd>Vulkan 1.3 + 线性 rgba16f WGSL/SPIR-V 着色器（可选 INT8 协同矩阵）；在 RTX 3080 Ti（Linux Wayland）上实测热启动 0.6 至 1.0 秒，每次 2 倍修复 4.3 ms，RIFE-Canvas 运镜模式热态每个插帧时刻 1.63 ms（1080p，自适应步长最高 165 Hz）。</dd>
         </div>
         <div class="spec-item">
           <dt>系统要求与语言</dt>

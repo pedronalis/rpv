@@ -1,6 +1,6 @@
 # Maintainer: Pedro Guina Saltareli <pedroguinasaltareli@gmail.com>
 pkgname=rpv-bin
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 epoch=1
 pkgdesc="Local video player for movies, series and anime in Rust and Vulkan, no FFmpeg, with GPU compression cleanup that keeps the grain, 2x anime redraw and frame interpolation"

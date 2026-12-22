@@ -119,8 +119,8 @@
       <h1>Como assistir anime 480p num monitor 1440p</h1>
       <p class="lead">Num monitor 1440p, um episódio em 480p é esticado três vezes em cada direção, e todo bloco de compressão, halo e faixa de cor do arquivo cresce junto. O que resolve é limpar esse dano antes e só depois ampliar com uma rede treinada em traço de anime. O rpv faz as duas coisas por padrão, no Windows e no Linux.</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Baixar para Windows (42,7 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">AppImage para Linux (38,9 MiB)</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe">Baixar para Windows</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage">AppImage para Linux</a>
         <a class="btn" href="../../pt-BR/#compare">Comparar antes e depois</a>
       </div>
       <figure>
@@ -145,7 +145,7 @@
       <section>
         <h2>Como configurar no rpv</h2>
         <ol>
-          <li>Baixe o instalador para Windows ou o AppImage para Linux na <a href="https://github.com/pedronalis/rpv/releases/latest">versão mais recente no GitHub</a>. Você precisa de uma placa de vídeo com Vulkan 1.3. O instalador ainda não tem assinatura de código, então o SmartScreen do Windows avisa na primeira vez.</li>
+          <li>Baixe o instalador para Windows ou o AppImage para Linux na <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">versão mais recente no GitHub</a>. Você precisa de uma placa de vídeo com Vulkan 1.3. O instalador ainda não tem assinatura de código, então o SmartScreen do Windows avisa na primeira vez.</li>
           <li>Aperte <strong>O</strong> para abrir o episódio.</li>
           <li>Deixe <strong>Imagem</strong> em <strong>Redesenhada</strong>, que é como os instaladores oficiais já vêm. Ela limpa blocos, halos e faixas protegendo o grão e depois passa a rede 2x do próprio rpv. Numa RTX 3080 Ti a rede leva 0,63 ms em 480p e 1,26 ms em 720p. Em placa mais fraca, <strong>Restaurada</strong> mantém a limpeza sem a rede.</li>
           <li>Se a série tem muita panorâmica, abra a engrenagem na barra de baixo e escolha <strong>Câmera</strong> em <strong>Movimento</strong>. Ela move nos quadros intermediários só o que acompanha a câmera e deixa o desenho trocar no tempo original. A tecla <strong>U</strong> liga e desliga a interpolação.</li>
@@ -175,7 +175,7 @@
         <p>A rede foi treinada em anime, então live action recebe só a limpeza por shaders. O rpv precisa de placa com Vulkan 1.3 e roda no Windows 10 e 11 de 64 bits e no Linux x86_64 (glibc 2.35 ou mais novo).</p>
       </section>
 
-      <p class="note">O rpv é gratuito, com licença GPL-3.0-or-later, sem conta e sem telemetria. Boa parte do código, dos shaders e dos testes foi escrita com agentes de IA sob revisão humana. Tempos medidos numa RTX 3080 Ti no Linux Wayland, segundo as especificações da v0.4.0.</p>
+      <p class="note">O rpv é gratuito, com licença GPL-3.0-or-later, sem conta e sem telemetria. Boa parte do código, dos shaders e dos testes foi escrita com agentes de IA sob revisão humana. Tempos medidos numa RTX 3080 Ti no Linux Wayland, segundo as especificações da v0.5.0.</p>
     </main>
   </div>
 </body>

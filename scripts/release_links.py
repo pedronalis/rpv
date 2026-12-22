@@ -6,6 +6,7 @@ import re
 RELEASES = "https://github.com/pedronalis/rpv/releases/"
 COMPARISON_PAGES = (
     "site/vs/anime4k.html",
+    "site/vs/lossless-scaling.html",
     "site/vs/madvr.html",
     "site/vs/svp.html",
     "site/vs/vlc-mpv.html",

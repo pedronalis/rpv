@@ -10,7 +10,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <b>简体中文</b> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.4.0"><img alt="最新版本" src="https://img.shields.io/badge/Release-v0.4.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="最新版本" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#从零构建无-ffmpeg-依赖"><img alt="Rust — 无 FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#系统要求"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 开源协议" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -19,11 +19,11 @@
 
 rpv 播放你电脑里已有的视频（电影、剧集、动画、老 DVD 压制版），并用显卡清除压缩造成的损伤。色块、色带和振铃会被去掉，颗粒会保留下来。在动画上它还能更进一步，用我们自己训练的网络把画面重绘到两倍尺寸。运镜模式让平移镜头更流畅，而在动画上，作画依然按原来的节拍变化。
 
-Windows 10/11 只需一个 42.7 MiB 的安装程序（另提供 37.6 MiB 便携版 zip），Linux 是一个 38.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[最新版本](https://github.com/pedronalis/rpv/releases/tag/v0.4.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
+Windows 10/11 只需一个 42.7 MiB 的安装程序（另提供 37.6 MiB 便携版 zip），Linux 是一个 38.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[最新版本](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/download/v0.4.0/rpv-x86_64.AppImage"><img alt="下载 Linux 版" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage"><img alt="下载 Linux 版" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="480p 与 720p 动画显卡画质修复前后对比" src="docs/readme/before-after.png" width="900"></p>
@@ -72,7 +72,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 - **mpv** 能在 macOS、Android 和 BSD 上运行，rpv 在这些系统上没有版本。如果你的文件大多是原生 1080p，也就是 Anime4K 针对的片源，那么在支持的平台上用 mpv 加 Anime4K 更合适，而且 mpv 可以用 `--glsl-shaders` 加载你自己的 GLSL 着色器。
 - **SVP** 适合想在电影和实拍内容上用 RIFE 插帧的人（rpv 的完整模式目前还不支持这类内容），也适合在 macOS 上看片，或想通过另售的应用在手机、电视上获得流畅画面的人。它还支持 NVIDIA Optical Flow 和 HDR。
 - **madVR** 适合已经在 Windows 上使用 MPC-HC、并依赖它的 HDR 色调映射和显示器校准设置的人。
-- **rpv 自身的限制：** 需要支持 Vulkan 1.3 的显卡，没有 macOS 版，Windows 安装程序也还没有 Authenticode 签名，所以首次运行时 SmartScreen 会弹出警告。在 Linux Wayland 下的 RTX 3080 Ti 上，1080p 单次 2 倍修复耗时 4.3 ms（720p 为 1.26 ms，480p 为 0.63 ms），运镜模式（`CamFlow v1`）热态耗时 0.77 ms / 98 MiB 显存。上方展示了与 `mpv + Anime4K Mode A (HQ)` 的同帧 1440p 对比，SVP 与 madVR 仅列官方规格。
+- **rpv 自身的限制：** 需要支持 Vulkan 1.3 的显卡，没有 macOS 版，Windows 安装程序也还没有 Authenticode 签名，所以首次运行时 SmartScreen 会弹出警告。在 Linux Wayland 下的 RTX 3080 Ti 上，1080p 单次 2 倍修复耗时 4.3 ms（720p 为 1.26 ms，480p 为 0.63 ms），运镜模式（基于 RIFE 4.26 的 `RIFE-Canvas`）1080p 热态每个插帧时刻耗时 1.63 ms（自适应步长最高 165 Hz）。上方展示了与 `mpv + Anime4K Mode A (HQ)` 的同帧 1440p 对比，SVP 与 madVR 仅列官方规格。
 
 ## 功能
 
@@ -89,7 +89,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 - **纯 Rust 解复用与软件解码器：** 支持 MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg；H.264（含 10-bit Hi10p）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora；AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA 等。
 - **Vulkan Video 硬件解码：** H.264、HEVC、AV1 与 VP9 通过 Vulkan Video（`ash`）解码，硬件不支持时自动交由 Rust 软件解码器处理。
-- **自研 WGSL/SPIR-V 神经网络管线：** `Restore1xAnime`、`Restore2xAnime` 与 CamFlow 运镜网络直接运行在 Vulkan 线性 `rgba16f` 管线中（支持时启用 INT8 协同矩阵加速），并与插帧模块统一调度每帧 GPU 预算。
+- **自研 WGSL/SPIR-V 神经网络管线：** `Restore1xAnime`、`Restore2xAnime` 与基于 RIFE 4.26 的 `RIFE-Canvas` 运镜插帧直接运行在 Vulkan 线性 `rgba16f` 管线中（支持时启用 INT8 协同矩阵加速），并与插帧模块统一调度每帧 GPU 预算。
 - **自研字幕与界面渲染：** 将 ASS/SSA、SRT、WebVTT、PGS、VobSub 与 DVB 直接渲染到 GPU 叠加层。
 
 ## 系统要求
@@ -140,7 +140,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-神经网络文件位于 `packaging/models` 和 `lab/nn/camflow/bundle`：从源码构建后运行时，将 `RPV_MODELS_DIR` 指向包含这两组文件的文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`scripts/build-windows-zip.sh`、`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
+神经网络文件位于 `packaging/models`（共 9 个文件）：从源码构建后运行时，将 `RPV_MODELS_DIR` 指向该文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`scripts/build-windows-zip.sh`、`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
 
 ## 使用指南
 

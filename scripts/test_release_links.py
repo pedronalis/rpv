@@ -52,19 +52,24 @@ class ReleaseLinksTest(unittest.TestCase):
                     self.assertIn(target, text, file)
                     self.assertNotIn(f"{RELEASES}/latest", text)
             comparisons = sorted((root / "site/vs").glob("*.html"))
-            self.assertEqual(len(comparisons), 4)
+            self.assertEqual(len(comparisons), 5)
             for page in comparisons:
                 with self.subTest(comparison=page.name):
+                    before = (source / "site/vs" / page.name).read_text()
                     text = page.read_text()
                     data = re.search(r'<script type="application/ld\+json">([^<]+)</script>', text)
-                    app = next(node for node in json.loads(data.group(1))["@graph"]
-                               if node["@type"] == "SoftwareApplication")
+                    app = next(
+                        node for node in json.loads(data.group(1))["@graph"]
+                        if node.get("@type") == "SoftwareApplication"
+                        or (isinstance(node.get("@type"), list) and "SoftwareApplication" in node["@type"])
+                    )
                     self.assertEqual(
                         (app["softwareVersion"], app["dateModified"], app["downloadUrl"]),
                         ("0.4.1", "2026-12-20", f"{RELEASES}/tag/v0.4.1"),
                     )
                     self.assertNotIn("fileSize", app)
-                    self.assertIn("v0.3.0", text)
+                    if "v0.3.0" in before:
+                        self.assertIn("v0.3.0", text)
             guides = [
                 page for page in (root / "site").rglob("*.html")
                 if page.parent.name in {"guide", "guia"}
@@ -72,12 +77,14 @@ class ReleaseLinksTest(unittest.TestCase):
             self.assertEqual(len(guides), 4)
             for page in guides:
                 with self.subTest(guide=page.name):
+                    before = (source / page.relative_to(root)).read_text()
                     text = page.read_text()
                     cta = re.search(r'<div class="cta-row">(.*?)</div>', text, re.S).group(1)
                     self.assertIn(f"{RELEASES}/download/v0.4.1/rpv-setup.exe", cta)
                     self.assertIn(f"{RELEASES}/download/v0.4.1/rpv-x86_64.AppImage", cta)
                     self.assertNotIn("MiB", cta)
-                    self.assertIn("v0.3.0", text)
+                    if "v0.3.0" in before:
+                        self.assertIn("v0.3.0", text)
             self.assertNotIn("/github/v/release/pedronalis/rpv", (root / "README.md").read_text())
             self.assertIn("rpv v0.3.0", (root / "README.md").read_text())
             guide_sitemap = (

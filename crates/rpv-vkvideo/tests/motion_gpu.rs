@@ -2276,7 +2276,7 @@ fn lanczos(x: f32) -> f32 {
     4.0 * px.sin() * (px / 4.0).sin() / (px * px)
 }
 
-/// `out(p) = img(p + off)`, Lanczos-4 clamped to the four nearest samples (scripts/blend-proto.py `shift`).
+/// `out(p) = img(p + off)`, Lanczos-4 clamped to the four nearest samples.
 fn cpu_shift(img: &[f32], w: usize, h: usize, off: [f32; 2]) -> Vec<f32> {
     let (bx, by) = (off[0].floor(), off[1].floor());
     let (fx, fy) = (off[0] - bx, off[1] - by);
@@ -2319,7 +2319,7 @@ fn cpu_shift(img: &[f32], w: usize, h: usize, off: [f32; 2]) -> Vec<f32> {
     out
 }
 
-/// The guard of scripts/blend-proto.py (`box3` mean, 9x9 maximum, smoothstep 16..20), then the mix.
+/// Guard (`box3` mean, 9x9 maximum, smoothstep 16..20), then the mix.
 fn cpu_blend(c: &[f32], w: usize, h: usize, neighbours: &[(Vec<f32>, f32)]) -> Vec<f32> {
     let mut sum = c.iter().map(|v| 3.0 * v).collect::<Vec<_>>();
     let mut total = vec![3.0f32; w * h];
