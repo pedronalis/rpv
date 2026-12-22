@@ -3260,6 +3260,135 @@ fn camflow_time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     Ok(0)
 }
 
+/// `rife-detect-dump --manifest <rife426.json> --batch <batch.tsv>`: runs `Rife::record_detect`
+/// (`extract_s8_flow`) on batches of packed RGB u8 frame pairs grouped by `(w, h)`, reusing the
+/// prior frame's `head` features on contiguous pairs. Writes `[iw, ih, gw, gh]` + raw f32 cells.
+fn rife_detect_dump(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    use std::collections::BTreeMap;
+    let mpath = std::path::PathBuf::from(option(args, "--manifest")?);
+    let bpath = std::path::PathBuf::from(option(args, "--batch")?);
+    let manifest = std::fs::read(&mpath)?;
+    let msha = sha256(&manifest);
+    let batch_txt = std::fs::read_to_string(&bpath)?;
+
+    struct Row {
+        out: String,
+        rgb0: String,
+        rgb1: String,
+    }
+    let mut groups: BTreeMap<(u32, u32), Vec<Row>> = BTreeMap::new();
+    for line in batch_txt.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 5 {
+            return Err(format!("bad batch line: {line}").into());
+        }
+        let w: u32 = cols[1].parse()?;
+        let h: u32 = cols[2].parse()?;
+        groups.entry((w, h)).or_default().push(Row {
+            out: cols[0].to_owned(),
+            rgb0: cols[3].to_owned(),
+            rgb1: cols[4].to_owned(),
+        });
+    }
+
+    let rgb_to_ycc_quads = |path: &str, w: u32, h: u32| -> Res<Vec<u8>> {
+        let raw = std::fs::read(path)?;
+        let n = (w as usize) * (h as usize);
+        if raw.len() != n * 3 {
+            return Err(format!(
+                "rgb size mismatch for {path}: got {} expected {}",
+                raw.len(),
+                n * 3
+            )
+            .into());
+        }
+        let mut out = vec![0u8; n * 16];
+        for i in 0..n {
+            let r = f32::from(raw[i * 3]) * (1.0 / 255.0);
+            let g = f32::from(raw[i * 3 + 1]) * (1.0 / 255.0);
+            let b = f32::from(raw[i * 3 + 2]) * (1.0 / 255.0);
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let cb = (b - y) * (1.0 / 1.8556);
+            let cr = (r - y) * (1.0 / 1.5748);
+            let q = [
+                (16.0 + 219.0 * y) * (1.0 / 255.0),
+                (128.0 + 224.0 * cb) * (1.0 / 255.0),
+                (128.0 + 224.0 * cr) * (1.0 / 255.0),
+                0.0f32,
+            ];
+            let dst = &mut out[i * 16..(i + 1) * 16];
+            for (c, &v) in q.iter().enumerate() {
+                dst[c * 4..(c + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        Ok(out)
+    };
+
+    let owner: Arc<dyn DeviceOwner> = gpu.clone();
+    let (q, f) = (gpu.queue, gpu.family);
+    let mut total_pairs = 0usize;
+    for ((w, h), rows) in groups {
+        let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+        let mut r = Rife::new_with_options(
+            owner.clone(),
+            &mpath,
+            &msha,
+            [w, h],
+            Some((src.1, u64::from(w * h) * 16)),
+            NN_BUDGET,
+            RifeOptions {
+                hold: false,
+                tmu_input: true,
+                canvas_only: true,
+                internal_scale: 1,
+                ..RifeOptions::default()
+            },
+        )?;
+        let [gw, gh] = r.coarse_flow_size();
+        let (cfb, cfl) = r.coarse_flow_buffer().ok_or("no coarse_flow_buffer")?;
+        let mut last_rgb1: Option<String> = None;
+        for row in rows {
+            if last_rgb1.as_deref() != Some(row.rgb0.as_str()) {
+                let q0 = rgb_to_ycc_quads(&row.rgb0, w, h)?;
+                upload(&*owner, q, f, src.1, &q0)?;
+                let (g0, s0) = r.push(true);
+                r.run(q, f, g0, s0)?;
+                r.confirm(g0);
+            }
+            let q1 = rgb_to_ycc_quads(&row.rgb1, w, h)?;
+            upload(&*owner, q, f, src.1, &q1)?;
+            let (g1, _) = r.push(false);
+            run_cb(gpu, |cb| {
+                unsafe { r.record_detect(g1, cb)? };
+                Ok(())
+            })?;
+            r.confirm(g1);
+            last_rgb1 = Some(row.rgb1.clone());
+            let raw = download(&*owner, q, f, cfb, cfl)?;
+            if let Some(parent) = std::path::Path::new(&row.out).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut blob = Vec::with_capacity(16 + raw.len());
+            blob.extend_from_slice(&w.to_le_bytes());
+            blob.extend_from_slice(&h.to_le_bytes());
+            blob.extend_from_slice(&gw.to_le_bytes());
+            blob.extend_from_slice(&gh.to_le_bytes());
+            blob.extend_from_slice(&raw);
+            std::fs::write(&row.out, &blob)?;
+            total_pairs += 1;
+        }
+        drop(r);
+        drop(src);
+        eprintln!("rife-detect-dump: finished {w}x{h} (total={total_pairs})");
+    }
+    println!("rife-detect-dump: dumped {total_pairs} pairs");
+    Ok(0)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = (|| -> Res<i32> {
@@ -3276,6 +3405,7 @@ fn main() {
             "rife-equal" => rife_equal(&args, &gpu),
             "rife-pair" => rife_pair(&args, &gpu),
             "rife-canvas-check" => rife_canvas_check(&args, &gpu),
+            "rife-detect-dump" => rife_detect_dump(&args, &gpu),
             "camflow-equal" => camflow_equal(&args, &gpu),
             "camflow-time" => camflow_time(&args, &gpu),
             other => Err(format!("unknown command {other}").into()),

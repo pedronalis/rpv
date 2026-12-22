@@ -82,8 +82,8 @@ complaint = "Still camera close-up with moving actor (~55% frame) against grainy
 [[scene]]
 name = "madness_closeup_181"
 video = "madness"
-start = 181.0
-duration = 1.5
+start = 178.5
+duration = 2.0
 tier = "extra"
 category = "closeup_still"
 expected_pan = false

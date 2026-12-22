@@ -1843,10 +1843,27 @@ let flow = fl;
     out + "}\n"
 }
 
-/// Extracts combined `s=8` neural flow (`upflow0 * 16 + flow1 * 8`) plus per-cell texture energy
-/// and frame-difference MAD for Wave 2's 4-DOF/6-DOF pan detector.
-/// Output: 2 `vec4<f32>` per cell (`(pw/8) x (ph/8)`): `[0]` = full-px flow `(fx0,fy0,fx1,fy1)`,
-/// `[1]` = `(tex_energy, diff_mad, valid, 0.0)`.
+/// Maximum cell count emitted by [`extract_s8_flow_wgsl`] (keeps 1080p at `40x23 = 29 KB`,
+/// fitting L1d cache and cutting PCIe readback 35× versus the full `240x136` grid).
+pub const COARSE_FLOW_MAX_CELLS: u32 = 1100;
+
+/// Deterministic stride on the `s = 8` grid (`(pw/8) x (ph/8)`) matching [`extract_s8_flow_wgsl`].
+pub fn coarse_flow_step(pw: u32, ph: u32) -> u32 {
+    let full_gw = pw / 8;
+    let full_gh = ph / 8;
+    let mut s = 1u32;
+    while full_gw.div_ceil(s) * full_gh.div_ceil(s) > COARSE_FLOW_MAX_CELLS {
+        s += 1;
+    }
+    s
+}
+
+/// Extracts combined `s=8` neural flow (`upflow0 * 16 + flow1 * 8`) plus per-cell texture energy,
+/// frame-difference MAD, and bilinear warped-difference residual (for `sigma_bg`) for Wave 2's
+/// 4-DOF/6-DOF pan detector, compacted by [`coarse_flow_step`] to at most
+/// [`COARSE_FLOW_MAX_CELLS`] cells.
+/// Output: 2 `vec4<f32>` per compacted cell: `[0]` = full-px flow `(fx0,fy0,fx1,fy1)`,
+/// `[1]` = `(tex_energy, diff_mad, valid, warped_diff)`.
 pub fn extract_s8_flow_wgsl() -> String {
     let mut out = String::from(HEADER);
     out += "@group(0) @binding(0) var<storage, read> pic0s: array<vec4<f32>>;
@@ -1854,26 +1871,42 @@ pub fn extract_s8_flow_wgsl() -> String {
 @group(0) @binding(4) var<storage, read> tmp0: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> tmp1: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+fn pic0(x: u32, y: u32) -> vec4<f32> { return pic0s[y * p.pw + x]; }
+fn pic1(x: u32, y: u32) -> vec4<f32> { return pic1s[y * p.pw + x]; }
 ";
+    out += &bil4("bil_pic0", "pic0", "px", "py", "p.w", "p.h");
+    out += &bil4("bil_pic1", "pic1", "px", "py", "p.w", "p.h");
     out += &block_planes(0, false, false);
     out += &block_planes(1, false, false);
     out += "@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
- let gw = p.pw / 8u;
- let gh = p.ph / 8u;
+ let full_gw = p.pw / 8u;
+ let full_gh = p.ph / 8u;
+ var step = 1u;
+ loop {
+  let cw = (full_gw + step - 1u) / step;
+  let ch = (full_gh + step - 1u) / step;
+  if (cw * ch <= 1100u) { break; }
+  step += 1u;
+ }
+ let gw = (full_gw + step - 1u) / step;
+ let gh = (full_gh + step - 1u) / step;
  if (id.x >= gw || id.y >= gh) { return; }
- let px = f32(id.x * 8u) + 3.5;
- let py = f32(id.y * 8u) + 3.5;
- let fl = upflow0(px, py) * 16.0 + flow1(id.x, id.y) * 8.0;
- let valid = select(0.0, 1.0, id.x * 8u < p.w && id.y * 8u < p.h);
+ let gx = id.x * step;
+ let gy = id.y * step;
+ let px = f32(gx * 8u) + 3.5;
+ let py = f32(gy * 8u) + 3.5;
+ let fl = upflow0(px, py) * 16.0 + flow1(gx, gy) * 8.0;
+ let valid = select(0.0, 1.0, gx * 8u < p.w && gy * 8u < p.h);
  var tex = 0.0;
  var mad = 0.0;
+ var wdiff = 0.0;
  if (valid > 0.0) {
   var cnt = 0.0;
   for (var dy = 0u; dy < 8u; dy += 2u) {
    for (var dx = 0u; dx < 8u; dx += 2u) {
-    let x = min(id.x * 8u + dx, p.w - 1u);
-    let y = min(id.y * 8u + dy, p.h - 1u);
+    let x = min(gx * 8u + dx, p.w - 1u);
+    let y = min(gy * 8u + dy, p.h - 1u);
     let x1 = min(x + 2u, p.w - 1u);
     let y1 = min(y + 2u, p.h - 1u);
     let a = pic0s[y * p.pw + x];
@@ -1891,10 +1924,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   tex /= max(cnt, 1.0);
   mad /= max(cnt, 1.0);
+  for (var wy = 2u; wy <= 6u; wy += 4u) {
+   for (var wx = 2u; wx <= 6u; wx += 4u) {
+    let sx = min(f32(gx * 8u + wx), f32(p.w - 1u));
+    let sy = min(f32(gy * 8u + wy), f32(p.h - 1u));
+    let aw = bil_pic0(sx + fl.x, sy + fl.y);
+    let bw = bil_pic1(sx + fl.z, sy + fl.w);
+    let dw = abs(aw - bw);
+    wdiff += (dw.x + dw.y + dw.z) * (255.0 / 3.0);
+   }
+  }
+  wdiff *= 0.25;
  }
  let o = (id.y * gw + id.x) * 2u;
  dst[o] = fl;
- dst[o + 1u] = vec4<f32>(tex * 255.0, mad, valid, 0.0);
+ dst[o + 1u] = vec4<f32>(tex * 255.0, mad, valid, wdiff);
 }
 ";
     out
@@ -2580,4 +2624,16 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("final_canvas_fp16".into(), final_canvas_wgsl(true)));
     v.push(("final_yuv".into(), final_yuv_wgsl()));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::coarse_flow_step;
+
+    #[test]
+    fn coarse_flow_step_matches_expected_resolutions() {
+        assert_eq!(coarse_flow_step(1920, 1088), 6);
+        assert_eq!(coarse_flow_step(1280, 768), 4);
+        assert_eq!(coarse_flow_step(896, 512), 3);
+    }
 }

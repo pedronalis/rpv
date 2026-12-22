@@ -1112,6 +1112,7 @@ mod av1_decoder;
 pub mod bench;
 mod grain;
 mod motion;
+pub mod pan_detect;
 pub use motion::{
     AnalysisDetail, BenchTimings, CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict,
 };

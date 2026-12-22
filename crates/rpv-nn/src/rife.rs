@@ -1262,7 +1262,8 @@ impl Rife {
             quads(w, h)
         };
         let coarse_bytes = if enable_ext {
-            u64::from(pw / 8) * u64::from(ph / 8) * 32
+            let s = crate::rife_wgsl::coarse_flow_step(pw, ph);
+            u64::from((pw / 8).div_ceil(s)) * u64::from((ph / 8).div_ceil(s)) * 32
         } else {
             0
         };
@@ -2577,15 +2578,21 @@ impl Rife {
         if b.0 == vk::Buffer::null() {
             return None;
         }
-        let pw = self.size[0].div_ceil(64) * 64;
-        let ph = self.size[1].div_ceil(64) * 64;
-        Some((b.0, u64::from(pw / 8) * u64::from(ph / 8) * 32))
+        let [gw, gh] = self.coarse_flow_size();
+        Some((b.0, u64::from(gw) * u64::from(gh) * 32))
     }
 
     pub fn coarse_flow_size(&self) -> [u32; 2] {
         let pw = self.size[0].div_ceil(64) * 64;
         let ph = self.size[1].div_ceil(64) * 64;
-        [pw / 8, ph / 8]
+        let s = crate::rife_wgsl::coarse_flow_step(pw, ph);
+        [(pw / 8).div_ceil(s), (ph / 8).div_ceil(s)]
+    }
+
+    pub fn coarse_flow_step(&self) -> u32 {
+        let pw = self.size[0].div_ceil(64) * 64;
+        let ph = self.size[1].div_ceil(64) * 64;
+        crate::rife_wgsl::coarse_flow_step(pw, ph)
     }
 
     /// Steps from `input0` through end of `block1` (used by `record_detect`).
@@ -2999,6 +3006,7 @@ impl Rife {
     /// # Safety
     /// As [`Rife::record`].
     pub unsafe fn record_detect(&mut self, generation: u64, cb: vk::CommandBuffer) -> Result<()> {
+        self.set_timestep_f32(0.5)?;
         let det = self.detect_steps();
         let start = if self.cache.starts_at(0) {
             0

@@ -792,9 +792,12 @@ impl Interp {
                 .is_some_and(|d| d.want(a_ns, b_ns, t_ns));
         if dump_encoded {
             alpha = 0.5;
-            shift = self
-                .path
-                .shift(a_ns, b_ns, a_ns + (b_ns - a_ns) / 2, self.mode != Mode::All);
+            shift = if self.mode == Mode::Camera {
+                [0.0, 0.0]
+            } else {
+                self.path
+                    .shift(a_ns, b_ns, a_ns + (b_ns - a_ns) / 2, self.mode != Mode::All)
+            };
             if let Some(Some(pair)) = self.links.front() {
                 self.encoded_dump_tag = Some((
                     a_ns,
@@ -856,16 +859,20 @@ impl Interp {
             let taps = self.pics[usize::from(alpha > 0.5 && self.mode == Mode::All)].taps;
             let keep_shake = self.mode != Mode::All;
             let path_gen = self.path.generation();
-            let shift_at_a = match self.shift_at_a_cache {
-                Some((g, a, b, ks, v))
-                    if g == path_gen && a == a_ns && b == b_ns && ks == keep_shake =>
-                {
-                    v
-                }
-                _ => {
-                    let v = self.path.shift(a_ns, b_ns, a_ns, keep_shake);
-                    self.shift_at_a_cache = Some((path_gen, a_ns, b_ns, keep_shake, v));
-                    v
+            let shift_at_a = if camera {
+                [0.0, 0.0]
+            } else {
+                match self.shift_at_a_cache {
+                    Some((g, a, b, ks, v))
+                        if g == path_gen && a == a_ns && b == b_ns && ks == keep_shake =>
+                    {
+                        v
+                    }
+                    _ => {
+                        let v = self.path.shift(a_ns, b_ns, a_ns, keep_shake);
+                        self.shift_at_a_cache = Some((path_gen, a_ns, b_ns, keep_shake, v));
+                        v
+                    }
                 }
             };
             let synth = CanvasSynth {
@@ -935,7 +942,11 @@ impl Interp {
             shown(&self.pics[1], camera),
             alpha,
             shift,
-            self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All),
+            if camera {
+                [0.0, 0.0]
+            } else {
+                self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All)
+            },
             self.mode == Mode::All,
         ) {
             Ok(frame) => {
@@ -1161,7 +1172,11 @@ impl Interp {
         );
         for alpha in crate::interp_debug::DUMP_ALPHAS {
             let instant = a.ns + ((b.ns - a.ns) as f64 * f64::from(alpha)).round() as i64;
-            let shift = self.path.shift(a.ns, b.ns, instant, self.mode != Mode::All);
+            let shift = if camera {
+                [0.0, 0.0]
+            } else {
+                self.path.shift(a.ns, b.ns, instant, self.mode != Mode::All)
+            };
             let q12 = (alpha * 4096.0).round() as i64;
             let built = motion.synth(
                 pair,
@@ -1171,7 +1186,11 @@ impl Interp {
                 &shown(b),
                 alpha,
                 shift,
-                self.path.shift(a.ns, b.ns, a.ns, self.mode != Mode::All),
+                if camera {
+                    [0.0, 0.0]
+                } else {
+                    self.path.shift(a.ns, b.ns, a.ns, self.mode != Mode::All)
+                },
                 self.mode == Mode::All,
             );
             if let Ok(f) = built {
@@ -1892,7 +1911,7 @@ fn decide(
     repeats: bool,
     t_ns: i64,
     scaler_moves: bool,
-    camflow: bool,
+    _camflow: bool,
 ) -> Choice {
     let Some((a, b, link)) = span else {
         return Choice::Hold(if repeats {
@@ -1930,7 +1949,12 @@ fn decide(
     let stands = path.stands(a);
     let settled = |v: [f32; 2]| v[0].hypot(v[1]) < if stands { SETTLED } else { STILL };
     // Three frames at 24000/1001 fps span 125.125 ms, alternating 125 and 126 in millisecond files.
-    if b - a > GAP_NS && !(camflow && b - a <= GAP_NS + 1_000_000 && path.on_threes(a, b)) {
+    if b - a > GAP_NS
+        && !(mode == Mode::Camera && b - a <= GAP_NS + 1_000_000 && path.on_threes(a, b))
+    {
+        if mode == Mode::Camera {
+            return Choice::Hold(Kind::HoldGap);
+        }
         let shift = path.shift(a, b, a, keep_shake);
         if stands && !path.brief(a) && !settled(rest(shift)) {
             return Choice::Between { alpha: 0.0, shift };
@@ -1949,10 +1973,17 @@ fn decide(
         }
         return Choice::Between { alpha: 0.0, shift };
     }
-    let shift = path.shift(a, b, t_ns, keep_shake);
-    if mode == Mode::Camera && still(global) && settled(rest(shift)) {
-        return Choice::Hold(Kind::Source);
+    if mode == Mode::Camera {
+        if still(global) {
+            return Choice::Hold(Kind::Source);
+        }
+        let alpha = (t_ns - a) as f64 / (b - a) as f64;
+        return Choice::Between {
+            alpha: ((alpha * 4096.0).round() / 4096.0) as f32,
+            shift: [0.0, 0.0],
+        };
     }
+    let shift = path.shift(a, b, t_ns, keep_shake);
     let alpha = (t_ns - a) as f64 / (b - a) as f64;
     Choice::Between {
         alpha: ((alpha * 4096.0).round() / 4096.0) as f32,
@@ -2206,14 +2237,19 @@ mod tests {
             decide(Mode::All, &p, span, false, 7 * STEP),
             Choice::Hold(Kind::HoldGap)
         );
-        // A scaler that cannot move the frame (an axis at its own size): every mode builds it.
-        for mode in [Mode::Camera, Mode::Steady, Mode::All] {
+        // A scaler that cannot move the frame (an axis at its own size): Steady and All build it;
+        // Camera no longer applies parabola shifts across a 4-frame gap.
+        for mode in [Mode::Steady, Mode::All] {
             let built = super::decide(mode, &p, span, false, 7 * STEP, false, false);
             assert!(
                 matches!(built, Choice::Between { .. }),
                 "{mode:?} {built:?}"
             );
         }
+        assert_eq!(
+            super::decide(Mode::Camera, &p, span, false, 7 * STEP, false, false),
+            Choice::Hold(Kind::HoldGap)
+        );
     }
 
     /// Through arming, pinning, a pan that lets go, the hand-back and the relock, a held frame
@@ -2265,7 +2301,7 @@ mod tests {
                     };
                     let (a, b) = (steps[j].0, steps[j + 1].0);
                     seen.insert(p.stands(a) as u8 + 2 * p.pinned(a, None) as u8);
-                    for mode in [Mode::Camera, Mode::Steady] {
+                    for mode in [Mode::Steady] {
                         for t in [a, a + STEP / 3, a + 2 * STEP / 3] {
                             let t = if mode == Mode::Steady { a } else { t };
                             let span = Some((a, b, steps[j + 1].1));
@@ -2346,7 +2382,7 @@ mod tests {
     #[test]
     fn camera_at_24p_keeps_even_threes_across_millisecond_rounding() {
         let step = [4.0, 0.0];
-        let at = |camflow, repeats: &[i64], end: i64| {
+        let at = |mode, camflow, repeats: &[i64], end: i64| {
             let mut p = CameraPath::default();
             p.push(0, None);
             for &t in repeats {
@@ -2354,7 +2390,7 @@ mod tests {
             }
             p.push(end, Some(step));
             super::decide(
-                Mode::Camera,
+                mode,
                 &p,
                 Some((0, end, Some(step))),
                 false,
@@ -2365,17 +2401,56 @@ mod tests {
         };
         for (repeats, end) in [
             ([42_000_000, 84_000_000], 126_000_000),
+            ([41_000_000, 83_000_000], 126_000_000),
             ([41_708_333, 83_416_667], 125_125_000),
         ] {
             assert!(matches!(
-                at(true, &repeats, end),
-                Choice::Between { alpha: 0.5, .. }
+                at(Mode::Camera, false, &repeats, end),
+                Choice::Between {
+                    alpha: 0.5,
+                    shift: [0.0, 0.0],
+                }
             ));
-            assert_eq!(at(false, &repeats, end), Choice::Hold(Kind::HoldGap));
+            assert_eq!(
+                at(Mode::Steady, false, &repeats, end),
+                Choice::Hold(Kind::HoldGap)
+            );
+            assert_eq!(
+                at(Mode::All, false, &repeats, end),
+                Choice::Hold(Kind::HoldGap)
+            );
         }
         for repeats in [&[][..], &[42_000_000], &[30_000_000, 84_000_000]] {
-            assert_eq!(at(true, repeats, 126_000_000), Choice::Hold(Kind::HoldGap));
+            assert_eq!(
+                at(Mode::Camera, false, repeats, 126_000_000),
+                Choice::Hold(Kind::HoldGap)
+            );
         }
+    }
+
+    #[test]
+    fn camera_mode_never_applies_parabola_shift() {
+        let p = path(&[
+            (0, None),
+            (STEP, Some([1.0, 0.0])),
+            (2 * STEP, Some([4.0, 0.0])),
+            (3 * STEP, Some([12.0, 0.0])),
+            (4 * STEP, Some([24.0, 0.0])),
+        ]);
+        let span = Some((STEP, 2 * STEP, Some([4.0, 0.0])));
+        let mid = STEP + STEP / 2;
+        assert_ne!(p.shift(STEP, 2 * STEP, mid, true), [0.0, 0.0]);
+        assert!(matches!(
+            decide(Mode::Camera, &p, span, false, mid),
+            Choice::Between {
+                alpha: 0.5,
+                shift: [0.0, 0.0],
+            }
+        ));
+        let Choice::Between { shift, .. } = decide(Mode::All, &p, span, false, mid) else {
+            panic!("expected Mode::All Between")
+        };
+        assert!(shift[0].hypot(shift[1]) > 0.01);
     }
 
     #[test]
