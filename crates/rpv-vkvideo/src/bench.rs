@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const FRAME_BUDGET_MS: f64 = 1000.0 / 24.0;
-const REFRESH_BUDGET_MS: f64 = 1000.0 / 60.0;
+const REFRESH_BUDGET_MS: f64 = 1000.0 / 165.0;
 const SAMPLE_COUNT: usize = 512;
 
 #[derive(Clone, Debug, Default)]
@@ -1389,7 +1389,7 @@ pub fn format_summary(report: &BenchReport) -> String {
                 name, m.gpu_ms.p50, m.gpu_ms.p95, m.wall_ms.p50, m.wall_ms.p95
             );
         }
-        let _ = writeln!(s, "  60Hz / 24fps budget:");
+        let _ = writeln!(s, "  165Hz / 24fps budget:");
         for b in &prof.budgets {
             let _ = writeln!(
                 s,

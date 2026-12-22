@@ -1,8 +1,5 @@
 //! Parser of the `.rpvnn` neural model file (contract: `lab/nn/FORMAT.md`), shapes and the memory plan.
 //! `exec` runs a model on the GPU as one set of Vulkan compute dispatches per op.
-mod camflow;
-#[allow(dead_code)] // used by build.rs, camflow.rs, and tests
-mod camflow_wgsl;
 mod coop_spv;
 mod exec;
 mod frame;
@@ -64,7 +61,6 @@ pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
 
 pub use coop_spv::{CoopMatrixSupport, probe_coop_matrix_int8};
 
-pub use camflow::{CamDebugOutputs, CamFlow, CamFrameIn, CamOutput};
 pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, PipelineBank, Plan, Precision, SampleProbe, band_counts, download,
     upload,

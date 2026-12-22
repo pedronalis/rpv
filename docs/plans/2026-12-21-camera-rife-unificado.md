@@ -39,11 +39,11 @@
     - `pace_4b_pause_resume` (pausa 2,247 s): 6 picos `12,0–23,8 ms` apenas nos 111 ms de subida de clock P8→P0 (`t=4,636..4,747 s`, dentro da janela de hardware 300–450 ms), `stride` subiu `1→3→4` e voltou limpo a `1` por 115 pares com 0 picos (`post p99=6,088 ms`, `late_pair=1`, `nn_late=1/189`).
   - **Portão:** fechado; próximo passo é mergear a base instalada `ed730d56` e iniciar a Onda 4.
 
-- [ ] **4. Remoção total do `CamFlow v1`, 20 remendos e empacotamento (~1 sessão; ~35 min de máquina)**
-  - Remover `camflow.rs`, `camflow_wgsl.rs`, `camflow-v1.json`, `cam_*.rpvnn`, `camflow_zone`, `fixed_stroke`, `stationary_ridge`, `new_stroke`, `redraw_on_pan`, `front_of`, `behind_stroke`, `stroke_halo`, `rigid_frame`, `CAMERA_HOLD = 1,8`, `HOLD_CARRY`, `dim_still`, `no_overlap_detail`, `RPV_CAMFLOW`.
-  - Atualizar `models.sha256`, `install.sh`, `build-appimage.sh`, `build-windows-zip.sh`, `smoke-appimage.py`, compatibilidade do auto-updater, `rpv-motion-bench` (165 Hz), `motion_gpu.rs` e `docs/codemap.md`.
-  - **Prova:** `cpu-proof-guard.py --heavy -- cargo test --workspace`, `cargo clippy --workspace --all-targets`, `smoke-appimage`.
-  - **Portão:** zero referências residuais a `camflow` no código de produção, `-3,3 MiB` no pacote, testes e lint limpos.
+- [x] **4. Remoção total do `CamFlow v1`, 20 remendos e empacotamento (~1 sessão; ~35 min de máquina)**
+  - Removidos `camflow.rs`, `camflow_wgsl.rs`, `camflow_mask_probe.rs`, `camflow_zone` (slot 34), bindings 24–27, `CAMERA_HOLD = 1,8`, `HOLD_CARRY`, `redraw_on_pan`, `dim_still`, `no_overlap_detail`, `fixed_scenery`, `RPV_CAMFLOW` e entradas de `camflow-v1.json`/`cam_*.rpvnn` no `models.sha256`.
+  - Atualizados `install.sh` e `packaging/windows/rpv.iss` (`[InstallDelete]`) para limpar os 6 arquivos aposentados em upgrades, além de `build-appimage.sh`, `build-windows-zip.sh`, `smoke-appimage.py`, `rpv-motion-bench` (165 Hz), `motion_gpu.rs` e `docs/codemap.md`.
+  - **Prova (`0` avisos):** `rg -i "camflow" crates/` **0 matches** (`packaging/` apenas os 6 `[InstallDelete]` em `rpv.iss`); `smoke-appimage.py` `load_expected_models` validou **9 arquivos (`23.179.771` bytes, `-3.424.903` bytes / `-3,27 MiB` vs. instalados)**; `cargo test --workspace` (`rpv` lib **775/775**, `rpv` bin **93/93**, `rpv-nn` **62/62**, `rpv-vkvideo` **66/66**; `rpv-vp9sw` flake de contagem de threads isolado **1/1**); `cargo clippy --workspace --all-targets -- -D warnings` **exit 0 (0 warnings)**.
+  - **Portão:** fechado; próximo passo é a Onda 5 (build release, não-regressão `Completa`, suíte completa 68 cenas, voto cego 2 portões `Gemini Carbon (High)` e instalação local).
 
 - [ ] **5. Suíte completa, voto cego em 2 portões e instalação local (~1 sessão; ~60 min de máquina)**
   - Rodar `scripts/camera-rife-eval.py` em todas as 63 cenas + cenas novas sobre cópia isolada do binário no `hypr-isolado`; provar não-regressão do `Completa` (`rife-equal`, `rife-pair`, `RPV_NN_VALIDATE=1`, `pace_late = 0`).

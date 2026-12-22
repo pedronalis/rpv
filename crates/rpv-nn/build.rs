@@ -1,8 +1,5 @@
 //! Compiles `src/shaders/*.wgsl` and the generated int8 convolution variants to SPIR-V with naga, normalised
 //! as in `rpv-image-vk`. A shader that fails naga's validation fails the build.
-#[allow(dead_code)]
-#[path = "src/camflow_wgsl.rs"]
-mod camflow_wgsl;
 #[path = "src/conv_source.rs"]
 mod conv_source;
 #[allow(dead_code)]
@@ -242,18 +239,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
     for (name, source) in rife_wgsl::passes() {
         let label = format!("nn-rife-{name}.spv.z");
-        let spv_ver = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
-            (1, 6)
-        } else {
-            (1, 0)
-        };
-        let (spv, hash) = compile(&source, &label, spv_ver);
-        push_hash(&mut rife_acc, &label, &hash);
-        std::fs::write(out.join(&label), spv).unwrap();
-    }
-    println!("cargo:rerun-if-changed=src/camflow_wgsl.rs");
-    for (name, source) in camflow_wgsl::passes() {
-        let label = format!("nn-camflow-{name}.spv.z");
         let spv_ver = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
             (1, 6)
         } else {

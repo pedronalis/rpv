@@ -1985,9 +1985,7 @@ fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> { return a * (1.0 - t) 
     out += &bil4("bil_pic0", "pic0", "px", "py", "p.pw", "p.ph");
     out += &bil4("bil_pic1", "pic1", "px", "py", "p.pw", "p.ph");
     for j in 0..5 {
-        out += &block_planes_cap(j, false, false, 36)
-            .replace("p.pw", "p.pw")
-            .replace("p.hold", "p.flags");
+        out += &block_planes_cap(j, false, false, 36).replace("p.hold", "p.flags");
     }
     out += "fn mask4(x: u32, y: u32) -> f32 { let q = at4(x, y); return tmp4[q.x + 4u][q.y]; }\n";
     out += &bil4("upmask4_b", "mask4_v", "px", "py", "p.pw", "p.ph").replace(

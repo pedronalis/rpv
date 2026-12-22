@@ -2337,78 +2337,11 @@ fn rife_passes_compile_and_validate() {
 }
 
 #[test]
-fn camflow_passes_compile_and_validate() {
-    use super::camflow_wgsl::{kinds, passes};
-    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
-    for (name, source) in passes() {
-        let module =
-            naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        if let Some(rest) = name.strip_prefix("input") {
-            let p32 = rest.ends_with("_p32");
-            let idx: usize = rest
-                .trim_end_matches("_fp32")
-                .trim_end_matches("_p32")
-                .parse()
-                .unwrap_or_else(|_| panic!("bad input pass {name}"));
-            if p32 {
-                assert_eq!(source.matches("dst[o").count(), 2, "{name}");
-            } else {
-                assert_eq!(
-                    source.matches("dst[o + ").count(),
-                    kinds(idx).len() / 4,
-                    "{name}"
-                );
-            }
-        }
-        if name != "pack_flow" && name != "pack_meta" {
-            assert!(!source.contains("smoothstep"), "{name}");
-        }
-        let compressed = std::fs::read(dir.join(format!("nn-camflow-{name}.spv.z"))).unwrap();
-        let words = crate::decode_spv(&compressed).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert!(
-            !words.is_empty() && words[0] == 0x0723_0203u32,
-            "{name}: header"
-        );
-        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
-            "vulkan1.3"
-        } else {
-            "vulkan1.1"
-        };
-        if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", target_env, "-"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            use std::io::Write;
-            child.stdin.take().unwrap().write_all(&spv).unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert!(
-                out.status.success(),
-                "{name}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-}
-
-#[test]
 fn preload_block_clamps_hx_hy_before_plus_one() {
     let sources = [
         ("rife input4", super::rife_wgsl::input_wgsl(4)),
         ("rife fit", super::rife_wgsl::fit_wgsl()),
         ("rife final", super::rife_wgsl::final_wgsl()),
-        (
-            "camflow input3",
-            super::camflow_wgsl::input_wgsl(3, false, false),
-        ),
     ];
     for (name, src) in sources {
         assert!(
@@ -2424,7 +2357,7 @@ fn preload_block_clamps_hx_hy_before_plus_one() {
 
 #[test]
 fn motion_preloads_cover_bilinear_neighbors_at_both_edges() {
-    use super::{camflow_wgsl, rife_wgsl};
+    use super::rife_wgsl;
     // Evaluate the emitted bounds as WGSL constants on a 64x64 canvas. Even a
     // zero-weight neighbor is fetched by mix4 and must have been initialized.
     for (pass, src, wg_w, wg_h) in [
@@ -2432,10 +2365,9 @@ fn motion_preloads_cover_bilinear_neighbors_at_both_edges() {
         ("fit", rife_wgsl::fit_wgsl(), 8, 8),
         ("final", rife_wgsl::final_wgsl(), 8, 8),
         ("final_420", rife_wgsl::final_420_wgsl(), 16, 8),
-        ("camflow", camflow_wgsl::input_wgsl(3, false, false), 16, 16),
     ] {
         let boxes: Vec<_> = src.split("let lx = ").skip(1).collect();
-        assert_eq!(boxes.len(), if pass == "camflow" { 3 } else { 4 });
+        assert_eq!(boxes.len(), 4, "{pass}");
         for (bounds, scale) in boxes.iter().zip(rife_wgsl::SCALES) {
             let (expr, _) = bounds.split_once("let ew = ").unwrap();
             let grid = 64 / scale;

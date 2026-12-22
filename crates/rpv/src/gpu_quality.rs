@@ -538,7 +538,7 @@ fn build_paired(
             Ok::<_, String>(minimum)
         },
     )?;
-    drop(rife);
+    let _ = rife;
     Ok((shared, costs))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3725,10 +3725,10 @@ impl Gpu {
         if self.quality_neural.camera_rife_failed.is_some() {
             return false;
         }
-        if let Some(shared) = self.quality_neural.shared_rife.as_ref() {
-            if shared.size == size {
-                return true;
-            }
+        if let Some(shared) = self.quality_neural.shared_rife.as_ref()
+            && shared.size == size
+        {
+            return true;
         }
         if self.quality_neural.camera_rife_job.is_some()
             || self.quality_neural.paired_job.is_some()
@@ -3807,6 +3807,7 @@ impl Gpu {
 
     /// Post-present arbiter for `Mode::Camera` (`RIFE-Canvas`): Priority 1 is `Restore`,
     /// Priority 2 is `CameraRife` (`PrimeA -> Detect -> FinishAnchor -> InstantHalf1`).
+    #[allow(clippy::too_many_arguments)]
     pub fn camera_rife_submit(
         &mut self,
         frame_a: &Frame,
@@ -3840,17 +3841,15 @@ impl Gpu {
             .restore_quality()
             .and_then(|q| q.slicer.as_ref())
             .is_some();
-        if restoring && self.quality_neural.camera_rife.engaged {
-            if !new_picture {
-                self.start_ahead();
-                if self
-                    .restore_quality()
-                    .and_then(|q| q.slicer.as_ref())
-                    .is_some_and(neural_slices::Scheduler::has_step)
-                {
-                    unsafe { self.submit_slice_checked() };
-                    return;
-                }
+        if restoring && self.quality_neural.camera_rife.engaged && !new_picture {
+            self.start_ahead();
+            if self
+                .restore_quality()
+                .and_then(|q| q.slicer.as_ref())
+                .is_some_and(neural_slices::Scheduler::has_step)
+            {
+                unsafe { self.submit_slice_checked() };
+                return;
             }
         }
         if !self.quality_neural.camera_rife.engaged || !self.camera_rife_ready() {

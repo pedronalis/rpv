@@ -3092,7 +3092,6 @@ mod tests {
             (32, 208, 2, 1, Epi::None),
             // Non-vec4 cq test (28 -> cq=7)
             (28, 32, 3, 2, Epi::Lrelu),
-            // CamFlow v1 shapes
             (20, 48, 3, 2, Epi::Lrelu),
             (48, 96, 3, 2, Epi::Lrelu),
             (96, 96, 3, 1, Epi::ResL),
@@ -3134,7 +3133,7 @@ mod tests {
                 }
             }
         }
-        // Validate compact (16, 4, 16) small-grid emission across CamFlow small layers.
+        // Validate compact (16, 4, 16) small-grid emission across small layers.
         for (cin, cout, k, stride, epi) in [
             (20, 48, 3, 2, Epi::Lrelu),
             (48, 96, 3, 2, Epi::Lrelu),
@@ -3160,7 +3159,7 @@ mod tests {
             let spv = emit_conv(key, 32, false, 1, false);
             validate_spirv(&spv, &format!("{} small k32", key.name()));
         }
-        // Validate 32-byte padded input emission for CamFlow block conv0.0.
+        // Validate 32-byte padded input emission for block conv0.0.
         for (cin, cout) in [(20, 48), (28, 32)] {
             let key = Key {
                 cin,

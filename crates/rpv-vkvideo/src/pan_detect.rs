@@ -41,7 +41,7 @@ pub struct CoarseCell {
 /// Converts a raw slice of `f32` (`8 * cell_count` floats) into `CoarseCell` values.
 pub fn cells_from_f32(raw: &[f32]) -> Vec<CoarseCell> {
     let mut out = Vec::with_capacity(raw.len() / 8);
-    for c in raw.chunks_exact(8) {
+    for c in raw.as_chunks::<8>().0 {
         out.push(CoarseCell {
             fx0: c[0],
             fy0: c[1],
@@ -488,7 +488,7 @@ impl PanDetector {
             let mut acc = [0u32; 4];
             let mut k = 0usize;
             while k < n4 {
-                for m in 0..4 {
+                for (m, slot) in acc.iter_mut().enumerate() {
                     let idx = k + m;
                     let x = rx[idx];
                     let y = ry[idx];
@@ -499,7 +499,7 @@ impl PanDetector {
                     let ex = pu - ru[idx];
                     let ey = pv - rv[idx];
                     let err2 = ex * ex + ey * ey;
-                    acc[m] += u32::from(err2 < thr2);
+                    *slot += u32::from(err2 < thr2);
                 }
                 k += 4;
             }
@@ -572,9 +572,7 @@ impl PanDetector {
             self.irls_w.push(w);
         }
         if init_inliers < 6 {
-            for w in &mut self.irls_w {
-                *w = 1.0;
-            }
+            self.irls_w.fill(1.0);
             s = 0.0;
             r = 0.0;
             tx = median_f32(&mut self.ru[..nr]);
@@ -826,7 +824,7 @@ impl PanDetector {
         let pair_pan = motion_ok && spatial_ok;
         out.pair_pan = pair_pan;
 
-        // Invariant 4: 4D isometric temporal coherence, zero HOLD_CARRY.
+        // Invariant 4: 4D isometric temporal coherence, zero carry-over hold.
         if pair_pan {
             let w = [tx, ty, s * SQRT_2_3, r * SQRT_2_3];
             let coherent = self
@@ -945,6 +943,7 @@ mod tests {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sim_cell(tx: f32, ty: f32, s: f32, r: f32, xn: f32, yn: f32, mad: f32, wd: f32) -> CoarseCell {
         let u = tx + s * xn - r * yn;
         let v = ty + r * xn + s * yn;
@@ -1107,7 +1106,7 @@ mod tests {
         let c = det.detect_pair(&cut, gw, gh, iw, ih);
         assert!(c.is_cut && !c.is_pan && c.run == 0);
 
-        // No HOLD_CARRY: single still miss drops immediately.
+        // No carry-over hold: single still miss drops immediately.
         assert!(!det.detect_pair(&pan, gw, gh, iw, ih).is_pan);
         assert!(det.detect_pair(&pan, gw, gh, iw, ih).is_pan);
         let s = det.detect_pair(&still, gw, gh, iw, ih);
@@ -1129,7 +1128,7 @@ mod tests {
         let (gw, gh) = (iw / 8, ih / 8);
         let mut idx = 0usize;
         let cells = make_grid(gw, gh, iw, ih, |_, _, xn, yn| {
-            let wd = if idx % 10 == 0 { 80.0 } else { 7.5 };
+            let wd = if idx.is_multiple_of(10) { 80.0 } else { 7.5 };
             idx += 1;
             sim_cell(3.0, 0.0, 0.0, 0.0, xn, yn, 8.0, wd)
         });

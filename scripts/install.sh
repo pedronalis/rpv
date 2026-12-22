@@ -29,7 +29,7 @@ install -d "$stage$prefix/bin" "$stage$prefix/share/applications" "$stage$prefix
 for binary in "${binaries[@]}"; do
     install -m 755 "$bin_dir/$binary" "$stage$prefix/bin/$binary"
 done
-python3 - crates/rpv-nn/models.sha256 "$models_src" "$stage$prefix/share/rpv/models" lab/nn/camflow/bundle <<'PY'
+python3 - crates/rpv-nn/models.sha256 "$models_src" "$stage$prefix/share/rpv/models" <<'PY'
 import hashlib
 import json
 import os
@@ -40,7 +40,6 @@ from pathlib import Path
 manifest_path = Path(sys.argv[1])
 src_dir = Path(sys.argv[2])
 dst_dir = Path(sys.argv[3])
-cam_fallback = Path(sys.argv[4])
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -50,13 +49,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 def locate(name: str) -> Path:
-    p = src_dir / name
-    if p.is_file():
-        return p
-    fb = cam_fallback / name
-    if fb.is_file():
-        return fb
-    return p
+    return src_dir / name
 
 expected: dict[str, str] = {}
 for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
@@ -68,7 +61,7 @@ for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
         raise SystemExit(f"malformed models.sha256 line: {raw_line}")
     expected[parts[1]] = parts[0].lower()
 
-for man_name in ("rife426.json", "camflow-v1.json"):
+for man_name in ("rife426.json",):
     if man_name not in expected:
         raise SystemExit(f"models.sha256 missing {man_name}")
     man_path = locate(man_name)
@@ -93,6 +86,19 @@ for name, want_sha in sorted(expected.items()):
     dst_file = dst_dir / name
     shutil.copy2(src, dst_file)
     os.chmod(dst_file, 0o644)
+
+retired = (
+    "camflow-v1.json",
+    "cam_head.rpvnn",
+    "cam_block0.rpvnn",
+    "cam_block1.rpvnn",
+    "cam_block2.rpvnn",
+    "cam_block3.rpvnn",
+)
+for name in retired:
+    stale = dst_dir / name
+    if stale.exists():
+        stale.unlink()
 
 print(f"verified and installed {len(expected)} model files")
 PY

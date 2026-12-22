@@ -398,7 +398,7 @@ impl RifePlanarPool {
                 cb,
                 &vk::DependencyInfo::default().image_memory_barriers(&pre),
             );
-            for i in 0..3 {
+            for (i, dim) in dims.iter().enumerate() {
                 let region = [vk::BufferImageCopy::default()
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
@@ -406,8 +406,8 @@ impl RifePlanarPool {
                             .layer_count(1),
                     )
                     .image_extent(vk::Extent3D {
-                        width: dims[i][0],
-                        height: dims[i][1],
+                        width: dim[0],
+                        height: dim[1],
                         depth: 1,
                     })];
                 device.cmd_copy_buffer_to_image(
@@ -470,8 +470,8 @@ fn create_planar_slot(
         last_used: 0,
     };
     let res: Res<()> = (|| {
-        for i in 0..3 {
-            let bytes = u64::from(dims[i][0]) * u64::from(dims[i][1]) * bpp;
+        for (i, dim) in dims.iter().enumerate() {
+            let bytes = u64::from(dim[0]) * u64::from(dim[1]) * bpp;
             slot.staging_size[i] = bytes.max(16);
             unsafe {
                 slot.staging[i] = device.create_buffer(
@@ -669,22 +669,12 @@ impl SynthYuvSlot {
     }
 }
 
+#[derive(Default)]
 pub(super) struct SynthYuvSlots {
     slots: [Option<SynthYuvSlot>; 2],
     next: usize,
     pub(super) last_synth_id: Option<u64>,
     pub(super) last_slot: Option<usize>,
-}
-
-impl Default for SynthYuvSlots {
-    fn default() -> Self {
-        Self {
-            slots: [None, None],
-            next: 0,
-            last_synth_id: None,
-            last_slot: None,
-        }
-    }
 }
 
 impl SynthYuvSlots {
@@ -708,6 +698,7 @@ impl SynthYuvSlots {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn record_copy_from_out(
         &mut self,
         device: &ash::Device,

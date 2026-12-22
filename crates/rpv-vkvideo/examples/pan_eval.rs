@@ -62,7 +62,7 @@ fn read_cflow_into(
         }
         Ok((iw, ih, cgw, cgh))
     } else {
-        for c in data.chunks_exact(32) {
+        for c in data.as_chunks::<32>().0 {
             cells_buf.push(CoarseCell {
                 fx0: f32_at(c, 0),
                 fy0: f32_at(c, 4),

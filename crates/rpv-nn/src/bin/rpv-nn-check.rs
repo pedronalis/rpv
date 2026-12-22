@@ -15,7 +15,7 @@
 use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
 use rpv_nn::{
-    CamFlow, ChromaLayout, Error, Model, NN_BUDGET, Plan, Precision, Rife, RifeCanvasTarget,
+    ChromaLayout, Error, Model, NN_BUDGET, Plan, Precision, Rife, RifeCanvasTarget,
     RifeFrameIn, RifeOptions, RifePanParams, RifeYuvTarget, SampleProbe, Transfer, download,
     sha256, upload,
 };
@@ -1632,6 +1632,7 @@ fn staging_buf(gpu: &Gpu, bytes: u64, usage: vk::BufferUsageFlags) -> Res<Owned<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_img_barrier(
     d: &ash::Device,
     cb: vk::CommandBuffer,
@@ -2328,7 +2329,9 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let hold_pct = if let Some((hb, hl)) = r.buffer("hold") {
             let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
             let held = hv
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|c| c[2] > 0.34 || c[3] > 0.32)
                 .count() as f32
                 / (hv.len() / 4).max(1) as f32;
@@ -2362,7 +2365,9 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let stock_hold_pct = if let Some((hb, hl)) = r_stock.buffer("hold") {
             let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
             let held = hv
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|c| c[2] > 0.34 || c[3] > 0.32)
                 .count() as f32
                 / (hv.len() / 4).max(1) as f32;
@@ -2434,7 +2439,9 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             let hold_pct = if let Some((hb, hl)) = r.buffer("hold") {
                 let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
                 let held = hv
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|c| c[2] > 0.34 || c[3] > 0.32)
                     .count() as f32
                     / (hv.len() / 4).max(1) as f32;
@@ -2725,7 +2732,13 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             let rgb_name = if fmt_idx % 2 == 0 { "rgb1" } else { "rgb0" };
             let (rb, rl) = r.buffer(rgb_name).ok_or("no rgb buffer")?;
             let vals = bytes_f32(&download(&*owner, q, f, rb, rl)?);
-            let mean = vals.chunks_exact(4).map(|c| (c[0] + c[1] + c[2]) / 3.0).sum::<f32>() / (px as f32);
+            let mean = vals
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| (c[0] + c[1] + c[2]) / 3.0)
+                .sum::<f32>()
+                / (px as f32);
             let finite = vals.iter().all(|x| x.is_finite());
             let pass = finite && mean > 0.05 && mean < 0.99;
             all_ok &= pass;
@@ -2884,7 +2897,9 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             let (hb, hl) = r.buffer("hold").ok_or("no hold buffer")?;
             let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
             let held = hv
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|c| c[2] > 0.34 || c[3] > 0.32)
                 .count() as f32
                 / (hv.len() / 4).max(1) as f32;
@@ -2922,7 +2937,9 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             }
             let (hb, hl) = r.buffer("hold").ok_or("no hold buffer")?;
             let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
-            hv.chunks_exact(4)
+            hv.as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|c| c[2] > 0.34 || c[3] > 0.32)
                 .count() as f32
                 / (hv.len() / 4).max(1) as f32
@@ -3146,120 +3163,6 @@ fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     Ok(i32::from(!all_ok))
 }
 
-/// `camflow-equal --bundle <dir> --vectors <dir> [--precision int8|fp32]`: verifies GPU `CamFlow`
-/// outputs (`flow_half`, `m_logit`, `r_logit`) against the deterministic Python reference vectors.
-fn camflow_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    let bdir = std::path::PathBuf::from(option(args, "--bundle")?);
-    let vdir = std::path::PathBuf::from(option(args, "--vectors")?);
-    let prec_opt = option(args, "--precision").ok().map(|s| match s {
-        "fp32" => Ok(Precision::Fp32),
-        "int8" => Ok(Precision::Int8),
-        _ => Err(format!("invalid --precision {s}")),
-    });
-    let prec = match prec_opt {
-        Some(Ok(p)) => Some(p),
-        Some(Err(e)) => return Err(e.into()),
-        None => None,
-    };
-    let index: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json"))?)?;
-    let map = index.as_object().ok_or("vectors index must be an object")?;
-    let owner: Arc<dyn DeviceOwner> = gpu.clone();
-    let (q, f) = (gpu.queue, gpu.family);
-    let mut all_ok = true;
-    for (cname, meta) in map {
-        let w = meta["w"].as_u64().ok_or("missing w")? as u32;
-        let h = meta["h"].as_u64().ok_or("missing h")? as u32;
-        let has_prev = meta["has_prev"].as_bool().unwrap_or(false);
-        let cdir = vdir.join(cname);
-        let y0 = floats(&cdir.join("ycc0.f32"))?;
-        let y1 = floats(&cdir.join("ycc1.f32"))?;
-        let pf = if has_prev {
-            Some(floats(&cdir.join("prev_flow.f32"))?)
-        } else {
-            None
-        };
-        let want_fl = floats(&cdir.join("flow_half.f32"))?;
-        let want_m = floats(&cdir.join("m_logit.f32"))?;
-        let want_r = floats(&cdir.join("r_logit.f32"))?;
-        let mut runner = CamFlow::from_dir(owner.clone(), &bdir, [w, h], NN_BUDGET, prec)?;
-        let out = runner.run_ycc_bufs(q, f, &y0, &y1, pf.as_deref())?;
-        let (fl_m, fl_x) = mean_max(&out.flow_half, &want_fl);
-        let (m_m, m_x) = mean_max(&out.m_logit, &want_m);
-        let (r_m, r_x) = mean_max(&out.r_logit, &want_r);
-        let int8_active = out.precision == Precision::Int8;
-        let (fl_mean_lim, fl_max_lim, m_mean_lim, r_mean_lim) = if int8_active {
-            (0.06, 0.40, 0.05, 0.10)
-        } else {
-            (0.25, 2.0, 0.25, 0.25)
-        };
-        let pass = fl_m <= fl_mean_lim
-            && m_m <= m_mean_lim
-            && r_m <= r_mean_lim
-            && fl_x <= fl_max_lim
-            && (!int8_active || out.generic_steps == 0);
-        all_ok &= pass;
-        println!(
-            "{cname}\tprec={:?}\tgeneric={}\tflow=({fl_m:.3e},{fl_x:.3e})\tm=({m_m:.3e},{m_x:.3e})\tr=({r_m:.3e},{r_x:.3e})\t{}",
-            out.precision,
-            out.generic_steps,
-            if pass { "pass" } else { "FAIL" }
-        );
-    }
-    let findings = FINDINGS.load(Ordering::Relaxed);
-    if gpu.debug.is_some() {
-        println!("validation findings: {findings}");
-        all_ok &= findings == 0;
-    }
-    Ok(i32::from(!all_ok))
-}
-
-/// `camflow-time [--bundle <dir>] [--size WxH] [--runs W:R]`: hot incremental CamFlow pair timing.
-fn camflow_time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    let [w, h] = match option(args, "--size") {
-        Ok(s) => {
-            let (ws, hs) = s.split_once('x').ok_or("size must be WxH")?;
-            [ws.parse()?, hs.parse()?]
-        }
-        Err(_) => [1920, 1080],
-    };
-    let (warmup, runs) = match option(args, "--runs") {
-        Ok(_) => runs_arg(args, Precision::Int8)?,
-        Err(_) => (50, 200),
-    };
-    let owner: Arc<dyn DeviceOwner> = gpu.clone();
-    let mut runner = match option(args, "--bundle") {
-        Ok(b) => CamFlow::from_dir(owner, &std::path::PathBuf::from(b), [w, h], NN_BUDGET, None)?,
-        Err(_) => CamFlow::new(owner, [w, h], NN_BUDGET)?,
-    };
-    let rep = runner.measure_pair_breakdown(
-        gpu.queue,
-        gpu.family,
-        gpu.tick_mask.count_ones(),
-        warmup,
-        runs,
-    )?;
-    println!(
-        "CamFlow {w}x{h} (scale={}, prec={:?}, generic={}, allocated={} MiB): hot incremental median={:.3} ms, after 2s idle={:.3} ms ({warmup}:{runs} runs)",
-        runner.cam_scale(),
-        runner.precision(),
-        runner.generic_steps(),
-        runner.allocated_bytes() >> 20,
-        rep.hot_median_ms,
-        rep.after_idle_ms,
-    );
-    for (name, ms) in &rep.stages {
-        println!("  {name:<20} {ms:.3} ms");
-    }
-    let findings = FINDINGS.load(Ordering::Relaxed);
-    if gpu.debug.is_some() {
-        println!("validation findings: {findings}");
-        if findings != 0 {
-            return Ok(1);
-        }
-    }
-    Ok(0)
-}
-
 /// `rife-detect-dump --manifest <rife426.json> --batch <batch.tsv>`: runs `Rife::record_detect`
 /// (`extract_s8_flow`) on batches of packed RGB u8 frame pairs grouped by `(w, h)`, reusing the
 /// prior frame's `head` features on contiguous pairs. Writes `[iw, ih, gw, gh]` + raw f32 cells.
@@ -3406,8 +3309,6 @@ fn main() {
             "rife-pair" => rife_pair(&args, &gpu),
             "rife-canvas-check" => rife_canvas_check(&args, &gpu),
             "rife-detect-dump" => rife_detect_dump(&args, &gpu),
-            "camflow-equal" => camflow_equal(&args, &gpu),
-            "camflow-time" => camflow_time(&args, &gpu),
             other => Err(format!("unknown command {other}").into()),
         }
     })()

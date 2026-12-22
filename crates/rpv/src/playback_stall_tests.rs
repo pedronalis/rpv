@@ -277,7 +277,7 @@ fn leading_audio_fixture(first_picture: i64) -> Playback {
     decoder.demux = Box::new(LeadingAudio {
         inner: decoder.demux,
         video: decoder.video_index,
-        first_pts: first_picture * i64::from(time_base.den) / i64::from(time_base.num),
+        first_pts: first_picture * time_base.den / time_base.num,
     });
     Playback::from_decoder(decoder)
 }

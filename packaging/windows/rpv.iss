@@ -49,6 +49,12 @@ Source: "{#Stage}\rpv.conf"; DestDir: "{userappdata}\rpv"; Flags: onlyifdoesntex
 [InstallDelete]
 ; Remove retired neural model files on upgrade so old weights do not linger.
 Type: files; Name: "{app}\share\rpv\models\rpv-restore2x-anime-v1.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\camflow-v1.json"
+Type: files; Name: "{app}\share\rpv\models\cam_head.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\cam_block0.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\cam_block1.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\cam_block2.rpvnn"
+Type: files; Name: "{app}\share\rpv\models\cam_block3.rpvnn"
 
 [Icons]
 Name: "{autoprograms}\rpv"; Filename: "{app}\bin\rpv.exe"

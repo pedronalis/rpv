@@ -2441,13 +2441,13 @@ impl Rife {
                                     .descriptor_type(sampler_ty)
                                     .image_info(&samp_info),
                             ];
-                            for j in 0..5usize {
+                            for (j, info_tmp) in info_tmps.iter().enumerate().take(5) {
                                 fw.push(
                                     vk::WriteDescriptorSet::default()
                                         .dst_set(set)
                                         .dst_binding(4 + j as u32)
                                         .descriptor_type(storage)
-                                        .buffer_info(&info_tmps[j]),
+                                        .buffer_info(info_tmp),
                                 );
                             }
                             d.update_descriptor_sets(&fw, &[]);
@@ -2490,13 +2490,13 @@ impl Rife {
                                     .descriptor_type(sampler_ty)
                                     .image_info(&samp_info),
                             ];
-                            for j in 0..5usize {
+                            for (j, info_tmp) in info_tmps.iter().enumerate().take(5) {
                                 yw.push(
                                     vk::WriteDescriptorSet::default()
                                         .dst_set(set)
                                         .dst_binding(6 + j as u32)
                                         .descriptor_type(storage)
-                                        .buffer_info(&info_tmps[j]),
+                                        .buffer_info(info_tmp),
                                 );
                             }
                             d.update_descriptor_sets(&yw, &[]);
