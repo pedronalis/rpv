@@ -63,3 +63,5 @@ Arion: 1920×1080, PTS 3181470; Videodrome: 1918×1036, PTS 2364112,
 ambos em base de tempo 1/1000. A força é a suavizada da janela nativa, não
 uma constante escolhida para a medição. Os remux continuam com força zero
 pela calibração da etapa 2; o bypass é coberto pelo teste de identidade.
+
+> Scripts de medição citados aqui (`restauro-clean-measure.py`) saíram do repositório em 22/12/2026; seguem no histórico do git.

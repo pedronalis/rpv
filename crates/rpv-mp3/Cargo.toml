@@ -6,6 +6,3 @@ publish.workspace = true
 
 [dependencies]
 rpv-core = { path = "../rpv-core" }
-
-[dev-dependencies]
-rpv-mkv = { path = "../rpv-mkv" }

@@ -1812,7 +1812,6 @@ name = "rpv-mp3"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
- "rpv-mkv",
 ]
 
 [[package]]
@@ -1837,7 +1836,6 @@ version = "0.1.0"
 dependencies = [
  "rpv-asf",
  "rpv-avi",
- "rpv-bridge",
  "rpv-core",
  "rpv-vc1",
 ]
