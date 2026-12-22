@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rpv vs Lossless Scaling: Free Anime Upscaler &amp; Interpolation</title>
+  <meta name="description" content="Compare rpv (free GPL-3.0 Rust/Vulkan video player) vs Lossless Scaling ($6.99 Steam) for 480p/720p anime upscaling and frame interpolation.">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <meta property="og:site_name" content="rpv">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="rpv vs Lossless Scaling: Free Anime Upscaler &amp; Interpolation">
+  <meta property="og:description" content="Compare rpv (free GPL-3.0 Rust/Vulkan video player) vs Lossless Scaling ($6.99 Steam) for 480p/720p anime upscaling and frame interpolation.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/vs-motion-camera.png">
+  <meta property="og:image:width" content="1920">
+  <meta property="og:image:height" content="1180">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rpv vs Lossless Scaling: Free Anime Upscaler &amp; Interpolation">
+  <meta name="twitter:description" content="Compare rpv (free GPL-3.0 Rust/Vulkan video player) vs Lossless Scaling ($6.99 Steam) for 480p/720p anime upscaling and frame interpolation.">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/vs-motion-camera.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+        "name": "rpv",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "VideoPlayer",
+        "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
+        "softwareVersion": "0.4.0",
+        "dateModified": "2026-12-22",
+        "fileSize": "42.7 MiB",
+        "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
+        "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
+        "url": "https://pedronalis.github.io/rpv/",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.4.0",
+        "codeRepository": "https://github.com/pedronalis/rpv",
+        "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
+        "screenshot": "https://pedronalis.github.io/rpv/assets/vs-motion-camera.png",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "Shader cleanup of blocks, banding and ringing on any video, with the grain kept",
+          "Real-time 2x Vulkan neural anime restoration with grain preservation",
+          "Camera-aware motion interpolation alongside Full RIFE 4.26 mode",
+          "Native Rust demuxers, software decoders, and Vulkan Video hardware decode",
+          "Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitle rendering"
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "rpv", "item": "https://pedronalis.github.io/rpv/" },
+          { "@type": "ListItem", "position": 2, "name": "rpv vs Lossless Scaling", "item": "https://pedronalis.github.io/rpv/vs/lossless-scaling.html" }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f;
+      --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.55; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 56px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--accent); }
+    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 12px; overflow-wrap: anywhere; }
+    .lead { color: var(--muted); font-size: 17px; max-width: 72ch; margin-bottom: 20px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
+    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+    section { margin-top: 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    h2 { font-size: 20px; margin-bottom: 10px; color: var(--text); }
+    p { color: var(--muted); margin-bottom: 12px; max-width: 74ch; overflow-wrap: anywhere; }
+    p:last-child { margin-bottom: 0; }
+    p a { color: var(--accent); }
+    .note { font-size: 13px; margin-top: 12px; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin-top: 12px; }
+    table { width: 100%; min-width: 580px; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: break-word; vertical-align: top; }
+    th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    td { color: var(--text); }
+    td:first-child { color: var(--muted); font-weight: 600; min-width: 150px; overflow-wrap: normal; }
+    figure { margin: 0 0 6px; max-width: 100%; }
+    figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; overflow-wrap: anywhere; }
+    code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: var(--surface-2); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
+    pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+    pre code { background: none; border: 0; padding: 0; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="Breadcrumb">
+      <a href="../">rpv Home</a>
+      <a href="../guide/480p-anime-on-1440p-monitor.html">480p Guide</a>
+      <a href="../blog/psnr-and-gpu-clocks.html">Engineering Blog</a>
+      <a href="svp.html">vs SVP</a>
+      <a href="anime4k.html">vs Anime4K</a>
+      <a href="madvr.html">vs madVR</a>
+      <a href="vlc-mpv.html">vs VLC &amp; mpv</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
+    </nav>
+
+    <main>
+      <h1>rpv vs Lossless Scaling: dedicated video player vs screen-capture frame generation</h1>
+      <p class="lead">Lossless Scaling (US$6.99 on Steam) captures any Windows application window to upscale games, browsers, and videos with LSFG 3.1, LS1, FSR, or Anime4K. rpv is a free GPL-3.0-or-later local video player for Windows and Linux that restores compressed video inside the decoder pipeline before scaling, and interpolates only camera pans in Camera mode.</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (42.7 MiB)</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (38.9 MiB)</a>
+        <a class="btn" href="../">Interactive 1440p comparison</a>
+      </div>
+      <figure>
+        <img src="../assets/vs-motion-camera.webp" alt="60 fps midpoint frames comparing Original 24 fps, Full RIFE 4.26 smearing a 12 fps hand drawing, and rpv Camera mode keeping drawings crisp while smoothing a 7.1 px/frame pan" width="1920" height="1180" fetchpriority="high">
+        <figcaption>Engine midpoint dumps (t = 0.5) captured from rpv v0.3.0. On 12 fps anime steps, whole-frame interpolation smears the character hand into ghosts. Camera mode (CamFlow v1) advances continuous camera pans while leaving stepped drawings untouched.</figcaption>
+      </figure>
+
+      <section>
+        <h2>Why decoding inside the player matters for video files</h2>
+        <p>Lossless Scaling operates on the final captured window image. That lets it work with games, emulators, and browser streams, but it also means the scaler sees frames that have already been stretched to window size, along with UI bars and subtitles baked into the capture.</p>
+        <p>rpv only plays local video files, so it cleans MPEG blocks, banding, and ringing at the source resolution inside a linear <code>rgba16f</code> Vulkan 1.3 pipeline before upscaling. On anime, its 2x neural network runs directly on decoded frames while keeping native film grain intact, and ASS/SSA subtitles are rendered as separate GPU overlays after scaling and interpolation so text never smears.</p>
+      </section>
+
+      <section>
+        <h2>Feature, price, and platform comparison</h2>
+        <div class="table-wrap"><table>
+          <thead>
+            <tr><th>Feature</th><th>rpv v0.4.0</th><th>Lossless Scaling (LSFG 3.1)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>What it is</td><td>Standalone local video player (Windows and Linux)</td><td>Universal window-capture upscaler and frame generator (Steam)</td></tr>
+            <tr><td>Price and license</td><td>US$0, GPL-3.0-or-later, no ads, telemetry, or account</td><td>US$6.99 one-time on Steam (closed source; frequent seasonal discounts)</td></tr>
+            <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+, Vulkan 1.3)</td><td>Windows 10 (2004+) / Windows 11 64-bit native; Linux via community <code>lsfg-vk</code></td></tr>
+            <tr><td>Works with</td><td>Local files (MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg)</td><td>Games, emulators, browser streams, and windowed video players</td></tr>
+            <tr><td>Upscaling and cleanup</td><td>Built-in shader cleanup with grain guard on all video + 2x neural anime redraw (4.3 ms at 1080p, 1.26 ms at 720p, 0.63 ms at 480p on RTX 3080 Ti)</td><td>LS1, AMD FSR, NVIDIA Image Scaling (NIS), Integer Scaling, and Anime4K shaders on captured windows</td></tr>
+            <tr><td>Frame generation</td><td>Camera mode (<code>CamFlow v1</code>, 0.77 ms warm / 98 MiB VRAM, smooths pans only) and Full mode (RIFE 4.26, anime)</td><td>LSFG 3.1 (X2, X3, X4 multipliers, Adaptive mode, Flow Scale)</td></tr>
+            <tr><td>Subtitle handling</td><td>Rendered after interpolation as separate GPU overlays (ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB)</td><td>Captured inside the player window, so frame generation can affect static text or HUD</td></tr>
+            <tr><td>HDR handling</td><td>Static BT.2390 IPT HDR-to-SDR tone mapping built in</td><td>WGC/DXGI capture-dependent HDR support on Windows 11</td></tr>
+            <tr><td>Download size</td><td>42.7 MiB installer, 37.6 MiB zip, 38.9 MiB AppImage</td><td>Distributed via Steam</td></tr>
+          </tbody>
+        </table></div>
+        <p class="note">Lossless Scaling pricing, LSFG 3.1 features (Adaptive mode, Flow Scale, X2/X3/X4), and Windows/Linux support verified against Steam and losslessscaling.com documentation in December 2026. No side-by-side frame capture against Lossless Scaling's runtime has been published here; compare both directly on the same panning anime scene.</p>
+      </section>
+
+      <section>
+        <h2>When Lossless Scaling is the better choice</h2>
+        <p>Use Lossless Scaling if you want frame generation or upscaling for PC games, emulators, YouTube, or browser-based streaming sites (Crunchyroll, Netflix, Plex web). rpv only plays local video files and cannot capture another application window.</p>
+        <p>Lossless Scaling is also the better fit if you need fractional X2/X3/X4 adaptive multipliers for games, or if your workflow relies on a player that rpv does not replace. On Linux, Lossless Scaling requires the community <code>lsfg-vk</code> project alongside the Steam purchase, while rpv runs natively as an AppImage.</p>
+        <p>Choose rpv if you watch local 480p, 720p, or 1080p files on Windows or Linux and want compression cleanup that keeps film grain, crisp subtitles that never warp, and Camera mode that smooths anime pans without turning 12 fps hand drawings into ghosts.</p>
+      </section>
+
+      <section>
+        <h2>Install rpv and verify the signature</h2>
+        <p>Download the 42.7 MiB Windows installer (<code>rpv-setup.exe</code>), 37.6 MiB portable zip, or 38.9 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/latest">latest GitHub release</a>. Every release signs <code>SHA256SUMS.txt</code> with Ed25519:</p>
+        <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
+        <p>See the <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor guide</a>, or compare rpv with <a href="svp.html">SVP</a>, <a href="anime4k.html">mpv + Anime4K</a>, <a href="madvr.html">madVR</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>.</p>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

@@ -30,7 +30,7 @@ It's one 42.7 MiB installer for Windows 10/11 or a 38.9 MiB AppImage for Linux, 
 
 <p align="center"><img alt="Before and after comparison showing 480p and 720p anime restoration on GPU" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/">Interactive 1440p before/after slider</a> · Captured from rpv's 1440p GPU output for demonstration.</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/">Interactive 1440p before/after slider</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">Demo video on YouTube</a> · <a href="https://pedronalis.github.io/rpv/guide/480p-anime-on-1440p-monitor.html">480p on 1440p guide</a> · Captured from rpv's 1440p GPU output for demonstration.</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -58,7 +58,7 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 
 <p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>Engine midpoint dumps (t = 0.5) from rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode (CamFlow v1, 0.77 ms warm / 98 MiB VRAM) keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. See <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>.</sub></p>
+<p align="center"><sub>Engine midpoint dumps (t = 0.5) from rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode (CamFlow v1, 0.77 ms warm / 98 MiB VRAM) keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. See <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> and <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>.</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -101,7 +101,12 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 
 ## Install
 
-**Windows:** download `rpv-setup.exe` (42.7 MiB) and open it. A portable zip (37.6 MiB) is also on the release page.
+**Windows:** download `rpv-setup.exe` (42.7 MiB) and open it. A portable zip (37.6 MiB) is also on the release page, or install via Scoop:
+
+```sh
+scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
+scoop install rpv
+```
 
 Because the installer isn't Authenticode-signed yet, SmartScreen warns on first launch: click **More info**, then **Run anyway**.
 

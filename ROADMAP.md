@@ -4,7 +4,7 @@
 
 <a id="english"></a>
 
-This roadmap lists the next improvements planned after `v0.2.1`. Priorities follow real playback issues seen on anime, movies, and varied hardware, rather than fixed calendar dates.
+This roadmap lists the next improvements planned after `v0.4.0`. Priorities follow real playback issues seen on anime, movies, and varied hardware, rather than fixed calendar dates.
 
 ## 1. Camera motion mode (`Câmera`)
 
@@ -14,13 +14,13 @@ This roadmap lists the next improvements planned after `v0.2.1`. Priorities foll
 
 ## 2. Anime redraw (`Redesenho` / 1x and 2x restoration)
 
-- Train and tune in-house restoration weights for sharper contour reconstruction on heavily compressed 480p/576p DVDs and 720p web encodes.
+- Train and tune own restoration weights for sharper contour reconstruction on heavily compressed 480p/576p DVDs and 720p web encodes.
 - Keep natural animation grain intact and prevent over-smoothing ("oil painting" look on flat regions and distant backgrounds).
 - Reduce GPU execution cost so 2x redraw and motion fit together comfortably on mid-range GPUs too.
 
 ## 3. Film and live-action compression cleanup
 
-- Build and validate a dedicated in-house restoration network (`rpv-restore1x-film`) tuned for live-action movies and TV series.
+- Build and validate a dedicated built-in restoration network (`rpv-restore1x-film`) tuned for live-action movies and TV series.
 - Remove macroblocking, gradient banding, and mosquito/ringing artifacts from dark and compressed scenes without washing out natural film grain, skin texture, or fabric detail.
 
 ## 4. Instant seeking without freezing
@@ -43,7 +43,7 @@ This roadmap lists the next improvements planned after `v0.2.1`. Priorities foll
 
 <a id="português"></a>
 
-Este roadmap reúne os próximos passos planejados depois da `v0.2.1`. A ordem segue os problemas reais encontrados em animes, filmes e placas diferentes, sem datas fixas.
+Este roadmap reúne os próximos passos planejados depois da `v0.4.0`. A ordem segue os problemas reais encontrados em animes, filmes e placas diferentes, sem datas fixas.
 
 ## 1. Melhorias no modo Câmera
 

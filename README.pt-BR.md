@@ -30,7 +30,7 @@ O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes,
 
 <p align="center"><img alt="Comparação antes e depois da restauração de anime 480p e 720p na placa de vídeo" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/pt-BR/">Comparador interativo antes e depois em 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/pt-BR/">Comparador interativo antes e depois em 1440p</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">Vídeo demo no YouTube</a> · <a href="https://pedronalis.github.io/rpv/pt-BR/guia/anime-480p-em-monitor-1440p.html">Guia: 480p em monitor 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -58,7 +58,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 <p align="center"><img alt="Comparação em 60 fps: Original 24 fps vs RIFE 4.26 borrando mão a 12 fps vs modo Câmera CamFlow v1 do rpv" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>Quadros intermediários (t = 0,5) do motor do rpv v0.3.0: o RIFE 4.26 completo duplica e borra os dedos numa troca de pose a 12 fps, enquanto o modo Câmera (CamFlow v1, 0,77 ms aquecido / 98 MiB VRAM) mantém o traço limpo e avança a panorâmica diagonal de 7,1 px/quadro sem engasgo.</sub></p>
+<p align="center"><sub>Quadros intermediários (t = 0,5) do motor do rpv v0.3.0: o RIFE 4.26 completo duplica e borra os dedos numa troca de pose a 12 fps, enquanto o modo Câmera (CamFlow v1, 0,77 ms aquecido / 98 MiB VRAM) mantém o traço limpo e avança a panorâmica diagonal de 7,1 px/quadro sem engasgo. Veja <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> e <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a> (em inglês).</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -101,7 +101,12 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (42,7 MiB) e abra. Na página da versão também tem um zip portátil de 37,6 MiB.
+**Windows:** baixe o `rpv-setup.exe` (42,7 MiB) e abra. Na página da versão também tem um zip portátil de 37,6 MiB, ou instale via Scoop:
+
+```sh
+scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
+scoop install rpv
+```
 
 Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
 

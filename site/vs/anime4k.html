@@ -4,11 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>rpv vs mpv + Anime4K: 480p and 720p Anime Upscaler Keeping Grain</title>
-  <meta name="description" content="Side-by-side 1440p comparison of rpv v0.3.0 (GPL-3.0-or-later Rust and Vulkan 1.3 video player and anime upscaler) vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p sources.">
+  <meta name="description" content="1440p comparison of rpv v0.4.0 vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p anime. Cleans compression blocks while keeping film grain.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/vs/anime4k.html">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <meta property="og:site_name" content="rpv">
+  <meta property="og:locale" content="en_US">
   <meta property="og:title" content="rpv vs mpv + Anime4K: 480p and 720p Anime Upscaler Keeping Grain">
-  <meta property="og:description" content="Side-by-side 1440p comparison of rpv v0.3.0 vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p anime: compression cleanup without scrubbing film grain.">
+  <meta property="og:description" content="1440p comparison of rpv v0.4.0 vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p anime: compression cleanup without wiping film grain.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/vs/anime4k.html">
   <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/vs-anime4k-1440p.png">
@@ -16,14 +19,14 @@
   <meta property="og:image:height" content="1180">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="rpv vs mpv + Anime4K: 480p and 720p Anime Upscaler Keeping Grain">
-  <meta name="twitter:description" content="Side-by-side 1440p comparison of rpv v0.3.0 vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p anime: compression cleanup without scrubbing film grain.">
+  <meta name="twitter:description" content="1440p comparison of rpv v0.4.0 vs mpv + Anime4K v4 Mode A (HQ) on 480p and 720p anime: compression cleanup without wiping film grain.">
   <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/vs-anime4k-1440p.png">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@graph": [
       {
-        "@type": "SoftwareApplication",
+        "@type": ["SoftwareApplication", "SoftwareSourceCode"],
         "name": "rpv",
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
@@ -44,6 +47,7 @@
           "priceCurrency": "USD"
         },
         "featureList": [
+          "Shader cleanup of blocks, banding and ringing on any video, with the grain kept",
           "Real-time 2x Vulkan neural anime restoration with grain preservation",
           "Camera-aware motion interpolation alongside Full RIFE 4.26 mode",
           "Native Rust demuxers, software decoders, and Vulkan Video hardware decode",
@@ -99,9 +103,11 @@
 <body>
   <div class="wrap">
     <nav aria-label="Breadcrumb">
-      <a href="../index.html">rpv Home</a>
+      <a href="../">rpv Home</a>
+      <a href="../guide/480p-anime-on-1440p-monitor.html">480p Guide</a>
       <a href="../blog/psnr-and-gpu-clocks.html">Engineering Blog</a>
       <a href="svp.html">vs SVP</a>
+      <a href="lossless-scaling.html">vs Lossless Scaling</a>
       <a href="madvr.html">vs madVR</a>
       <a href="vlc-mpv.html">vs VLC &amp; mpv</a>
       <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
@@ -113,10 +119,10 @@
       <div class="cta-row">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (42.7 MiB)</a>
         <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (38.9 MiB)</a>
-        <a class="btn" href="../index.html#compare">Interactive Anime4K vs rpv slider</a>
+        <a class="btn" href="../#compare">Interactive Anime4K vs rpv slider</a>
       </div>
       <figure>
-        <img src="../assets/vs-anime4k-1440p.png" alt="1440p pixel-exact comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" width="1920" height="1180">
+        <img src="../assets/vs-anime4k-1440p.webp" alt="1440p pixel-exact comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" width="1920" height="1180" fetchpriority="high">
         <figcaption>Aligned 1440p captures from 720p (3x crop) and 480p (3.5x crop) compressed anime. Middle column: mpv 0.41 with official Anime4K v4 Mode A (HQ) shaders, which smooths skin and wall grain flat. Right column: rpv v0.3.0 Redrawn (2x), cleaning compression blocks while keeping native grain.</figcaption>
       </figure>
 
@@ -130,14 +136,15 @@
         <h2>Why do 480p and 720p sources behave differently?</h2>
         <p>Anime4K's own repository documentation notes that its shaders are tuned primarily for native 1080p anime and are not optimized for 720p, 480p, or DVD transfers. On older compressed episodes, aggressive real-time denoising often strips native film grain together with compression blocks, turning painted backgrounds into smooth plastic surfaces.</p>
         <p>rpv targets compressed 480p and 720p sources directly in a linear <code>rgba16f</code> Vulkan 1.3 compute pipeline. Its Restored and Redrawn paths keep <code>image-denoise</code> off by default and apply a per-tile grain guard alongside luma-guided chroma deband, removing MPEG macroblocks and banding while preserving grain (measured across 12 grainy test scenes with grain ratios between 0.985 and 1.033). One 2x pass takes 4.3 ms on an RTX 3080 Ti on Linux Wayland.</p>
-        <p>The comparison image above was captured at 2560x1440 on 2026-12-17 at identical timestamps on both players: <code>mpv 0.41</code> (<code>--vo=gpu-next --gpu-api=vulkan</code>) running the official Anime4K v4 Mode A (HQ) GLSL chain (<code>Clamp_Highlights</code>, <code>Restore_CNN_VL</code>, <code>Upscale_CNN_x2_VL</code>, <code>AutoDownscalePre_x2</code>, <code>AutoDownscalePre_x4</code>, <code>Upscale_CNN_x2_M</code>) versus <code>rpv v0.3.0</code> on its default <code>Redrawn</code> (2x) preset. You can also drag across full 1440p frames on the <a href="../index.html#compare">interactive Anime4K vs rpv slider</a>, or compare both players directly on your own episodes.</p>
+        <p>The comparison image above was captured at 2560x1440 on 2026-12-17 at identical timestamps on both players: <code>mpv 0.41</code> (<code>--vo=gpu-next --gpu-api=vulkan</code>) running the official Anime4K v4 Mode A (HQ) GLSL chain (<code>Clamp_Highlights</code>, <code>Restore_CNN_VL</code>, <code>Upscale_CNN_x2_VL</code>, <code>AutoDownscalePre_x2</code>, <code>AutoDownscalePre_x4</code>, <code>Upscale_CNN_x2_M</code>) versus <code>rpv v0.3.0</code> on its default <code>Redrawn</code> (2x) preset. You can also drag across full 1440p frames on the <a href="../#compare">interactive Anime4K vs rpv slider</a>, or compare both players directly on your own episodes.</p>
+        <p>Other anime upscalers people compare with Anime4K include <strong>AnimeJaNai</strong> (an ONNX/TensorRT neural model suite run through VapourSynth or mpv) and <strong>ArtCNN</strong> (GLSL CNN shaders for mpv/libplacebo). Both still plug into an external player stack; rpv packages its own Rust and WGSL neural restoration inside one standalone binary.</p>
       </section>
 
       <section>
         <h2>Feature, license, and platform comparison</h2>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Feature</th><th>rpv v0.3.0</th><th>mpv + Anime4K</th></tr>
+            <tr><th>Feature</th><th>rpv v0.4.0</th><th>mpv + Anime4K</th></tr>
           </thead>
           <tbody>
             <tr><td>What it is</td><td>Standalone desktop video player with restoration and interpolation built in</td><td>mpv media player plus external GLSL shader pack (MIT)</td></tr>
@@ -150,7 +157,7 @@
             <tr><td>Engine</td><td>Pure-Rust demuxers/decoders + Vulkan Video (no FFmpeg)</td><td>FFmpeg + libplacebo + libass</td></tr>
           </tbody>
         </table></div>
-        <p class="note">mpv and Anime4K facts verified from their official repositories on 2026-12-14; 1440p side-by-side captures run on 2026-12-17 using mpv 0.41 + Anime4K v4 Mode A (HQ) and rpv v0.3.0. rpv timings from <a href="../index.html#specs-heading">v0.3.0 specifications</a>.</p>
+        <p class="note">mpv and Anime4K facts verified from their official repositories on 2026-12-14; 1440p side-by-side captures run on 2026-12-17 using mpv 0.41 + Anime4K v4 Mode A (HQ) and rpv v0.3.0. rpv timings from <a href="../#specs-heading">v0.4.0 specifications</a>.</p>
       </section>
 
       <section>
@@ -164,7 +171,7 @@
         <p>Download the 42.7 MiB Windows installer (<code>rpv-setup.exe</code>), 37.6 MiB portable zip, or 38.9 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/latest">latest GitHub release</a>. Every release includes an Ed25519-signed <code>SHA256SUMS.txt</code>:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
-        <p>Read the <a href="../blog/psnr-and-gpu-clocks.html">engineering post-mortem</a> for the grain guard and 165 Hz Wayland pacing details, or compare with <a href="svp.html">SVP</a>, <a href="madvr.html">madVR</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>.</p>
+        <p>Read the <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor guide</a> or the <a href="../blog/psnr-and-gpu-clocks.html">engineering post-mortem</a> for the grain guard and 165 Hz Wayland pacing details. Also compare with <a href="svp.html">SVP</a>, <a href="lossless-scaling.html">Lossless Scaling</a>, <a href="madvr.html">madVR</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>.</p>
       </section>
     </main>
   </div>

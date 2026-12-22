@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page not found | rpv</title>
+  <meta name="robots" content="noindex">
+  <link rel="icon" type="image/svg+xml" href="/rpv/assets/favicon.svg">
+  <link rel="icon" href="/rpv/favicon.ico" sizes="any">
+  <style>
+    :root { --bg: #0b0b0c; --surface: #131316; --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.6; padding: 48px 20px; }
+    main { max-width: 640px; margin: 0 auto; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 28px; }
+    h1 { font-size: 26px; margin-bottom: 10px; }
+    p { color: var(--muted); margin-bottom: 18px; }
+    ul { list-style: none; display: grid; gap: 8px; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+  <script>
+    (function () {
+      var p = location.pathname;
+      var fixed = p
+        .replace(/^\/rpv\/pt-br(\/|$)/i, "/rpv/pt-BR$1")
+        .replace(/^\/rpv\/zh-cn(\/|$)/i, "/rpv/zh-CN$1");
+      if (fixed !== p && p.indexOf("/rpv/pt-BR") !== 0 && p.indexOf("/rpv/zh-CN") !== 0) {
+        location.replace(fixed + location.search + location.hash);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <main>
+    <h1>Page not found</h1>
+    <p>That URL does not exist on the rpv site. Paths on GitHub Pages are case-sensitive.</p>
+    <ul>
+      <li><a href="/rpv/">English home</a></li>
+      <li><a href="/rpv/pt-BR/" hreflang="pt-BR">Português (pt-BR)</a></li>
+      <li><a href="/rpv/ja/" hreflang="ja">日本語</a></li>
+      <li><a href="/rpv/zh-CN/" hreflang="zh-CN">简体中文</a></li>
+      <li><a href="/rpv/guide/480p-anime-on-1440p-monitor.html">How to watch 480p anime on a 1440p monitor</a></li>
+      <li><a href="/rpv/vs/anime4k.html">rpv vs mpv + Anime4K</a></li>
+      <li><a href="/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a></li>
+      <li><a href="/rpv/vs/svp.html">rpv vs SVP</a></li>
+      <li><a href="https://github.com/pedronalis/rpv/releases/latest">Latest GitHub release</a></li>
+    </ul>
+  </main>
+</body>
+</html>
