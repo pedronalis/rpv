@@ -2521,6 +2521,22 @@ fn the_hold_switch_drops_the_hold_and_close_passes_and_nothing_else() {
 }
 
 #[test]
+fn instant_flow_split_steps_splits_at_input4() {
+    use super::rife::{Step, split_instant_flow_steps, step_list};
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
+    let (half1, half2) = split_instant_flow_steps(&steps, push);
+    assert!(!half1.is_empty());
+    assert!(!half2.is_empty());
+    assert_eq!(half1.start, push);
+    assert_eq!(half1.end, half2.start);
+    assert_eq!(steps[half1.start], Step::Pass(1));
+    assert_eq!(steps[half2.start], Step::Pass(5));
+    assert_eq!(steps[half2.end], Step::Pass(7));
+    assert!(!steps[half1.clone()].contains(&Step::Pass(5)));
+    assert!(!steps[half2.clone()].contains(&Step::Pass(7)));
+}
+
+#[test]
 fn prune_block4_feat_keeps_only_80_flow_and_mask_channels() {
     let per_o = 32 * 2 * 2;
     let w_data: Vec<f32> = (0..208 * per_o).map(|i| i as f32 * 0.25).collect();

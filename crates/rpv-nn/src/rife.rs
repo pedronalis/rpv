@@ -621,6 +621,22 @@ pub(crate) fn step_list_full(
     (v, push)
 }
 
+pub(crate) fn split_instant_flow_steps(
+    steps: &[Step],
+    push_steps: usize,
+) -> (Range<usize>, Range<usize>) {
+    let end = steps
+        .iter()
+        .position(|s| matches!(s, Step::Pass(7)))
+        .unwrap_or(steps.len());
+    let split = steps[push_steps..end]
+        .iter()
+        .position(|s| matches!(s, Step::Pass(5)))
+        .map(|rel| push_steps + rel)
+        .unwrap_or(end);
+    (push_steps..split, split..end)
+}
+
 struct VkImg {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -2628,6 +2644,12 @@ impl Rife {
         start..end
     }
 
+    /// Splits [`Rife::instant_flow_steps`] at `Step::Pass(5)` (`input4`) into two contiguous ranges
+    /// (`input0..block3` and `input4..block4`) for `Stride-2` 2-refresh slicing.
+    pub fn instant_flow_split_steps(&self) -> (Range<usize>, Range<usize>) {
+        split_instant_flow_steps(&self.steps, self.push_steps)
+    }
+
     /// The pair's steps (past a push's own colour and head steps): what [`Rife::replay`] records again.
     pub fn pair_steps(&self) -> Range<usize> {
         self.push_steps..self.steps.len()
@@ -2867,6 +2889,9 @@ impl Rife {
     /// Forgets the previous picture (a seek): the next push runs no pair, and earlier ranges are refused.
     pub fn reset(&mut self) {
         self.cache.reset();
+        if let Some(ext) = self.ext.as_mut() {
+            ext.pending_general = None;
+        }
     }
 
     /// The command buffer carrying every range of push `generation` recorded so far was submitted: its picture
@@ -3065,9 +3090,41 @@ impl Rife {
         cb: vk::CommandBuffer,
         t: f32,
     ) -> Result<()> {
-        self.set_timestep_f32(t)?;
         let steps = self.instant_flow_steps();
+        unsafe { self.record_instant_range(generation, cb, t, steps) }
+    }
+
+    /// Replays a subrange of [`Rife::instant_flow_steps`] (such as a half from
+    /// [`Rife::instant_flow_split_steps`]) at continuous timestep `t` without touching `fit`/`hold`/`close`.
+    /// # Safety
+    /// As [`Rife::replay`].
+    pub unsafe fn record_instant_range(
+        &mut self,
+        generation: u64,
+        cb: vk::CommandBuffer,
+        t: f32,
+        steps: Range<usize>,
+    ) -> Result<()> {
+        self.set_timestep_f32(t)?;
         unsafe { self.replay(generation, cb, steps) }
+    }
+
+    /// Records the legacy `final` pass (`pass6..pass6+1`), using `record` when the cache cursor
+    /// has not yet passed it and `replay` on subsequent instants of the same pair (needed when
+    /// source width is not a multiple of 4 and `record_final_yuv` is unavailable).
+    /// # Safety
+    /// As [`Rife::record`] / [`Rife::replay`].
+    pub unsafe fn record_final_legacy(
+        &mut self,
+        generation: u64,
+        cb: vk::CommandBuffer,
+    ) -> Result<()> {
+        let pass6 = self.steps().saturating_sub(1);
+        if self.cache.next.is_some_and(|next| next <= pass6) {
+            unsafe { self.record(generation, cb, pass6..pass6 + 1, None) }
+        } else {
+            unsafe { self.replay(generation, cb, pass6..pass6 + 1) }
+        }
     }
 
     /// Synthesizes post-restoration linear `SavedCanvas` RGB into `target.target` using RIFE's 5-block
@@ -3280,12 +3337,42 @@ impl Rife {
         }
         let [iw, ih] = self.size;
         let (pw, ph) = (iw.div_ceil(64) * 64, ih.div_ceil(64) * 64);
+        let is_planar_3 = matches!(
+            target.chroma,
+            ChromaLayout::Planar420
+                | ChromaLayout::Planar422
+                | ChromaLayout::Planar440
+                | ChromaLayout::Planar444
+                | ChromaLayout::Gbr
+        );
+        if is_planar_3 && target.plane_count != 3 {
+            return Err(inv("record_final_yuv: planar 3-plane format requires plane_count == 3"));
+        }
+        let full_cx = matches!(
+            target.chroma,
+            ChromaLayout::Planar444
+                | ChromaLayout::SemiPlanar444
+                | ChromaLayout::Planar440
+                | ChromaLayout::Gbr
+        );
+        let full_cy = matches!(
+            target.chroma,
+            ChromaLayout::Planar422
+                | ChromaLayout::SemiPlanar422
+                | ChromaLayout::Planar444
+                | ChromaLayout::SemiPlanar444
+                | ChromaLayout::Gbr
+        );
+        let is_gbr = matches!(target.chroma, ChromaLayout::Gbr);
         let base_hold = u32::from_le_bytes(self.push[20..24].try_into().unwrap());
         let flags = base_hold
             | (u32::from(self.pan.var_b_grain) << 2)
             | (u32::from(target.has_b) << 3)
             | (u32::from(semiplanar) << 4)
-            | (u32::from(target.dst_ten) << 5);
+            | (u32::from(target.dst_ten) << 5)
+            | (u32::from(full_cx) << 6)
+            | (u32::from(full_cy) << 7)
+            | (u32::from(is_gbr) << 8);
         let t_bits = u32::from_le_bytes(self.push[40..44].try_into().unwrap());
         let words = [
             iw,
@@ -3699,11 +3786,11 @@ impl Rife {
             .as_ref()
             .is_some_and(|yuv| yuv.pending_views.is_none())
         {
-            let guard = TempYuvPlanes::new(&self.owner, queue, queue_family, self.size)?;
+            let guard = TempYuvPlanes::new(&self.owner, queue, queue_family, self.source_size)?;
             self.set_frame_in(
                 guard.views[0],
                 guard.views[1],
-                self.size,
+                self.source_size,
                 vk::ImageLayout::GENERAL,
                 false,
                 [0, 0],

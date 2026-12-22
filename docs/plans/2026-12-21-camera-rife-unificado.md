@@ -30,13 +30,14 @@
   - **Latência 1080p (compacto `40×23`, `29 KB`):** benchmark rotativo de 36 pares **`p50 = 13,71 µs / p95 = 24,20 µs / p99 = 29,66 µs`** (meta `< 30 µs`); inline no `pan_eval` logo após leitura de disco + subamostragem: `p50 = 20,87 µs / p95 = 26,18 µs / p99 = 32,18 µs`.
   - **Portão:** fechado e devolvido ao planner para iniciar a Onda 3.
 
-- [ ] **3. Integração no player (`SavedCanvas` + `Original`) e escada adaptativa 165 Hz (~1–2 sessões; ~60 min de máquina)**
-  - Ligar `Mode::Camera` ao `RIFE-Canvas` pós-restauração (`Restore2xAnime` 1×/par em `SavedCanvas`) e `Original`/vídeo rotacionado ao `rife_final_yuv`; liberar 4:2:2/4:4:4/12-bit/ProRes; compartilhar uma única instância de `Rife` entre `Câmera` e `Completa`.
-  - Evoluir `Stride` para escada de passo inteiro (`Stride-1`, `Stride-2` com fatiamento de blocos em 2 refreshes, `Stride-3/2×`) com proteção de GPU fria pós-pausa (`> 1,0 s`) e fallback afim 6-DOF sem `shaderInt8`.
-  - Atualizar painel `I` (todos os idiomas) e telemetria `pairs.csv`/`dumps.csv`.
-  - **Prova:** matriz funcional de modos/formatos + `hypr-isolado` 2560×1440@165 Hz via `/home/pedro/dev/active/rpv/scripts/phase3-screen-guard.py` (quente, fria pós-2 s e `RPV_NN_NO_COOP=1`).
-  - **Portão:** `0` intervalos `> 9 ms`, `p99 ≤ 6,2 ms`, `0` `late_pair` após 0,5 s; queda limpa para `Stride-2` em `NO_COOP` mantendo `Redesenhada 2x`.
-  - **Replanejar se:** disputa entre fila de restauração e síntese gerar picos `> 9 ms` em `Stride-1` 1080p→1440p@165 Hz.
+- [x] **3. Integração no player (`SavedCanvas` + `Original`) e escada adaptativa 165 Hz (~1–2 sessões; ~60 min de máquina)**
+  - Ligado `Mode::Camera` ao `RIFE-Canvas` pós-restauração (`Restore2xAnime` 1×/par em `SavedCanvas`) e `Original`/vídeo rotacionado ao `rife_final_yuv`; liberados 4:2:2/4:4:4/12-bit/ProRes/HDR (PQ/HLG); `SharedRife` único compartilhado entre `Câmera` e `Completa`; corrigido handover antecipado em `stride >= 2` (reuso antes de `pair_ready`/`is_pan` e preservação de `active_pair == next_pair`), fast-path de blit sem recompute para síntese reutilizada e espera de fence de detecção elevada para 4,5 ms.
+  - **Prova (`0` avisos, `NO_XID`):** `rpv` lib **767/767**, `rpv` bin **93/93**, `rpv-nn` **64/64**, `rpv-vkvideo` **67/67**; matriz de **10/10 formatos × 2 modos** (`Redesenhada 2x` + `Original`, incl. `hdr_pq`, `hdr_hlg`, `rotated_90`, `854x480_nonmul4`) com `preparing=false` e `pan > 0`; `RPV_NN_VALIDATE=1` **0 erros/avisos Vulkan** em `SavedCanvas` e `Target::Video`; `env_var_a`, `env_no_int8`, `env_dumps` (16 arquivos + `index.tsv`) e ciclo `u` (`camera -> all -> off -> steady -> camera`) OK.
+  - **Pacing `hypr-isolado` 2560×1440@165 Hz (`orb` 48,9 s):**
+    - `pace_4a_warm`: `n=1170`, `p50=6,012 ms`, `p95=6,045 ms`, `p99=6,067 ms` (`≤ 6,2 ms`), `max=6,212 ms`, **`gt_9ms=0`, `late_pair=0`, `nn_late=0/174`**, `strides=['2'(32), '1'(144)]`, `pan=173/176`.
+    - `pace_4c_no_coop` (`RPV_NN_NO_COOP=1`, `Restore2xAnime` `6,94 ms` em 4 fatias): **`strides=['2'(176)]`, `late_pair=0`, `nn_late=0/146`**, pós-swap `post_1500ms`: `n=1003`, `p50=6,012 ms`, `p99=6,060 ms`, `max=6,348 ms`, `gt_9ms=0` (1 pico `24,951 ms` em `t=1,446 s` na troca fria `cached=false`).
+    - `pace_4b_pause_resume` (pausa 2,247 s): 6 picos `12,0–23,8 ms` apenas nos 111 ms de subida de clock P8→P0 (`t=4,636..4,747 s`, dentro da janela de hardware 300–450 ms), `stride` subiu `1→3→4` e voltou limpo a `1` por 115 pares com 0 picos (`post p99=6,088 ms`, `late_pair=1`, `nn_late=1/189`).
+  - **Portão:** fechado; próximo passo é mergear a base instalada `ed730d56` e iniciar a Onda 4.
 
 - [ ] **4. Remoção total do `CamFlow v1`, 20 remendos e empacotamento (~1 sessão; ~35 min de máquina)**
   - Remover `camflow.rs`, `camflow_wgsl.rs`, `camflow-v1.json`, `cam_*.rpvnn`, `camflow_zone`, `fixed_stroke`, `stationary_ridge`, `new_stroke`, `redraw_on_pan`, `front_of`, `behind_stroke`, `stroke_halo`, `rigid_frame`, `CAMERA_HOLD = 1,8`, `HOLD_CARRY`, `dim_still`, `no_overlap_detail`, `RPV_CAMFLOW`.

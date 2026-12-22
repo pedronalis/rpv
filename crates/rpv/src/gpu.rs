@@ -1,3 +1,5 @@
+#[path = "camera_rife.rs"]
+mod camera_rife;
 #[path = "gpu_osd.rs"]
 mod osd;
 #[path = "gpu_output.rs"]
@@ -6,6 +8,7 @@ mod output;
 mod profile;
 #[path = "gpu_quality.rs"]
 mod quality;
+pub use quality::{SynthDraw, frame_to_yuv420_bytes};
 #[path = "gpu_resources.rs"]
 mod resources;
 #[path = "gpu_subtitle.rs"]

@@ -1105,13 +1105,28 @@ pub fn pipeline(
     let interp_on = stats.interp != Mode::Off && !stats.interp_preparing;
     let no_flow = crate::stats::InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow);
     let interpolation = if interp_on {
-        let stepped = match &stats.interp_off {
+        let stepped_reason = match &stats.interp_off {
             Some(crate::stats::InterpOff::Full(why)) => Some(full_off_text(why, lang)),
             _ => None,
         };
+        let step_label = (stats.interp_stride > 1)
+            .then(|| Msg::InterpStep.fill(lang, stats.interp_stride));
+        let why = match (stepped_reason, step_label) {
+            (Some(a), Some(b)) => Some(format!("{a}, {b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let out_hz = hz.map(|h| {
+            if stats.interp_stride > 1 {
+                h / f64::from(stats.interp_stride)
+            } else {
+                h
+            }
+        });
         Stage {
             label: Msg::Interpolation.text(lang).into(),
-            node: if stepped.is_some() {
+            node: if why.is_some() {
                 Node::Stepped
             } else {
                 Node::On
@@ -1132,10 +1147,10 @@ pub fn pipeline(
                 Some(Msg::LatePairs.fill(lang, lang.grouped(stats.late))),
             ]),
             cost: None,
-            why: stepped,
+            why,
             out: Some(Connector {
-                text: hz.map(|hz| lang.decimal(hz, 2)),
-                per_second: hz,
+                text: out_hz.map(|hz| lang.decimal(hz, 2)),
+                per_second: out_hz,
                 dim: false,
             }),
         }
@@ -2261,6 +2276,31 @@ mod tests {
                 en_using,
                 "UsingMode leaked English into {lang:?}"
             );
+        }
+    }
+
+    #[test]
+    fn interp_stride_steps_stage_and_scales_output_in_all_languages() {
+        let (mut facts, base) = overlay_case(1);
+        facts.screen.as_mut().unwrap().refresh_hz = Some(165.0);
+        let en_step = Msg::InterpStep.fill(UiLang::En, 2);
+        for lang in [UiLang::Pt, UiLang::En, UiLang::Zh, UiLang::Ja] {
+            let mut s = base.clone();
+            s.interp_setting = crate::interp::Mode::Camera;
+            s.interp = crate::interp::Mode::Camera;
+            s.interp_off = None;
+            s.interp_preparing = false;
+            s.interp_stride = 2;
+            let p = pipeline(&facts, &s, false, lang);
+            let st = &p.stages[2];
+            assert_eq!(st.node, Node::Stepped);
+            let expected = Msg::InterpStep.fill(lang, 2);
+            assert_eq!(st.why.as_deref(), Some(expected.as_str()));
+            if lang != UiLang::En {
+                assert_ne!(expected, en_step, "InterpStep leaked English into {lang:?}");
+            }
+            let out_hz = st.out.as_ref().and_then(|c| c.per_second).unwrap();
+            assert!((out_hz - 82.5).abs() < 0.01, "expected 82.5 Hz, got {out_hz}");
         }
     }
 }

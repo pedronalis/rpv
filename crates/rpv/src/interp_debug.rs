@@ -38,7 +38,7 @@ impl Debug {
         Some(Self {
             pairs: file(
                 "pairs.csv",
-                "b_ns,verdict,gx,gy,consistent,camera,diff_mean,diff_max,camflow",
+                "b_ns,verdict,gx,gy,consistent,camera,diff_mean,diff_max,camflow,is_pan,run,m_cam,sigma_bg,stride",
             )?,
             blends: file("blends.csv", "ns,result,taps")?,
             dumps: file(
@@ -60,7 +60,7 @@ impl Debug {
     pub fn pair(&mut self, b_ns: i64, s: &PairStats, camflow: bool) {
         let _ = writeln!(
             self.pairs,
-            "{b_ns},{:?},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{}",
+            "{b_ns},{:?},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{},0,0,0,0,1",
             s.verdict(),
             s.global[0],
             s.global[1],
@@ -69,6 +69,44 @@ impl Debug {
             s.diff_mean,
             s.diff_max,
             u8::from(camflow)
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_camera_rife(
+        &mut self,
+        b_ns: i64,
+        verdict: &str,
+        gx: f32,
+        gy: f32,
+        is_pan: bool,
+        run: u32,
+        m_cam: f32,
+        sigma_bg: f32,
+        stride: u8,
+    ) {
+        let _ = writeln!(
+            self.pairs,
+            "{b_ns},{verdict},{gx:.3},{gy:.3},0,0,0,0,0,{},{run},{m_cam:.4},{sigma_bg:.4},{stride}",
+            u8::from(is_pan)
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_yuv420_bytes(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        a_ns: i64,
+        b_ns: i64,
+        q12: i64,
+        shift: [f32; 2],
+        w: u32,
+        h: u32,
+    ) {
+        let _ = std::fs::write(self.dir.join(format!("{name}.yuv")), bytes);
+        let _ = writeln!(
+            self.dumps,
+            "{a_ns},{b_ns},{q12},{:.3},{:.3},1,1,{w},{h},0",
+            shift[0], shift[1]
         );
     }
     /// Why no blend was tried, written when the reason changes.

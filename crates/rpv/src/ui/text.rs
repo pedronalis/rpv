@@ -289,6 +289,7 @@ messages! {
     RotatedVideo => ["vídeo girado", "rotated video", "视频已旋转", "回転動画"],
     UnsupportedFormat => ["formato sem limpeza", "format without cleanup", "此格式不支持修复", "この映像形式は非対応"],
     InventedPerSecond => ["{} inventados/s", "{} invented/s", "插入 {} 帧/秒", "生成 {} 枚/秒"],
+    InterpStep => ["passo 1/{}", "1/{} rate", "1/{} 帧率", "1/{} レート"],
     OnlyInPans => ["só em panorâmica", "only in pans", "仅在镜头平移时", "パン時のみ"],
     LatePairs => ["{} atrasados", "{} late", "延迟 {}", "遅延 {}"],
     MissedRefreshes => ["{} perdidas", "{} missed", "丢失 {}", "欠落 {}"],

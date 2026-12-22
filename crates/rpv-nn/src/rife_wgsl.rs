@@ -2344,11 +2344,16 @@ fn cr5_luma(tex: texture_2d<f32>, pos: vec2<f32>) -> f32 {
  let v = (s0 * wa + s1 * wb + s2 * wc + s3 * wd + s4 * we) / max(wsum, 1e-6);
  return norm_code(clamp(v, lo5, hi5));
 }
-fn sample_uv(u_tex: texture_2d<f32>, v_tex: texture_2d<f32>, pos_luma: vec2<f32>, semiplanar: bool) -> vec2<f32> {
+fn sample_uv(u_tex: texture_2d<f32>, v_tex: texture_2d<f32>, pos_luma: vec2<f32>, semiplanar: bool, flags: u32) -> vec2<f32> {
  let csz = vec2<f32>(textureDimensions(u_tex));
- let lo = vec2<f32>(f32(p.cx / 2u) + 0.5, f32(p.cy / 2u) + 0.5);
- let hi = vec2<f32>(f32(p.cx / 2u + (p.sw + 1u) / 2u) - 0.5, f32(p.cy / 2u + (p.sh + 1u) / 2u) - 0.5);
- let uv = clamp(vec2<f32>(f32(p.cx / 2u), f32(p.cy / 2u)) + pos_luma * 0.5, lo, hi) / csz;
+ let cx_div = select(2u, 1u, (flags & 64u) != 0u);
+ let cy_div = select(2u, 1u, (flags & 128u) != 0u);
+ let sc = vec2<f32>(f32(cx_div), f32(cy_div));
+ let base = vec2<f32>(f32(p.cx / cx_div), f32(p.cy / cy_div));
+ let span = vec2<f32>(f32((p.sw + cx_div - 1u) / cx_div), f32((p.sh + cy_div - 1u) / cy_div));
+ let lo = base + 0.5;
+ let hi = base + span - 0.5;
+ let uv = clamp(base + pos_luma / sc, lo, hi) / csz;
  if (semiplanar) {
   let c = textureSampleLevel(u_tex, samp, uv, 0.0).xy;
   return vec2<f32>(norm_code(c.x), norm_code(c.y));
@@ -2357,6 +2362,47 @@ fn sample_uv(u_tex: texture_2d<f32>, v_tex: texture_2d<f32>, pos_luma: vec2<f32>
   norm_code(textureSampleLevel(u_tex, samp, uv, 0.0).x),
   norm_code(textureSampleLevel(v_tex, samp, uv, 0.0).x),
  );
+}
+fn gbr_to_ycbcr709(g: f32, br: vec2<f32>) -> vec3<f32> {
+ let r = br.y;
+ let b = br.x;
+ let y = clamp(0.2126 * r + 0.7152 * g + 0.0722 * b, 0.0, 1.0);
+ let cb = clamp((b - y) / 1.8556 + 0.5, 0.0, 1.0);
+ let cr = clamp((r - y) / 1.5748 + 0.5, 0.0, 1.0);
+ return vec3<f32>(y, cb, cr);
+}
+fn load_yuv_at(
+ y_tex: texture_2d<f32>,
+ u_tex: texture_2d<f32>,
+ v_tex: texture_2d<f32>,
+ px: vec2<u32>,
+ pos_luma: vec2<f32>,
+ semiplanar: bool,
+ is_gbr: bool,
+ flags: u32,
+) -> vec3<f32> {
+ let y = norm_code(textureLoad(y_tex, vec2<u32>(p.cx + px.x, p.cy + px.y), 0).x);
+ let uv = sample_uv(u_tex, v_tex, pos_luma, semiplanar, flags);
+ if (is_gbr) {
+  return gbr_to_ycbcr709(y, uv);
+ }
+ return vec3<f32>(y, uv.x, uv.y);
+}
+fn sample_yuv_warped(
+ y_tex: texture_2d<f32>,
+ u_tex: texture_2d<f32>,
+ v_tex: texture_2d<f32>,
+ pos_luma: vec2<f32>,
+ semiplanar: bool,
+ is_gbr: bool,
+ flags: u32,
+) -> vec3<f32> {
+ let y = cr5_luma(y_tex, pos_luma);
+ let uv = sample_uv(u_tex, v_tex, pos_luma, semiplanar, flags);
+ if (is_gbr) {
+  return gbr_to_ycbcr709(y, uv);
+ }
+ return vec3<f32>(y, uv.x, uv.y);
 }
 fn sample_flow_at(sx: f32, sy: f32) -> vec4<f32> {
  let px = clamp(sx, 0.0, f32(p.iw - 1u));
@@ -2383,6 +2429,7 @@ fn main(
  let do_grain = (p.flags & 4u) != 0u;
  let semiplanar = (p.flags & 16u) != 0u;
  let dst_ten = (p.flags & 32u) != 0u;
+ let is_gbr = (p.flags & 256u) != 0u;
  let to_src = vec2<f32>(f32(p.iw) / f32(p.sw), f32(p.ih) / f32(p.sh));
  let to_out = vec2<f32>(f32(p.sw) / f32(p.iw), f32(p.sh) / f32(p.ih));
  var pos = vec2<f32>(0.5);
@@ -2405,16 +2452,17 @@ fn main(
   fl = sample_flow_at(sx, sy);
   let mk = upmask4_b(clamp(sx, 0.0, f32(p.iw - 1u)), clamp(sy, 0.0, f32(p.ih - 1u))).x;
   m = 1.0 / (1.0 + exp(-mk));
-  y0_w = cr5_luma(y0_tex, pos + fl.xy * to_out);
-  y1_w = cr5_luma(y1_tex, pos + fl.zw * to_out);
+  let s0 = sample_yuv_warped(y0_tex, u0_tex, v0_tex, pos + fl.xy * to_out, semiplanar, is_gbr, p.flags);
+  let s1 = sample_yuv_warped(y1_tex, u1_tex, v1_tex, pos + fl.zw * to_out, semiplanar, is_gbr, p.flags);
+  y0_w = s0.x;
+  y1_w = s1.x;
   y_base = y0_w * m + y1_w * (1.0 - m);
-  let uv0 = sample_uv(u0_tex, v0_tex, pos + fl.xy * to_out, semiplanar);
-  let uv1 = sample_uv(u1_tex, v1_tex, pos + fl.zw * to_out, semiplanar);
-  uv_base = uv0 * m + uv1 * (1.0 - m);
+  uv_base = s0.yz * m + s1.yz * (1.0 - m);
  } else if (in_pic) {
   pos = vec2<f32>(f32(id.x) + 0.5, f32(id.y) + 0.5);
-  y_base = norm_code(textureLoad(y0_tex, vec2<u32>(p.cx + id.x, p.cy + id.y), 0).x);
-  uv_base = sample_uv(u0_tex, v0_tex, pos, semiplanar);
+  let s0 = load_yuv_at(y0_tex, u0_tex, v0_tex, id.xy, pos, semiplanar, is_gbr, p.flags);
+  y_base = s0.x;
+  uv_base = s0.yz;
  }
  if (do_grain) {
   sm_y[(l.y + 1u) * 18u + (l.x + 1u)] = y_base;
@@ -2435,8 +2483,14 @@ fn main(
     let hfl = sample_flow_at(hsx, hsy);
     let hmk = upmask4_b(clamp(hsx, 0.0, f32(p.iw - 1u)), clamp(hsy, 0.0, f32(p.ih - 1u))).x;
     let hm = 1.0 / (1.0 + exp(-hmk));
-    hy = cr5_luma(y0_tex, hpos + hfl.xy * to_out) * hm
-       + cr5_luma(y1_tex, hpos + hfl.zw * to_out) * (1.0 - hm);
+    if (is_gbr) {
+     let hs0 = sample_yuv_warped(y0_tex, u0_tex, v0_tex, hpos + hfl.xy * to_out, semiplanar, true, p.flags);
+     let hs1 = sample_yuv_warped(y1_tex, u1_tex, v1_tex, hpos + hfl.zw * to_out, semiplanar, true, p.flags);
+     hy = hs0.x * hm + hs1.x * (1.0 - hm);
+    } else {
+     hy = cr5_luma(y0_tex, hpos + hfl.xy * to_out) * hm
+        + cr5_luma(y1_tex, hpos + hfl.zw * to_out) * (1.0 - hm);
+    }
    }
    sm_y[ty * 18u + tx] = hy;
   }
@@ -2445,12 +2499,10 @@ fn main(
  var y_out = y_base;
  var uv_out = uv_base;
  if (in_pic && has_b) {
-  let y0_r = norm_code(textureLoad(y0_tex, vec2<u32>(p.cx + id.x, p.cy + id.y), 0).x);
-  let y1_r = norm_code(textureLoad(y1_tex, vec2<u32>(p.cx + id.x, p.cy + id.y), 0).x);
-  let uv0_r = sample_uv(u0_tex, v0_tex, pos, semiplanar);
-  let uv1_r = sample_uv(u1_tex, v1_tex, pos, semiplanar);
-  let y_plain = y0_r * (1.0 - p.t) + y1_r * p.t;
-  let uv_plain = uv0_r * (1.0 - p.t) + uv1_r * p.t;
+  let r0 = load_yuv_at(y0_tex, u0_tex, v0_tex, id.xy, pos, semiplanar, is_gbr, p.flags);
+  let r1 = load_yuv_at(y1_tex, u1_tex, v1_tex, id.xy, pos, semiplanar, is_gbr, p.flags);
+  let y_plain = r0.x * (1.0 - p.t) + r1.x * p.t;
+  let uv_plain = r0.yz * (1.0 - p.t) + r1.yz * p.t;
   var wg = 0.0;
   let mv = sqrt(max(fl.x * fl.x + fl.y * fl.y, fl.z * fl.z + fl.w * fl.w));
   let u_mv = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
@@ -2506,14 +2558,13 @@ fn main(
    let a_pos = pos - p.t * vec2<f32>(du_cam, dv_cam) * to_out;
    let b_pos = pos + (1.0 - p.t) * vec2<f32>(du_cam, dv_cam) * to_out;
    let in_a = a_pos.x >= 0.0 && a_pos.y >= 0.0 && a_pos.x <= f32(p.sw) && a_pos.y <= f32(p.sh);
-   let yh = select(cr5_luma(y1_tex, b_pos), cr5_luma(y0_tex, a_pos), in_a);
-   let uvh = select(
-    sample_uv(u1_tex, v1_tex, b_pos, semiplanar),
-    sample_uv(u0_tex, v0_tex, a_pos, semiplanar),
+   let sh_yuv = select(
+    sample_yuv_warped(y1_tex, u1_tex, v1_tex, b_pos, semiplanar, is_gbr, p.flags),
+    sample_yuv_warped(y0_tex, u0_tex, v0_tex, a_pos, semiplanar, is_gbr, p.flags),
     in_a,
    );
-   y_out = y_out * (1.0 - h_pan) + yh * h_pan;
-   uv_out = uv_out * (1.0 - h_pan) + uvh * h_pan;
+   y_out = y_out * (1.0 - h_pan) + sh_yuv.x * h_pan;
+   uv_out = uv_out * (1.0 - h_pan) + sh_yuv.yz * h_pan;
   }
   if (do_grain) {
    let wp0 = bil_pic0(sx + fl.x, sy + fl.y);
