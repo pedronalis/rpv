@@ -1,6 +1,5 @@
-"""CPU regressions for display priority and the subtitle-to-audio handoff."""
+"""CPU regressions for display priority."""
 import importlib.util
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,7 +14,6 @@ def load(name, filename):
 
 
 guard = load('arbitration_guard', 'phase7-offscreen-guard.py')
-wait = load('arbitration_audio', 'start-native-audio-after-subtitles.py')
 
 
 class ArbitrationTests(unittest.TestCase):
@@ -46,22 +44,6 @@ class ArbitrationTests(unittest.TestCase):
                 import fcntl
                 with (root / 'lock').open('a+') as contender:
                     fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def test_dependency_wait_does_not_create_the_protected_audio_unit(self):
-        self.assertNotIn(wait.UNIT, ('rpv-native-audio-wait.service', 'rpv-phase3-8-wait.service'))
-        with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder)
-            (output / 'candidate').mkdir()
-            (output / 'candidate/manifest.json').write_text(json.dumps({}))
-            with patch.object(wait.audio, 'OUT', output), patch.object(wait, 'verify_launcher'), \
-                 patch.object(wait.audio.base.episode, 'verify_candidate'), \
-                 patch.object(wait, 'ready', side_effect=wait.audio.base.episode.GpuUnavailable('3.8 running')), \
-                 patch.object(wait.time, 'sleep', side_effect=KeyboardInterrupt), \
-                 patch.object(wait.os, 'execvp') as execute:
-                with self.assertRaises(KeyboardInterrupt):
-                    wait.main()
-                execute.assert_not_called()
-                self.assertEqual(json.loads((output / 'dependency-state.json').read_text())['state'], 'WAITING_SUBTITLES')
 
 
 if __name__ == '__main__':

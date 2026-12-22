@@ -52,4 +52,4 @@ Shared DSP: `rpv-dsp` (FFT, IMDCT), `rpv-resample` (sample-rate conversion and r
 - `scripts/cpu-proof-guard.py`: runs every CPU build, test, fuzz and oracle (`--heavy -- <command>`); exit 75 means it yielded.
 - `scripts/phase3-screen-guard.py`: timing proofs, drains owned CPU work before starting the player.
 - `scripts/phase7-offscreen-guard.py`: GPU/offscreen proof guard (shared GPU lock and display guards).
-- Other proof scripts: `scripts/phase7-production-suite.py`, `scripts/phase7-timing.py`, `scripts/run-phase3-episodes.py`, `scripts/ui-timing.py`; each has a `test_*.py` beside it.
+- Other proof scripts: `scripts/phase7-production-suite.py`, `scripts/phase7-timing.py`; each has a `test_*.py` beside it.

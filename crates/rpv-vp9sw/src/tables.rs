@@ -1,12 +1,6 @@
 //! Fixed VP9 tables from the bitstream specification.
 #![allow(clippy::unreadable_literal)]
 
-#[allow(dead_code)]
-pub const BWH_TAB_4: [u8; 52] = [
-    16, 16, 16, 8, 8, 16, 8, 8, 8, 4, 4, 8, 4, 4, 4, 2, 2, 4, 2, 2, 2, 1, 1, 2, 1, 1, 8, 8, 8, 4,
-    4, 8, 4, 4, 4, 2, 2, 4, 2, 2, 2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1,
-];
-
 pub const KF_PARTITION_PROBS: [[[u8; 3]; 4]; 4] = [
     [[174, 35, 49], [68, 11, 27], [57, 15, 9], [12, 3, 3]],
     [[150, 40, 39], [78, 12, 26], [67, 33, 11], [24, 7, 5]],

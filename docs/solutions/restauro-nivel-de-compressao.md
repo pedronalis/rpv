@@ -102,3 +102,5 @@ Arquivos exatos amostrados (raízes `/media/SSD/`):
 - `Filmes/Amantes.Eternos.2013.1080p.BluRay.DTS.x264-Ivandro.DUAL-N3G4N.mkv`
 - `Filmes/Jacobs.Ladder.1990.1080p.BluRay.x265.HEVC.EAC3-SARTRE/Jacobs.Ladder.1990.1080p.BluRay.x265.HEVC.EAC3-SARTRE.mkv`
 - `Filmes/Lisa.and.the.Devil.1974.1080p.BluRay.x265/Lisa.and.the.Devil.1974.1080p.BluRay.x265.mp4`
+
+> Scripts de medição citados aqui (`restauro-library.py`) saíram do repositório em 22/12/2026; seguem no histórico do git.
