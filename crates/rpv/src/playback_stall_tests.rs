@@ -121,6 +121,99 @@ fn leading_audio_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/start-offset/start-10.mkv")
 }
 
+fn playing_muted_calibration() -> Playback {
+    let mut decoder = Decoder::open(&fixture()).unwrap();
+    decoder.audio = crate::audio::Audio::new(true);
+    decoder.audio.enable_test_buffer();
+    decoder.audio.reset(1.0);
+    decoder.audio.mute();
+    decoder.advance(1.0).unwrap();
+    let mut media = Playback::from_decoder(decoder);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(1.0).unwrap();
+        media.next_pts().is_some()
+    });
+    media
+}
+
+#[test]
+fn calibration_return_decodes_while_the_old_video_keeps_moving() {
+    let mut media = playing_muted_calibration();
+    let old = media.current.as_ref().unwrap().pts();
+    let next = media.next_pts().unwrap();
+    let generation = media.command_generation();
+
+    media.audio.mute();
+    assert!(!media.prepare_fit_return(0.0, Duration::ZERO).unwrap());
+    assert_eq!(media.command_generation(), generation);
+    media.audio.mute();
+    assert!(
+        !media
+            .prepare_fit_return(0.0, Duration::from_secs(60))
+            .unwrap()
+    );
+    assert_eq!(media.command_generation(), generation);
+    assert!(media.prepare_fit_return(0.0, Duration::ZERO).unwrap());
+    // Wait for the real worker reply without publishing it to the window, then exercise
+    // a track shortcut that has nothing to change while that reply awaits the reveal.
+    let worker = media.worker.as_mut().unwrap();
+    let live = worker.output.take().unwrap();
+    let (forward, ready) = mpsc::channel();
+    loop {
+        let notice = live.recv_timeout(Duration::from_secs(5)).unwrap();
+        let landed = matches!(notice, Output::Reply(g, Ok(_)) if g == generation.wrapping_add(1));
+        forward.send(notice).unwrap();
+        if landed {
+            break;
+        }
+    }
+    worker.output = Some(ready);
+    assert_eq!(media.stream_indices(StreamKind::Audio).count(), 1);
+    media.cycle_audio().unwrap();
+    assert_eq!(media.current.as_ref().unwrap().pts(), old);
+    assert_eq!(media.take_jump(), None);
+    until(|| media.audio.clock() < 0.1 && media.audio.queued_duration() >= 0.01);
+    media.advance(next + 0.0005).unwrap();
+    assert!(media.current.as_ref().unwrap().pts() > old);
+    assert_eq!(media.take_jump(), None);
+    assert!(media.presentation_clock() >= 1.0);
+    assert!(media.audio.level().1);
+    let mut pcm = [1.0_f32; 960];
+    media.audio.test_fill(&mut pcm);
+    assert!(pcm.iter().all(|&sample| sample == 0.0));
+
+    media.rewind_after_fit(0.0, false).unwrap();
+    assert_eq!(media.command_generation(), generation.wrapping_add(1));
+    assert!(media.audio.paused());
+    assert!(!media.audio.level().1);
+    until(|| {
+        media.advance(0.0).unwrap();
+        media.take_jump() == Some(Jump::Landed)
+    });
+    assert!(media.current.as_ref().unwrap().pts() < old);
+    assert!(media.audio.paused());
+}
+
+#[test]
+fn manual_seek_replaces_a_prepared_calibration_return() {
+    let mut media = playing_muted_calibration();
+    let manual_target = 0.5;
+    let generation = media.command_generation();
+    assert!(media.prepare_fit_return(0.0, Duration::ZERO).unwrap());
+    media.seek_async_after_fit(manual_target, false).unwrap();
+    assert!(!media.preparing_fit_return());
+    assert_eq!(media.seeking(), Some(manual_target));
+    assert_eq!(media.command_generation(), generation.wrapping_add(2));
+    assert!(!media.audio.level().1);
+    until(|| {
+        media.advance(manual_target).unwrap();
+        media.take_jump() == Some(Jump::Landed)
+    });
+    assert!((media.audio.clock() - manual_target).abs() < 0.01);
+    assert!(media.audio.paused());
+}
+
 #[test]
 fn leaving_calibration_never_plays_audio_from_before_the_seek() {
     for was_muted in [false, true] {

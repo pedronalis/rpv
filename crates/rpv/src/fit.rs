@@ -59,12 +59,65 @@ pub struct Fit {
     misses: u32,
     /// The measuring screen was put up (see [`Screen`]): once, for the first video.
     pub screened: bool,
+    /// The return position and its command generation while the audio intro is still playing.
+    intro_start: Option<(u64, f64)>,
     /// Time spent waiting for engines being built, across the whole fit, and since when it waits.
     waited: Duration,
     wait_from: Option<Instant>,
 }
 
 impl Fit {
+    pub fn for_profile(
+        previous: Option<Self>,
+        card: String,
+        initial: bool,
+        use_cache: bool,
+    ) -> Option<Self> {
+        if use_cache {
+            return None;
+        }
+        Some(Self {
+            card: Some(card),
+            screened: previous.as_ref().map_or(!initial, |fit| fit.screened),
+            intro_start: previous
+                .filter(|fit| !fit.screened)
+                .and_then(|fit| fit.intro_start),
+            ..Self::default()
+        })
+    }
+    /// Wait for the first picture of an audio intro when playback uses the original timing.
+    pub fn screen_start(
+        &mut self,
+        seeking: Option<f64>,
+        clock: f64,
+        intro_picture: Option<(u64, f64)>,
+        audio_delay_ms: i32,
+    ) -> Option<f64> {
+        let Some((generation, picture)) =
+            intro_picture.filter(|_| seeking.is_none() && audio_delay_ms == 0)
+        else {
+            self.intro_start = None;
+            return Some(seeking.unwrap_or(clock));
+        };
+        // Selection runs ahead of the audible clock; keep the first picture even if a later
+        // present has already selected the next one by the time the audio catches up.
+        let start = self
+            .intro_start
+            .filter(|(owner, _)| *owner == generation)
+            .map_or(clock.max(picture), |(_, start)| start);
+        // Allow one 24 fps picture of clock skew before returning to the heard position.
+        const MAX_INTRO_REWIND: f64 = 1.0 / 24.0;
+        let start = if clock - start > MAX_INTRO_REWIND {
+            clock
+        } else {
+            start
+        };
+        self.intro_start = Some((generation, start));
+        (clock >= start).then_some(start)
+    }
+    pub fn media_closed(&mut self) {
+        self.intro_start = None;
+    }
     /// Whether to wait, `settling` saying an engine for the choices on is still being built: its
     /// load is not theirs, and a step now would wait for the build and hold up the window.
     /// The wait counts only while `settling`, so a paused video adds nothing to it.
@@ -232,7 +285,12 @@ impl Screen {
     }
     /// Whether the settings that fit were shown long enough for the video to start.
     pub fn over(&self, now: Instant) -> bool {
-        self.settled.is_some_and(|at| now >= at + HOLD)
+        self.return_due_in(now).is_some_and(|left| left.is_zero())
+    }
+    /// How much of the settled screen remains, once the fit is done.
+    pub fn return_due_in(&self, now: Instant) -> Option<Duration> {
+        self.settled
+            .map(|at| (at + HOLD).saturating_duration_since(now))
     }
 }
 
@@ -739,5 +797,98 @@ mod tests {
         mark_started(&conf, "8086:8a52").unwrap();
         assert!(fitted(&conf, "8086:8a52"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fit_return_waits_for_the_audio_intro_and_restarts_on_its_first_picture() {
+        let mut fit = Fit::default();
+        let generation = 0;
+        let first_picture = 2.591;
+
+        assert_eq!(
+            fit.screen_start(None, 2.539, Some((generation, first_picture)), 0),
+            None,
+            "the audio intro must keep playing after the first picture is queued"
+        );
+        assert_eq!(
+            fit.screen_start(None, 2.590, Some((generation, 2.632)), 0),
+            None
+        );
+        assert_eq!(
+            fit.screen_start(None, 2.594, Some((generation, 2.632)), 0),
+            Some(first_picture),
+            "the return must land on the first picture"
+        );
+    }
+
+    #[test]
+    fn fit_return_tracks_the_new_position_after_seeks_and_file_changes() {
+        let mut fit = Fit::default();
+        assert_eq!(fit.screen_start(None, 0.0, None, 0), Some(0.0));
+        assert_eq!(fit.screen_start(None, 2.54, Some((0, 2.59)), 0), None);
+        assert_eq!(fit.screen_start(None, 0.95, Some((1, 1.0)), 0), None);
+        assert_eq!(fit.screen_start(None, 1.01, Some((1, 1.04)), 0), Some(1.0));
+        fit.media_closed();
+        assert_eq!(fit.screen_start(None, 0.5, Some((1, 0.5)), 0), Some(0.5));
+        assert_eq!(
+            fit.screen_start(Some(12.5), 0.4, Some((1, 0.5)), 0),
+            Some(12.5)
+        );
+        assert_eq!(fit.screen_start(None, 12.6, None, 0), Some(12.6));
+    }
+
+    #[test]
+    fn fit_return_preserves_the_clock_when_manual_audio_delay_is_set() {
+        for delay in [-500, -1, 1, 500] {
+            let mut fit = Fit::default();
+            assert_eq!(fit.screen_start(None, 2.539, Some((0, 2.591)), 0), None);
+            assert_eq!(
+                fit.screen_start(None, 2.545, Some((0, 2.632)), delay),
+                Some(2.545)
+            );
+        }
+    }
+
+    #[test]
+    fn fit_return_keeps_the_pending_screen_during_an_uncached_profile_change() {
+        let mut fit = Fit::for_profile(None, "initial".into(), true, false).unwrap();
+        assert_eq!(fit.screen_start(None, 2.539, Some((0, 2.591)), 0), None);
+        let mut fit = Fit::for_profile(Some(fit), "new".into(), false, false).unwrap();
+        assert_eq!(fit.card.as_deref(), Some("new"));
+        assert!(!fit.screened, "calibration has yet to show its screen");
+        assert_eq!(
+            fit.screen_start(None, 2.594, Some((0, 2.632)), 0),
+            Some(2.591)
+        );
+        fit.screened = true;
+        assert!(
+            Fit::for_profile(Some(fit), "another".into(), false, false)
+                .unwrap()
+                .screened
+        );
+
+        let mut waiting = Fit::for_profile(None, "initial".into(), true, false).unwrap();
+        assert_eq!(waiting.screen_start(None, 2.539, Some((0, 2.591)), 0), None);
+        assert!(Fit::for_profile(Some(waiting), "cached".into(), false, true).is_none());
+    }
+
+    #[test]
+    fn fit_return_uses_the_current_clock_when_redraws_stop_through_the_intro() {
+        let mut fit = Fit::default();
+        assert_eq!(fit.screen_start(None, 2.539, Some((0, 2.591)), 0), None);
+        assert_eq!(
+            fit.screen_start(None, 12.0, Some((0, 12.032)), 0),
+            Some(12.0)
+        );
+    }
+
+    #[test]
+    fn fit_return_uses_the_current_clock_after_a_redraw_gap_across_the_first_picture() {
+        let mut fit = Fit::default();
+        assert_eq!(fit.screen_start(None, 2.539, Some((0, 2.591)), 0), None);
+        assert_eq!(
+            fit.screen_start(None, 2.790, Some((0, 2.799)), 0),
+            Some(2.790)
+        );
     }
 }

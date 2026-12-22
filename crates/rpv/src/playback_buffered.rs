@@ -273,6 +273,8 @@ pub struct Playback {
     subtitle_switching: bool,
     /// The target of the seek still decoding (`seek_async`).
     seeking: Option<f64>,
+    /// The old picture clock while the calibration return is decoding on the same worker.
+    fit_return_clock: Option<(f64, Instant)>,
     /// What the seek in flight has shown since the window last asked.
     jump: Option<Jump>,
     sidecar: Option<crate::subtitle::SidecarTrack>,
@@ -408,6 +410,7 @@ impl Playback {
             subtitle_epoch: 0,
             subtitle_switching: false,
             seeking: None,
+            fit_return_clock: None,
             jump: None,
             cue_slot: None,
             sidecar_shown: media.sidecar.is_some(),
@@ -644,6 +647,11 @@ impl Playback {
         }
     }
     fn drain_notices(&mut self) -> Result<()> {
+        // Track shortcuts also poll here. The prepared reply belongs to the next picture
+        // timeline and cannot reach the current one while the calibration is still shown.
+        if self.preparing_fit_return() {
+            return Ok(());
+        }
         loop {
             let output = self
                 .worker
@@ -696,6 +704,10 @@ impl Playback {
         self.leading_audio
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
+        if self.fit_return_clock.is_some() {
+            self.select_current(time);
+            return Ok(());
+        }
         if let Some(media) = &mut self.direct {
             media.current = self.current.take();
             media.advance(time)?;
@@ -756,6 +768,7 @@ impl Playback {
             .chain(self.direct.iter().flat_map(|d| d.pending.iter()))
     }
     fn command(&mut self, command: Command) -> Result<()> {
+        self.fit_return_clock = None;
         let was_paused = self.audio.paused();
         self.audio.hold_for_seek();
         self.leading_audio = false;
@@ -848,29 +861,84 @@ impl Playback {
     /// its target, arrive through `advance` (`take_jump` tells which). A newer seek or command
     /// replaces it. Without the read-ahead worker it waits, as `seek`.
     pub fn seek_async(&mut self, time: f64) -> Result<()> {
+        self.seek_async_with_preview(time, true)
+    }
+    fn seek_async_with_preview(&mut self, time: f64, preview: bool) -> Result<()> {
         // As the worker clamps it, so arrows added to a pending target stay in the file.
         let time = time
             .max(0.0)
             .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
-        self.command_async(
-            Command::Seek {
-                time,
-                preview: true,
-            },
-            time,
-        )
+        self.command_async(Command::Seek { time, preview }, time)
     }
     /// Seeks out of calibration and restores the mute setting from before it.
     pub fn seek_async_after_fit(&mut self, time: f64, was_muted: bool) -> Result<()> {
         // Holding the seek flushes the old queue. Its fade must be captured while muted.
         let result = self.seek_async(time);
+        self.restore_fit_mute(was_muted);
+        result
+    }
+    /// Starts the return on the worker while presentation continues on already decoded pictures.
+    pub fn prepare_fit_return(&mut self, time: f64, keep_playing_for: Duration) -> Result<bool> {
+        if self.worker.is_none() || self.seeking.is_some() || self.eof || !self.audio.level().1 {
+            return Ok(false);
+        }
+        let clock = (self.audio.clock(), Instant::now());
+        // Use only the existing read-ahead. If it cannot cover the rest of the screen,
+        // keep decoding the old position and try again next redraw.
+        if self.pending.back().is_none_or(|frame| {
+            seconds(frame.pts(), self.time_base) < clock.0 + keep_playing_for.as_secs_f64()
+        }) {
+            return Ok(false);
+        }
+        let old_pictures = std::mem::take(&mut self.pending);
+        eprintln!("rpv: fit: preparing return to {time:.3}");
+        self.seek_async_with_preview(time, false)?;
+        self.pending = old_pictures;
+        self.fit_return_clock = Some(clock);
+        Ok(true)
+    }
+    /// Returns to the start of calibration, using the seek already sent if it still owns playback.
+    pub fn rewind_after_fit(&mut self, time: f64, was_muted: bool) -> Result<()> {
+        if self.release_fit_return(was_muted) {
+            return Ok(());
+        }
+        let result = self.seek_async_with_preview(time, false);
+        self.restore_fit_mute(was_muted);
+        result
+    }
+    /// Gives presentation access to the prepared landing without resuming the audio device.
+    fn release_fit_return(&mut self, was_muted: bool) -> bool {
+        if self.fit_return_clock.take().is_none() {
+            return false;
+        }
+        self.pending.clear();
+        self.restore_fit_mute(was_muted);
+        true
+    }
+    fn restore_fit_mute(&mut self, was_muted: bool) {
         if !was_muted && self.audio.level().1 {
             self.audio.mute();
         }
-        result
+    }
+    pub fn preparing_fit_return(&self) -> bool {
+        self.fit_return_clock.is_some()
+    }
+    pub fn presentation_clock(&self) -> f64 {
+        self.fit_return_clock.map_or_else(
+            || self.audio.clock(),
+            |(clock, started)| clock + started.elapsed().as_secs_f64(),
+        )
+    }
+    pub fn presentation_position(&self) -> f64 {
+        if self.preparing_fit_return() {
+            self.presentation_clock()
+        } else {
+            self.seeking.unwrap_or_else(|| self.audio.clock())
+        }
     }
     /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
     fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
+        self.fit_return_clock = None;
         if self.worker.is_none() {
             return self.command(command);
         }
@@ -1182,6 +1250,9 @@ impl Playback {
     /// Where a track change lands: the seek in flight's target, else the picture on screen,
     /// inside the file as the worker clamps a seek.
     fn track_change_time(&self) -> f64 {
+        if self.preparing_fit_return() {
+            return self.presentation_clock();
+        }
         let now = self.seeking.unwrap_or_else(|| {
             let clock = self.audio.clock();
             if self.audio.paused()
