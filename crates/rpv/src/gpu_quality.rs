@@ -2488,6 +2488,7 @@ impl Gpu {
         match neural_slices::paired_event_action(plan, event) {
             A::Keep => {}
             A::Engage => {
+                self.paired_drain_abandon();
                 if let Some(p) = self.quality_neural.paired.as_mut() {
                     p.engaged = true;
                 }
@@ -2836,6 +2837,15 @@ impl Gpu {
             .filter(|p| p.engaged)
             .and_then(|p| p.scheduler.running_pair())
     }
+    /// Applies any pending RIFE abandonment queued by `Paired::pick` before starting or
+    /// advancing a new push so an old abandonment can never poison a newly pushed generation.
+    fn paired_drain_abandon(&mut self) {
+        if let Some(p) = self.quality_neural.paired.as_mut()
+            && let Some(shared) = self.quality_neural.shared_rife.as_mut()
+        {
+            apply_pending_abandon(&mut p.pending_abandon, || shared.rife.abandon());
+        }
+    }
     /// Before `Interp::frame`: the slice in flight, polled (never waited for: the input pass reads
     /// only the decoded frame, held until its slice completes, and the passes' own buffers); then
     /// the paired side, while "rife2x" runs.
@@ -2864,12 +2874,8 @@ impl Gpu {
             .as_ref()
             .and_then(|q| q.slicer.as_ref())
             .map(neural_slices::Scheduler::finished_ids);
+        self.paired_drain_abandon();
         let p = self.quality_neural.paired.as_mut()?;
-        if std::mem::take(&mut p.pending_abandon)
-            && let Some(shared) = self.quality_neural.shared_rife.as_mut()
-        {
-            shared.rife.abandon();
-        }
         p.restore_ready = restore_ready;
         // Alone, the pairs after a drawing held on twos or threes invent three instants.
         let replays = restore_ready
@@ -2889,11 +2895,13 @@ impl Gpu {
         frames: impl Iterator<Item = &'a Frame>,
         device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
     ) {
-        if let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged)
-            && std::mem::take(&mut p.pending_abandon)
-            && let Some(shared) = self.quality_neural.shared_rife.as_mut()
+        if self
+            .quality_neural
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.engaged)
         {
-            shared.rife.abandon();
+            self.paired_drain_abandon();
         }
         if !self
             .quality_neural
@@ -3139,6 +3147,15 @@ impl Gpu {
         frames: impl Iterator<Item = &'a Frame>,
         mut device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
     ) {
+        if !self
+            .quality_neural
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.engaged)
+        {
+            return;
+        }
+        self.paired_drain_abandon();
         let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
             return;
         };
@@ -3266,14 +3283,18 @@ impl Gpu {
             }
             return;
         }
+        if !self
+            .quality_neural
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.engaged)
+        {
+            return;
+        }
+        self.paired_drain_abandon();
         let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
             return;
         };
-        if std::mem::take(&mut p.pending_abandon)
-            && let Some(shared) = self.quality_neural.shared_rife.as_mut()
-        {
-            shared.rife.abandon();
-        }
         let Some(step) = p.scheduler.step(new_picture) else {
             if self
                 .quality_neural
@@ -7724,6 +7745,12 @@ fn paired_submit_gate(motion_failed: bool, pending: bool) -> PairedSubmitGate {
     }
 }
 
+fn apply_pending_abandon(pending_abandon: &mut bool, abandon: impl FnOnce()) {
+    if std::mem::take(pending_abandon) {
+        abandon();
+    }
+}
+
 fn apply_neural_decision(key: &mut Key, wanted: Option<Net>, pipeline_selected: bool) {
     if !pipeline_selected {
         key.set_neural(wanted.is_some(), wanted.is_some_and(Net::is_2x));
@@ -8461,6 +8488,42 @@ mod tests {
             PairedSubmitGate::WaitPending
         );
         assert_eq!(paired_submit_gate(false, false), PairedSubmitGate::Proceed);
+    }
+
+    #[test]
+    fn paired_pending_abandon_drains_before_next_push() {
+        let mut pending_abandon = true;
+        let mut generation = 1u64;
+        let mut admitted = true;
+        let mut abandons_before_push = 0u32;
+        let mut abandons_after_push = 0u32;
+
+        // paired_start_at drains before pushing the next generation.
+        apply_pending_abandon(&mut pending_abandon, || {
+            admitted = false;
+            abandons_before_push += 1;
+        });
+        assert!(!pending_abandon);
+        assert!(!admitted);
+        assert_eq!(abandons_before_push, 1);
+
+        // Next push starts a new admitted generation.
+        generation += 1;
+        admitted = true;
+
+        // Subsequent drains in paired_after_draw / paired_submit are no-ops.
+        apply_pending_abandon(&mut pending_abandon, || {
+            admitted = false;
+            abandons_after_push += 1;
+        });
+        apply_pending_abandon(&mut pending_abandon, || {
+            admitted = false;
+            abandons_after_push += 1;
+        });
+
+        assert_eq!(generation, 2);
+        assert!(admitted);
+        assert_eq!(abandons_after_push, 0);
     }
 
     #[test]

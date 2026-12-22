@@ -18,13 +18,10 @@ pub(super) struct SharedRife {
     pub(super) rife: rpv_nn::Rife,
     pub(super) frame_in: Option<rpv_nn::FrameIn>,
     pub(super) frame_out: Option<rpv_nn::FrameOut>,
-    /// Set by `Paired` (`Invented::pick`) when an in-flight paired run is abandoned.
-    pub(super) pending_abandon: bool,
 }
 
 impl SharedRife {
     pub(super) fn reset(&mut self) {
-        self.pending_abandon = false;
         self.rife.reset();
     }
 }
@@ -86,7 +83,6 @@ pub(super) fn build_shared_rife(
         rife,
         frame_in,
         frame_out,
-        pending_abandon: false,
     })
 }
 
