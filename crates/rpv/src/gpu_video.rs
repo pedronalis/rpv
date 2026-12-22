@@ -653,6 +653,53 @@ impl Gpu {
             }
         }
     }
+    /// Instantiate the first picture's pipelines without uploading or presenting that picture.
+    pub fn prepare_video_start(&mut self, frame: &Frame, allow_gentle_cleanup: bool) -> Res<()> {
+        if self.quality_enabled && frame.rotation_degrees() == 0 {
+            if let Err(error) = self.prepare_quality_start(frame, allow_gentle_cleanup) {
+                if super::quality::is_fatal_quality_error(&error) {
+                    return Err(error.into());
+                }
+                // The ordinary draw still owns the recoverable quality fallback.
+                eprintln!("rpv: intro picture preparation: {error}");
+            }
+            return Ok(());
+        }
+        self.prepare_classic_video(frame)
+    }
+
+    fn prepare_classic_video(&mut self, frame: &Frame) -> Res<()> {
+        let rotation = frame.rotation_degrees();
+        let [width, height] =
+            rpv::display_shape::rotated_dimensions([frame.width(), frame.height()], rotation);
+        let shape = frame
+            .display_shape()
+            .map(|d| rpv::display_shape::rotated_dimensions(d, rotation));
+        if self.video.as_ref().is_none_or(|v| {
+            v.width != width || v.height != height || v.shape != shape || v.rotation != rotation
+        }) {
+            self.wait_all_fences()?;
+            self.destroy_video();
+            let mut video = self.create_video(width, height)?;
+            video.shape = shape;
+            video.rotation = rotation;
+            self.video = Some(video);
+        }
+        let video = self.video.as_mut().unwrap();
+        if video
+            .composition
+            .as_ref()
+            .is_none_or(|c| c.extent != self.sc.extent || c.format != self.sc.format)
+        {
+            self.wait_all_fences()?;
+            if let Some(old) = self.video.as_mut().unwrap().composition.take() {
+                self.destroy_composition(old);
+            }
+            let composition = self.create_composition()?;
+            self.video.as_mut().unwrap().composition = Some(composition);
+        }
+        Ok(())
+    }
     pub fn draw_video(
         &mut self,
         frame: &Frame,
@@ -665,7 +712,7 @@ impl Gpu {
     pub fn draw_video_with_synth(
         &mut self,
         frame: &Frame,
-        synth: Option<(&rpv::interp::CanvasSynth, &mut rpv_vkvideo::Motion)>,
+        synth: Option<SynthDraw<'_>>,
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
     ) -> Res<Vec<Row>> {
@@ -684,53 +731,49 @@ impl Gpu {
         self.quality_rotated = self.quality_enabled;
         let f = self.frame;
         self.wait_slot_fence(f)?;
+        self.quality_neural.camera_rife.in_flight_video[f].clear();
         if let Some(v) = self.video.as_mut() {
             v.retained[f] = None;
         }
         // A seek or an open on the classic path: "rife2x" starts over, as on the quality one.
         if self.video_pts.is_none() {
             self.paired_event(rpv::neural_slices::PairedEvent::Seek);
+            self.camera_rife_reset();
         }
         self.overlay_dirty |= self.subtitle_dirty;
         self.prepare_subtitles();
-        let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
+        let cr_synth = match synth {
+            Some(SynthDraw::CameraRife(cs, frame_a, frame_b))
+                if self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
+                    || self
+                        .quality_neural
+                        .camera_rife
+                        .synth_yuv
+                        .cached_views(cs.id)
+                        .is_some() =>
+            {
+                Some((cs, frame_a, frame_b))
+            }
+            _ => None,
+        };
+        let (width, height, pts) = (
+            frame.width(),
+            frame.height(),
+            cr_synth.map_or_else(|| frame.pts(), |(cs, _, _)| cs.pts),
+        );
         let rotation = frame.rotation_degrees();
         let [disp_w, disp_h] = rpv::display_shape::rotated_dimensions([width, height], rotation);
-        let shape = frame
-            .display_shape()
-            .map(|d| rpv::display_shape::rotated_dimensions(d, rotation));
-        // A new shape or rotation redraws the picture in another rectangle: start over as for a new size.
-        if self.video.as_ref().is_none_or(|v| {
-            v.width != disp_w || v.height != disp_h || v.shape != shape || v.rotation != rotation
-        }) {
-            self.wait_all_fences()?;
-            self.destroy_video();
-            let mut video = self.create_video(disp_w, disp_h)?;
-            video.shape = shape;
-            video.rotation = rotation;
-            self.video = Some(video);
-        }
-        let picture = (frame.identity(), matches!(frame, Frame::Gpu(_)));
+        self.prepare_classic_video(frame)?;
+        let shape = self.video.as_ref().unwrap().shape;
+        let picture = match cr_synth {
+            Some((cs, _, _)) => (cs.id, true),
+            None => (frame.identity(), matches!(frame, Frame::Gpu(_))),
+        };
         let upload = needs_upload(
             self.video.as_ref().unwrap().picture,
             picture,
             self.video_pts.is_none(),
         );
-        if self
-            .video
-            .as_ref()
-            .unwrap()
-            .composition
-            .as_ref()
-            .is_none_or(|c| c.extent != self.sc.extent || c.format != self.sc.format)
-        {
-            self.wait_all_fences()?;
-            if let Some(old) = self.video.as_mut().unwrap().composition.take() {
-                self.destroy_composition(old);
-            }
-            let composition = self.create_composition()?;
-            self.video.as_mut().unwrap().composition = Some(composition);
-        }
         let need_shifted = self.lock_shift.is_some()
             && self
                 .video
@@ -763,7 +806,7 @@ impl Gpu {
             self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
         }
-        let cpu = if upload {
+        let cpu = if upload && cr_synth.is_none() {
             match frame {
                 Frame::Cpu(f_cpu) => Some(rpv::planar::layout_of(f_cpu)?),
                 _ => None,
@@ -804,44 +847,65 @@ impl Gpu {
             self.uploaded_bytes += written_layout.payload;
         }
         let cpu = cpu.map(|(u, _)| u);
-        let (cw, ch, depth, packed, crop, top, gbr) = match frame {
-            Frame::Cpu(_) => {
-                let p = self
-                    .video
-                    .as_ref()
-                    .unwrap()
-                    .upload
-                    .as_ref()
-                    .ok_or("missing software planes")?;
-                (
-                    p.widths[1],
-                    p.heights[1],
-                    p.depth,
-                    0,
-                    [0, 0],
-                    u32::from(p.top),
-                    p.gbr,
-                )
-            }
-            Frame::Gpu(f) => (
+        let (cw, ch, depth, packed, crop, top, gbr) = if let Some((_, frame_a, _)) = cr_synth {
+            let spec = camera_rife::frame_spec(frame_a);
+            (
                 width.div_ceil(2),
                 height.div_ceil(2),
-                if f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
-                    8
-                } else {
-                    10
-                },
+                if spec.bit_depth >= 10 { 10 } else { 8 },
                 1,
-                f.crop,
+                [0, 0],
                 1,
-                false,
-            ),
+                spec.is_gbr(),
+            )
+        } else {
+            match frame {
+                Frame::Cpu(_) => {
+                    let p = self
+                        .video
+                        .as_ref()
+                        .unwrap()
+                        .upload
+                        .as_ref()
+                        .ok_or("missing software planes")?;
+                    (
+                        p.widths[1],
+                        p.heights[1],
+                        p.depth,
+                        0,
+                        [0, 0],
+                        u32::from(p.top),
+                        p.gbr,
+                    )
+                }
+                Frame::Gpu(f) => (
+                    width.div_ceil(2),
+                    height.div_ceil(2),
+                    if f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+                        8
+                    } else {
+                        10
+                    },
+                    1,
+                    f.crop,
+                    1,
+                    false,
+                ),
+            }
         };
         let resolved = frame.metadata().resolve_for(depth as u8, height);
         let mut color = resolved.metadata.color.value;
-        if gbr && resolved.origins.matrix == rpv_core::video_metadata::Origin::Preset {
-            color.matrix = 0;
-        }
+        let gbr_param = if cr_synth.is_some() && gbr {
+            color.matrix = 1;
+            color.range = rpv_core::video_metadata::Range::Full;
+            false
+        } else {
+            if gbr && resolved.origins.matrix == rpv_core::video_metadata::Origin::Preset {
+                color.matrix = 0;
+            }
+            gbr
+        };
+        let _ = gbr_param;
         let params = [
             width,
             height,
@@ -860,7 +924,7 @@ impl Gpu {
             0,
             0,
         ];
-        if upload || (compose && self.lock_shift.is_some()) {
+        if cr_synth.is_none() && (upload || (compose && self.lock_shift.is_some())) {
             let v = self.video.as_mut().unwrap();
             if upload {
                 v.latest = match frame {
@@ -932,6 +996,37 @@ impl Gpu {
                         compose,
                         false,
                     );
+                }
+                if upload
+                    && let Some((cs, frame_a, frame_b)) = cr_synth
+                {
+                    let (views, _, _) =
+                        self.camera_rife_synth_target_video(cb, cs, frame_a, frame_b)?;
+                    let v = self.video.as_mut().unwrap();
+                    let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    if v.bound_views[f] != Some((views, layout)) {
+                        let infos = views.map(|view| {
+                            [vk::DescriptorImageInfo::default()
+                                .image_view(view)
+                                .image_layout(layout)]
+                        });
+                        let writes: [vk::WriteDescriptorSet<'_>; 3] = std::array::from_fn(|i| {
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(v.sets[f])
+                                .dst_binding(i as u32)
+                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                .image_info(&infos[i])
+                        });
+                        self.device.update_descriptor_sets(&writes, &[]);
+                        v.bound_views[f] = Some((views, layout));
+                    }
+                    v.latest = None;
+                    v.retained[f] = None;
+                    for ep in [frame_a, frame_b] {
+                        if let Frame::Gpu(g) = ep {
+                            self.quality_neural.camera_rife.in_flight_video[f].push(g.clone());
+                        }
+                    }
                 }
                 let v = self.video.as_ref().unwrap();
                 if let Some(u) = &cpu {
@@ -1244,13 +1339,32 @@ impl Gpu {
                         .semaphore(self.acquired[f])
                         .stage_mask(vk::PipelineStageFlags2::TRANSFER),
                 ];
-                if upload && let Frame::Gpu(frame) = frame {
-                    waits.push(
-                        vk::SemaphoreSubmitInfo::default()
-                            .semaphore(frame.ready.0)
-                            .value(frame.ready.1)
-                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                    );
+                if upload {
+                    if let Some((_, frame_a, frame_b)) = cr_synth {
+                        for ep in [frame_a, frame_b] {
+                            if let Frame::Gpu(g) = ep {
+                                if let Some(existing) =
+                                    waits.iter_mut().find(|w| w.semaphore == g.ready.0)
+                                {
+                                    existing.value = existing.value.max(g.ready.1);
+                                } else {
+                                    waits.push(
+                                        vk::SemaphoreSubmitInfo::default()
+                                            .semaphore(g.ready.0)
+                                            .value(g.ready.1)
+                                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Frame::Gpu(frame) = frame {
+                        waits.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(frame.ready.0)
+                                .value(frame.ready.1)
+                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                        );
+                    }
                 }
                 let signals = [vk::SemaphoreSubmitInfo::default()
                     .semaphore(self.sc.render_done[index as usize])

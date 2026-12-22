@@ -269,6 +269,53 @@ fn seek_file(with_cues: bool) -> Vec<u8> {
     file(&[&[seek_head(at), info(), tracks][..], &clusters, &[cues]].concat())
 }
 #[test]
+fn seek_before_the_first_video_cue_keeps_audio_from_the_start() {
+    let info = info();
+    let tracks = el(
+        TRACKS,
+        &[
+            track(
+                1,
+                1,
+                "V_VP8",
+                &[el(0xe0, &[u(0xb0, 64), u(0xba, 64)].concat())],
+            ),
+            pcm(2, &[]),
+        ]
+        .concat(),
+    );
+    let intro = cluster(0, &[block(2, 1500, 0x80, &[1, 2, 3, 4])]);
+    let video = cluster(3000, &[block(1, 0, 0x80, b"first video")]);
+    let cue = |position: u64| {
+        el(
+            CUES,
+            &el(
+                0xbb,
+                &[
+                    u(0xb3, 3000),
+                    el(0xb7, &[u(0xf7, 1), u(0xf1, position)].concat()),
+                ]
+                .concat(),
+            ),
+        )
+    };
+    let position = (info.len() + tracks.len() + cue(0).len() + intro.len()) as u64;
+    let mut demux =
+        MkvDemuxer::from_bytes(file(&[info, tracks, cue(position), intro, video])).unwrap();
+    assert_eq!(demux.keyframe_times(), Some(vec![Duration::from_secs(3)]));
+    demux
+        .seek(Duration::from_millis(1500), SeekMode::Keyframe)
+        .unwrap();
+    let audio = demux.read_packet().unwrap().unwrap();
+    assert_eq!((audio.stream, audio.pts), (1, Some(1500)));
+    demux
+        .seek(Duration::from_secs(3), SeekMode::Keyframe)
+        .unwrap();
+    let keyframe = demux.read_packet().unwrap().unwrap();
+    assert_eq!((keyframe.stream, keyframe.pts), (0, Some(3000)));
+}
+
+#[test]
 fn keyframe_times_come_from_the_video_cues_only() {
     let demux = MkvDemuxer::from_bytes(seek_file(true)).unwrap();
     assert_eq!(

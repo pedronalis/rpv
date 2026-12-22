@@ -2274,6 +2274,7 @@ fn rife_passes_compile_and_validate() {
             let p32 = rest.ends_with("_p32");
             let idx: usize = rest
                 .trim_end_matches("_p32")
+                .trim_end_matches("_tmu")
                 .parse()
                 .unwrap_or_else(|_| panic!("bad input pass {name}"));
             if idx == 0 {
@@ -2288,11 +2289,13 @@ fn rife_passes_compile_and_validate() {
                 );
             }
         }
-        // No builtin that may fuse or reorder what FORMAT spells out (`colour_yuv_head0` preserves `wgsl_first_s2` `fma` order).
+        // No builtin that may fuse or reorder what FORMAT spells out (`colour_yuv_head0*` preserves `wgsl_first_s2` `fma` order).
         assert!(
             !source.contains("mix(")
                 && !source.contains("smoothstep")
-                && (name == "colour_yuv_head0" || !source.contains("fma")),
+                && (name == "colour_yuv_head0"
+                    || name == "colour_yuv_head0_tmu"
+                    || !source.contains("fma")),
             "{name}"
         );
         if i == 0 {
@@ -2334,78 +2337,11 @@ fn rife_passes_compile_and_validate() {
 }
 
 #[test]
-fn camflow_passes_compile_and_validate() {
-    use super::camflow_wgsl::{kinds, passes};
-    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
-    for (name, source) in passes() {
-        let module =
-            naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        if let Some(rest) = name.strip_prefix("input") {
-            let p32 = rest.ends_with("_p32");
-            let idx: usize = rest
-                .trim_end_matches("_fp32")
-                .trim_end_matches("_p32")
-                .parse()
-                .unwrap_or_else(|_| panic!("bad input pass {name}"));
-            if p32 {
-                assert_eq!(source.matches("dst[o").count(), 2, "{name}");
-            } else {
-                assert_eq!(
-                    source.matches("dst[o + ").count(),
-                    kinds(idx).len() / 4,
-                    "{name}"
-                );
-            }
-        }
-        if name != "pack_flow" && name != "pack_meta" {
-            assert!(!source.contains("smoothstep"), "{name}");
-        }
-        let compressed = std::fs::read(dir.join(format!("nn-camflow-{name}.spv.z"))).unwrap();
-        let words = crate::decode_spv(&compressed).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert!(
-            !words.is_empty() && words[0] == 0x0723_0203u32,
-            "{name}: header"
-        );
-        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
-            "vulkan1.3"
-        } else {
-            "vulkan1.1"
-        };
-        if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", target_env, "-"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            use std::io::Write;
-            child.stdin.take().unwrap().write_all(&spv).unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert!(
-                out.status.success(),
-                "{name}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-}
-
-#[test]
 fn preload_block_clamps_hx_hy_before_plus_one() {
     let sources = [
         ("rife input4", super::rife_wgsl::input_wgsl(4)),
         ("rife fit", super::rife_wgsl::fit_wgsl()),
         ("rife final", super::rife_wgsl::final_wgsl()),
-        (
-            "camflow input3",
-            super::camflow_wgsl::input_wgsl(3, false, false),
-        ),
     ];
     for (name, src) in sources {
         assert!(
@@ -2421,7 +2357,7 @@ fn preload_block_clamps_hx_hy_before_plus_one() {
 
 #[test]
 fn motion_preloads_cover_bilinear_neighbors_at_both_edges() {
-    use super::{camflow_wgsl, rife_wgsl};
+    use super::rife_wgsl;
     // Evaluate the emitted bounds as WGSL constants on a 64x64 canvas. Even a
     // zero-weight neighbor is fetched by mix4 and must have been initialized.
     for (pass, src, wg_w, wg_h) in [
@@ -2429,10 +2365,9 @@ fn motion_preloads_cover_bilinear_neighbors_at_both_edges() {
         ("fit", rife_wgsl::fit_wgsl(), 8, 8),
         ("final", rife_wgsl::final_wgsl(), 8, 8),
         ("final_420", rife_wgsl::final_420_wgsl(), 16, 8),
-        ("camflow", camflow_wgsl::input_wgsl(3, false, false), 16, 16),
     ] {
         let boxes: Vec<_> = src.split("let lx = ").skip(1).collect();
-        assert_eq!(boxes.len(), if pass == "camflow" { 3 } else { 4 });
+        assert_eq!(boxes.len(), 4, "{pass}");
         for (bounds, scale) in boxes.iter().zip(rife_wgsl::SCALES) {
             let (expr, _) = bounds.split_once("let ew = ").unwrap();
             let grid = 64 / scale;
@@ -2515,6 +2450,22 @@ fn the_hold_switch_drops_the_hold_and_close_passes_and_nothing_else() {
     let wgsl = super::rife_wgsl::final_wgsl();
     assert_eq!(wgsl.matches("holds(px, py)").count(), 1);
     assert!(wgsl.contains("if ((p.hold & 1u) != 0u) { hs = holds(px, py); }"));
+}
+
+#[test]
+fn instant_flow_split_steps_splits_at_input4() {
+    use super::rife::{Step, split_instant_flow_steps, step_list};
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
+    let (half1, half2) = split_instant_flow_steps(&steps, push);
+    assert!(!half1.is_empty());
+    assert!(!half2.is_empty());
+    assert_eq!(half1.start, push);
+    assert_eq!(half1.end, half2.start);
+    assert_eq!(steps[half1.start], Step::Pass(1));
+    assert_eq!(steps[half2.start], Step::Pass(5));
+    assert_eq!(steps[half2.end], Step::Pass(7));
+    assert!(!steps[half1.clone()].contains(&Step::Pass(5)));
+    assert!(!steps[half2.clone()].contains(&Step::Pass(7)));
 }
 
 #[test]
@@ -2669,4 +2620,44 @@ fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
     let bad_hash = crate::sha256(&bytes[..bytes.len() - 4]);
     assert!(Model::parse_header_only_file(&trunc_path, &bad_hash).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
+    let passes = super::rife_wgsl::passes();
+    assert_eq!(passes.len(), 36);
+    for (name, src) in &passes {
+        let m = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name} wgsl parse: {}", e.emit_to_string(src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .unwrap_or_else(|e| panic!("{name} wgsl validate: {e:?}"));
+    }
+    let fc = super::rife_wgsl::final_canvas_wgsl(true);
+    let barrier_pos = fc.find("workgroupBarrier()").expect("barrier in final_canvas");
+    let ret_pos = fc.find("if (!in_canvas) { return; }").expect("in_canvas return");
+    assert!(
+        ret_pos > barrier_pos,
+        "letterbox/oob threads must stay alive past workgroupBarrier()"
+    );
+    let hold = super::rife_wgsl::hold_wgsl();
+    assert!(hold.contains("hist_bin") && hold.contains("sigma_bg"));
+
+    assert_eq!(super::rife::resolve_internal_scale([1920, 1080], 0).unwrap(), 1);
+    assert_eq!(super::rife::resolve_internal_scale([1280, 720], 0).unwrap(), 1);
+    assert_eq!(super::rife::resolve_internal_scale([2560, 1440], 0).unwrap(), 2);
+    assert_eq!(super::rife::resolve_internal_scale([3840, 2160], 0).unwrap(), 2);
+    assert_eq!(super::rife::resolve_internal_scale([3840, 2160], 1).unwrap(), 1);
+    assert_eq!(super::rife::resolve_internal_scale([1280, 720], 2).unwrap(), 2);
+    assert!(super::rife::resolve_internal_scale([1280, 720], 3).is_err());
+
+    let (steps_full, push) = super::rife::step_list_full(0, 3, [2, 1, 1, 1, 4], true, true);
+    let (steps_canvas, push_c) = super::rife::step_list_full(0, 3, [2, 1, 1, 1, 4], true, false);
+    assert_eq!(push, push_c);
+    assert_eq!(steps_full.len(), steps_canvas.len() + 1);
+    assert_eq!(*steps_full.last().unwrap(), super::rife::Step::Pass(6));
+    assert!(!steps_canvas.contains(&super::rife::Step::Pass(6)));
 }

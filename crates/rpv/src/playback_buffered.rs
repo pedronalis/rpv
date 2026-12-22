@@ -148,6 +148,7 @@ enum Command {
 }
 struct Snapshot {
     current: Option<Frame>,
+    leading_audio: bool,
     duration: Option<Duration>,
     eof: bool,
     audio_index: Option<u32>,
@@ -159,6 +160,7 @@ impl Snapshot {
     fn take(media: &mut Decoder) -> Self {
         Self {
             current: media.current.take(),
+            leading_audio: media.leading_audio,
             duration: media.duration(),
             eof: media.eof,
             audio_index: media.audio_index,
@@ -169,9 +171,14 @@ impl Snapshot {
     }
 }
 type CueSlot = Arc<std::sync::Mutex<Option<(u64, u64, u64, Vec<crate::subtitle::Cue>)>>>;
+enum StartupPicture {
+    Queued,
+    Probed(Frame),
+}
 enum Output {
     Cues(CueSlot),
     End(u64, Option<Duration>),
+    LeadingAudio(u64, Option<StartupPicture>),
     Tracks(u64, u64, Option<u32>, Option<u32>),
     Reply(u64, Result<Snapshot>),
     /// The first picture after a seek's reposition, sent once while it decodes to its target.
@@ -240,6 +247,8 @@ pub struct Playback {
     worker: Option<Pump>,
     pub demux: Metadata,
     pub audio: crate::audio::AudioControl,
+    leading_audio: bool,
+    startup_picture: Option<StartupPicture>,
     pub current: Option<Frame>,
     pending: VecDeque<Frame>,
     pub time_base: Rational,
@@ -264,6 +273,8 @@ pub struct Playback {
     subtitle_switching: bool,
     /// The target of the seek still decoding (`seek_async`).
     seeking: Option<f64>,
+    /// The old picture clock while the calibration return is decoding on the same worker.
+    fit_return_clock: Option<(f64, Instant)>,
     /// What the seek in flight has shown since the window last asked.
     jump: Option<Jump>,
     sidecar: Option<crate::subtitle::SidecarTrack>,
@@ -378,6 +389,8 @@ impl Playback {
                     && media.demux.stream_byte_position().is_some(),
             },
             audio: media.audio.control(),
+            leading_audio: media.leading_audio,
+            startup_picture: None,
             current: media.current.take(),
             pending: VecDeque::new(),
             time_base: media.time_base,
@@ -397,6 +410,7 @@ impl Playback {
             subtitle_epoch: 0,
             subtitle_switching: false,
             seeking: None,
+            fit_return_clock: None,
             jump: None,
             cue_slot: None,
             sidecar_shown: media.sidecar.is_some(),
@@ -509,6 +523,18 @@ impl Playback {
         self.cadence_scan = open.scan;
         Ok(())
     }
+    /// Allow the worker to supply a video picture for graphics initialization before intro audio.
+    pub fn start_buffering_with_intro_probe(&mut self, path: &Path) -> Result<()> {
+        if let Some(media) = &mut self.direct
+            && self.generation == 0
+            && media.video.is_some()
+            && media.audio_index.is_some()
+        {
+            media.startup_video_probe = Some(path.to_owned());
+            self.leading_audio = false;
+        }
+        self.start_buffering()
+    }
     /// Call after preroll/restore, while the media clock is paused.
     pub fn start_buffering(&mut self) -> Result<()> {
         let Some(media) = self.direct.take() else {
@@ -553,6 +579,7 @@ impl Playback {
             self.cues_version != state.cues_version || self.cues.len() != state.cues.len();
         self.subtitle_switching = false;
         self.current = state.current;
+        self.leading_audio = state.leading_audio;
         self.duration = state.duration;
         self.eof = state.eof;
         self.audio_index = state.audio_index;
@@ -566,6 +593,10 @@ impl Playback {
     fn notice(&mut self, output: Output) -> Result<()> {
         match output {
             Output::Cues(slot) => self.cue_slot = Some(slot),
+            Output::LeadingAudio(generation, startup_picture) if generation == self.generation => {
+                self.leading_audio = true;
+                self.startup_picture = startup_picture;
+            }
             Output::End(generation, duration) if generation == self.generation => {
                 self.eof = true;
                 self.duration = duration;
@@ -616,6 +647,11 @@ impl Playback {
         }
     }
     fn drain_notices(&mut self) -> Result<()> {
+        // Track shortcuts also poll here. The prepared reply belongs to the next picture
+        // timeline and cannot reach the current one while the calibration is still shown.
+        if self.preparing_fit_return() {
+            return Ok(());
+        }
         loop {
             let output = self
                 .worker
@@ -636,15 +672,42 @@ impl Playback {
         }
     }
     fn select_current(&mut self, time: f64) {
-        while self
-            .pending
-            .front()
-            .is_some_and(|f| self.current.is_none() || seconds(f.pts(), self.time_base) <= time)
-        {
+        while self.pending.front().is_some_and(|f| {
+            (self.current.is_none() && !self.leading_audio)
+                || seconds(f.pts(), self.time_base) <= time
+        }) {
             self.current = self.pending.pop_front();
         }
     }
+    /// The audio buffer is full before the first picture. Start sound against the same clock
+    /// used to select video, so that demux can continue without filling unbounded memory.
+    pub fn start_leading_audio<E>(
+        &mut self,
+        prepare: impl FnOnce(&Self, &Frame) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if !self.leading_audio || self.seeking.is_some() || !self.audio.paused() {
+            return Ok(());
+        }
+        if let Some(picture) = &self.startup_picture {
+            let frame = match picture {
+                StartupPicture::Queued => self.current.as_ref().or_else(|| self.upcoming().next()),
+                StartupPicture::Probed(frame) => Some(frame),
+            };
+            let Some(frame) = frame else { return Ok(()) };
+            prepare(self, frame)?;
+            self.startup_picture = None;
+        }
+        self.audio.resume_after(0.0);
+        Ok(())
+    }
+    pub fn leading_audio(&self) -> bool {
+        self.leading_audio
+    }
     pub fn advance(&mut self, time: f64) -> Result<()> {
+        if self.fit_return_clock.is_some() {
+            self.select_current(time);
+            return Ok(());
+        }
         if let Some(media) = &mut self.direct {
             media.current = self.current.take();
             media.advance(time)?;
@@ -705,8 +768,11 @@ impl Playback {
             .chain(self.direct.iter().flat_map(|d| d.pending.iter()))
     }
     fn command(&mut self, command: Command) -> Result<()> {
+        self.fit_return_clock = None;
         let was_paused = self.audio.paused();
         self.audio.hold_for_seek();
+        self.leading_audio = false;
+        self.startup_picture = None;
         self.pending.clear();
         self.current = None;
         // A seek this replaces never lands: the window still settles its clock and pacing.
@@ -795,24 +861,90 @@ impl Playback {
     /// its target, arrive through `advance` (`take_jump` tells which). A newer seek or command
     /// replaces it. Without the read-ahead worker it waits, as `seek`.
     pub fn seek_async(&mut self, time: f64) -> Result<()> {
+        self.seek_async_with_preview(time, true)
+    }
+    fn seek_async_with_preview(&mut self, time: f64, preview: bool) -> Result<()> {
         // As the worker clamps it, so arrows added to a pending target stay in the file.
         let time = time
             .max(0.0)
             .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
-        self.command_async(
-            Command::Seek {
-                time,
-                preview: true,
-            },
-            time,
+        self.command_async(Command::Seek { time, preview }, time)
+    }
+    /// Seeks out of calibration and restores the mute setting from before it.
+    pub fn seek_async_after_fit(&mut self, time: f64, was_muted: bool) -> Result<()> {
+        // Holding the seek flushes the old queue. Its fade must be captured while muted.
+        let result = self.seek_async(time);
+        self.restore_fit_mute(was_muted);
+        result
+    }
+    /// Starts the return on the worker while presentation continues on already decoded pictures.
+    pub fn prepare_fit_return(&mut self, time: f64, keep_playing_for: Duration) -> Result<bool> {
+        if self.worker.is_none() || self.seeking.is_some() || self.eof || !self.audio.level().1 {
+            return Ok(false);
+        }
+        let clock = (self.audio.clock(), Instant::now());
+        // Use only the existing read-ahead. If it cannot cover the rest of the screen,
+        // keep decoding the old position and try again next redraw.
+        if self.pending.back().is_none_or(|frame| {
+            seconds(frame.pts(), self.time_base) < clock.0 + keep_playing_for.as_secs_f64()
+        }) {
+            return Ok(false);
+        }
+        let old_pictures = std::mem::take(&mut self.pending);
+        eprintln!("rpv: fit: preparing return to {time:.3}");
+        self.seek_async_with_preview(time, false)?;
+        self.pending = old_pictures;
+        self.fit_return_clock = Some(clock);
+        Ok(true)
+    }
+    /// Returns to the start of calibration, using the seek already sent if it still owns playback.
+    pub fn rewind_after_fit(&mut self, time: f64, was_muted: bool) -> Result<()> {
+        if self.release_fit_return(was_muted) {
+            return Ok(());
+        }
+        let result = self.seek_async_with_preview(time, false);
+        self.restore_fit_mute(was_muted);
+        result
+    }
+    /// Gives presentation access to the prepared landing without resuming the audio device.
+    fn release_fit_return(&mut self, was_muted: bool) -> bool {
+        if self.fit_return_clock.take().is_none() {
+            return false;
+        }
+        self.pending.clear();
+        self.restore_fit_mute(was_muted);
+        true
+    }
+    fn restore_fit_mute(&mut self, was_muted: bool) {
+        if !was_muted && self.audio.level().1 {
+            self.audio.mute();
+        }
+    }
+    pub fn preparing_fit_return(&self) -> bool {
+        self.fit_return_clock.is_some()
+    }
+    pub fn presentation_clock(&self) -> f64 {
+        self.fit_return_clock.map_or_else(
+            || self.audio.clock(),
+            |(clock, started)| clock + started.elapsed().as_secs_f64(),
         )
+    }
+    pub fn presentation_position(&self) -> f64 {
+        if self.preparing_fit_return() {
+            self.presentation_clock()
+        } else {
+            self.seeking.unwrap_or_else(|| self.audio.clock())
+        }
     }
     /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
     fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
+        self.fit_return_clock = None;
         if self.worker.is_none() {
             return self.command(command);
         }
         self.audio.hold_for_seek();
+        self.leading_audio = false;
+        self.startup_picture = None;
         let worker = self.worker.as_ref().unwrap();
         worker
             .cancel
@@ -836,6 +968,10 @@ impl Playback {
     /// The target of the seek still decoding.
     pub fn seeking(&self) -> Option<f64> {
         self.seeking
+    }
+    /// Token identifying the current seek or track change, excluding live subtitle updates.
+    pub fn command_generation(&self) -> u64 {
+        self.generation
     }
     /// True while an asynchronous live subtitle switch is waiting on the worker.
     pub fn subtitle_switching(&self) -> bool {
@@ -1114,6 +1250,9 @@ impl Playback {
     /// Where a track change lands: the seek in flight's target, else the picture on screen,
     /// inside the file as the worker clamps a seek.
     fn track_change_time(&self) -> f64 {
+        if self.preparing_fit_return() {
+            return self.presentation_clock();
+        }
         let now = self.seeking.unwrap_or_else(|| {
             let clock = self.audio.clock();
             if self.audio.paused()
@@ -1363,6 +1502,7 @@ fn decode(
     media.cancel = Some(cancel.clone());
     let mut ended = false;
     let mut backpressure = false;
+    let mut leading_audio_generation = None;
     let mut cues_version = None;
     let mut sub_gen = 0u64;
     let mut tracks = (media.audio_index, media.subtitle_index);
@@ -1489,6 +1629,31 @@ fn decode(
         if let Err(error) = media.fill_one(ended || backpressure) {
             let _ = output.send(Output::Error(error));
             return;
+        }
+        if media.leading_audio && leading_audio_generation != Some(generation) {
+            let startup_picture = media.startup_video_probe.take().and_then(|path| {
+                // A new command owns the clock and its own landing picture.
+                if generation != 0 || media.current.is_some() {
+                    return None;
+                }
+                if !media.pending.is_empty() {
+                    return Some(StartupPicture::Queued);
+                }
+                video::startup_picture(
+                    &path,
+                    media.video_index,
+                    media.video.as_ref().and_then(Video::cleanup_codec),
+                    || cancel.load(std::sync::atomic::Ordering::Acquire) == media.cancel_epoch,
+                )
+                .map(StartupPicture::Probed)
+            });
+            if output
+                .send(Output::LeadingAudio(generation, startup_picture))
+                .is_err()
+            {
+                return;
+            }
+            leading_audio_generation = Some(generation);
         }
         let current_tracks = (media.audio_index, media.subtitle_index);
         if current_tracks != tracks {
@@ -1726,6 +1891,7 @@ mod scan_over_tests {
         // Landing with a snapshot that has cues again bumps revision even if cues_version matches.
         let snapshot = super::Snapshot {
             current: playback.current.take(),
+            leading_audio: playback.leading_audio,
             duration: playback.duration,
             eof: playback.eof,
             audio_index: playback.audio_index,

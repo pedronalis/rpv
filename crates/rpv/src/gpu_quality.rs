@@ -213,6 +213,23 @@ pub(super) struct NeuralState {
     paired_cached_costs: Option<([u32; 2], Option<Vec<f64>>)>,
     /// Last logged unified `(net, size, draws)` configuration to avoid duplicate log lines.
     unified_logged: Option<(Net, [u32; 2], Option<u32>)>,
+    /// Shared RIFE runner retained across `Câmera ↔ Completa` switches at the same source size.
+    pub(super) shared_rife: Option<camera_rife::SharedRife>,
+    /// Unified `RIFE-Canvas` Camera-mode state machine, planar cache, and `Target::Video` slots.
+    pub(super) camera_rife: camera_rife::CameraRife,
+    /// Background builder for `SharedRife` in `Mode::Camera` (no `measure_steps`).
+    camera_rife_job: Option<CameraRifeJob>,
+    /// Set if `CameraRife` fails to build or execute; triggers classic `Motion` fallback.
+    pub(super) camera_rife_failed: Option<rpv::stats::EngineReason>,
+    camera_rife_size: Option<[u32; 2]>,
+    /// Current user interpolation setting (used to retain `shared_rife` across `Câmera ↔ Completa`).
+    interp_setting: rpv::interp::Mode,
+    /// In-flight post-present `RestoreFinalize` slice committed once its fence signals.
+    pending_restore_finalize: Option<(Restore, Option<i64>)>,
+}
+pub enum SynthDraw<'a> {
+    Motion(&'a rpv::interp::CanvasSynth, &'a mut rpv_vkvideo::Motion),
+    CameraRife(&'a rpv::interp::CameraRifeSynth, &'a Frame, &'a Frame),
 }
 /// "rife2x": RIFE alone on the file's frames, its two frame passes, its scheduler and the frames
 /// it leases. Built by the plan worker; lives with the GPU state.
@@ -233,14 +250,13 @@ pub(super) struct Paired {
     cost_entry: Option<std::path::PathBuf>,
     /// The `rife2x plan` line for this plan.
     plan_line: String,
-    frame_out: Option<rpv_nn::FrameOut>,
-    rife: rpv_nn::Rife,
-    frame_in: Option<rpv_nn::FrameIn>,
     /// With the dump: the runner's source after each input pass (dropped before the runner).
     inputs: Option<DumpInputs>,
     /// "rife2x" is the effective mode: the scheduler runs and slices are submitted. Out of it the
     /// run state is reset and nothing is submitted; the plan stays for when it comes back.
     engaged: bool,
+    /// Set by `Invented::pick` when an in-flight paired run is abandoned; flushed onto `shared_rife`.
+    pending_abandon: bool,
 }
 /// `RPV_RIFE2X_DUMP`: the runner's source buffer right after each input pass (width x height float
 /// quads), copied in that slice into one of two host buffers tagged with the frame's identity, so a
@@ -334,13 +350,14 @@ impl Drop for DumpInputs {
         }
     }
 }
-/// RIFE, its optional frame passes and the measured or cached step costs.
-type PairedParts = (
-    rpv_nn::Rife,
-    Option<rpv_nn::FrameIn>,
-    Option<rpv_nn::FrameOut>,
-    plan_cost::PairedCosts,
-);
+/// Shared RIFE runner and the measured or cached step costs.
+type PairedParts = (camera_rife::SharedRife, plan_cost::PairedCosts);
+struct CameraRifeJob {
+    size: [u32; 2],
+    done: std::sync::mpsc::Receiver<Result<camera_rife::SharedRife, String>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
 struct PairedJob {
     size: [u32; 2],
     done: std::sync::mpsc::Receiver<Result<PairedParts, String>>,
@@ -433,7 +450,7 @@ impl rpv::interp::Invented for Paired {
             restored_ok,
         );
         if pick.abandoned {
-            self.rife.abandon();
+            self.pending_abandon = true;
             self.frames.writing = None;
             self.frames.input = None;
         }
@@ -447,9 +464,8 @@ fn decode_wait(g: &rpv_vkvideo::GpuFrame) -> vk::SemaphoreSubmitInfo<'static> {
         .value(g.ready.1)
         .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
 }
-/// The paired plan, the way the worker makes it: RIFE from the bundle, its two frame passes, and
-/// the cost of each RIFE step, read from the plan-cost cache under the paired key or measured
-/// (20 warm-up runs, then the per-step minimum of 15), `stop` checked between stages and runs.
+/// The paired plan, the way the worker makes it: RIFE from the bundle (or an existing `SharedRife`
+/// reused from `Mode::Camera`), its two frame passes, and the cost of each RIFE step.
 #[allow(clippy::too_many_arguments)]
 fn build_paired(
     owner: Arc<dyn DeviceOwner>,
@@ -461,6 +477,7 @@ fn build_paired(
     size: [u32; 2],
     costs: Option<(plan_cost::Cache, plan_cost::Key)>,
     shared_bank: Option<Arc<rpv_nn::PipelineBank>>,
+    existing: Option<camera_rife::SharedRife>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<PairedParts, String> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -471,42 +488,16 @@ fn build_paired(
             .map_or(Ok(()), Err)
     };
     closing()?;
-    let dump_enabled = std::env::var_os("RPV_RIFE2X_DUMP").is_some();
-    let fused_in = !dump_enabled;
-    let fused_out = size[0].is_multiple_of(4);
-    let frame_in = if fused_in {
-        None
-    } else {
-        Some(rpv_nn::FrameIn::new(owner.clone(), size).map_err(e)?)
+    let mut shared = match existing {
+        Some(mut s) if s.size == size => {
+            s.reset();
+            s
+        }
+        _ => camera_rife::build_shared_rife(owner, manifest, hash, size, shared_bank, stop)?,
     };
-    closing()?;
-    let vram_budget = neural::effective_nn_budget(owner.available_vram_bytes(), 0);
-    let options = rpv_nn::RifeOptions {
-        hold: rpv_nn::rife_hold(),
-        keep_block4_feat: false,
-        fused_frame_in: fused_in,
-        fused_frame_out: fused_out,
-    };
-    let rife = rpv_nn::Rife::new_with_options_and_bank(
-        owner.clone(),
-        manifest,
-        hash,
-        size,
-        frame_in.as_ref().map(rpv_nn::FrameIn::buffer),
-        vram_budget,
-        options,
-        shared_bank,
-    )
-    .map_err(e)?;
-    closing()?;
-    let frame_out = if rife.fused_frame_out() {
-        None
-    } else {
-        Some(rpv_nn::FrameOut::new(owner, size, rife.output()).map_err(e)?)
-    };
-    let steps = rife.steps();
+    let steps = shared.rife.steps();
     let budget = neural_slices::slice_budget_ms(true);
-    let rife = std::cell::RefCell::new(rife);
+    let rife = std::cell::RefCell::new(&mut shared.rife);
     let costs = plan_cost::paired_costs_banded(
         costs.as_ref(),
         steps,
@@ -520,10 +511,6 @@ fn build_paired(
             closing()?;
             let mut r = rife.borrow_mut();
             r.push(true);
-            // One run per call, so the stop flag is seen between runs: 10 x (1 + 1) warm-up runs,
-            // then 15 timed ones whose per-step minimum is the cost: the median came out 18% high
-            // beside the first pictures' draws on a card just out of idle, and cut the run into 5
-            // slices.
             for _ in 0..10 {
                 closing()?;
                 r.measure_steps(queue, family, bits, 1, 1).map_err(e)?;
@@ -551,13 +538,15 @@ fn build_paired(
             Ok::<_, String>(minimum)
         },
     )?;
-    let rife = rife.into_inner();
-    Ok((rife, frame_in, frame_out, costs))
+    let _ = rife;
+    Ok((shared, costs))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SliceOwner {
     Restore,
+    RestoreFinalize,
     Paired,
+    CameraRife,
 }
 /// Rotating command buffers and fences for the slice submits.
 struct SliceSlots {
@@ -685,11 +674,20 @@ impl NeuralState {
             paired_co_refused: false,
             paired_cached_costs: None,
             unified_logged: None,
+            shared_rife: None,
+            camera_rife: camera_rife::CameraRife::default(),
+            camera_rife_job: None,
+            camera_rife_failed: None,
+            camera_rife_size: None,
+            interp_setting: rpv::interp::Mode::Off,
+            pending_restore_finalize: None,
         }
     }
     /// Frees the slice command buffers and fences; the device is idle.
     pub(super) fn destroy_slices(&mut self, device: &ash::Device, pool: vk::CommandPool) {
         self.paired = None;
+        self.camera_rife.destroy(device);
+        self.shared_rife = None;
         if let Some(slots) = self.slices.take() {
             unsafe {
                 device.free_command_buffers(pool, &slots.cmds);
@@ -768,6 +766,10 @@ impl NeuralState {
             drop(job.done);
         }
         if let Some(job) = self.paired_job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = job.thread.join();
+        }
+        if let Some(job) = self.camera_rife_job.take() {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = job.thread.join();
         }
@@ -1083,7 +1085,7 @@ struct Restore {
 pub(super) struct Quality {
     synth_hold: [Option<rpv_vkvideo::CanvasHold>; FRAMES_IN_FLIGHT],
     in_flight_gpu: [Vec<rpv_vkvideo::GpuFrame>; FRAMES_IN_FLIGHT],
-    saved: [SavedSlot; 2],
+    saved: [SavedSlot; 3],
     saved_tick: u64,
     saved_disabled: bool,
     saved_overlay: Option<u64>,
@@ -1171,6 +1173,25 @@ impl Quality {
     }
     fn kept(&self) -> [Option<Kept>; 2] {
         [self.saved[0].kept(), self.saved[1].kept()]
+    }
+    fn saved_ids_all(&self) -> [Option<u64>; 3] {
+        [
+            self.saved[0].kept().map(|k| k.raw),
+            self.saved[1].kept().map(|k| k.raw),
+            self.saved[2].kept().map(|k| k.raw),
+        ]
+    }
+    fn pick_saved_slot(&self, raw: u64, exclude: &[usize], allow_third: bool) -> usize {
+        pick_saved_slot_for(
+            [
+                self.saved[0].kept(),
+                self.saved[1].kept(),
+                self.saved[2].kept(),
+            ],
+            raw,
+            exclude,
+            allow_third,
+        )
     }
     /// The slot of the picture whose names are `raw` and `copy`, restored with the choices of `key`.
     /// When a scan of the file ends meanwhile, the network's picture stays: its output is gone, and
@@ -1876,6 +1897,7 @@ impl Gpu {
         self.quality_rotated = false;
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
+        self.camera_rife_reset();
     }
     /// The picture is still being put together: the image graph not built yet, the network still
     /// read or planned, or the content not known before the file's scan ends. A load measured
@@ -1957,6 +1979,12 @@ impl Gpu {
             .as_ref()
             .map_or([None, None], |q| q.kept().map(|k| k.map(|k| k.raw)))
     }
+    /// Decoded pictures cached across all three pre-OSD slots (used by `CameraRife`).
+    pub fn saved_picture_ids_all(&self) -> [Option<u64>; 3] {
+        self.quality
+            .as_ref()
+            .map_or([None; 3], Quality::saved_ids_all)
+    }
     /// Source picture currently held, ready, or sliced in the restoration scheduler.
     pub fn neural_tracked_id(&self) -> Option<u64> {
         self.quality
@@ -1976,8 +2004,11 @@ impl Gpu {
     /// saved restored.
     pub fn neural_holds(&self, id: u64) -> bool {
         self.quality.as_ref().is_some_and(|q| {
-            let kept = q.kept();
-            q.pipeline.sliced_holds(id) || kept.iter().flatten().any(|k| k.network && k.raw == id)
+            q.pipeline.sliced_holds(id)
+                || q.saved
+                    .iter()
+                    .filter_map(SavedSlot::kept)
+                    .any(|k| k.network && k.raw == id)
         })
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
@@ -2103,7 +2134,24 @@ impl Gpu {
                     }
                 }
             }
+            SliceOwner::RestoreFinalize => {
+                if let Some((r, source_ns)) = self.quality_neural.pending_restore_finalize.take() {
+                    let grain_opt = self.quality_options.grain;
+                    if let Some(q) = self.quality.as_mut() {
+                        q.last_source_ns = source_ns;
+                        q.pipeline.neural_committed();
+                        if r.slot < q.saved.len() && q.saved[r.slot].canvas.is_some() {
+                            q.keep(r.slot, &r.key, r.raw, grain_opt);
+                        }
+                    }
+                }
+            }
             SliceOwner::Paired => self.paired_collect_done(seq, when),
+            SliceOwner::CameraRife => {
+                if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+                    self.quality_neural.camera_rife.finish_pending_slice(shared);
+                }
+            }
         }
     }
     /// Waits for every slice in flight: before anything they use is replaced or destroyed.
@@ -2120,10 +2168,30 @@ impl Gpu {
             None
         };
         self.finish_slice(SliceOwner::Restore, self.present_id, "wait");
-        if matches!(was, Some((_, SliceOwner::Paired))) {
-            self.finish_slice(SliceOwner::Paired, self.present_id, "wait");
+        match was {
+            Some((_, SliceOwner::RestoreFinalize)) => {
+                self.finish_slice(SliceOwner::RestoreFinalize, self.present_id, "wait");
+            }
+            Some((_, SliceOwner::Paired)) => {
+                self.finish_slice(SliceOwner::Paired, self.present_id, "wait");
+            }
+            Some((_, SliceOwner::CameraRife)) => {
+                self.finish_slice(SliceOwner::CameraRife, self.present_id, "wait");
+            }
+            _ => {}
         }
         Ok(())
+    }
+    fn wait_pending_restore_finalize(&mut self) {
+        let Some((slot, SliceOwner::RestoreFinalize)) =
+            self.quality_neural.slices.as_ref().and_then(|s| s.pending)
+        else {
+            return;
+        };
+        let fence = self.quality_neural.slices.as_ref().unwrap().fences[slot];
+        let _ = unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) };
+        self.quality_neural.slices.as_mut().unwrap().pending = None;
+        self.finish_slice(SliceOwner::RestoreFinalize, self.present_id + 1, "wait_rf");
     }
     /// Records the refresh's slice, if the scheduler has one, in a command buffer of its own and
     /// submits it after the present submit. Nothing waits for it here.
@@ -2420,6 +2488,7 @@ impl Gpu {
         match neural_slices::paired_event_action(plan, event) {
             A::Keep => {}
             A::Engage => {
+                self.paired_drain_abandon();
                 if let Some(p) = self.quality_neural.paired.as_mut() {
                     p.engaged = true;
                 }
@@ -2480,6 +2549,22 @@ impl Gpu {
             self.queue,
             self.queue_family,
         );
+        if let Some(job) = &self.quality_neural.camera_rife_job {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let existing = if self
+            .quality_neural
+            .shared_rife
+            .as_ref()
+            .is_some_and(|s| s.size == size)
+            && self.quality_neural.camera_rife_job.is_none()
+        {
+            self.wait_slices();
+            self.quality_neural.camera_rife.reset_state(None);
+            self.quality_neural.shared_rife.take()
+        } else {
+            None
+        };
         let (tx, done) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
@@ -2506,6 +2591,7 @@ impl Gpu {
                     size,
                     costs,
                     shared_bank,
+                    existing,
                     &flag,
                 ));
             }) {
@@ -2546,7 +2632,11 @@ impl Gpu {
         let restoring = Self::plan_matches_decided(&self.quality_neural);
         match got {
             Err(e) => self.paired_refuse(e),
-            Ok((rife, frame_in, frame_out, receipt)) => {
+            Ok((shared, receipt)) => {
+                let keep_shared = matches!(
+                    self.quality_neural.interp_setting,
+                    rpv::interp::Mode::Camera | rpv::interp::Mode::All
+                );
                 let plan_cost::PairedCosts {
                     steps: costs,
                     path: mut entry,
@@ -2558,6 +2648,10 @@ impl Gpu {
                         Self::co_cut(n, &costs, n.frame_draws, n.present_ns)
                     };
                     let Some(cut) = cut else {
+                        if keep_shared {
+                            self.replace_shared_rife(Some(shared));
+                            self.quality_neural.camera_rife_size = Some(job.size);
+                        }
                         self.quality_neural.paired_co_refused = true;
                         self.paired_refuse("does not fit beside restoration".into());
                         return;
@@ -2565,6 +2659,10 @@ impl Gpu {
                     (cut.rife_budget_ms, cut.rife_budget_ms, true)
                 } else {
                     if let Some(big) = neural_slices::paired_step_above(&costs, budget) {
+                        if keep_shared {
+                            self.replace_shared_rife(Some(shared));
+                            self.quality_neural.camera_rife_size = Some(job.size);
+                        }
                         // Costs from the cache that refuse the plan (another budget): measured next time.
                         forget_costs(&mut entry);
                         let why = format!("a step of {big:.2} ms is above the {budget} ms slice");
@@ -2572,6 +2670,10 @@ impl Gpu {
                         return;
                     }
                     if neural_slices::paired_out_of_reach(&costs) {
+                        if keep_shared {
+                            self.replace_shared_rife(Some(shared));
+                            self.quality_neural.camera_rife_size = Some(job.size);
+                        }
                         forget_costs(&mut entry);
                         let total: f64 = costs.iter().sum();
                         let why = format!("{total:.1} ms per pair do not fit four slice refreshes");
@@ -2591,7 +2693,7 @@ impl Gpu {
                     std::env::var_os("RPV_RIFE2X_DUMP"),
                     std::env::var("RPV_RIFE2X_DUMP_EVERY").ok().as_deref(),
                 );
-                let inputs = dump.as_ref().and(frame_in.as_ref()).and_then(|fi| {
+                let inputs = dump.as_ref().and(shared.frame_in.as_ref()).and_then(|fi| {
                     let host = vk::MemoryPropertyFlags::HOST_VISIBLE
                         | vk::MemoryPropertyFlags::HOST_COHERENT;
                     let kind = |bits| {
@@ -2602,6 +2704,8 @@ impl Gpu {
                         .map_err(|e| eprintln!("rpv: rife2x dump: no input copies: {e}"))
                         .ok()
                 });
+                self.replace_shared_rife(Some(shared));
+                self.quality_neural.camera_rife_size = Some(job.size);
                 self.paired_replace(Some(Paired {
                     scheduler: PairedScheduler::with_budget(full_ms, after_new_ms),
                     plan_line: format!(
@@ -2618,12 +2722,10 @@ impl Gpu {
                     costs,
                     // A give-up forgets the costs it was made from, cached or just measured.
                     cost_entry: entry,
-                    frame_out,
-                    rife,
-                    frame_in,
                     inputs,
                     // Engaged by the next `paired_mode` when the mode is "rife2x".
                     engaged: false,
+                    pending_abandon: false,
                 }));
             }
         }
@@ -2635,7 +2737,32 @@ impl Gpu {
             eprintln!("rpv: image-neural: rife2x off, {why}");
             self.quality_neural.paired_refused = Some(rpv::stats::EngineReason::classify(&why));
         }
+        if matches!(
+            self.quality_neural.paired_refused,
+            Some(rpv::stats::EngineReason::OutOfMemory)
+        ) {
+            self.replace_shared_rife(None);
+            self.quality_neural.camera_rife_size = None;
+        }
         self.paired_drop();
+    }
+    /// Replaces or clears `shared_rife` safely: drains any in-flight neural/RIFE slice first
+    /// so no live GPU command buffer can access freed `SharedRife` buffers or descriptors,
+    /// and resets `CameraRife`'s runner-coupled state when an existing `SharedRife` is replaced.
+    fn replace_shared_rife(&mut self, next: Option<camera_rife::SharedRife>) {
+        if self.quality_neural.shared_rife.is_some()
+            || self
+                .quality_neural
+                .slices
+                .as_ref()
+                .is_some_and(|s| s.pending.is_some())
+        {
+            self.wait_slices();
+        }
+        if self.quality_neural.shared_rife.is_some() {
+            self.quality_neural.camera_rife.reset_state(None);
+        }
+        self.quality_neural.shared_rife = next;
     }
     /// Drops the paired state once no slice in flight uses it. A build in flight ends at its next
     /// check and is discarded when it arrives (`paired_poll_job`), never installed.
@@ -2648,10 +2775,34 @@ impl Gpu {
     /// The one place the paired plan is replaced or dropped on a live device: the slices in flight,
     /// which use it, complete first.
     fn paired_replace(&mut self, new: Option<Paired>) {
-        if self.quality_neural.paired.is_some() {
+        let dropping = new.is_none();
+        let has_rife_pending = self.quality_neural.slices.as_ref().is_some_and(|s| {
+            matches!(
+                s.pending,
+                Some((_, SliceOwner::Paired | SliceOwner::CameraRife))
+            )
+        });
+        if self.quality_neural.paired.is_some() || has_rife_pending {
             self.wait_slices();
         }
         self.quality_neural.paired = new;
+        let mut drop_shared = false;
+        if dropping && let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+            let keep = matches!(
+                self.quality_neural.interp_setting,
+                rpv::interp::Mode::Camera | rpv::interp::Mode::All
+            ) && self.quality_neural.paired_size == Some(shared.size)
+                && !self.quality_neural.camera_rife.engaged;
+            if keep {
+                shared.reset();
+            } else if !self.quality_neural.camera_rife.engaged {
+                drop_shared = true;
+            }
+        }
+        if drop_shared {
+            self.replace_shared_rife(None);
+            self.quality_neural.camera_rife_size = None;
+        }
     }
     /// Seek or open: RIFE starts over, and the frames leased go back once no slice uses them.
     fn paired_reset(&mut self) {
@@ -2661,9 +2812,12 @@ impl Gpu {
         self.wait_slices();
         if let Some(p) = self.quality_neural.paired.as_mut() {
             p.scheduler.reset();
-            p.rife.reset();
+            p.pending_abandon = false;
             p.frames = PairFrames::default();
             p.run = None;
+        }
+        if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+            shared.reset();
         }
     }
     /// Already-synthesized invented frame ready for `(on_screen, next)`, if any.
@@ -2682,6 +2836,15 @@ impl Gpu {
             .as_ref()
             .filter(|p| p.engaged)
             .and_then(|p| p.scheduler.running_pair())
+    }
+    /// Applies any pending RIFE abandonment queued by `Paired::pick` before starting or
+    /// advancing a new push so an old abandonment can never poison a newly pushed generation.
+    fn paired_drain_abandon(&mut self) {
+        if let Some(p) = self.quality_neural.paired.as_mut()
+            && let Some(shared) = self.quality_neural.shared_rife.as_mut()
+        {
+            apply_pending_abandon(&mut p.pending_abandon, || shared.rife.abandon());
+        }
     }
     /// Before `Interp::frame`: the slice in flight, polled (never waited for: the input pass reads
     /// only the decoded frame, held until its slice completes, and the passes' own buffers); then
@@ -2711,10 +2874,14 @@ impl Gpu {
             .as_ref()
             .and_then(|q| q.slicer.as_ref())
             .map(neural_slices::Scheduler::finished_ids);
+        self.paired_drain_abandon();
         let p = self.quality_neural.paired.as_mut()?;
         p.restore_ready = restore_ready;
         // Alone, the pairs after a drawing held on twos or threes invent three instants.
-        let replays = restore_ready.is_none().then(|| p.rife.pair_steps());
+        let replays = restore_ready
+            .is_none()
+            .then(|| self.quality_neural.shared_rife.as_ref().map(|s| s.rife.pair_steps()))
+            .flatten();
         p.scheduler.set_replays(replays);
         Some(p as &mut dyn rpv::interp::Invented)
     }
@@ -2728,6 +2895,14 @@ impl Gpu {
         frames: impl Iterator<Item = &'a Frame>,
         device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
     ) {
+        if self
+            .quality_neural
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.engaged)
+        {
+            self.paired_drain_abandon();
+        }
         if !self
             .quality_neural
             .paired
@@ -2882,7 +3057,7 @@ impl Gpu {
         in_flight: &mut bool,
     ) -> Res<Vec<u8>> {
         let d = &self.device;
-        let p = self.quality_neural.paired.as_ref().unwrap();
+        let _p = self.quality_neural.paired.as_ref().unwrap();
         unsafe { d.bind_buffer_memory(host, memory, 0) }?;
         let cb = unsafe {
             d.allocate_command_buffers(
@@ -2910,10 +3085,11 @@ impl Gpu {
                     &vk::DependencyInfo::default().memory_barriers(&before_copy),
                 );
                 let region = [vk::BufferCopy::default().size(total)];
-                let out_buf = p
+                let shared = self.quality_neural.shared_rife.as_ref().unwrap();
+                let out_buf = shared
                     .frame_out
                     .as_ref()
-                    .map_or_else(|| p.rife.output().0, |fo| fo.buffer().0);
+                    .map_or_else(|| shared.rife.output().0, |fo| fo.buffer().0);
                 d.cmd_copy_buffer(cb, out_buf, host, &region);
                 let to_host = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -2971,6 +3147,15 @@ impl Gpu {
         frames: impl Iterator<Item = &'a Frame>,
         mut device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
     ) {
+        if !self
+            .quality_neural
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.engaged)
+        {
+            return;
+        }
+        self.paired_drain_abandon();
         let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
             return;
         };
@@ -3010,12 +3195,15 @@ impl Gpu {
             .metadata
             .color
             .value;
-        p.rife.set_color(
+        let Some(shared) = self.quality_neural.shared_rife.as_mut() else {
+            return;
+        };
+        shared.rife.set_color(
             rpv_nn::ColorMatrix::from_h273(resolved.matrix),
             resolved.range == rpv_core::video_metadata::Range::Full,
         );
-        let (generation, steps) = p.rife.push(start.cut);
-        let pair = steps.end == p.rife.steps();
+        let (generation, steps) = shared.rife.push(start.cut);
+        let pair = steps.end == shared.rife.steps();
         trace(
             seq,
             format_args!(
@@ -3095,13 +3283,19 @@ impl Gpu {
             }
             return;
         }
-        let Some(step) = self
+        if !self
             .quality_neural
             .paired
-            .as_mut()
-            .filter(|p| p.engaged)
-            .and_then(|p| p.scheduler.step(new_picture))
-        else {
+            .as_ref()
+            .is_some_and(|p| p.engaged)
+        {
+            return;
+        }
+        self.paired_drain_abandon();
+        let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
+            return;
+        };
+        let Some(step) = p.scheduler.step(new_picture) else {
             if self
                 .quality_neural
                 .paired
@@ -3122,8 +3316,8 @@ impl Gpu {
         if let Err(e) = unsafe { self.paired_record(step, motion) } {
             // Whatever was recorded into the slice never runs (its command buffer is reset unsubmitted
             // at the slot's next use): the runner forgets it before the plan is dropped.
-            if let Some(p) = self.quality_neural.paired.as_mut() {
-                p.rife.abandon();
+            if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+                shared.rife.abandon();
             }
             self.paired_refuse(format!("a slice could not be submitted: {e}"));
         }
@@ -3143,11 +3337,16 @@ impl Gpu {
         };
         let (slot, cb, fence) = unsafe { self.slice_begin() }?;
         let p = self.quality_neural.paired.as_mut().unwrap();
+        let shared = self
+            .quality_neural
+            .shared_rife
+            .as_mut()
+            .ok_or("paired slice without shared rife")?;
         let ten = run.format == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
         let mut waits = vec![];
         unsafe {
             if step.first {
-                if let Some(frame_in) = p.frame_in.as_mut() {
+                if let Some(frame_in) = shared.frame_in.as_mut() {
                     frame_in.record(
                         cb,
                         run.luma,
@@ -3161,7 +3360,7 @@ impl Gpu {
                         inputs.record(cb, frame_in.buffer().0, run.identity());
                     }
                 } else {
-                    p.rife.set_frame_in(
+                    shared.rife.set_frame_in(
                         run.luma,
                         run.chroma,
                         run.extent(),
@@ -3173,22 +3372,25 @@ impl Gpu {
                 waits.push(decode_wait(&run));
                 p.frames.input = Some(run.clone());
             }
-            if step.last && p.frame_out.is_none() {
-                p.rife.set_output_ten(ten);
+            if step.last && shared.frame_out.is_none() {
+                shared.rife.set_output_ten(ten);
             }
-            p.rife.set_timestep(step.eighths)?;
+            shared.rife.set_timestep(step.eighths)?;
             if step.replay {
-                p.rife.replay(step.generation, cb, step.rife.clone())?;
+                shared
+                    .rife
+                    .replay(step.generation, cb, step.rife.clone())?;
             } else {
-                p.rife
+                shared
+                    .rife
                     .record(step.generation, cb, step.rife.clone(), None)?;
             }
             if step.last {
-                let out_buf = if let Some(frame_out) = p.frame_out.as_mut() {
+                let out_buf = if let Some(frame_out) = shared.frame_out.as_mut() {
                     frame_out.record(cb, ten)?;
                     frame_out.buffer().0
                 } else {
-                    p.rife.output().0
+                    shared.rife.output().0
                 };
                 let motion = motion.ok_or("no motion engine for the invented frame")?;
                 let from =
@@ -3202,13 +3404,14 @@ impl Gpu {
         unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::Paired) }?;
         // Submitted: the picture whose features copy it carries is stored, and the pool image the
         // invented picture is copied into has a known layout from now on.
-        if let Some(p) = self.quality_neural.paired.as_mut() {
-            p.rife.confirm(generation);
-            if step.last
-                && let Some((.., made)) = &p.frames.writing
-            {
-                rpv_vkvideo::Motion::buffer_frame_submitted(made);
-            }
+        if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+            shared.rife.confirm(generation);
+        }
+        if let Some(p) = self.quality_neural.paired.as_mut()
+            && step.last
+            && let Some((.., made)) = &p.frames.writing
+        {
+            rpv_vkvideo::Motion::buffer_frame_submitted(made);
         }
         Ok(())
     }
@@ -3245,6 +3448,7 @@ impl Gpu {
             && n.slices.as_ref().is_none_or(|s| s.pending.is_none())
             && n.job.is_none()
             && n.paired_job.is_none()
+            && n.camera_rife_job.is_none()
             && n.want.is_none()
             && !self.paired_engaged()
             && !self.neural_wants_own()
@@ -3255,13 +3459,1038 @@ impl Gpu {
             .as_ref()
             .is_some_and(|p| p.engaged)
     }
+
+    pub fn camera_rife_ready(&self) -> bool {
+        self.quality_neural.shared_rife.is_some()
+            && self.quality_neural.camera_rife_failed.is_none()
+    }
+
+    pub fn camera_rife_no_coop(&self) -> bool {
+        camera_rife::no_coop_mode(self.quality_coop)
+    }
+
+    pub fn camera_rife_last_was_sliced(&mut self) -> bool {
+        std::mem::take(&mut self.quality_neural.camera_rife.last_was_sliced)
+    }
+
+    pub fn camera_rife_pan_report(&self) -> Option<camera_rife::PanReport> {
+        self.quality_neural.camera_rife.pan_report()
+    }
+
+    pub fn camera_rife_engaged(&self) -> bool {
+        self.quality_neural.camera_rife.engaged
+    }
+
+    pub fn camera_rife_preparing(&self) -> bool {
+        self.quality_neural.camera_rife_job.is_some()
+    }
+
+    pub fn camera_rife_resolve_distinct_pair<'a>(
+        &mut self,
+        a: &'a Frame,
+        upcoming: impl IntoIterator<Item = &'a Frame>,
+    ) -> Option<(&'a Frame, &'a Frame)> {
+        self.quality_neural
+            .camera_rife
+            .resolve_distinct_pair(a, upcoming)
+    }
+
+    /// Synthesizes and downloads raw 8-bit 4:2:0 bytes at `t` for `RPV_INTERP_DEBUG` dumps.
+    pub fn camera_rife_dump_pair(
+        &mut self,
+        frame_a: &Frame,
+        frame_b: &Frame,
+        t: f32,
+    ) -> Res<(Vec<u8>, u32, u32)> {
+        let pair = (frame_a.identity(), frame_b.identity());
+        if !self.camera_rife_can_synth(pair) {
+            return Err("camera-rife pair not ready for dump".into());
+        }
+        let mem_props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.pdev)
+        };
+        let mem_type = move |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+            mem_props
+                .memory_types
+                .iter()
+                .enumerate()
+                .take(mem_props.memory_type_count as usize)
+                .find(|(i, mt)| (bits & (1 << i)) != 0 && mt.property_flags.contains(flags))
+                .map(|(i, _)| i as u32)
+                .ok_or_else(|| "no matching memory type".into())
+        };
+        let (slot, cb, fence) = unsafe { self.slice_begin()? };
+        let dst_ten = false;
+        let (shared_size, run_gen, finished_anchor, total_bytes, host_buf, host_mem, ptr) = {
+            let shared = self
+                .quality_neural
+                .shared_rife
+                .as_mut()
+                .ok_or("missing shared rife")?;
+            let cr = &mut self.quality_neural.camera_rife;
+            let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
+            let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
+            let shared_size = shared.size;
+            let (_, total_bytes) = rpv_nn::FrameOut::layout(shared_size, dst_ten);
+            let device = self.device.clone();
+            let res: Res<(u64, bool, vk::Buffer, vk::DeviceMemory, *mut u8)> = (|| unsafe {
+                let run_gen = cr.generation;
+                let mut finished_anchor = false;
+                if cr.stage == camera_rife::PairStage::NeedFinishAnchor {
+                    shared.rife.set_timestep_f32(0.5)?;
+                    shared.rife.record_finish_anchor(run_gen, cb)?;
+                    cr.stage = camera_rife::PairStage::Ready;
+                    finished_anchor = true;
+                }
+                shared.rife.record_instant(run_gen, cb, t)?;
+                let out_buf = if camera_rife::can_use_final_yuv(shared_size) {
+                    let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, Some(&ep_b), dst_ten);
+                    shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
+                    shared.rife.output().0
+                } else {
+                    shared.rife.record_final_legacy(run_gen, cb)?;
+                    if let Some(frame_out) = shared.frame_out.as_mut() {
+                        frame_out.record(cb, dst_ten)?;
+                        frame_out.buffer().0
+                    } else {
+                        shared.rife.output().0
+                    }
+                };
+                let host_buf = device.create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(total_bytes)
+                        .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                    None,
+                )?;
+                let req = device.get_buffer_memory_requirements(host_buf);
+                let mem_idx = match mem_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                ) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        device.destroy_buffer(host_buf, None);
+                        return Err(e);
+                    }
+                };
+                let host_mem = match device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_idx),
+                    None,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        device.destroy_buffer(host_buf, None);
+                        return Err(e.into());
+                    }
+                };
+                if let Err(e) = device.bind_buffer_memory(host_buf, host_mem, 0) {
+                    device.destroy_buffer(host_buf, None);
+                    device.free_memory(host_mem, None);
+                    return Err(e.into());
+                }
+                let ptr = match device.map_memory(host_mem, 0, total_bytes, vk::MemoryMapFlags::empty()) {
+                    Ok(p) => p.cast::<u8>(),
+                    Err(e) => {
+                        device.destroy_buffer(host_buf, None);
+                        device.free_memory(host_mem, None);
+                        return Err(e.into());
+                    }
+                };
+                let pre = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+                let post = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&pre),
+                );
+                device.cmd_copy_buffer(
+                    cb,
+                    out_buf,
+                    host_buf,
+                    &[vk::BufferCopy::default().size(total_bytes)],
+                );
+                device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&post),
+                );
+                Ok((run_gen, finished_anchor, host_buf, host_mem, ptr))
+            })();
+            match res {
+                Ok((run_gen, finished_anchor, host_buf, host_mem, ptr)) => {
+                    (shared_size, run_gen, finished_anchor, total_bytes, host_buf, host_mem, ptr)
+                }
+                Err(e) => {
+                    unsafe {
+                        let _ = device.end_command_buffer(cb);
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        let mut waits = Vec::new();
+        for f in [frame_a, frame_b] {
+            if let Frame::Gpu(g) = f {
+                waits.push(decode_wait(g));
+            }
+        }
+        if let Err(e) = unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::CameraRife) } {
+            unsafe {
+                self.device.unmap_memory(host_mem);
+                self.device.destroy_buffer(host_buf, None);
+                self.device.free_memory(host_mem, None);
+            }
+            return Err(e);
+        }
+        if finished_anchor && let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+            shared.rife.confirm(run_gen);
+        }
+        self.wait_slices();
+        let [w, h] = shared_size;
+        let (uv_off, _) = rpv_nn::FrameOut::layout(shared_size, dst_ten);
+        let cw = w.div_ceil(2) as usize;
+        let ch = h.div_ceil(2) as usize;
+        let mut yuv420 = Vec::with_capacity((w as usize) * (h as usize) + cw * ch * 2);
+        unsafe {
+            let src = std::slice::from_raw_parts(ptr, total_bytes as usize);
+            let y_len = (w as usize) * (h as usize);
+            yuv420.extend_from_slice(&src[..y_len]);
+            let uv = &src[uv_off as usize..];
+            for i in 0..cw * ch {
+                yuv420.push(uv[i * 2]);
+            }
+            for i in 0..cw * ch {
+                yuv420.push(uv[i * 2 + 1]);
+            }
+            self.device.unmap_memory(host_mem);
+            self.device.destroy_buffer(host_buf, None);
+            self.device.free_memory(host_mem, None);
+        }
+        Ok((yuv420, w, h))
+    }
+
+    pub fn camera_rife_in_flight_pair(&self, pair: (u64, u64)) -> bool {
+        let cr = &self.quality_neural.camera_rife;
+        cr.matches_active_pair(pair)
+            && matches!(
+                cr.stage,
+                camera_rife::PairStage::Detecting | camera_rife::PairStage::FinishingAnchor
+            )
+    }
+
+    /// Bounded (<= 3 ms) wait for an in-flight `Detect`/`FinishingAnchor` slice matching `pair`
+    /// so `Stride-1` pair boundaries do not drop a refresh to `late_pair`.
+    pub fn camera_rife_wait_pending_pair(&mut self, pair: (u64, u64)) {
+        let Some((slot, SliceOwner::CameraRife)) =
+            self.quality_neural.slices.as_ref().and_then(|s| s.pending)
+        else {
+            return;
+        };
+        let cr = &self.quality_neural.camera_rife;
+        if !cr.matches_active_pair(pair)
+            || !matches!(
+                cr.stage,
+                camera_rife::PairStage::Detecting | camera_rife::PairStage::FinishingAnchor
+            )
+        {
+            return;
+        }
+        let fence = self.quality_neural.slices.as_ref().unwrap().fences[slot];
+        if unsafe { self.device.wait_for_fences(&[fence], true, 4_500_000) }.is_ok() {
+            self.quality_neural.slices.as_mut().unwrap().pending = None;
+            self.finish_slice(SliceOwner::CameraRife, self.present_id + 1, "wait_pair");
+        }
+    }
+
+    pub fn camera_rife_has_cached_synth(&self, synth_id: u64) -> bool {
+        self.quality_neural.camera_rife.last_drawn_synth_id == Some(synth_id)
+            || self
+                .quality_neural
+                .camera_rife
+                .synth_yuv
+                .cached_views(synth_id)
+                .is_some()
+    }
+
+    pub fn camera_rife_can_synth(&self, pair: (u64, u64)) -> bool {
+        self.camera_rife_ready() && self.quality_neural.camera_rife.can_synth_pair(pair)
+    }
+
+    pub fn camera_rife_reset(&mut self) {
+        let has_pending = self.quality_neural.slices.as_ref().is_some_and(|s| {
+            matches!(s.pending, Some((_, SliceOwner::CameraRife)))
+        });
+        if has_pending {
+            self.wait_slices();
+        }
+        let shared = self.quality_neural.shared_rife.as_mut();
+        self.quality_neural.camera_rife.reset_state(shared);
+    }
+
+    fn camera_rife_poll_job(&mut self) {
+        let Some(job) = self.quality_neural.camera_rife_job.as_ref() else {
+            return;
+        };
+        let got = match job.done.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the camera RIFE worker failed".into())
+            }
+        };
+        let job = self.quality_neural.camera_rife_job.take().unwrap();
+        let _ = job.thread.join();
+        if job.stop.load(std::sync::atomic::Ordering::Relaxed)
+            || Some(job.size) != self.quality_neural.camera_rife_size
+        {
+            return;
+        }
+        match got {
+            Ok(shared) => {
+                self.replace_shared_rife(Some(shared));
+                self.quality_neural.camera_rife_failed = None;
+            }
+            Err(e) => {
+                eprintln!("rpv: camera-rife off, {e}");
+                self.quality_neural.camera_rife_failed =
+                    Some(rpv::stats::EngineReason::classify(&e));
+            }
+        }
+    }
+
+    /// Pre-draw hook for `Mode::Camera`: manages `SharedRife` lifecycle (reusing across
+    /// `Câmera ↔ Completa` at the same source size) and polls completed slices.
+    pub fn camera_rife_pre_draw(
+        &mut self,
+        setting: rpv::interp::Mode,
+        effective: rpv::interp::Mode,
+        rife2x: bool,
+        frame: &Frame,
+    ) -> bool {
+        self.quality_neural.interp_setting = setting;
+        self.camera_rife_poll_job();
+        self.poll_slices(self.present_id + 1, "pre");
+
+        if effective != rpv::interp::Mode::Camera || rife2x {
+            if self.quality_neural.camera_rife.engaged {
+                if let Some(job) = &self.quality_neural.camera_rife_job {
+                    job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.quality_neural.camera_rife.engaged = false;
+                if self.paired_engaged() || rife2x || setting == rpv::interp::Mode::All {
+                    // Retain `shared_rife` for `Completa` when same size.
+                    let has_pending = self.quality_neural.slices.as_ref().is_some_and(|s| {
+                        matches!(s.pending, Some((_, SliceOwner::CameraRife)))
+                    });
+                    if has_pending {
+                        self.wait_slices();
+                    }
+                    let shared = self.quality_neural.shared_rife.as_mut();
+                    self.quality_neural.camera_rife.reset_state(shared);
+                } else {
+                    self.camera_rife_reset();
+                    self.replace_shared_rife(None);
+                    self.quality_neural.camera_rife_size = None;
+                }
+            }
+            return false;
+        }
+
+        if !camera_rife::camera_rife_supported(self.quality_int8) {
+            return false;
+        }
+
+        let size = [frame.width(), frame.height()];
+        if self.quality_neural.camera_rife_size != Some(size) {
+            if let Some(job) = &self.quality_neural.camera_rife_job {
+                job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.camera_rife_reset();
+            self.quality_neural.camera_rife_size = Some(size);
+            self.quality_neural.camera_rife_failed = None;
+            if self
+                .quality_neural
+                .shared_rife
+                .as_ref()
+                .is_some_and(|s| s.size != size)
+            {
+                self.replace_shared_rife(None);
+            }
+        }
+        self.quality_neural.camera_rife.engaged = true;
+        if self.quality_neural.camera_rife_failed.is_some() {
+            return false;
+        }
+        if let Some(shared) = self.quality_neural.shared_rife.as_ref()
+            && shared.size == size
+        {
+            return true;
+        }
+        if self.quality_neural.camera_rife_job.is_some()
+            || self.quality_neural.paired_job.is_some()
+            || self.quality_neural.job.is_some()
+        {
+            return true;
+        }
+        let Some(ctx) = self.decode_context.clone() else {
+            return true;
+        };
+        let (Some(dir), Some(hash)) = (neural::models_dir(), neural::rife2x_hash()) else {
+            self.quality_neural.camera_rife_failed = Some(rpv::stats::EngineReason::ModelMissing);
+            return false;
+        };
+        let manifest = dir.join(neural::RIFE2X_MANIFEST);
+        if !manifest.is_file() {
+            self.quality_neural.camera_rife_failed = Some(rpv::stats::EngineReason::ModelMissing);
+            return false;
+        }
+        let shared_bank = if self.quality_int8 {
+            self.ensure_nn_bank().ok()
+        } else {
+            None
+        };
+        let (fma, int8, coop, coop_k_tile, coop_subgroup, storage16, has_memory_budget) = (
+            self.quality_fma,
+            self.quality_int8,
+            self.quality_coop,
+            self.quality_coop_k_tile,
+            self.quality_coop_subgroup,
+            self.quality_storage16,
+            self.has_memory_budget,
+        );
+        let (tx, done) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        match std::thread::Builder::new()
+            .name("rpv-camera-rife-build".into())
+            .spawn(move || {
+                let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
+                    ctx,
+                    fma,
+                    int8,
+                    coop,
+                    coop_k_tile,
+                    coop_subgroup,
+                    storage16,
+                    has_memory_budget,
+                });
+                let _ = tx.send(camera_rife::build_shared_rife(
+                    owner,
+                    &manifest,
+                    &hash,
+                    size,
+                    shared_bank,
+                    &flag,
+                ));
+            }) {
+            Ok(thread) => {
+                self.quality_neural.camera_rife_job = Some(CameraRifeJob {
+                    size,
+                    done,
+                    stop,
+                    thread,
+                });
+            }
+            Err(e) => {
+                eprintln!("rpv: camera-rife off, no builder thread: {e}");
+                self.quality_neural.camera_rife_failed =
+                    Some(rpv::stats::EngineReason::classify(&e.to_string()));
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Post-present arbiter for `Mode::Camera` (`RIFE-Canvas`): Priority 1 is `Restore`,
+    /// Priority 2 is `CameraRife` (`PrimeA -> Detect -> FinishAnchor -> InstantHalf1`).
+    /// Pumps pending `Restore2xAnime` slices on refreshes where `camera_rife` is engaged
+    /// (so `draw_quality` deferred slice submission) but no distinct `(A, B)` pair exists
+    /// in the lookahead queue (e.g., duplicate-frame runs or end-of-stream).
+    pub fn camera_rife_pump_restore(&mut self) {
+        let _new_picture = std::mem::take(&mut self.quality_neural.new_picture);
+        let seq = self.present_id;
+        self.poll_slices(seq, "post");
+        if self
+            .quality_neural
+            .slices
+            .as_ref()
+            .is_some_and(|s| s.pending.is_some())
+        {
+            return;
+        }
+        let restoring = self
+            .restore_quality()
+            .and_then(|q| q.slicer.as_ref())
+            .is_some();
+        if restoring && self.quality_neural.camera_rife.engaged {
+            self.start_ahead();
+            if self
+                .restore_quality()
+                .and_then(|q| q.slicer.as_ref())
+                .is_some_and(neural_slices::Scheduler::has_step)
+            {
+                unsafe { self.submit_slice_checked() };
+            }
+        }
+    }
+
+    fn try_submit_restore_finalize(
+        &mut self,
+        cand: &Frame,
+        cand_ns: Option<i64>,
+        protect_ids: [u64; 2],
+        allow_gentle_cleanup: bool,
+    ) -> bool {
+        if self.pending_2x.is_some()
+            || self.quality_neural.pending_restore_finalize.is_some()
+            || self.lock_shift.is_some()
+        {
+            return false;
+        }
+        let cpu = matches!(cand, Frame::Cpu(_));
+        let Some(q) = self.quality.as_ref() else {
+            return false;
+        };
+        if q.saved_disabled
+            || q.dual_slot_frame.is_some()
+            || q.pipeline.shared_dual_slot(cpu)
+        {
+            return false;
+        }
+        if let Frame::Gpu(g) = cand {
+            let done = unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
+                .is_ok_and(|v| v >= g.ready.1);
+            if !done {
+                return false;
+            }
+        }
+        let raw = cand.identity();
+        if let Some(s) = q.slicer.as_ref()
+            && !s.finished(raw)
+        {
+            return false;
+        }
+        let Ok((base_key, _)) = self.inspect_quality_key(cand, 0, allow_gentle_cleanup) else {
+            return false;
+        };
+        let (dst_slot, canvas) = {
+            let q = self.quality.as_ref().unwrap();
+            if base_key.requires_pipeline(q.pipeline.settings())
+                || q.find_saved(&base_key, raw, raw, self.quality_options.grain)
+                    .is_some()
+            {
+                return false;
+            }
+            let mut exclude = Vec::with_capacity(2);
+            for pid in protect_ids {
+                if let Some(idx) = q
+                    .saved
+                    .iter()
+                    .position(|s| s.kept().is_some_and(|k| k.raw == pid))
+                    && !exclude.contains(&idx)
+                {
+                    exclude.push(idx);
+                }
+            }
+            (
+                q.pick_saved_slot(raw, &exclude, true),
+                base_key.settings.canvas,
+            )
+        };
+        if !self.ensure_saved_slot(dst_slot, canvas) {
+            return false;
+        }
+        let Ok((key, _, _)) =
+            self.prepare_quality_key(cand, 0, allow_gentle_cleanup, cand_ns, false)
+        else {
+            return false;
+        };
+        if key.requires_pipeline(self.quality.as_ref().unwrap().pipeline.settings()) {
+            return false;
+        }
+        // Leave `pipeline` on slot 2 after submitting: `set_slot` immediately flushes dirty params
+        // to its target, and the next `draw_quality` waits `wait_slot_fence(f)` before calling it.
+        self.quality.as_mut().unwrap().pipeline.set_slot(2);
+        let Ok(r) = self.prepare_saved_restore(cand, raw, dst_slot, key, cand_ns, false) else {
+            return false;
+        };
+        let submit_res: Res<()> = (|| unsafe {
+            let (slot, cb, fence) = self.slice_begin()?;
+            self.record_restore(cb, &r)?;
+            let mut waits = Vec::new();
+            if let Some(g) = &r.wait {
+                waits.push(decode_wait(g));
+            }
+            self.slice_send(slot, cb, fence, &waits, SliceOwner::RestoreFinalize)?;
+            Ok(())
+        })();
+        match submit_res {
+            Ok(()) => {
+                self.quality_neural.pending_restore_finalize = Some((r, cand_ns));
+                true
+            }
+            Err(e) => {
+                eprintln!("rpv: restore-finalize slice failed: {e}");
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn camera_rife_submit(
+        &mut self,
+        frame_a: &Frame,
+        frame_b: &Frame,
+        b_ns: i64,
+        t_ns: i64,
+        interval_ns: u64,
+        next_t: Option<f32>,
+        stride: u8,
+        built_ago: Option<u64>,
+        nearest: bool,
+        is_cut: bool,
+        next_a: Option<&Frame>,
+        next_b: Option<&Frame>,
+        allow_gentle_cleanup: bool,
+        next_b_ns: Option<i64>,
+    ) {
+        let new_picture = std::mem::take(&mut self.quality_neural.new_picture);
+        let seq = self.present_id;
+        self.poll_slices(seq, "post");
+        if self
+            .quality_neural
+            .slices
+            .as_ref()
+            .is_some_and(|s| s.pending.is_some())
+        {
+            return;
+        }
+        let restoring = self
+            .restore_quality()
+            .and_then(|q| q.slicer.as_ref())
+            .is_some();
+        if restoring && self.quality_neural.camera_rife.engaged {
+            self.start_ahead();
+            if self
+                .restore_quality()
+                .and_then(|q| q.slicer.as_ref())
+                .is_some_and(neural_slices::Scheduler::has_step)
+            {
+                unsafe { self.submit_slice_checked() };
+                return;
+            }
+            if new_picture {
+                return;
+            }
+        }
+        let cur_pair = (frame_a.identity(), frame_b.identity());
+        if !new_picture && self.quality_neural.camera_rife.engaged {
+            if self.try_submit_restore_finalize(
+                frame_b,
+                Some(b_ns),
+                [cur_pair.0, cur_pair.1],
+                allow_gentle_cleanup,
+            ) {
+                return;
+            }
+            let cur_decided = {
+                let cr = &self.quality_neural.camera_rife;
+                (cr.matches_active_pair(cur_pair) && cr.stage == camera_rife::PairStage::Ready)
+                    || cr.checked_non_pan_b == Some(cur_pair.1)
+            };
+            if cur_decided
+                && let Some(nb) = next_b
+                && self.try_submit_restore_finalize(
+                    nb,
+                    next_b_ns,
+                    [cur_pair.0, cur_pair.1],
+                    allow_gentle_cleanup,
+                )
+            {
+                return;
+            }
+        }
+        if !self.quality_neural.camera_rife.engaged || !self.camera_rife_ready() {
+            return;
+        }
+        if is_cut {
+            self.quality_neural.camera_rife.detector.reset();
+            self.quality_neural.camera_rife.primed_id = None;
+            self.quality_neural.camera_rife.checked_non_pan_b = None;
+            self.quality_neural.camera_rife.stage = camera_rife::PairStage::Idle;
+            self.quality_neural.camera_rife.half1_done = None;
+        }
+        let next_pair_frames = next_a
+            .zip(next_b)
+            .filter(|(na, nb)| (na.identity(), nb.identity()) != cur_pair);
+        let already_handed_over = next_pair_frames.is_some_and(|(na, nb)| {
+            self.quality_neural
+                .camera_rife
+                .matches_active_pair((na.identity(), nb.identity()))
+        });
+        let (target_a, target_b) = if already_handed_over {
+            next_pair_frames.unwrap()
+        } else if self
+            .quality_neural
+            .camera_rife
+            .matches_active_pair(cur_pair)
+            && camera_rife::should_handover(
+                self.quality_neural.camera_rife.last_est.is_pan,
+                t_ns,
+                interval_ns,
+                b_ns,
+                stride,
+                built_ago,
+                nearest,
+            )
+            && let Some((na, nb)) = next_pair_frames
+        {
+            (na, nb)
+        } else {
+            (frame_a, frame_b)
+        };
+        let target_pair = (target_a.identity(), target_b.identity());
+        let cr = &self.quality_neural.camera_rife;
+        let matches_active = cr.matches_active_pair(target_pair);
+        let active_or_target = cr
+            .active_pair()
+            .filter(|_| matches_active)
+            .unwrap_or(target_pair);
+        let already_non_pan = cr.checked_non_pan_b == Some(target_pair.1);
+        let want_prime_or_detect = !already_non_pan
+            && (!matches_active
+                || (cr.stage == camera_rife::PairStage::Idle
+                    && cr
+                        .last_pan
+                        .is_none_or(|r| r.pair.map(|p| p.1) != Some(target_pair.1))));
+        let want_finish = !want_prime_or_detect
+            && cr.stage == camera_rife::PairStage::NeedFinishAnchor;
+        let want_half1 = !want_prime_or_detect
+            && !want_finish
+            && cr.stage == camera_rife::PairStage::Ready
+            && stride >= 2
+            && next_t.is_some_and(|t| {
+                !cr.half1_done
+                    .is_some_and(|(p, tp)| p == active_or_target && (tp - t).abs() <= 0.03)
+            });
+
+        if !want_prime_or_detect && !want_finish && !want_half1 {
+            return;
+        }
+
+        // Check decode readiness for GPU frames before submitting the slice.
+        let need_prime = want_prime_or_detect
+            && self.quality_neural.camera_rife.primed_id != Some(target_a.identity());
+        if need_prime {
+            if let Frame::Gpu(g) = target_a {
+                let done = unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
+                    .is_ok_and(|v| v >= g.ready.1);
+                if !done {
+                    return;
+                }
+            }
+        } else {
+            for f in [target_a, target_b] {
+                if let Frame::Gpu(g) = f {
+                    let done = unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
+                        .is_ok_and(|v| v >= g.ready.1);
+                    if !done {
+                        return;
+                    }
+                }
+            }
+        }
+
+        let res: Res<Option<(camera_rife::PendingSliceKind, u64, bool)>> = (|| {
+            let (slot, cb, fence) = unsafe { self.slice_begin() }?;
+            let device = self.device.clone();
+            let mem_props = unsafe {
+                self.instance
+                    .get_physical_device_memory_properties(self.pdev)
+            };
+            let mem_type = move |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+                mem_props
+                    .memory_types
+                    .iter()
+                    .enumerate()
+                    .take(mem_props.memory_type_count as usize)
+                    .find(|(i, mt)| (bits & (1 << i)) != 0 && mt.property_flags.contains(flags))
+                    .map(|(i, _)| i as u32)
+                    .ok_or_else(|| "no matching memory type".into())
+            };
+            let mut waits = Vec::new();
+            let (kind, generation, needs_confirm) = {
+                let shared = self
+                    .quality_neural
+                    .shared_rife
+                    .as_mut()
+                    .ok_or("missing shared rife")?;
+                let cr = &mut self.quality_neural.camera_rife;
+                if want_prime_or_detect {
+                    let protect = cr.protect_ids();
+                    let ep_a = unsafe {
+                        camera_rife::resolve_pair_ep(
+                            &device,
+                            cb,
+                            &mut cr.planar,
+                            protect,
+                            target_a,
+                            mem_type,
+                        )?
+                    };
+                    let need_prime = cr.primed_id != Some(ep_a.id);
+                    if need_prime {
+                        if let Some(g) = &ep_a.gpu {
+                            waits.push(decode_wait(g));
+                            cr.retained_gpu.push(g.clone());
+                        }
+                        shared.rife.set_color(
+                            ep_a.spec.matrix,
+                            ep_a.spec.full_range,
+                        );
+                        camera_rife::bind_rife_frame_in(
+                            &mut shared.rife,
+                            ep_a.views,
+                            ep_a.layout,
+                            ep_a.spec,
+                            ep_a.is_cpu,
+                        )?;
+                        let (run_gen, steps) = shared.rife.push(true);
+                        let push_end = steps.start + shared.rife.pair_steps().start;
+                        unsafe {
+                            shared.rife.record(run_gen, cb, steps.start..push_end, None)?;
+                        }
+                        cr.generation = run_gen;
+                        cr.pair_a = Some(ep_a.clone());
+                        cr.pair_b = None;
+                        cr.stage = camera_rife::PairStage::Idle;
+                        cr.half1_done = None;
+                        (
+                            camera_rife::PendingSliceKind::PrimeA { a_id: ep_a.id },
+                            run_gen,
+                            true,
+                        )
+                    } else {
+                        let ep_b = unsafe {
+                            camera_rife::resolve_pair_ep(
+                                &device,
+                                cb,
+                                &mut cr.planar,
+                                [Some(ep_a.id), Some(target_b.identity())],
+                                target_b,
+                                mem_type,
+                            )?
+                        };
+                        if let Some(g) = &ep_b.gpu {
+                            waits.push(decode_wait(g));
+                            cr.retained_gpu.push(g.clone());
+                        }
+                        cr.ensure_coarse_buffer(&device, &shared.rife, mem_type)?;
+                        cr.active_coarse_size = shared.rife.coarse_flow_size();
+                        cr.active_internal_size = shared.rife.internal_size();
+                        shared.rife.set_color(
+                            ep_b.spec.matrix,
+                            ep_b.spec.full_range,
+                        );
+                        camera_rife::bind_rife_frame_in(
+                            &mut shared.rife,
+                            ep_b.views,
+                            ep_b.layout,
+                            ep_b.spec,
+                            ep_b.is_cpu,
+                        )?;
+                        let (run_gen, _) = shared.rife.push(false);
+                        let switch_ns = if nearest {
+                            b_ns.saturating_sub((interval_ns / 2) as i64)
+                        } else {
+                            b_ns
+                        };
+                        let last_before_switch = target_pair == cur_pair
+                            || t_ns.saturating_add(interval_ns as i64) >= switch_ns;
+                        let bundle = !camera_rife::no_coop_mode(self.quality_coop)
+                            && cr.last_est.is_pan
+                            && (stride == 1 || last_before_switch);
+                        unsafe {
+                            shared.rife.record_detect(run_gen, cb)?;
+                            cr.record_coarse_copy(&device, cb, &shared.rife)?;
+                            if bundle {
+                                shared.rife.set_pan_params(rpv_nn::RifePanParams {
+                                    h_cam: cr.last_est.h_cam,
+                                    sigma_bg: -1.0,
+                                    var_b_grain: cr.var_b_grain,
+                                });
+                                shared.rife.set_timestep_f32(0.5)?;
+                                shared.rife.record_finish_anchor(run_gen, cb)?;
+                            }
+                        }
+                        cr.generation = run_gen;
+                        cr.pair_a = Some(ep_a);
+                        cr.pair_b = Some(ep_b);
+                        cr.stage = camera_rife::PairStage::Detecting;
+                        cr.half1_done = None;
+                        (
+                            camera_rife::PendingSliceKind::Detect {
+                                pair: target_pair,
+                                bundled_anchor: bundle,
+                            },
+                            run_gen,
+                            true,
+                        )
+                    }
+                } else if want_finish {
+                    let active = cr.active_pair().unwrap_or(target_pair);
+                    let run_gen = cr.generation;
+                    shared.rife.set_timestep_f32(0.5)?;
+                    unsafe {
+                        shared.rife.record_finish_anchor(run_gen, cb)?;
+                    }
+                    cr.stage = camera_rife::PairStage::FinishingAnchor;
+                    (
+                        camera_rife::PendingSliceKind::FinishAnchor { pair: active },
+                        run_gen,
+                        true,
+                    )
+                } else {
+                    let active = cr.active_pair().unwrap_or(target_pair);
+                    let t = next_t.unwrap();
+                    let run_gen = cr.generation;
+                    let (half1, _) = shared.rife.instant_flow_split_steps();
+                    unsafe {
+                        shared.rife.record_instant_range(run_gen, cb, t, half1)?;
+                    }
+                    (
+                        camera_rife::PendingSliceKind::InstantHalf1 { pair: active, t },
+                        run_gen,
+                        false,
+                    )
+                }
+            };
+            unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::CameraRife)? };
+            Ok(Some((kind, generation, needs_confirm)))
+        })();
+
+        match res {
+            Ok(Some((kind, generation, needs_confirm))) => {
+                if needs_confirm && let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+                    shared.rife.confirm(generation);
+                }
+                self.quality_neural.camera_rife.pending_slice = Some(kind);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
+                    shared.rife.abandon();
+                }
+                self.quality_neural.camera_rife.planar.invalidate_all();
+                eprintln!("rpv: camera-rife slice failed: {e}");
+                self.quality_neural.camera_rife_failed =
+                    Some(rpv::stats::EngineReason::classify(&e.to_string()));
+            }
+        }
+    }
+
+    /// Synthesizes a `Target::Video` output frame for the classic/rotated `video.wgsl` path.
+    pub(super) unsafe fn camera_rife_synth_target_video(
+        &mut self,
+        cb: vk::CommandBuffer,
+        cs: &rpv::interp::CameraRifeSynth,
+        frame_a: &Frame,
+        frame_b: &Frame,
+    ) -> Res<([vk::ImageView; 3], bool, camera_rife::RifeSrcSpec)> {
+        let device = self.device.clone();
+        let mem_props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.pdev)
+        };
+        let mem_type = move |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
+            mem_props
+                .memory_types
+                .iter()
+                .enumerate()
+                .take(mem_props.memory_type_count as usize)
+                .find(|(i, mt)| (bits & (1 << i)) != 0 && mt.property_flags.contains(flags))
+                .map(|(i, _)| i as u32)
+                .ok_or_else(|| "no matching memory type".into())
+        };
+        let shared = self
+            .quality_neural
+            .shared_rife
+            .as_mut()
+            .ok_or("missing shared rife")?;
+        let cr = &mut self.quality_neural.camera_rife;
+        if let Some((views, ten)) = cr.synth_yuv.cached_views(cs.id) {
+            return Ok((views, ten, camera_rife::frame_spec(frame_a)));
+        }
+        let pair = (frame_a.identity(), frame_b.identity());
+        if !cr.matches_active_pair(pair) {
+            return Err("camera-rife pair mismatch".into());
+        }
+        let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
+        let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
+        let dst_ten = ep_a.spec.bit_depth >= 10;
+        let spec = ep_a.spec;
+        let run_gen = cr.generation;
+        unsafe {
+            if let Some((p, t_pred)) = cr.half1_done.take()
+                && Some(p) == cr.active_pair()
+                && (t_pred - cs.t).abs() <= 0.03
+            {
+                let (_, half2) = shared.rife.instant_flow_split_steps();
+                shared.rife.record_instant_range(run_gen, cb, t_pred, half2)?;
+            } else {
+                shared.rife.record_instant(run_gen, cb, cs.t)?;
+            }
+        }
+        let out_buf = if camera_rife::can_use_final_yuv(shared.size) {
+            let yuv_target = camera_rife::yuv_target_from_pair(&ep_a, Some(&ep_b), dst_ten);
+            unsafe {
+                shared.rife.record_final_yuv(run_gen, cb, &yuv_target)?;
+            }
+            shared.rife.output().0
+        } else {
+            unsafe {
+                shared.rife.record_final_legacy(run_gen, cb)?;
+            }
+            if let Some(frame_out) = shared.frame_out.as_mut() {
+                unsafe {
+                    frame_out.record(cb, dst_ten)?;
+                }
+                frame_out.buffer().0
+            } else {
+                shared.rife.output().0
+            }
+        };
+        let views = unsafe {
+            cr.synth_yuv.record_copy_from_out(
+                &device,
+                cb,
+                out_buf,
+                shared.size,
+                dst_ten,
+                cs.id,
+                mem_type,
+            )?
+        };
+        cr.last_drawn_synth_id = Some(cs.id);
+        Ok((views, dst_ten, spec))
+    }
     /// Starts the network on the prepared next frame when the scheduler wants one: its planes go
     /// to the next frame's own upload (or its views are bound), once. A GPU frame whose decode
     /// has not completed waits for a later refresh; presentation never waits for it.
     fn start_ahead(&mut self) {
         if self.quality_neural.slices.as_ref().is_some_and(|s| {
-            s.pending
-                .is_some_and(|(_, owner)| owner == SliceOwner::Restore)
+            s.pending.is_some_and(|(_, owner)| {
+                matches!(owner, SliceOwner::Restore | SliceOwner::RestoreFinalize)
+            })
         }) {
             return;
         }
@@ -3725,6 +4954,7 @@ impl Gpu {
             return true;
         }
         let _ = self.wait_all_fences();
+        self.wait_pending_restore_finalize();
         if let Some(q) = self.quality.as_mut() {
             q.saved[slot].invalidate();
             q.saved[slot].canvas = None;
@@ -3894,6 +5124,25 @@ impl Gpu {
         };
         Ok((key, wanted_net))
     }
+    pub(super) fn prepare_quality_start(
+        &mut self,
+        frame: &Frame,
+        allow_gentle_cleanup: bool,
+    ) -> ImageResult<()> {
+        let (mut key, net) = self.inspect_quality_key(frame, 0, allow_gentle_cleanup)?;
+        if self
+            .quality
+            .as_ref()
+            .is_some_and(|q| !key.requires_pipeline(q.pipeline.settings()))
+        {
+            return Ok(());
+        }
+        let upload = match frame {
+            Frame::Cpu(frame) => image_quality::canonical_len(frame)?,
+            Frame::Gpu(_) => 0,
+        };
+        self.rebuild_quality_for(&mut key, net, upload)
+    }
     /// Computes a full key for `frame`, advancing compression/grain ramps in display order.
     fn prepare_quality_key(
         &mut self,
@@ -4024,6 +5273,14 @@ impl Gpu {
         }
         Ok(())
     }
+    /// Tight canonical CPU upload byte length for `frame` (`0` for GPU frames).
+    fn frame_upload_len(frame: &Frame) -> ImageResult<u64> {
+        match frame {
+            Frame::Cpu(f) => image_quality::canonical_len(f),
+            Frame::Gpu(_) => Ok(0),
+        }
+    }
+
     /// Replaces or builds `self.quality` for `key` after waiting for any slice in flight.
     fn rebuild_quality_for(
         &mut self,
@@ -4337,7 +5594,7 @@ impl Gpu {
                 }
                 if shown == Shown::Classic && !whole {
                     let next = self.quality_neural.next.as_ref().map(|n| n.id);
-                    let kept = [q.saved[0].kept(), q.saved[1].kept()];
+                    let kept = [q.saved[0].kept(), q.saved[1].kept(), q.saved[2].kept()];
                     let begun = q.begun.as_ref().map(|(g, raw)| (g.identity(), *raw));
                     trace_at(
                         self.present_id + 1,
@@ -4571,20 +5828,22 @@ impl Gpu {
             return Ok(None);
         }
         let offered = self.quality_neural.next_seen;
-        let Some((next, raw)) = self.quality.as_ref().and_then(|q| {
+        let allow_third = self.camera_rife_engaged();
+        let Some((next, raw, other)) = self.quality.as_ref().and_then(|q| {
             let (g, raw) = q.begun.as_ref()?;
+            let other = q.pick_saved_slot(*raw, &[slot], allow_third);
             let due = *raw != on_screen
                 && offered == Some(g.identity())
                 && q.slicer.as_ref()?.finished(g.identity())
-                && neural_slices::stores_ahead(q.kept()[1 - slot], *raw);
-            due.then(|| (g.clone(), *raw))
+                && neural_slices::stores_ahead(q.saved[other].kept(), *raw);
+            due.then(|| (g.clone(), *raw, other))
         }) else {
             return Ok(None);
         };
         self.prepare_store(
             &Frame::Gpu(next),
             raw,
-            1 - slot,
+            other,
             source_ns,
             allow_gentle_cleanup,
         )
@@ -4626,7 +5885,7 @@ impl Gpu {
     pub(super) fn draw_quality(
         &mut self,
         frame: &Frame,
-        synth: Option<(&rpv::interp::CanvasSynth, &mut rpv_vkvideo::Motion)>,
+        synth: Option<SynthDraw<'_>>,
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
         hold: bool,
@@ -4646,6 +5905,7 @@ impl Gpu {
         // A seek or an open: "rife2x" starts over (the classic path does the same).
         if self.video_pts.is_none() {
             self.paired_event(neural_slices::PairedEvent::Seek);
+            self.camera_rife_reset();
         }
         // The presenting submits are complete. A slice runs after its refresh's present and is
         // seen complete here only when its fence says so (the first slice of a run is waited
@@ -4672,8 +5932,11 @@ impl Gpu {
             .map(|m| m.0.saturating_mul(1000));
         let reset_peak = self.video_pts.is_none();
         // A picture stored ahead of a seek is not shown any more.
-        if reset_peak && let Some(q) = self.quality.as_mut() {
-            q.drop_unshown();
+        if reset_peak {
+            self.wait_pending_restore_finalize();
+            if let Some(q) = self.quality.as_mut() {
+                q.drop_unshown();
+            }
         }
 
         if !ahead || synth.is_none() {
@@ -4697,6 +5960,14 @@ impl Gpu {
                 .filter(|(_, of)| *of == raw)
                 .map(|(g, _)| g.clone());
             let copy_id = copy.as_ref().map_or(raw, |g| g.identity());
+            if self
+                .quality_neural
+                .pending_restore_finalize
+                .as_ref()
+                .is_some_and(|(r, _)| r.raw == raw)
+            {
+                self.wait_pending_restore_finalize();
+            }
             let saved_hit = self
                 .quality
                 .as_ref()
@@ -4708,6 +5979,9 @@ impl Gpu {
                     Ok(v) => v,
                     Err(e) => return self.quality_fallback(e, frame, overlay),
                 };
+                if store.is_some() {
+                    self.wait_pending_restore_finalize();
+                }
             }
             // No memory for the next picture drops every canvas kept: this one is restored again.
             let saved_hit = saved_hit.filter(|_| !self.quality.as_ref().unwrap().saved_disabled);
@@ -4843,7 +6117,7 @@ impl Gpu {
                                 .signal_semaphore_infos(&signals)
                                 .command_buffer_infos(&cbs)],
                         )?;
-                        if !self.paired_engaged() {
+                        if !self.paired_engaged() && !self.camera_rife_engaged() {
                             self.submit_slice_checked();
                         }
                     }
@@ -4869,6 +6143,7 @@ impl Gpu {
             }
 
             // Restored under the name its run has.
+            self.wait_pending_restore_finalize();
             let restored = copy
                 .filter(|_| {
                     let s = self.quality.as_ref().and_then(|q| q.slicer.as_ref());
@@ -5025,6 +6300,7 @@ impl Gpu {
                 adopt = ad;
                 self.uploaded_bytes += uploaded;
                 let direct_eligible = allow_gentle_cleanup
+                    && !self.camera_rife_engaged()
                     && !linear_overlay
                     && self.lock_shift.is_none()
                     && self
@@ -5032,9 +6308,10 @@ impl Gpu {
                         .as_ref()
                         .is_some_and(|q| q.pipeline.can_direct_encode());
                 if ahead && !direct_eligible {
+                    let allow_third = self.camera_rife_engaged();
                     let q = self.quality.as_mut().unwrap();
                     q.drop_unshown();
-                    let pick = neural_slices::slot_for(q.kept(), raw);
+                    let pick = q.pick_saved_slot(raw, &[], allow_third);
                     if self.ensure_saved_slot(pick, key.settings.canvas) {
                         self.quality.as_mut().unwrap().saved[pick].invalidate();
                         save_slot = Some(pick);
@@ -5164,7 +6441,7 @@ impl Gpu {
                             .signal_semaphore_infos(&signals)
                             .command_buffer_infos(&cbs)],
                     )?;
-                    if !self.paired_engaged() {
+                    if !self.paired_engaged() && !self.camera_rife_engaged() {
                         self.submit_slice_checked();
                     }
                 }
@@ -5202,8 +6479,588 @@ impl Gpu {
             return self.present(index);
         }
 
-        // Screen-space synthesis (`CanvasSynth`) over pre-OSD saved canvas endpoints.
-        let (synth, motion) = synth.unwrap();
+        // Screen-space synthesis (`CanvasSynth` or `CameraRifeSynth`) over pre-OSD saved canvas endpoints.
+        let (synth, motion) = match synth.unwrap() {
+            SynthDraw::Motion(s, m) => (s, m),
+            SynthDraw::CameraRife(cs, frame_a, frame_b) => {
+                if self.quality.as_ref().is_some_and(|q| q.saved_disabled) {
+                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+                }
+                let can_reuse_blit = !reset_peak
+                    && self.pending_2x.is_none()
+                    && self
+                        .quality_neural
+                        .camera_rife
+                        .last_drawn_synth_id
+                        == Some(cs.id)
+                    && self
+                        .quality
+                        .as_ref()
+                        .is_some_and(|q| q.saved_overlay == Some(overlay_token));
+                if can_reuse_blit {
+                    self.quality_neural.new_picture = false;
+                    self.start_ahead();
+                    self.upload_osd(overlay)?;
+                    let f = self.frame;
+                    if let Some(profile) = &mut self.profile {
+                        profile.collect(&self.device, f)?;
+                    }
+                    let Some(index) = self.acquire_image(f)? else {
+                        return Ok(vec![]);
+                    };
+                    let cb = self.cmds[f];
+                    let image = self.sc.images[index as usize];
+                    let submit_res: Res<()> = (|| {
+                        unsafe {
+                            self.device
+                                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                            self.device.begin_command_buffer(
+                                cb,
+                                &vk::CommandBufferBeginInfo::default()
+                                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                            )?;
+                            self.record_subtitle_uploads(cb);
+                            if let Some(p) = &mut self.profile {
+                                p.begin(
+                                    &self.device,
+                                    cb,
+                                    f,
+                                    self.present_id + 1,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                );
+                            }
+                            if let Some(p) = &self.profile {
+                                p.mark(&self.device, cb, f, 1);
+                                p.mark(&self.device, cb, f, 2);
+                                p.mark(&self.device, cb, f, 3);
+                                p.mark(&self.device, cb, f, 4);
+                                p.mark(&self.device, cb, f, 5);
+                            }
+                            self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                            if let Some(p) = &self.profile {
+                                p.mark(&self.device, cb, f, 6);
+                            }
+                            self.device.end_command_buffer(cb)?;
+                            let waits = [vk::SemaphoreSubmitInfo::default()
+                                .semaphore(self.acquired[f])
+                                .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+                            let signals = [vk::SemaphoreSubmitInfo::default()
+                                .semaphore(self.sc.render_done[index as usize])
+                                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                            self.reset_and_submit_slot(
+                                f,
+                                &[vk::SubmitInfo2::default()
+                                    .wait_semaphore_infos(&waits)
+                                    .signal_semaphore_infos(&signals)
+                                    .command_buffer_infos(&cbs)],
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = submit_res {
+                        self.recycle_acquired_semaphore(f);
+                        return Err(err);
+                    }
+                    self.overlay_dirty = false;
+                    self.commit_subtitle_uploads();
+                    self.video_pts = Some(cs.pts);
+                    self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+                    return self.present(index);
+                }
+                let pair = (frame_a.identity(), frame_b.identity());
+                if !self.camera_rife_can_synth(pair) {
+                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+                }
+                let (raw_a, raw_b) = (frame_a.identity(), frame_b.identity());
+                let (mut base_a, _) =
+                    match self.inspect_quality_key(frame_a, 0, allow_gentle_cleanup) {
+                        Ok(v) => v,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    };
+                let (mut base_b, _) =
+                    match self.inspect_quality_key(frame_b, 0, allow_gentle_cleanup) {
+                        Ok(v) => v,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    };
+                if let Some(ref p) = self.pending_2x {
+                    let matches = !reset_peak
+                        && !base_a.requires_pipeline(p.pipeline.settings())
+                        && !base_b.requires_pipeline(p.pipeline.settings())
+                        && self
+                            .quality_neural
+                            .plans
+                            .as_ref()
+                            .zip(p.sliced.as_ref())
+                            .is_some_and(|((_, _, plan), s)| Rc::ptr_eq(plan, s));
+                    if !matches {
+                        self.wait_slices();
+                        self.pending_2x.take();
+                    } else {
+                        let action = p.slicer.as_ref().map_or(Pending2xAction::KeepWarming, |s| {
+                            pending_2x_action(
+                                s.finished_ids(),
+                                raw_a,
+                                Some(raw_b),
+                                self.quality_neural.next_seen,
+                            )
+                        });
+                        match action {
+                            Pending2xAction::Promote => {
+                                if let Err(e) = self.promote_pending_2x() {
+                                    return self.quality_fallback(e, frame, overlay);
+                                }
+                            }
+                            Pending2xAction::Discard => {
+                                self.wait_slices();
+                                self.pending_2x.take();
+                            }
+                            Pending2xAction::KeepWarming => {
+                                if self
+                                    .quality
+                                    .as_ref()
+                                    .is_some_and(|q| !q.pipeline.settings().neural)
+                                {
+                                    base_a.set_neural(false, false);
+                                    base_b.set_neural(false, false);
+                                }
+                            }
+                        }
+                    }
+                }
+                let replace = self.quality.as_ref().is_none_or(|q| {
+                    base_a.requires_pipeline(q.pipeline.settings())
+                        || base_b.requires_pipeline(q.pipeline.settings())
+                });
+                if replace {
+                    self.wait_pending_restore_finalize();
+                    let (mut k, wanted_net, _) = match self.prepare_quality_key(
+                        frame_a,
+                        0,
+                        allow_gentle_cleanup,
+                        source_ns,
+                        reset_peak,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    };
+                    let upload_len = match Self::frame_upload_len(frame_a) {
+                        Ok(n) => n,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    };
+                    if let Err(e) = self.rebuild_quality_for(&mut k, wanted_net, upload_len) {
+                        return self.quality_fallback(e, frame, overlay);
+                    }
+                }
+                if self
+                    .quality_neural
+                    .pending_restore_finalize
+                    .as_ref()
+                    .is_some_and(|(r, _)| r.raw == raw_a || r.raw == raw_b)
+                {
+                    self.wait_pending_restore_finalize();
+                }
+                let grain_opt = self.quality_options.grain;
+                let (mut slot_a, mut slot_b, held, stores) = {
+                    let q = self.quality.as_ref().unwrap();
+                    let slot_a = q.find_saved(&base_a, raw_a, raw_a, grain_opt);
+                    let slot_b = q.find_saved(&base_b, raw_b, raw_b, grain_opt);
+                    let s = q.slicer.as_ref();
+                    let finished = neural_slices::finished(s, raw_b, raw_b);
+                    (
+                        slot_a,
+                        slot_b,
+                        neural_slices::holds_near(
+                            true,
+                            false,
+                            s.is_some(),
+                            slot_b.is_some(),
+                            finished,
+                        ),
+                        finished
+                            && slot_b.is_none()
+                            && slot_a.is_some_and(|a| {
+                                let other = q.pick_saved_slot(raw_b, &[a], true);
+                                neural_slices::stores_ahead(q.saved[other].kept(), raw_b)
+                            }),
+                    )
+                };
+                let need_b = !held;
+                if slot_a.is_none() || (slot_b.is_none() && (need_b || stores)) {
+                    self.wait_pending_restore_finalize();
+                }
+                let mut dual_cold = false;
+                let mut prepared_miss: Option<Restore> = None;
+                let f = self.frame;
+                if slot_a.is_none() && slot_b.is_none() && need_b {
+                    let dual_cpu =
+                        matches!(frame_a, Frame::Cpu(_)) || matches!(frame_b, Frame::Cpu(_));
+                    let can_dual = self.quality.as_ref().is_some_and(|q| {
+                        q.slicer.is_none()
+                            && !q.pipeline.shared_dual_slot(dual_cpu)
+                            && !base_a.requires_pipeline(q.pipeline.settings())
+                            && !base_b.requires_pipeline(q.pipeline.settings())
+                    });
+                    if can_dual {
+                        if let Some(other) = self
+                            .quality
+                            .as_ref()
+                            .unwrap()
+                            .dual_slot_frame
+                            .filter(|&o| o != f)
+                            && let Err(e) = self.wait_slot_fence(other)
+                        {
+                            return self.quality_fallback(
+                                rpv_image_vk::Error::Vulkan(e),
+                                frame,
+                                overlay,
+                            );
+                        }
+                        if let Some(q) = self.quality.as_mut() {
+                            q.dual_slot_frame = None;
+                        }
+                        if !self.ensure_saved_slot(0, base_a.settings.canvas)
+                            || !self.ensure_saved_slot(1, base_a.settings.canvas)
+                        {
+                            return self.draw_quality(
+                                frame,
+                                None,
+                                overlay,
+                                allow_gentle_cleanup,
+                                hold,
+                            );
+                        }
+                        dual_cold = true;
+                        slot_a = Some(0);
+                        slot_b = Some(1);
+                    } else {
+                        let (key_a, _, _) = match self.prepare_quality_key(
+                            frame_a,
+                            0,
+                            allow_gentle_cleanup,
+                            source_ns,
+                            reset_peak,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => return self.quality_fallback(e, frame, overlay),
+                        };
+                        let allow_a = self
+                            .quality
+                            .as_ref()
+                            .and_then(|q| q.slicer.as_ref())
+                            .is_none_or(|s| s.tracks(raw_a) || !s.tracks(raw_b));
+                        if let Err(e) = self.restore_saved_sync(
+                            frame_a, raw_a, &key_a, 0, source_ns, reset_peak, allow_a,
+                        ) {
+                            return self.quality_fallback(e, frame, overlay);
+                        }
+                        slot_a = Some(0);
+                    }
+                }
+                let miss_endpoint = if dual_cold {
+                    None
+                } else {
+                    let q = self.quality.as_ref().unwrap();
+                    match (slot_a, slot_b) {
+                        (None, Some(sb)) => {
+                            Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[sb], true)))
+                        }
+                        (None, None) => {
+                            Some((frame_a, raw_a, q.pick_saved_slot(raw_a, &[], true)))
+                        }
+                        (Some(sa), None) if need_b || stores => {
+                            Some((frame_b, raw_b, q.pick_saved_slot(raw_b, &[sa], true)))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((ep_frame, raw, slot_miss)) = miss_endpoint {
+                    if !self.ensure_saved_slot(slot_miss, base_a.settings.canvas) {
+                        return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+                    }
+                    let (mut key_m, wanted_m, _) = match self.prepare_quality_key(
+                        ep_frame,
+                        0,
+                        allow_gentle_cleanup,
+                        source_ns,
+                        reset_peak && slot_a.is_none(),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    };
+                    if self
+                        .quality
+                        .as_ref()
+                        .is_some_and(|q| key_m.requires_pipeline(q.pipeline.settings()))
+                    {
+                        let upload_len = match Self::frame_upload_len(ep_frame) {
+                            Ok(n) => n,
+                            Err(e) => return self.quality_fallback(e, frame, overlay),
+                        };
+                        if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, upload_len) {
+                            return self.quality_fallback(e, frame, overlay);
+                        }
+                        return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+                    }
+                    let (ad, uploaded, gpu_wait) = match self.prepare_restore_endpoint(
+                        ep_frame,
+                        &key_m,
+                        false,
+                        source_ns,
+                        reset_peak && slot_a.is_none(),
+                        true,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    };
+                    self.uploaded_bytes += uploaded;
+                    self.quality.as_mut().unwrap().saved[slot_miss].invalidate();
+                    prepared_miss = Some(Restore {
+                        slot: slot_miss,
+                        key: key_m,
+                        raw,
+                        adopt: ad,
+                        wait: gpu_wait,
+                    });
+                    if slot_a.is_none() {
+                        slot_a = Some(slot_miss);
+                    } else {
+                        slot_b = Some(slot_miss);
+                    }
+                }
+                let fresh = dual_cold || prepared_miss.is_some();
+                let reused_synth = !fresh
+                    && self
+                        .quality_neural
+                        .camera_rife
+                        .last_drawn_synth_id
+                        == Some(cs.id);
+                let need_encode = !reused_synth
+                    || self
+                        .quality
+                        .as_ref()
+                        .is_some_and(|q| q.saved_overlay != Some(overlay_token));
+                let inline_restore =
+                    dual_cold || prepared_miss.as_ref().is_some_and(|r| r.adopt.is_none());
+                self.quality_neural.new_picture = inline_restore;
+                self.neural_pump(&base_a);
+                self.start_ahead();
+                self.upload_osd(overlay)?;
+                let f = self.frame;
+                if let Some(profile) = &mut self.profile {
+                    profile.collect(&self.device, f)?;
+                }
+                let Some(index) = self.acquire_image(f)? else {
+                    return Ok(vec![]);
+                };
+                let cb = self.cmds[f];
+                let image = self.sc.images[index as usize];
+                let sa = slot_a.unwrap();
+                let sb = if held { sa } else { slot_b.unwrap_or(sa) };
+                let mut dual_restored: Option<(Restore, Restore)> = None;
+                let submit_res: Res<()> = (|| {
+                    unsafe {
+                        self.device
+                            .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                        self.device.begin_command_buffer(
+                            cb,
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )?;
+                        self.record_subtitle_uploads(cb);
+                        if let Some(p) = &mut self.profile {
+                            p.begin(
+                                &self.device,
+                                cb,
+                                f,
+                                self.present_id + 1,
+                                fresh,
+                                true,
+                                need_encode,
+                                need_encode,
+                            );
+                        }
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 1);
+                        }
+                        if dual_cold {
+                            self.quality.as_mut().unwrap().pipeline.set_slot(2);
+                            self.update_quality_key(&mut base_a, source_ns, reset_peak, true);
+                            let r_a = self
+                                .prepare_saved_restore(
+                                    frame_a, raw_a, 0, base_a, source_ns, reset_peak,
+                                )
+                                .map_err(|e| format!("dual endpoint A prepare: {e}"))?;
+                            self.record_restore(cb, &r_a)?;
+                            self.quality.as_mut().unwrap().pipeline.set_slot(f);
+                            self.update_quality_key(&mut base_b, source_ns, false, true);
+                            let r_b = self
+                                .prepare_saved_restore(
+                                    frame_b, raw_b, 1, base_b, source_ns, false,
+                                )
+                                .map_err(|e| format!("dual endpoint B prepare: {e}"))?;
+                            self.record_restore(cb, &r_b)?;
+                            dual_restored = Some((r_a, r_b));
+                        } else if let Some(r) = &prepared_miss {
+                            self.record_restore(cb, r)?;
+                        }
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 2);
+                            p.mark(&self.device, cb, f, 3);
+                        }
+                        if need_encode {
+                            let q = self.quality.as_ref().unwrap();
+                            let (linear, view, canvas) = q.pipeline.linear();
+                            let settings = q.pipeline.settings();
+                            let view_a = q.saved[sa].canvas.as_ref().unwrap().view;
+                            let view_b = q.saved[sb].canvas.as_ref().unwrap().view;
+                            let fp16 =
+                                q.pipeline.linear_format() == vk::Format::R16G16B16A16_SFLOAT;
+                            barrier(
+                                &self.device,
+                                cb,
+                                linear,
+                                (
+                                    vk::ImageLayout::UNDEFINED,
+                                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                                ),
+                                (
+                                    vk::ImageLayout::GENERAL,
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                    vk::AccessFlags2::SHADER_WRITE,
+                                ),
+                            );
+                            let shared = self
+                                .quality_neural
+                                .shared_rife
+                                .as_mut()
+                                .ok_or("missing shared rife")?;
+                            let cr = &mut self.quality_neural.camera_rife;
+                            let run_gen = cr.generation;
+                            if let Some((p, t_pred)) = cr.half1_done.take()
+                                && p == pair
+                                && (t_pred - cs.t).abs() <= 0.03
+                            {
+                                let (_, half2) = shared.rife.instant_flow_split_steps();
+                                shared.rife.record_instant_range(run_gen, cb, t_pred, half2)?;
+                                cr.last_was_sliced = true;
+                            } else {
+                                shared.rife.record_instant(run_gen, cb, cs.t)?;
+                            }
+                            let target = camera_rife::canvas_target(
+                                view_a,
+                                view_b,
+                                view,
+                                fp16,
+                                canvas,
+                                settings.origin,
+                                settings.output,
+                                settings.target.black_nits as f32,
+                                settings.target.peak_nits as f32,
+                                !held,
+                            );
+                            shared.rife.record_final_canvas(run_gen, cb, &target)?;
+                        }
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 4);
+                        }
+                        if need_encode {
+                            let q = self.quality.as_mut().unwrap();
+                            let (linear, view, _) = q.pipeline.linear();
+                            q.pipeline.record_dither_id(cb, cs.id)?;
+                            if self.has_linear_overlay(overlay) {
+                                self.draw_osd(cb, linear, view, overlay.is_some())?;
+                            }
+                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                        }
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 5);
+                        }
+                        self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 6);
+                        }
+                        self.device.end_command_buffer(cb)?;
+                        let mut waits = vec![
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(self.acquired[f])
+                                .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                        ];
+                        if let Some((r_a, r_b)) = &dual_restored {
+                            if let Some(g) = &r_a.wait {
+                                waits.push(
+                                    vk::SemaphoreSubmitInfo::default()
+                                        .semaphore(g.ready.0)
+                                        .value(g.ready.1)
+                                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                );
+                            }
+                            if let Some(g) = &r_b.wait {
+                                waits.push(
+                                    vk::SemaphoreSubmitInfo::default()
+                                        .semaphore(g.ready.0)
+                                        .value(g.ready.1)
+                                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                );
+                            }
+                        }
+                        if let Some(g) = prepared_miss.as_ref().and_then(|r| r.wait.as_ref()) {
+                            waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(g.ready.0)
+                                    .value(g.ready.1)
+                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                            );
+                        }
+                        let signals = [vk::SemaphoreSubmitInfo::default()
+                            .semaphore(self.sc.render_done[index as usize])
+                            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                        self.reset_and_submit_slot(
+                            f,
+                            &[vk::SubmitInfo2::default()
+                                .wait_semaphore_infos(&waits)
+                                .signal_semaphore_infos(&signals)
+                                .command_buffer_infos(&cbs)],
+                        )?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = submit_res {
+                    self.recycle_acquired_semaphore(f);
+                    return Err(err);
+                }
+                self.overlay_dirty = false;
+                self.commit_subtitle_uploads();
+                if let Some((r_a, r_b)) = dual_restored {
+                    self.commit_restore(f, r_a, source_ns);
+                    self.commit_restore(f, r_b, source_ns);
+                    self.quality.as_mut().unwrap().dual_slot_frame = Some(f);
+                }
+                if let Some(r) = prepared_miss {
+                    self.commit_restore(f, r, source_ns);
+                }
+                let q = self.quality.as_mut().unwrap();
+                q.show_saved(sa);
+                if !held {
+                    q.show_saved(sb);
+                }
+                q.encoded_id = None;
+                if need_encode {
+                    q.saved_overlay = Some(overlay_token);
+                    q.last_synth_id = None;
+                    self.quality_neural.camera_rife.last_drawn_synth_id = Some(cs.id);
+                }
+                self.video_pts = Some(cs.pts);
+                self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+                return self.present(index);
+            }
+        };
+        self.wait_pending_restore_finalize();
         if self.quality.as_ref().is_some_and(|q| q.saved_disabled) {
             return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
         }
@@ -5294,7 +7151,11 @@ impl Gpu {
                 Ok(v) => v,
                 Err(e) => return self.quality_fallback(e, frame, overlay),
             };
-            if let Err(e) = self.rebuild_quality_for(&mut k, wanted_net, 0) {
+            let upload_len = match Self::frame_upload_len(&ep_a_frame) {
+                Ok(n) => n,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            if let Err(e) = self.rebuild_quality_for(&mut k, wanted_net, upload_len) {
                 return self.quality_fallback(e, frame, overlay);
             }
         }
@@ -5318,7 +7179,10 @@ impl Gpu {
                 // The far picture is stored as soon as its run is finished, for the next to start.
                 finished
                     && slot_b.is_none()
-                    && slot_a.is_some_and(|a| neural_slices::stores_ahead(q.kept()[1 - a], raw_b)),
+                    && slot_a.is_some_and(|a| {
+                        let other = q.pick_saved_slot(raw_b, &[a], false);
+                        neural_slices::stores_ahead(q.saved[other].kept(), raw_b)
+                    }),
             )
         };
         let need_b = far && !held;
@@ -5399,17 +7263,22 @@ impl Gpu {
         let miss_endpoint = if dual_cold {
             None
         } else {
+            let q = self.quality.as_ref().unwrap();
             match (slot_a, slot_b) {
-                (None, Some(sb)) => Some((ep_a_pref.clone(), raw_a, 1 - sb)),
+                (None, Some(sb)) => {
+                    Some((ep_a_pref.clone(), raw_a, q.pick_saved_slot(raw_a, &[sb], false)))
+                }
                 (None, None) => {
-                    let kept = self.quality.as_ref().unwrap().kept();
+                    let kept = q.kept();
                     Some((
                         ep_a_pref.clone(),
                         raw_a,
                         neural_slices::slot_for(kept, raw_a),
                     ))
                 }
-                (Some(sa), None) if need_b || stores => Some((ep_b_pref.clone(), raw_b, 1 - sa)),
+                (Some(sa), None) if need_b || stores => {
+                    Some((ep_b_pref.clone(), raw_b, q.pick_saved_slot(raw_b, &[sa], false)))
+                }
                 _ => None,
             }
         };
@@ -5448,7 +7317,11 @@ impl Gpu {
                 .is_some_and(|q| key_m.requires_pipeline(q.pipeline.settings()))
             {
                 // Rebuild edge case (rare mid-pair setting change): fall back to synchronous frame.
-                if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, 0) {
+                let upload_len = match Self::frame_upload_len(&ep_frame) {
+                    Ok(n) => n,
+                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                };
+                if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, upload_len) {
                     return self.quality_fallback(e, frame, overlay);
                 }
                 return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
@@ -5662,7 +7535,7 @@ impl Gpu {
                         .signal_semaphore_infos(&signals)
                         .command_buffer_infos(&cbs)],
                 )?;
-                if !self.paired_engaged() {
+                if !self.paired_engaged() && !self.camera_rife_engaged() {
                     self.submit_slice_checked();
                 }
             }
@@ -5836,7 +7709,7 @@ fn is_oom(error: &rpv_image_vk::Error) -> bool {
 }
 
 /// Fatal Vulkan/guard errors (`ERROR_DEVICE_LOST`, etc.) still propagate; OOM degrades gracefully.
-fn is_fatal_quality_error(error: &rpv_image_vk::Error) -> bool {
+pub(super) fn is_fatal_quality_error(error: &rpv_image_vk::Error) -> bool {
     matches!(error, rpv_image_vk::Error::Guard(_))
         || (matches!(error, rpv_image_vk::Error::Vulkan(_)) && !is_oom(error))
 }
@@ -5869,6 +7742,12 @@ fn paired_submit_gate(motion_failed: bool, pending: bool) -> PairedSubmitGate {
         PairedSubmitGate::WaitPending
     } else {
         PairedSubmitGate::Proceed
+    }
+}
+
+fn apply_pending_abandon(pending_abandon: &mut bool, abandon: impl FnOnce()) {
+    if std::mem::take(pending_abandon) {
+        abandon();
     }
 }
 
@@ -6020,6 +7899,70 @@ mod tests {
             planes: vec![],
         }));
         image_quality::request(&f, canvas, 0).unwrap()
+    }
+    #[test]
+    fn frame_upload_len_returns_exact_10bit_yuv420_bytes() {
+        use rpv_core::{ColorInfo, PixelFormat, Plane, VideoFrame, VideoFrameParts};
+        let (w, h) = (1920usize, 1080usize);
+        let cw = w / 2;
+        let ch = h / 2;
+        let f = Frame::Cpu(VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Yuv420p10,
+            color: ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![
+                Plane {
+                    data: vec![0u8; w * 2 * h],
+                    stride: w * 2,
+                },
+                Plane {
+                    data: vec![0u8; cw * 2 * ch],
+                    stride: cw * 2,
+                },
+                Plane {
+                    data: vec![0u8; cw * 2 * ch],
+                    stride: cw * 2,
+                },
+            ],
+        }));
+        assert_eq!(Gpu::frame_upload_len(&f).unwrap(), 6_220_800);
+    }
+    #[test]
+    fn pick_saved_slot_for_respects_exclusions_and_three_slot_ring() {
+        let k = |raw: u64, shown: Option<u64>| {
+            Some(Kept {
+                raw,
+                shown,
+                network: true,
+            })
+        };
+        // Prefers matching raw when unexcluded.
+        assert_eq!(
+            pick_saved_slot_for([k(1, Some(1)), k(2, Some(2)), k(3, Some(3))], 2, &[0], true),
+            1
+        );
+        // Prefers empty slot over evicting shown ones.
+        assert_eq!(
+            pick_saved_slot_for([k(1, Some(1)), k(2, Some(2)), None], 9, &[0, 1], true),
+            2
+        );
+        // Evicts oldest shown slot among unexcluded slots, never an unshown picture.
+        assert_eq!(
+            pick_saved_slot_for([k(1, Some(5)), k(2, None), k(3, Some(2))], 9, &[0], true),
+            2
+        );
+        // Respects allow_third=false and never underflows when exclude contains 2.
+        assert_eq!(
+            pick_saved_slot_for([k(1, Some(5)), k(2, Some(3)), k(3, Some(1))], 9, &[2], false),
+            1
+        );
     }
     #[test]
     fn dual_endpoints_keep_the_selected_pipeline_when_a_2x_plan_arrives() {
@@ -6548,6 +8491,42 @@ mod tests {
     }
 
     #[test]
+    fn paired_pending_abandon_drains_before_next_push() {
+        let mut pending_abandon = true;
+        let mut generation = 1u64;
+        let mut admitted = true;
+        let mut abandons_before_push = 0u32;
+        let mut abandons_after_push = 0u32;
+
+        // paired_start_at drains before pushing the next generation.
+        apply_pending_abandon(&mut pending_abandon, || {
+            admitted = false;
+            abandons_before_push += 1;
+        });
+        assert!(!pending_abandon);
+        assert!(!admitted);
+        assert_eq!(abandons_before_push, 1);
+
+        // Next push starts a new admitted generation.
+        generation += 1;
+        admitted = true;
+
+        // Subsequent drains in paired_after_draw / paired_submit are no-ops.
+        apply_pending_abandon(&mut pending_abandon, || {
+            admitted = false;
+            abandons_after_push += 1;
+        });
+        apply_pending_abandon(&mut pending_abandon, || {
+            admitted = false;
+            abandons_after_push += 1;
+        });
+
+        assert_eq!(generation, 2);
+        assert!(admitted);
+        assert_eq!(abandons_after_push, 0);
+    }
+
+    #[test]
     fn etapa32_no_room_scoped_by_canvas_and_debounced_on_shrink() {
         use std::time::{Duration, Instant};
         let mut n = NeuralState::new(neural::NeuralKey::Off);
@@ -6709,6 +8688,118 @@ enum Pending2xAction {
     KeepWarming,
     Promote,
     Discard,
+}
+
+/// Converts a decoded `Frame` (GPU or CPU) into packed 8-bit 4:2:0 bytes for `RPV_INTERP_DEBUG`.
+pub fn frame_to_yuv420_bytes(frame: &Frame) -> (Vec<u8>, u32, u32) {
+    let owned;
+    let v = match frame {
+        Frame::Gpu(g) => {
+            owned = g.download();
+            &owned
+        }
+        Frame::Cpu(c) => c,
+    };
+    let (w, h) = (v.width as usize, v.height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = Vec::with_capacity(w * h + cw * ch * 2);
+    let bd = v.format.bit_depth();
+    let max_val = ((1u32 << bd) - 1) as f32;
+    let is_16 = bd > 8;
+    let high_shift = if matches!(v.format, rpv_core::PixelFormat::P010) {
+        6u32
+    } else {
+        0u32
+    };
+    let sample = |plane: &rpv_core::Plane, x: usize, y: usize, pw: usize, ph: usize| -> u8 {
+        let sx = x.min(pw.saturating_sub(1));
+        let sy = y.min(ph.saturating_sub(1));
+        if is_16 {
+            let at = sy * plane.stride + sx * 2;
+            let raw = u16::from_le_bytes([plane.data[at], plane.data[at + 1]]) >> high_shift;
+            ((f32::from(raw) * 255.0 / max_val).round()).clamp(0.0, 255.0) as u8
+        } else {
+            plane.data[sy * plane.stride + sx]
+        }
+    };
+    let y_plane = &v.planes[0];
+    for y in 0..h {
+        for x in 0..w {
+            out.push(sample(y_plane, x, y, w, h));
+        }
+    }
+    match v.format {
+        rpv_core::PixelFormat::Nv12 | rpv_core::PixelFormat::P010 => {
+            let uv = &v.planes[1];
+            for ch_idx in 0..2 {
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let px = if is_16 {
+                            let at = y * uv.stride + (x * 2 + ch_idx) * 2;
+                            let raw = u16::from_le_bytes([uv.data[at], uv.data[at + 1]]) >> high_shift;
+                            ((f32::from(raw) * 255.0 / max_val).round()).clamp(0.0, 255.0) as u8
+                        } else {
+                            uv.data[y * uv.stride + x * 2 + ch_idx]
+                        };
+                        out.push(px);
+                    }
+                }
+            }
+        }
+        _ => {
+            let (pw, ph) = match v.format {
+                rpv_core::PixelFormat::Yuv422p
+                | rpv_core::PixelFormat::Yuv422p10
+                | rpv_core::PixelFormat::Yuv422p12 => (cw, h),
+                rpv_core::PixelFormat::Yuv440p
+                | rpv_core::PixelFormat::Yuv440p10
+                | rpv_core::PixelFormat::Yuv440p12 => (w, ch),
+                rpv_core::PixelFormat::Yuv444p
+                | rpv_core::PixelFormat::Yuv444p10
+                | rpv_core::PixelFormat::Yuv444p12
+                | rpv_core::PixelFormat::Gbrp10
+                | rpv_core::PixelFormat::Gbrp12 => (w, h),
+                _ => (cw, ch),
+            };
+            for plane_idx in 1..=2 {
+                let p = &v.planes[plane_idx];
+                for y in 0..ch {
+                    let sy = if ph == h { (y * 2).min(h - 1) } else { y };
+                    for x in 0..cw {
+                        let sx = if pw == w { (x * 2).min(w - 1) } else { x };
+                        out.push(sample(p, sx, sy, pw, ph));
+                    }
+                }
+            }
+        }
+    }
+    (out, v.width, v.height)
+}
+
+fn pick_saved_slot_for(
+    kept: [Option<Kept>; 3],
+    raw: u64,
+    exclude: &[usize],
+    allow_third: bool,
+) -> usize {
+    let limit = if allow_third { kept.len() } else { 2 };
+    if let Some(i) = (0..limit)
+        .filter(|i| !exclude.contains(i))
+        .find(|&i| kept[i].is_some_and(|k| k.raw == raw))
+    {
+        return i;
+    }
+    if let Some(i) = (0..limit)
+        .filter(|i| !exclude.contains(i))
+        .find(|&i| kept[i].is_none())
+    {
+        return i;
+    }
+    let age = |i: usize| kept[i].and_then(|k| k.shown).unwrap_or(u64::MAX);
+    (0..limit)
+        .filter(|i| !exclude.contains(i))
+        .min_by_key(|&i| age(i))
+        .unwrap_or(0)
 }
 
 fn pending_2x_action(

@@ -15,7 +15,9 @@
 use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
 use rpv_nn::{
-    CamFlow, Error, Model, NN_BUDGET, Plan, Precision, Rife, SampleProbe, download, sha256, upload,
+    ChromaLayout, Error, Model, NN_BUDGET, Plan, Precision, Rife, RifeCanvasTarget,
+    RifeFrameIn, RifeOptions, RifePanParams, RifeYuvTarget, SampleProbe, Transfer, download,
+    sha256, upload,
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -1351,11 +1353,12 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     Ok(i32::from(!all_ok))
 }
 
-/// `rife-pair --manifest <json> --input0 <f32> --input1 <f32> --size WxH [--dump <f32>] [--dump-maps <f32>]
-/// [--report <json>] [--runs W:R]`: pushes the two restored pictures (`(3, h, w)` floats) into one runner, runs
-/// the pair, writes the invented picture (`(3, h, w)` floats), with `--dump-maps` the fit and hold passes'
-/// outputs (`(16, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
-/// measured runs of every step (cache in use: one colour pass and one head per pair).
+/// `rife-pair --manifest <json> --input0 <f32> --input1 <f32> --size WxH [--fused] [--tmu] [--scale 0|1|2]
+/// [--dump <f32>] [--dump-maps <f32>] [--report <json>] [--runs W:R]`: pushes the two restored pictures
+/// (`(3, h, w)` floats) into one runner, runs the pair, writes the invented picture (`(3, h, w)` floats), with
+/// `--dump-maps` the fit and hold passes' outputs (`(16, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats)
+/// and, with `--report`, the per-step medians of `W` warm-up and `R` measured runs of every step (cache in use:
+/// one colour pass and one head per pair).
 /// `RPV_RIFE_HOLD=0` in the environment runs it without the hold pass (the hold map is then written as zeros).
 fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
@@ -1364,25 +1367,39 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let (q, f) = (gpu.queue, gpu.family);
     let fused = args.iter().any(|a| a == "--fused");
+    let tmu = args.iter().any(|a| a == "--tmu");
+    let scale: u32 = option(args, "--scale")
+        .ok()
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(0);
     let src = if fused {
         None
     } else {
-        Some(source_buffer(gpu, u64::from(w * h) * 16)?)
+        let [iw, ih] = if scale == 2 || (scale == 0 && u64::from(w) * u64::from(h) > 1920 * 1080) {
+            [w.div_ceil(2), h.div_ceil(2)]
+        } else {
+            [w, h]
+        };
+        Some(source_buffer(gpu, u64::from(iw * ih) * 16)?)
     };
-    let mut r = if fused {
+    let mut r = if fused || tmu || scale != 0 {
         Rife::new_with_options(
             owner.clone(),
             &manifest,
             &sha256(&bytes),
             [w, h],
-            None,
+            src.as_ref().map(|s| (s.1, u64::from(r_internal_px(w, h, scale)) * 16)),
             NN_BUDGET,
-            rpv_nn::RifeOptions {
+            RifeOptions {
                 hold: std::env::var_os("RPV_RIFE_HOLD").as_deref()
                     != Some(std::ffi::OsStr::new("0")),
                 keep_block4_feat: false,
-                fused_frame_in: true,
-                fused_frame_out: true,
+                fused_frame_in: fused,
+                fused_frame_out: fused,
+                tmu_input: tmu,
+                internal_scale: scale,
+                ..RifeOptions::default()
             },
         )?
     } else {
@@ -1394,7 +1411,8 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             (src.as_ref().unwrap().1, u64::from(w * h) * 16),
         )?
     };
-    let shape = [3, h as usize, w as usize];
+    let [iw, ih] = r.internal_size();
+    let shape = [3, ih as usize, iw as usize];
     if !r.hold()
         && let Some((buffer, len)) = r.buffer("hold")
     {
@@ -1403,19 +1421,51 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             .collect();
         upload(&*owner, q, f, buffer, &ones)?;
     }
-    if let Some(src_buf) = src.as_ref() {
+    let _dummy_yuv = if let Some(src_buf) = src.as_ref() {
         for (i, input) in ["--input0", "--input1"].iter().enumerate() {
             let picture = floats(std::path::Path::new(option(args, input)?))?;
-            if picture.len() != 3 * (w * h) as usize {
-                return Err(format!("{input}: {} floats, not 3 x {h} x {w}", picture.len()).into());
+            if picture.len() != 3 * (iw * ih) as usize {
+                return Err(
+                    format!("{input}: {} floats, not 3 x {ih} x {iw}", picture.len()).into(),
+                );
             }
             upload(&*owner, q, f, src_buf.1, &to_quads(&picture, shape))?;
             let (g, steps) = r.push(i == 0);
             r.run(q, f, g, steps)?;
         }
+        None
     } else {
+        let y_bytes = vec![128u8; (w * h) as usize];
+        let uv_bytes = vec![128u8; ((w.div_ceil(2)) * (h.div_ceil(2)) * 2) as usize];
+        let y_img = TestImg::create_uploaded(
+            gpu,
+            w,
+            h,
+            vk::Format::R8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &y_bytes,
+        )?;
+        let uv_img = TestImg::create_uploaded(
+            gpu,
+            w.div_ceil(2),
+            h.div_ceil(2),
+            vk::Format::R8G8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &uv_bytes,
+        )?;
+        r.set_frame_in(
+            y_img.view,
+            uv_img.view,
+            [w, h],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            false,
+            [0, 0],
+        )?;
         let _ = r.push(true);
-    }
+        Some((y_img, uv_img))
+    };
     if let Ok(path) = option(args, "--dump") {
         let (buffer, len) = r.output();
         let out = from_quads(&download(&*owner, q, f, buffer, len)?, shape, false);
@@ -1428,7 +1478,7 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     }
     if let Ok(path) = option(args, "--dump-maps") {
         // What decided where picture k shows: the fit cells then the hold texels, planar.
-        let (pw, ph) = (w.div_ceil(64) as usize * 64, h.div_ceil(64) as usize * 64);
+        let (pw, ph) = (iw.div_ceil(64) as usize * 64, ih.div_ceil(64) as usize * 64);
         let mut out = Vec::new();
         for (name, shape) in [
             ("fit", [16, ph / 8, pw / 8]),
@@ -1451,137 +1501,1794 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let (warmup, runs) = runs_arg(args, Precision::Int8)?;
         let ms = r.measure_steps(q, f, gpu.tick_mask.count_ones(), warmup, runs)?;
         let names = r.step_names();
+        let total_ms: f64 = ms.iter().sum();
+        let block_ms: f64 = names
+            .iter()
+            .zip(&ms)
+            .filter(|(n, _)| n.starts_with("input") || n.starts_with("block"))
+            .map(|(_, m)| *m)
+            .sum();
+        let alloc_bytes = r.allocated_bytes();
         let report = json!({
             "device": gpu.name,
             "size": [w, h],
+            "internal_size": [iw, ih],
+            "internal_scale": r.internal_scale(),
+            "tmu_input": r.tmu_input(),
+            "allocated_bytes": alloc_bytes,
             "warmup": warmup,
             "runs": runs,
             "counters": format!("{:?}", r.counters()),
-            "total_ms": ms.iter().sum::<f64>(),
+            "total_ms": total_ms,
+            "block0_4_ms": block_ms,
             "steps": names.iter().zip(&ms).map(|(n, m)| json!({"name": n, "ms": m})).collect::<Vec<_>>(),
         });
         std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
         println!(
-            "{} steps, {:.3} ms per pair",
+            "{} steps, {:.3} ms per pair, block0..4(t) {:.3} ms, {} MiB allocated",
             ms.len(),
-            ms.iter().sum::<f64>()
+            total_ms,
+            block_ms,
+            alloc_bytes >> 20
         );
     }
     println!("counters {:?}", r.counters());
     Ok(0)
 }
 
-/// `camflow-equal --bundle <dir> --vectors <dir> [--precision int8|fp32]`: verifies GPU `CamFlow`
-/// outputs (`flow_half`, `m_logit`, `r_logit`) against the deterministic Python reference vectors.
-fn camflow_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    let bdir = std::path::PathBuf::from(option(args, "--bundle")?);
-    let vdir = std::path::PathBuf::from(option(args, "--vectors")?);
-    let prec_opt = option(args, "--precision").ok().map(|s| match s {
-        "fp32" => Ok(Precision::Fp32),
-        "int8" => Ok(Precision::Int8),
-        _ => Err(format!("invalid --precision {s}")),
-    });
-    let prec = match prec_opt {
-        Some(Ok(p)) => Some(p),
-        Some(Err(e)) => return Err(e.into()),
-        None => None,
+fn r_internal_px(w: u32, h: u32, scale: u32) -> u32 {
+    let s = if scale == 2 || (scale == 0 && u64::from(w) * u64::from(h) > 1920 * 1080) {
+        2
+    } else {
+        1
     };
-    let index: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json"))?)?;
-    let map = index.as_object().ok_or("vectors index must be an object")?;
-    let owner: Arc<dyn DeviceOwner> = gpu.clone();
-    let (q, f) = (gpu.queue, gpu.family);
-    let mut all_ok = true;
-    for (cname, meta) in map {
-        let w = meta["w"].as_u64().ok_or("missing w")? as u32;
-        let h = meta["h"].as_u64().ok_or("missing h")? as u32;
-        let has_prev = meta["has_prev"].as_bool().unwrap_or(false);
-        let cdir = vdir.join(cname);
-        let y0 = floats(&cdir.join("ycc0.f32"))?;
-        let y1 = floats(&cdir.join("ycc1.f32"))?;
-        let pf = if has_prev {
-            Some(floats(&cdir.join("prev_flow.f32"))?)
-        } else {
-            None
-        };
-        let want_fl = floats(&cdir.join("flow_half.f32"))?;
-        let want_m = floats(&cdir.join("m_logit.f32"))?;
-        let want_r = floats(&cdir.join("r_logit.f32"))?;
-        let mut runner = CamFlow::from_dir(owner.clone(), &bdir, [w, h], NN_BUDGET, prec)?;
-        let out = runner.run_ycc_bufs(q, f, &y0, &y1, pf.as_deref())?;
-        let (fl_m, fl_x) = mean_max(&out.flow_half, &want_fl);
-        let (m_m, m_x) = mean_max(&out.m_logit, &want_m);
-        let (r_m, r_x) = mean_max(&out.r_logit, &want_r);
-        let int8_active = out.precision == Precision::Int8;
-        let (fl_mean_lim, fl_max_lim, m_mean_lim, r_mean_lim) = if int8_active {
-            (0.06, 0.40, 0.05, 0.10)
-        } else {
-            (0.25, 2.0, 0.25, 0.25)
-        };
-        let pass = fl_m <= fl_mean_lim
-            && m_m <= m_mean_lim
-            && r_m <= r_mean_lim
-            && fl_x <= fl_max_lim
-            && (!int8_active || out.generic_steps == 0);
-        all_ok &= pass;
-        println!(
-            "{cname}\tprec={:?}\tgeneric={}\tflow=({fl_m:.3e},{fl_x:.3e})\tm=({m_m:.3e},{m_x:.3e})\tr=({r_m:.3e},{r_x:.3e})\t{}",
-            out.precision,
-            out.generic_steps,
-            if pass { "pass" } else { "FAIL" }
+    w.div_ceil(s) * h.div_ceil(s)
+}
+
+struct TestImg<'a> {
+    gpu: &'a Gpu,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for TestImg<'_> {
+    fn drop(&mut self) {
+        let d = &self.gpu.device;
+        unsafe {
+            if self.view != vk::ImageView::null() {
+                d.destroy_image_view(self.view, None);
+            }
+            if self.image != vk::Image::null() {
+                d.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                d.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+fn run_cb(gpu: &Gpu, f: impl FnOnce(vk::CommandBuffer) -> Res<()>) -> Res<()> {
+    let d = &gpu.device;
+    unsafe {
+        let pool = d.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family),
+            None,
+        )?;
+        let cb = d.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1),
+        )?[0];
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        let res = (|| -> Res<()> {
+            d.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            f(cb)?;
+            d.end_command_buffer(cb)?;
+            d.queue_submit(
+                gpu.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                fence,
+            )?;
+            d.wait_for_fences(&[fence], true, u64::MAX)?;
+            Ok(())
+        })();
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+        res
+    }
+}
+
+fn staging_buf(gpu: &Gpu, bytes: u64, usage: vk::BufferUsageFlags) -> Res<Owned<'_>> {
+    let d = &gpu.device;
+    unsafe {
+        let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(usage), None)?;
+        let req = d.get_buffer_memory_requirements(buf);
+        let mem = gpu.memory();
+        let want =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let ty = (0..mem.memory_type_count)
+            .find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && mem.memory_types[i as usize].property_flags.contains(want)
+            })
+            .ok_or("no host-visible memory type")?;
+        let memory = d.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(ty),
+            None,
+        )?;
+        d.bind_buffer_memory(buf, memory, 0)?;
+        Ok(Owned(gpu, buf, memory))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_img_barrier(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+    src_access: vk::AccessFlags,
+    dst_access: vk::AccessFlags,
+) {
+    let b = vk::ImageMemoryBarrier::default()
+        .old_layout(old)
+        .new_layout(new)
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cb,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[b],
         );
     }
+}
+
+impl<'a> TestImg<'a> {
+    fn create(
+        gpu: &'a Gpu,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Res<Self> {
+        let d = &gpu.device;
+        unsafe {
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let req = d.get_image_memory_requirements(image);
+            let mem = gpu.memory();
+            let ty = (0..mem.memory_type_count)
+                .find(|&i| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && mem.memory_types[i as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .ok_or("no device-local image memory type")?;
+            let memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )?;
+            if let Err(e) = d.bind_image_memory(image, memory, 0) {
+                d.destroy_image(image, None);
+                d.free_memory(memory, None);
+                return Err(e.into());
+            }
+            let view = match d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                    return Err(e.into());
+                }
+            };
+            Ok(Self {
+                gpu,
+                image,
+                memory,
+                view,
+                width,
+                height,
+            })
+        }
+    }
+
+    fn create_uploaded(
+        gpu: &'a Gpu,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        final_layout: vk::ImageLayout,
+        data: &[u8],
+    ) -> Res<Self> {
+        let img = Self::create(gpu, width, height, format, usage | vk::ImageUsageFlags::TRANSFER_DST)?;
+        let stage = staging_buf(gpu, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let d = &gpu.device;
+        unsafe {
+            let ptr = d.map_memory(stage.2, 0, data.len() as u64, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+            d.unmap_memory(stage.2);
+        }
+        run_cb(gpu, |cb| {
+            cmd_img_barrier(
+                d,
+                cb,
+                img.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            unsafe {
+                d.cmd_copy_buffer_to_image(
+                    cb,
+                    stage.1,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            cmd_img_barrier(
+                d,
+                cb,
+                img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                final_layout,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            );
+            Ok(())
+        })?;
+        Ok(img)
+    }
+
+    fn transition(&self, old: vk::ImageLayout, new: vk::ImageLayout) -> Res<()> {
+        let d = &self.gpu.device;
+        run_cb(self.gpu, |cb| {
+            cmd_img_barrier(
+                d,
+                cb,
+                self.image,
+                old,
+                new,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::MEMORY_WRITE,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            );
+            Ok(())
+        })
+    }
+
+    fn download(&self, cur_layout: vk::ImageLayout, bytes: usize) -> Res<Vec<u8>> {
+        let d = &self.gpu.device;
+        let stage = staging_buf(self.gpu, bytes as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
+        run_cb(self.gpu, |cb| {
+            cmd_img_barrier(
+                d,
+                cb,
+                self.image,
+                cur_layout,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: self.width,
+                    height: self.height,
+                    depth: 1,
+                });
+            unsafe {
+                d.cmd_copy_image_to_buffer(
+                    cb,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    stage.1,
+                    &[region],
+                );
+            }
+            cmd_img_barrier(
+                d,
+                cb,
+                self.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                cur_layout,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            );
+            Ok(())
+        })?;
+        let mut out = vec![0u8; bytes];
+        unsafe {
+            let ptr = d.map_memory(stage.2, 0, bytes as u64, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), bytes);
+            d.unmap_memory(stage.2);
+        }
+        Ok(out)
+    }
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - exp);
+        return sign | ((m + 0x1000) >> 13) as u16;
+    } else if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = i32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x03ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut m = mant;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn srgb_to_linear(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn rgb_to_ycc709(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let cb = 0.5 + (b - y) / 1.8556;
+    let cr = 0.5 + (r - y) / 1.5748;
+    [
+        ((16.0 + 219.0 * y) / 255.0).clamp(0.0, 1.0),
+        ((128.0 + 224.0 * (cb - 0.5)) / 255.0).clamp(0.0, 1.0),
+        ((128.0 + 224.0 * (cr - 0.5)) / 255.0).clamp(0.0, 1.0),
+    ]
+}
+
+fn ycc_planar_to_rgba16f(ycc: &[f32], w: u32, h: u32) -> Vec<u8> {
+    let px = (w * h) as usize;
+    let mut out = Vec::with_capacity(px * 8);
+    for i in 0..px {
+        let y = (ycc[i] * 255.0 - 16.0) / 219.0;
+        let cb = (ycc[px + i] * 255.0 - 128.0) / 224.0;
+        let cr = (ycc[2 * px + i] * 255.0 - 128.0) / 224.0;
+        let r = srgb_to_linear(y + 1.5748 * cr);
+        let g = srgb_to_linear(y - 0.187324 * cb - 0.468124 * cr);
+        let b = srgb_to_linear(y + 1.8556 * cb);
+        out.extend_from_slice(&f32_to_f16(r).to_le_bytes());
+        out.extend_from_slice(&f32_to_f16(g).to_le_bytes());
+        out.extend_from_slice(&f32_to_f16(b).to_le_bytes());
+        out.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
+    }
+    out
+}
+
+fn synthetic_ycc(w: u32, h: u32, shift_x: f32, shift_y: f32, noise_sigma: f32) -> Vec<f32> {
+    let px = (w * h) as usize;
+    let mut out = vec![0f32; px * 3];
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15 ^ (shift_x.to_bits() as u64) << 17;
+    let mut next_gauss = || -> f32 {
+        let mut u = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as u32) as f32 + 0.5) / 16777216.0
+        };
+        let u1 = u().max(1e-6);
+        let u2 = u();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let sx = x as f32 - shift_x;
+            let sy = y as f32 - shift_y;
+            let wave1 = 0.5 + 0.5 * (sx * 0.035 + sy * 0.022).sin();
+            let wave2 = 0.5 + 0.5 * (sx * 0.018 - sy * 0.041).cos();
+            let cx = sx - w as f32 * 0.68;
+            let cy = sy - h as f32 * 0.55;
+            let disk = ((cx * cx + cy * cy).sqrt() < h as f32 * 0.18) as i32 as f32;
+            let box_hit = sx > w as f32 * 0.15
+                && sx < w as f32 * 0.45
+                && sy > h as f32 * 0.2
+                && sy < h as f32 * 0.65;
+            let mut r = 0.14 + 0.36 * wave1 + 0.18 * wave2;
+            let mut g = 0.12 + 0.30 * (sx / w as f32).clamp(0.0, 1.0) + 0.25 * wave2;
+            let mut b = 0.18 + 0.42 * (sy / h as f32).clamp(0.0, 1.0) + 0.15 * wave1;
+            if box_hit {
+                r = 0.80;
+                g = 0.28 + 0.20 * wave1;
+                b = 0.22;
+            } else if disk > 0.5 {
+                r = 0.22;
+                g = 0.72;
+                b = 0.78;
+            }
+            if noise_sigma > 0.0 {
+                let n = next_gauss() * (noise_sigma / 255.0);
+                r += n;
+                g += n;
+                b += n;
+            }
+            let ycc = rgb_to_ycc709(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+            let idx = (y * w + x) as usize;
+            out[idx] = ycc[0];
+            out[px + idx] = ycc[1];
+            out[2 * px + idx] = ycc[2];
+        }
+    }
+    out
+}
+
+fn encode_plane_u8(vals: &[f32]) -> Vec<u8> {
+    vals.iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
+}
+
+fn encode_plane_u16(vals: &[f32], bit_depth: u8, high_aligned: bool) -> Vec<u8> {
+    let max_code = ((1u32 << bit_depth) - 1) as f32;
+    let shift = if high_aligned { 16 - bit_depth } else { 0 };
+    vals.iter()
+        .flat_map(|&v| {
+            let code = (v.clamp(0.0, 1.0) * max_code).round() as u16;
+            (code << shift).to_le_bytes()
+        })
+        .collect()
+}
+
+fn rife_canvas_check(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
+    let mbytes = std::fs::read(&manifest)?;
+    let msha = sha256(&mbytes);
+    let owner: Arc<dyn DeviceOwner> = gpu.clone();
+    let (q, f) = (gpu.queue, gpu.family);
+    let quick = args.iter().any(|a| a == "--quick");
+
+    // Dedicated real-scene dump mode for Wave 1 blind visual vote.
+    if let Ok(dump_dir) = option(args, "--dump-dir") {
+        let dir = std::path::PathBuf::from(dump_dir);
+        std::fs::create_dir_all(&dir)?;
+        let [w, h] = size_arg(option(args, "--size")?)?;
+        let [cw, ch] = option(args, "--canvas")
+            .map_or(Ok([w, h]), size_arg)?;
+        let t: f32 = option(args, "--t")
+            .ok()
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or(0.5);
+        let sigma_bg: f32 = option(args, "--sigma-bg")
+            .ok()
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or(-1.0);
+        let h_cam: [f32; 6] = if let Ok(s) = option(args, "--h-cam") {
+            let vals: Vec<f32> = s.split(',').map(|x| x.parse()).collect::<std::result::Result<_, _>>()?;
+            if vals.len() != 6 {
+                return Err("--h-cam expects 6 comma-separated floats".into());
+            }
+            vals.try_into().unwrap()
+        } else {
+            [0.0; 6]
+        };
+        let f0_rgb = floats(std::path::Path::new(option(args, "--frame0")?))?;
+        let f1_rgb = floats(std::path::Path::new(option(args, "--frame1")?))?;
+        let px = (w * h) as usize;
+        if f0_rgb.len() != px * 3 || f1_rgb.len() != px * 3 {
+            return Err("frame0/frame1 must be planar/interleaved RGB float32 matching 3*W*H".into());
+        }
+        // Input files are interleaved HWC linear RGB [0, 1].
+        let make_canvas = |rgb: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(px * 8);
+            for i in 0..px {
+                out.extend_from_slice(&f32_to_f16(rgb[i * 3]).to_le_bytes());
+                out.extend_from_slice(&f32_to_f16(rgb[i * 3 + 1]).to_le_bytes());
+                out.extend_from_slice(&f32_to_f16(rgb[i * 3 + 2]).to_le_bytes());
+                out.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
+            }
+            out
+        };
+        let make_ycc = |rgb: &[f32]| -> (Vec<f32>, Vec<u8>, Vec<u8>) {
+            let mut ycc = vec![0f32; px * 3];
+            let mut y_u8 = vec![0u8; px];
+            let cw2 = w.div_ceil(2) as usize;
+            let ch2 = h.div_ceil(2) as usize;
+            let mut uv_u8 = vec![0u8; cw2 * ch2 * 2];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = y * w as usize + x;
+                    let s = rgb_to_ycc709(
+                        linear_to_srgb(rgb[i * 3]),
+                        linear_to_srgb(rgb[i * 3 + 1]),
+                        linear_to_srgb(rgb[i * 3 + 2]),
+                    );
+                    ycc[i] = s[0];
+                    ycc[px + i] = s[1];
+                    ycc[2 * px + i] = s[2];
+                    y_u8[i] = (s[0] * 255.0).round() as u8;
+                }
+            }
+            for cy in 0..ch2 {
+                for cx in 0..cw2 {
+                    let mut cb = 0.0f32;
+                    let mut cr = 0.0f32;
+                    let mut n = 0.0f32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let sx = (cx * 2 + dx).min(w as usize - 1);
+                            let sy = (cy * 2 + dy).min(h as usize - 1);
+                            let i = sy * w as usize + sx;
+                            cb += ycc[px + i];
+                            cr += ycc[2 * px + i];
+                            n += 1.0;
+                        }
+                    }
+                    uv_u8[(cy * cw2 + cx) * 2] = ((cb / n) * 255.0).round() as u8;
+                    uv_u8[(cy * cw2 + cx) * 2 + 1] = ((cr / n) * 255.0).round() as u8;
+                }
+            }
+            (ycc, y_u8, uv_u8)
+        };
+        let (ycc0, y0, uv0) = make_ycc(&f0_rgb);
+        let (ycc1, y1, uv1) = make_ycc(&f1_rgb);
+        let c0 = TestImg::create_uploaded(
+            gpu,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &make_canvas(&f0_rgb),
+        )?;
+        let c1 = TestImg::create_uploaded(
+            gpu,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &make_canvas(&f1_rgb),
+        )?;
+        let dst_img = TestImg::create(
+            gpu,
+            cw,
+            ch,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+        )?;
+        dst_img.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;
+        let yi0 = TestImg::create_uploaded(
+            gpu,
+            w,
+            h,
+            vk::Format::R8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &y0,
+        )?;
+        let uvi0 = TestImg::create_uploaded(
+            gpu,
+            w.div_ceil(2),
+            h.div_ceil(2),
+            vk::Format::R8G8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &uv0,
+        )?;
+        let yi1 = TestImg::create_uploaded(
+            gpu,
+            w,
+            h,
+            vk::Format::R8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &y1,
+        )?;
+        let uvi1 = TestImg::create_uploaded(
+            gpu,
+            w.div_ceil(2),
+            h.div_ceil(2),
+            vk::Format::R8G8_UNORM,
+            vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            &uv1,
+        )?;
+
+        let mut r = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            [w, h],
+            None,
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                fused_frame_in: true,
+                tmu_input: true,
+                canvas_only: true,
+                internal_scale: 0,
+                ..RifeOptions::default()
+            },
+        )?;
+        let internal_scale = r.internal_scale();
+        r.set_timestep_f32(0.5)?;
+        r.set_pan_params(RifePanParams {
+            h_cam,
+            sigma_bg,
+            var_b_grain: true,
+        });
+        let frame0 = RifeFrameIn {
+            planes: [yi0.view, uvi0.view, uvi0.view],
+            plane_count: 2,
+            extent: [w, h],
+            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            chroma: ChromaLayout::SemiPlanar420,
+            bit_depth: 8,
+            high_aligned: true,
+            crop: [0, 0],
+            transfer: Transfer::Sdr,
+            matrix: rpv_nn::ColorMatrix::Bt709,
+            full_range: false,
+        };
+        let frame1 = RifeFrameIn {
+            planes: [yi1.view, uvi1.view, uvi1.view],
+            plane_count: 2,
+            extent: [w, h],
+            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            chroma: ChromaLayout::SemiPlanar420,
+            bit_depth: 8,
+            high_aligned: true,
+            crop: [0, 0],
+            transfer: Transfer::Sdr,
+            matrix: rpv_nn::ColorMatrix::Bt709,
+            full_range: false,
+        };
+        r.set_frame_in_ext(&frame0)?;
+        let (g0, s0) = r.push(true);
+        r.run(q, f, g0, s0)?;
+        r.confirm(g0);
+        r.set_frame_in_ext(&frame1)?;
+        let (g1, _) = r.push(false);
+        run_cb(gpu, |cb| {
+            unsafe { r.record_detect(g1, cb)? };
+            Ok(())
+        })?;
+        r.confirm(g1);
+        run_cb(gpu, |cb| {
+            unsafe { r.record_finish_anchor(g1, cb)? };
+            Ok(())
+        })?;
+        run_cb(gpu, |cb| {
+            unsafe { r.record_instant(g1, cb, t)? };
+            Ok(())
+        })?;
+        let dump_target = |r: &mut Rife, name: &str| -> Res<()> {
+            run_cb(gpu, |cb| {
+                unsafe {
+                    r.record_final_canvas(
+                        g1,
+                        cb,
+                        &RifeCanvasTarget {
+                            canvas0: c0.view,
+                            canvas1: c1.view,
+                            target: dst_img.view,
+                            layout0: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            layout1: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            target_layout: vk::ImageLayout::GENERAL,
+                            fp16: true,
+                            canvas: [cw, ch],
+                            origin: [0, 0],
+                            output: [cw, ch],
+                            black_nits: 0.0,
+                            peak_nits: 1.0,
+                            has_b: true,
+                        },
+                    )?
+                };
+                Ok(())
+            })?;
+            let raw = dst_img.download(vk::ImageLayout::GENERAL, (cw * ch * 8) as usize)?;
+            let mut rgb_out = Vec::with_capacity((cw * ch * 3) as usize * 4);
+            for chunk in raw.as_chunks::<8>().0 {
+                let r = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let g = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+                let b = f16_to_f32(u16::from_le_bytes([chunk[4], chunk[5]]));
+                rgb_out.extend_from_slice(&r.to_le_bytes());
+                rgb_out.extend_from_slice(&g.to_le_bytes());
+                rgb_out.extend_from_slice(&b.to_le_bytes());
+            }
+            std::fs::write(dir.join(name), rgb_out)?;
+            Ok(())
+        };
+        dump_target(&mut r, "var_b.f32")?;
+        r.set_pan_params(RifePanParams {
+            h_cam,
+            sigma_bg,
+            var_b_grain: false,
+        });
+        dump_target(&mut r, "var_a.f32")?;
+        let hold_pct = if let Some((hb, hl)) = r.buffer("hold") {
+            let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
+            let held = hv
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|c| c[2] > 0.34 || c[3] > 0.32)
+                .count() as f32
+                / (hv.len() / 4).max(1) as f32;
+            held * 100.0
+        } else {
+            -1.0
+        };
+        drop(r);
+
+        // Legacy stock SSBO baseline (sigma_bg=0.0, internal_scale=1).
+        let src_s = source_buffer(gpu, u64::from(w * h) * 16)?;
+        let mut r_stock = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            [w, h],
+            Some((src_s.1, u64::from(w * h) * 16)),
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                internal_scale: 1,
+                ..RifeOptions::default()
+            },
+        )?;
+        r_stock.set_timestep_f32(t)?;
+        for (i, ycc) in [&ycc0, &ycc1].iter().enumerate() {
+            upload(&*owner, q, f, src_s.1, &to_quads(ycc, [3, h as usize, w as usize]))?;
+            let (gs, ss) = r_stock.push(i == 0);
+            r_stock.run(q, f, gs, ss)?;
+        }
+        let stock_hold_pct = if let Some((hb, hl)) = r_stock.buffer("hold") {
+            let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
+            let held = hv
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|c| c[2] > 0.34 || c[3] > 0.32)
+                .count() as f32
+                / (hv.len() / 4).max(1) as f32;
+            held * 100.0
+        } else {
+            -1.0
+        };
+        let (ob, ol) = r_stock.output();
+        let stock_ycc = from_quads(&download(&*owner, q, f, ob, ol)?, [3, h as usize, w as usize], false);
+        std::fs::write(
+            dir.join("stock_ycc.f32"),
+            stock_ycc.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        )?;
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::to_string_pretty(&json!({
+                "size": [w, h],
+                "canvas": [cw, ch],
+                "t": t,
+                "sigma_bg": sigma_bg,
+                "h_cam": h_cam,
+                "internal_scale": internal_scale,
+                "hold_pct": hold_pct,
+                "stock_hold_pct": stock_hold_pct,
+            }))?,
+        )?;
+        println!(
+            "dumped var_b.f32, var_a.f32, stock_ycc.f32 to {} (hold={hold_pct:.2}% stock_hold={stock_hold_pct:.2}%)",
+            dir.display()
+        );
+        return Ok(0);
+    }
+
+    let mut all_ok = true;
+    let mut report = serde_json::Map::new();
+
+    // 1. TMU vs SSBO parity
+    let parity_sizes: &[[u32; 2]] = if quick {
+        &[[854, 480]]
+    } else {
+        &[[854, 480], [1280, 720], [1920, 1080]]
+    };
+    let mut parity_rows = Vec::new();
+    for &[w, h] in parity_sizes {
+        let ycc0 = synthetic_ycc(w, h, 0.0, 0.0, 0.0);
+        let ycc1 = synthetic_ycc(w, h, 3.5, -1.5, 0.0);
+        let shape = [3, h as usize, w as usize];
+        let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+        let run_mode = |tmu: bool| -> Res<(Vec<f32>, f32)> {
+            let mut r = Rife::new_with_options(
+                owner.clone(),
+                &manifest,
+                &msha,
+                [w, h],
+                Some((src.1, u64::from(w * h) * 16)),
+                NN_BUDGET,
+                RifeOptions {
+                    hold: true,
+                    tmu_input: tmu,
+                    internal_scale: 1,
+                    ..RifeOptions::default()
+                },
+            )?;
+            for (i, ycc) in [&ycc0, &ycc1].iter().enumerate() {
+                upload(&*owner, q, f, src.1, &to_quads(ycc, shape))?;
+                let (g, steps) = r.push(i == 0);
+                r.run(q, f, g, steps)?;
+            }
+            let hold_pct = if let Some((hb, hl)) = r.buffer("hold") {
+                let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
+                let held = hv
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|c| c[2] > 0.34 || c[3] > 0.32)
+                    .count() as f32
+                    / (hv.len() / 4).max(1) as f32;
+                held * 100.0
+            } else {
+                0.0
+            };
+            let (ob, ol) = r.output();
+            Ok((from_quads(&download(&*owner, q, f, ob, ol)?, shape, false), hold_pct))
+        };
+        let (ssbo, _) = run_mode(false)?;
+        let (tmu, tmu_hold_pct) = run_mode(true)?;
+        let (mean, max) = mean_max(&tmu, &ssbo);
+        let (mean_lvl, max_lvl) = (mean * 255.0, max * 255.0);
+        let pass = mean_lvl.is_finite() && mean_lvl <= 0.25 && tmu_hold_pct < 5.0;
+        all_ok &= pass;
+        println!(
+            "{} parity {w}x{h}: mean_abs={mean_lvl:.4}/255 max_abs={max_lvl:.4}/255 hold={tmu_hold_pct:.2}% (gate <= 0.25, hold < 5%)",
+            if pass { "pass" } else { "FAIL" }
+        );
+        parity_rows.push(json!({"size": [w, h], "mean_abs_lvl": mean_lvl, "max_abs_lvl": max_lvl, "tmu_hold_pct": tmu_hold_pct, "pass": pass}));
+    }
+    report.insert("parity".into(), Value::Array(parity_rows));
+
+    // 2. 1080p warm timing + final_canvas timing (skipped in --quick)
+    if !quick {
+        let (w, h) = (1920u32, 1080u32);
+        let y_bytes = encode_plane_u8(&vec![0.5; (w * h) as usize]);
+        let uv_bytes = encode_plane_u8(&vec![0.5; (w / 2 * h / 2 * 2) as usize]);
+        let y_img = TestImg::create_uploaded(
+            gpu, w, h, vk::Format::R8_UNORM, vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &y_bytes,
+        )?;
+        let uv_img = TestImg::create_uploaded(
+            gpu, w / 2, h / 2, vk::Format::R8G8_UNORM, vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &uv_bytes,
+        )?;
+        let mut r = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            [w, h],
+            None,
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                fused_frame_in: true,
+                tmu_input: true,
+                canvas_only: true,
+                internal_scale: 1,
+                ..RifeOptions::default()
+            },
+        )?;
+        r.set_frame_in(y_img.view, uv_img.view, [w, h], vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, false, [0, 0])?;
+        let (g0, s0) = r.push(true);
+        r.run(q, f, g0, s0)?;
+        r.confirm(g0);
+        r.set_frame_in(y_img.view, uv_img.view, [w, h], vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, false, [0, 0])?;
+        let (g1, s1) = r.push(false);
+        r.run(q, f, g1, s1)?;
+        r.confirm(g1);
+        let (inst_samples, _) = timed(gpu, 1, 20, 100, false, &mut |cb, queries| {
+            unsafe {
+                gpu.device.cmd_write_timestamp(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    queries,
+                    0,
+                );
+                r.record_instant(g1, cb, 0.5)?;
+                gpu.device.cmd_write_timestamp(
+                    cb,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    queries,
+                    1,
+                );
+            }
+            Ok(())
+        })?;
+        let record_instant_ms = median(inst_samples.iter().map(|s| s[0]).collect());
+        let ms = r.measure_steps(q, f, gpu.tick_mask.count_ones(), 20, 100)?;
+        let names = r.step_names();
+        let total_ms: f64 = ms.iter().sum();
+        let block_steps_ms: f64 = names
+            .iter()
+            .zip(&ms)
+            .filter(|(n, _)| n.starts_with("input") || n.starts_with("block"))
+            .map(|(_, m)| *m)
+            .sum();
+        let no_coop = rpv_nn::coop_disabled();
+        let timing_pass = no_coop || record_instant_ms <= 1.70;
+        all_ok &= timing_pass;
+        println!(
+            "{} 1080p warm (coop={}): record_instant={record_instant_ms:.3} ms (gate <= 1.70 ms) steps_total={total_ms:.3} ms block0..4_steps={block_steps_ms:.3} ms alloc={} MiB",
+            if timing_pass { "pass" } else { "FAIL" },
+            !no_coop,
+            r.allocated_bytes() >> 20
+        );
+        let mut fc_rows = Vec::new();
+        for &[cw, ch] in &[[2560u32, 1440u32], [3840u32, 2160u32]] {
+            for fp16 in [true, false] {
+                let fmt = if fp16 {
+                    vk::Format::R16G16B16A16_SFLOAT
+                } else {
+                    vk::Format::R32G32B32A32_SFLOAT
+                };
+                let bpp = if fp16 { 8 } else { 16 };
+                let z = vec![0u8; (w * h * bpp) as usize];
+                let c0 = TestImg::create_uploaded(
+                    gpu, w, h, fmt, vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &z,
+                )?;
+                let c1 = TestImg::create_uploaded(
+                    gpu, w, h, fmt, vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &z,
+                )?;
+                let dst = TestImg::create(
+                    gpu, cw, ch, fmt,
+                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+                )?;
+                dst.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;
+                let (samples, _) = timed(gpu, 1, 15, 40, false, &mut |cb, queries| {
+                    unsafe {
+                        gpu.device.cmd_write_timestamp(
+                            cb,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            queries,
+                            0,
+                        );
+                        r.record_final_canvas(
+                            g1,
+                            cb,
+                            &RifeCanvasTarget {
+                                canvas0: c0.view,
+                                canvas1: c1.view,
+                                target: dst.view,
+                                layout0: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                layout1: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                target_layout: vk::ImageLayout::GENERAL,
+                                fp16,
+                                canvas: [cw, ch],
+                                origin: [0, 0],
+                                output: [cw, ch],
+                                black_nits: 0.0,
+                                peak_nits: 1.0,
+                                has_b: true,
+                            },
+                        )?;
+                        gpu.device.cmd_write_timestamp(
+                            cb,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            queries,
+                            1,
+                        );
+                    }
+                    Ok(())
+                })?;
+                let fc_ms = median(samples.iter().map(|s| s[0]).collect());
+                println!(
+                    "info final_canvas {cw}x{ch} {}: {fc_ms:.3} ms",
+                    if fp16 { "fp16" } else { "fp32" }
+                );
+                fc_rows.push(json!({"canvas": [cw, ch], "fp16": fp16, "ms": fc_ms}));
+            }
+        }
+        report.insert("timing_1080p".into(), json!({
+            "coop": !no_coop, "record_instant_ms": record_instant_ms,
+            "total_ms": total_ms, "block0_4_steps_ms": block_steps_ms,
+            "allocated_bytes": r.allocated_bytes(), "pass": timing_pass,
+            "steps": names.iter().zip(&ms).map(|(n, m)| json!({"name": n, "ms": m})).collect::<Vec<_>>(),
+            "final_canvas": fc_rows,
+        }));
+    }
+
+    // 3. 4K VRAM
+    {
+        let r4k = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            [3840, 2160],
+            None,
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                fused_frame_in: true,
+                tmu_input: true,
+                canvas_only: true,
+                internal_scale: 0,
+                ..RifeOptions::default()
+            },
+        )?;
+        let bytes = r4k.allocated_bytes();
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        let pass = r4k.internal_scale() == 2 && bytes <= 350 * 1024 * 1024;
+        all_ok &= pass;
+        println!(
+            "{} 4K VRAM: scale={} allocated={mib:.1} MiB (gate <= 350 MiB)",
+            if pass { "pass" } else { "FAIL" },
+            r4k.internal_scale()
+        );
+        report.insert("vram_4k".into(), json!({"internal_scale": r4k.internal_scale(), "allocated_bytes": bytes, "pass": pass}));
+    }
+
+    // 4. Input formats + HDR via set_frame_in_ext
+    {
+        let (w, h) = (128u32, 128u32);
+        let px = (w * h) as usize;
+        let y_vals = vec![0.6f32; px];
+        let u_vals = vec![0.45f32; px];
+        let v_vals = vec![0.58f32; px];
+        let uv_inter: Vec<f32> = u_vals[..px / 4]
+            .iter()
+            .zip(&v_vals[..px / 4])
+            .flat_map(|(&u, &v)| [u, v])
+            .collect();
+        let uv422_p = vec![0.5f32; (w / 2 * h) as usize];
+        let mut r = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            [w, h],
+            None,
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                fused_frame_in: true,
+                tmu_input: true,
+                canvas_only: true,
+                internal_scale: 1,
+                ..RifeOptions::default()
+            },
+        )?;
+        let cases: Vec<(&str, ChromaLayout, u8, bool, Transfer, u8)> = vec![
+            ("nv12_8b", ChromaLayout::SemiPlanar420, 8, true, Transfer::Sdr, 2),
+            ("p010_10b_hi", ChromaLayout::SemiPlanar420, 10, true, Transfer::Sdr, 2),
+            ("i420_8b", ChromaLayout::Planar420, 8, true, Transfer::Sdr, 3),
+            ("i420_10b_lo", ChromaLayout::Planar420, 10, false, Transfer::Sdr, 3),
+            ("i420_12b_lo", ChromaLayout::Planar420, 12, false, Transfer::Sdr, 3),
+            ("i422_8b", ChromaLayout::Planar422, 8, true, Transfer::Sdr, 3),
+            ("i422_10b_lo", ChromaLayout::Planar422, 10, false, Transfer::Sdr, 3),
+            ("i444_8b", ChromaLayout::Planar444, 8, true, Transfer::Sdr, 3),
+            ("i444_10b_lo", ChromaLayout::Planar444, 10, false, Transfer::Sdr, 3),
+            ("gbr_8b", ChromaLayout::Gbr, 8, true, Transfer::Sdr, 3),
+            ("hdr_pq_10b_hi", ChromaLayout::SemiPlanar420, 10, true, Transfer::Pq, 2),
+            ("hdr_hlg_10b_hi", ChromaLayout::SemiPlanar420, 10, true, Transfer::Hlg, 2),
+        ];
+        let mut fmt_rows = Vec::new();
+        for (fmt_idx, (name, chroma, bd, hi, tr, pc)) in cases.into_iter().enumerate() {
+            let (cw, ch) = match chroma {
+                ChromaLayout::SemiPlanar420 | ChromaLayout::Planar420 => (w / 2, h / 2),
+                ChromaLayout::Planar422 | ChromaLayout::SemiPlanar422 => (w / 2, h),
+                _ => (w, h),
+            };
+            let is_16 = bd > 8;
+            let fmt1 = if is_16 { vk::Format::R16_UNORM } else { vk::Format::R8_UNORM };
+            let fmt2 = if is_16 { vk::Format::R16G16_UNORM } else { vk::Format::R8G8_UNORM };
+            let enc1 = |vals: &[f32]| if is_16 { encode_plane_u16(vals, bd, hi) } else { encode_plane_u8(vals) };
+            let p0 = TestImg::create_uploaded(gpu, w, h, fmt1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(&y_vals))?;
+            let p1 = if pc == 2 {
+                TestImg::create_uploaded(gpu, cw, ch, fmt2, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(&uv_inter))?
+            } else {
+                let slice = if matches!(chroma, ChromaLayout::Planar422) { &uv422_p[..] } else { &u_vals[..(cw * ch) as usize] };
+                TestImg::create_uploaded(gpu, cw, ch, fmt1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(slice))?
+            };
+            let p2 = if pc == 3 {
+                let slice = if matches!(chroma, ChromaLayout::Planar422) { &uv422_p[..] } else { &v_vals[..(cw * ch) as usize] };
+                Some(TestImg::create_uploaded(gpu, cw, ch, fmt1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc1(slice))?)
+            } else {
+                None
+            };
+            let frame = RifeFrameIn {
+                planes: [p0.view, p1.view, p2.as_ref().map_or(vk::ImageView::null(), |x| x.view)],
+                plane_count: pc,
+                extent: [w, h],
+                layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                chroma,
+                bit_depth: bd,
+                high_aligned: hi,
+                crop: [0, 0],
+                transfer: tr,
+                matrix: rpv_nn::ColorMatrix::Bt709,
+                full_range: false,
+            };
+            r.set_frame_in_ext(&frame)?;
+            let (g, _) = r.push(true);
+            r.run(q, f, g, 0..1)?;
+            let rgb_name = if fmt_idx % 2 == 0 { "rgb1" } else { "rgb0" };
+            let (rb, rl) = r.buffer(rgb_name).ok_or("no rgb buffer")?;
+            let vals = bytes_f32(&download(&*owner, q, f, rb, rl)?);
+            let mean = vals
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| (c[0] + c[1] + c[2]) / 3.0)
+                .sum::<f32>()
+                / (px as f32);
+            let finite = vals.iter().all(|x| x.is_finite());
+            let pass = finite && mean > 0.05 && mean < 0.99;
+            all_ok &= pass;
+            println!("{} format {name}: mean_rgb={mean:.3} finite={finite}", if pass { "pass" } else { "FAIL" });
+            fmt_rows.push(json!({"name": name, "mean_rgb": mean, "finite": finite, "pass": pass}));
+        }
+        report.insert("formats".into(), Value::Array(fmt_rows));
+    }
+
+    // 5. final_yuv zero-RGB-roundtrip
+    {
+        let (w, h) = (128u32, 128u32);
+        let px = (w * h) as usize;
+        let y0 = vec![0.5f32; px];
+        let u0 = vec![0.45f32; px / 4];
+        let v0 = vec![0.55f32; px / 4];
+        let uv0: Vec<f32> = u0.iter().zip(&v0).flat_map(|(&u, &v)| [u, v]).collect();
+        let mut r = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            [w, h],
+            None,
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                fused_frame_in: true,
+                fused_frame_out: true,
+                tmu_input: true,
+                canvas_only: false,
+                internal_scale: 1,
+                ..RifeOptions::default()
+            },
+        )?;
+        let mut yuv_rows = Vec::new();
+        for (name, chroma, bd, dst_ten) in [
+            ("sp420_8b", ChromaLayout::SemiPlanar420, 8u8, false),
+            ("sp420_10b", ChromaLayout::SemiPlanar420, 10u8, true),
+            ("p420_8b", ChromaLayout::Planar420, 8u8, false),
+        ] {
+            let is_16 = bd > 8;
+            let f1 = if is_16 { vk::Format::R16_UNORM } else { vk::Format::R8_UNORM };
+            let f2 = if is_16 { vk::Format::R16G16_UNORM } else { vk::Format::R8G8_UNORM };
+            let enc = |v: &[f32]| if is_16 { encode_plane_u16(v, bd, true) } else { encode_plane_u8(v) };
+            let py = TestImg::create_uploaded(gpu, w, h, f1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&y0))?;
+            let (pc, pu, pv) = if chroma == ChromaLayout::SemiPlanar420 {
+                (2u8, TestImg::create_uploaded(gpu, w / 2, h / 2, f2, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&uv0))?, None)
+            } else {
+                (3u8, TestImg::create_uploaded(gpu, w / 2, h / 2, f1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&u0))?, Some(TestImg::create_uploaded(gpu, w / 2, h / 2, f1, vk::ImageUsageFlags::SAMPLED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &enc(&v0))?))
+            };
+            let pv_view = pv.as_ref().map_or(vk::ImageView::null(), |x| x.view);
+            let fin = RifeFrameIn {
+                planes: [py.view, pu.view, pv_view],
+                plane_count: pc,
+                extent: [w, h],
+                layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                chroma,
+                bit_depth: bd,
+                high_aligned: true,
+                crop: [0, 0],
+                transfer: Transfer::Sdr,
+                matrix: rpv_nn::ColorMatrix::Bt709,
+                full_range: false,
+            };
+            r.set_frame_in_ext(&fin)?;
+            let (g0, s0) = r.push(true);
+            r.run(q, f, g0, s0)?;
+            r.confirm(g0);
+            r.set_frame_in_ext(&fin)?;
+            let (g1, _) = r.push(false);
+            run_cb(gpu, |cb| {
+                unsafe {
+                    r.record_detect(g1, cb)?;
+                }
+                Ok(())
+            })?;
+            r.confirm(g1);
+            run_cb(gpu, |cb| {
+                unsafe {
+                    r.record_finish_anchor(g1, cb)?;
+                    r.record_final_yuv(
+                        g1,
+                        cb,
+                        &RifeYuvTarget {
+                            planes0: [py.view, pu.view, pv_view],
+                            planes1: [py.view, pu.view, pv_view],
+                            plane_count: pc,
+                            extent: [w, h],
+                            layout0: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            layout1: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            chroma,
+                            src_bit_depth: bd,
+                            src_high_aligned: true,
+                            dst_ten,
+                            crop: [0, 0],
+                            has_b: true,
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            let (ob, ol) = r.output();
+            let raw = download(&*owner, q, f, ob, ol)?;
+            let (uv_off, expected_len) = rpv_nn::FrameOut::layout([w, h], dst_ten);
+            let uv_off = uv_off as usize;
+            let nonzero = raw[..uv_off].iter().any(|&b| b != 0);
+            let mean_y = if dst_ten {
+                raw[..uv_off]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| (u16::from_le_bytes(*c) >> 6) as f64 / 1020.0)
+                    .sum::<f64>()
+                    / px as f64
+            } else {
+                raw[..uv_off].iter().map(|&b| f64::from(b) / 255.0).sum::<f64>() / px as f64
+            };
+            let pass = ol >= expected_len && nonzero && (mean_y - 0.5).abs() < 0.08;
+            all_ok &= pass;
+            println!("{} final_yuv {name}: mean_y={mean_y:.3} len={ol}", if pass { "pass" } else { "FAIL" });
+            yuv_rows.push(json!({"name": name, "mean_y": mean_y, "len": ol, "pass": pass}));
+        }
+        report.insert("final_yuv".into(), Value::Array(yuv_rows));
+    }
+
+    // 6. Pan-aware bad_fit (hold_wgsl)
+    {
+        let (w, h) = (640u32, 384u32);
+        let ycc0 = synthetic_ycc(w, h, 0.0, 0.0, 3.5);
+        let ycc1 = synthetic_ycc(w, h, 4.0, 2.0, 3.5);
+        let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+        let measure_hold = |sigma_bg: f32| -> Res<f32> {
+            let mut r = Rife::new_with_options(
+                owner.clone(),
+                &manifest,
+                &msha,
+                [w, h],
+                Some((src.1, u64::from(w * h) * 16)),
+                NN_BUDGET,
+                RifeOptions {
+                    hold: true,
+                    internal_scale: 1,
+                    ..RifeOptions::default()
+                },
+            )?;
+            r.set_pan_params(RifePanParams {
+                h_cam: [0.0, 0.0, 4.0, 0.0, 0.0, 2.0],
+                sigma_bg,
+                var_b_grain: true,
+            });
+            for (i, ycc) in [&ycc0, &ycc1].iter().enumerate() {
+                upload(&*owner, q, f, src.1, &to_quads(ycc, [3, h as usize, w as usize]))?;
+                let (g, s) = r.push(i == 0);
+                r.run(q, f, g, s)?;
+            }
+            let (hb, hl) = r.buffer("hold").ok_or("no hold buffer")?;
+            let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
+            let held = hv
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|c| c[2] > 0.34 || c[3] > 0.32)
+                .count() as f32
+                / (hv.len() / 4).max(1) as f32;
+            Ok(held)
+        };
+        let h_leg = measure_hold(0.0)?;
+        let h_exp = measure_hold(10.0)?;
+        let h_auto = measure_hold(-1.0)?;
+        // Scene-cut protection: auto_sigma must never suppress a genuine inverted-frame cut.
+        let ycc_clean = synthetic_ycc(w, h, 0.0, 0.0, 0.0);
+        let ycc_cut: Vec<f32> = ycc_clean.iter().map(|&v| 1.0 - v).collect();
+        let cut_auto = {
+            let mut r = Rife::new_with_options(
+                owner.clone(),
+                &manifest,
+                &msha,
+                [w, h],
+                Some((src.1, u64::from(w * h) * 16)),
+                NN_BUDGET,
+                RifeOptions {
+                    hold: true,
+                    internal_scale: 1,
+                    ..RifeOptions::default()
+                },
+            )?;
+            r.set_pan_params(RifePanParams {
+                h_cam: [0.0; 6],
+                sigma_bg: -1.0,
+                var_b_grain: true,
+            });
+            for (i, ycc) in [&ycc_clean, &ycc_cut].iter().enumerate() {
+                upload(&*owner, q, f, src.1, &to_quads(ycc, [3, h as usize, w as usize]))?;
+                let (g, s) = r.push(i == 0);
+                r.run(q, f, g, s)?;
+            }
+            let (hb, hl) = r.buffer("hold").ok_or("no hold buffer")?;
+            let hv = bytes_f32(&download(&*owner, q, f, hb, hl)?);
+            hv.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|c| c[2] > 0.34 || c[3] > 0.32)
+                .count() as f32
+                / (hv.len() / 4).max(1) as f32
+        };
+        let pass = h_leg > 0.10 && h_exp < 0.01 && h_auto < 0.01 && cut_auto > 0.50;
+        all_ok &= pass;
+        println!(
+            "{} bad_fit pan (noise_sigma=3.5, sigma_bg=10.0): legacy={:.2}% explicit={:.2}% auto={:.2}% cut_auto={:.2}% (gate: legacy > 10%, exp/auto < 1.00%, cut_auto > 50%)",
+            if pass { "pass" } else { "FAIL" },
+            h_leg * 100.0,
+            h_exp * 100.0,
+            h_auto * 100.0,
+            cut_auto * 100.0
+        );
+        report.insert(
+            "bad_fit".into(),
+            json!({"legacy_pct": h_leg * 100.0, "explicit_pct": h_exp * 100.0, "auto_pct": h_auto * 100.0, "cut_auto_pct": cut_auto * 100.0, "pass": pass}),
+        );
+    }
+
+    // 7. Reusable phases + letterbox black_nits
+    {
+        let (w, h) = (640u32, 384u32);
+        let (cw, ch) = (768u32, 512u32);
+        let (ox, oy) = (64u32, 64u32);
+        let black_nits = 0.015f32;
+        let ycc0 = synthetic_ycc(w, h, 0.0, 0.0, 0.0);
+        let ycc1 = synthetic_ycc(w, h, 5.0, -2.0, 0.0);
+        let c0 = TestImg::create_uploaded(
+            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &ycc_planar_to_rgba16f(&ycc0, w, h),
+        )?;
+        let c1 = TestImg::create_uploaded(
+            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &ycc_planar_to_rgba16f(&ycc1, w, h),
+        )?;
+        let dst = TestImg::create(
+            gpu, cw, ch, vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+        )?;
+        dst.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;
+        let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+        let mut r = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            [w, h],
+            Some((src.1, u64::from(w * h) * 16)),
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                tmu_input: true,
+                canvas_only: true,
+                internal_scale: 1,
+                ..RifeOptions::default()
+            },
+        )?;
+        upload(&*owner, q, f, src.1, &to_quads(&ycc0, [3, h as usize, w as usize]))?;
+        let (g0, s0) = r.push(true);
+        r.run(q, f, g0, s0)?;
+        r.confirm(g0);
+        upload(&*owner, q, f, src.1, &to_quads(&ycc1, [3, h as usize, w as usize]))?;
+        let (g1, _) = r.push(false);
+        run_cb(gpu, |cb| {
+            unsafe { r.record_detect(g1, cb)? };
+            Ok(())
+        })?;
+        r.confirm(g1);
+        run_cb(gpu, |cb| {
+            unsafe { r.record_finish_anchor(g1, cb)? };
+            Ok(())
+        })?;
+        let (cfb, cfl) = r.coarse_flow_buffer().ok_or("no coarse_flow_buffer")?;
+        let coarse = bytes_f32(&download(&*owner, q, f, cfb, cfl)?);
+        let coarse_ok = coarse.iter().all(|x| x.is_finite()) && coarse.iter().any(|&x| x.abs() > 1e-3);
+        let (fb, fl) = r.buffer("fit").ok_or("no fit")?;
+        let (hb, hl) = r.buffer("hold").ok_or("no hold")?;
+        let fit_before = download(&*owner, q, f, fb, fl)?;
+        let hold_before = download(&*owner, q, f, hb, hl)?;
+        for t in [1.0 / 7.0, 3.0 / 7.0, 5.0 / 7.0, 6.0 / 7.0] {
+            run_cb(gpu, |cb| {
+                unsafe {
+                    r.record_instant(g1, cb, t)?;
+                    r.record_final_canvas(
+                        g1,
+                        cb,
+                        &RifeCanvasTarget {
+                            canvas0: c0.view,
+                            canvas1: c1.view,
+                            target: dst.view,
+                            layout0: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            layout1: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            target_layout: vk::ImageLayout::GENERAL,
+                            fp16: true,
+                            canvas: [cw, ch],
+                            origin: [ox, oy],
+                            output: [w, h],
+                            black_nits,
+                            peak_nits: 1.0,
+                            has_b: true,
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        let fit_after = download(&*owner, q, f, fb, fl)?;
+        let hold_after = download(&*owner, q, f, hb, hl)?;
+        let immutable = fit_before == fit_after && hold_before == hold_after;
+        let out_bytes = dst.download(vk::ImageLayout::GENERAL, (cw * ch * 8) as usize)?;
+        let out_px = out_bytes.as_chunks::<8>().0;
+        let mut lb_err = 0.0f32;
+        let mut inside_nz = false;
+        for y in 0..ch {
+            for x in 0..cw {
+                let c = out_px[(y * cw + x) as usize];
+                let rv = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                let gv = f16_to_f32(u16::from_le_bytes([c[2], c[3]]));
+                let bv = f16_to_f32(u16::from_le_bytes([c[4], c[5]]));
+                if x < ox || y < oy || x >= ox + w || y >= oy + h {
+                    lb_err = lb_err
+                        .max((rv - black_nits).abs())
+                        .max((gv - black_nits).abs())
+                        .max((bv - black_nits).abs());
+                } else if rv > 0.05 || gv > 0.05 || bv > 0.05 {
+                    inside_nz = true;
+                }
+            }
+        }
+        // Linear scale-invariance check: 203.0 nits vs 1.0 nits
+        let scale_nits = 203.0f32;
+        let scale_rgba16f = |raw: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(raw.len());
+            for px in raw.as_chunks::<8>().0 {
+                for ch in 0..3 {
+                    let v = f16_to_f32(u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]));
+                    out.extend_from_slice(&f32_to_f16(v * scale_nits).to_le_bytes());
+                }
+                out.extend_from_slice(&px[6..8]);
+            }
+            out
+        };
+        let c0_raw = ycc_planar_to_rgba16f(&ycc0, w, h);
+        let c1_raw = ycc_planar_to_rgba16f(&ycc1, w, h);
+        let c0_203 = TestImg::create_uploaded(
+            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &scale_rgba16f(&c0_raw),
+        )?;
+        let c1_203 = TestImg::create_uploaded(
+            gpu, w, h, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::SAMPLED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, &scale_rgba16f(&c1_raw),
+        )?;
+        let dst_203 = TestImg::create(
+            gpu, cw, ch, vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+        )?;
+        dst_203.transition(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)?;
+        run_cb(gpu, |cb| {
+            unsafe {
+                r.record_final_canvas(
+                    g1,
+                    cb,
+                    &RifeCanvasTarget {
+                        canvas0: c0_203.view,
+                        canvas1: c1_203.view,
+                        target: dst_203.view,
+                        layout0: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        layout1: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        target_layout: vk::ImageLayout::GENERAL,
+                        fp16: true,
+                        canvas: [cw, ch],
+                        origin: [ox, oy],
+                        output: [w, h],
+                        black_nits: black_nits * scale_nits,
+                        peak_nits: scale_nits,
+                        has_b: true,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        let out_203_bytes = dst_203.download(vk::ImageLayout::GENERAL, (cw * ch * 8) as usize)?;
+        let out_203_px = out_203_bytes.as_chunks::<8>().0;
+        let mut scale_err = 0.0f32;
+        for (a, b) in out_px.iter().zip(out_203_px.iter()) {
+            for ch in 0..3 {
+                let va = f16_to_f32(u16::from_le_bytes([a[ch * 2], a[ch * 2 + 1]]));
+                let vb = f16_to_f32(u16::from_le_bytes([b[ch * 2], b[ch * 2 + 1]])) / scale_nits;
+                scale_err = scale_err.max((va - vb).abs());
+            }
+        }
+        let pass = coarse_ok
+            && immutable
+            && inside_nz
+            && lb_err <= 1e-3
+            && scale_err <= 2e-3
+            && r.counters().pairs == 1;
+        all_ok &= pass;
+        println!(
+            "{} phases+letterbox: coarse_ok={coarse_ok} immutable={immutable} inside_nz={inside_nz} lb_err={lb_err:.6} scale203_err={scale_err:.6} pairs={}",
+            if pass { "pass" } else { "FAIL" },
+            r.counters().pairs
+        );
+        report.insert(
+            "phases".into(),
+            json!({"coarse_ok": coarse_ok, "immutable": immutable, "inside_nz": inside_nz, "lb_err": lb_err, "scale203_err": scale_err, "pairs": r.counters().pairs, "pass": pass}),
+        );
+    }
+
     let findings = FINDINGS.load(Ordering::Relaxed);
     if gpu.debug.is_some() {
         println!("validation findings: {findings}");
         all_ok &= findings == 0;
     }
+    report.insert("validation_findings".into(), json!(findings));
+    report.insert("all_pass".into(), json!(all_ok));
+    if let Ok(path) = option(args, "--report") {
+        std::fs::write(path, serde_json::to_string_pretty(&Value::Object(report))?)?;
+    }
+    println!("{}", if all_ok { "all pass" } else { "FAILED" });
     Ok(i32::from(!all_ok))
 }
 
-/// `camflow-time [--bundle <dir>] [--size WxH] [--runs W:R]`: hot incremental CamFlow pair timing.
-fn camflow_time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    let [w, h] = match option(args, "--size") {
-        Ok(s) => {
-            let (ws, hs) = s.split_once('x').ok_or("size must be WxH")?;
-            [ws.parse()?, hs.parse()?]
+/// `rife-detect-dump --manifest <rife426.json> --batch <batch.tsv>`: runs `Rife::record_detect`
+/// (`extract_s8_flow`) on batches of packed RGB u8 frame pairs grouped by `(w, h)`, reusing the
+/// prior frame's `head` features on contiguous pairs. Writes `[iw, ih, gw, gh]` + raw f32 cells.
+fn rife_detect_dump(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    use std::collections::BTreeMap;
+    let mpath = std::path::PathBuf::from(option(args, "--manifest")?);
+    let bpath = std::path::PathBuf::from(option(args, "--batch")?);
+    let manifest = std::fs::read(&mpath)?;
+    let msha = sha256(&manifest);
+    let batch_txt = std::fs::read_to_string(&bpath)?;
+
+    struct Row {
+        out: String,
+        rgb0: String,
+        rgb1: String,
+    }
+    let mut groups: BTreeMap<(u32, u32), Vec<Row>> = BTreeMap::new();
+    for line in batch_txt.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
-        Err(_) => [1920, 1080],
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 5 {
+            return Err(format!("bad batch line: {line}").into());
+        }
+        let w: u32 = cols[1].parse()?;
+        let h: u32 = cols[2].parse()?;
+        groups.entry((w, h)).or_default().push(Row {
+            out: cols[0].to_owned(),
+            rgb0: cols[3].to_owned(),
+            rgb1: cols[4].to_owned(),
+        });
+    }
+
+    let rgb_to_ycc_quads = |path: &str, w: u32, h: u32| -> Res<Vec<u8>> {
+        let raw = std::fs::read(path)?;
+        let n = (w as usize) * (h as usize);
+        if raw.len() != n * 3 {
+            return Err(format!(
+                "rgb size mismatch for {path}: got {} expected {}",
+                raw.len(),
+                n * 3
+            )
+            .into());
+        }
+        let mut out = vec![0u8; n * 16];
+        for i in 0..n {
+            let r = f32::from(raw[i * 3]) * (1.0 / 255.0);
+            let g = f32::from(raw[i * 3 + 1]) * (1.0 / 255.0);
+            let b = f32::from(raw[i * 3 + 2]) * (1.0 / 255.0);
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let cb = (b - y) * (1.0 / 1.8556);
+            let cr = (r - y) * (1.0 / 1.5748);
+            let q = [
+                (16.0 + 219.0 * y) * (1.0 / 255.0),
+                (128.0 + 224.0 * cb) * (1.0 / 255.0),
+                (128.0 + 224.0 * cr) * (1.0 / 255.0),
+                0.0f32,
+            ];
+            let dst = &mut out[i * 16..(i + 1) * 16];
+            for (c, &v) in q.iter().enumerate() {
+                dst[c * 4..(c + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        Ok(out)
     };
-    let (warmup, runs) = match option(args, "--runs") {
-        Ok(_) => runs_arg(args, Precision::Int8)?,
-        Err(_) => (50, 200),
-    };
+
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
-    let mut runner = match option(args, "--bundle") {
-        Ok(b) => CamFlow::from_dir(owner, &std::path::PathBuf::from(b), [w, h], NN_BUDGET, None)?,
-        Err(_) => CamFlow::new(owner, [w, h], NN_BUDGET)?,
-    };
-    let rep = runner.measure_pair_breakdown(
-        gpu.queue,
-        gpu.family,
-        gpu.tick_mask.count_ones(),
-        warmup,
-        runs,
-    )?;
-    println!(
-        "CamFlow {w}x{h} (scale={}, prec={:?}, generic={}, allocated={} MiB): hot incremental median={:.3} ms, after 2s idle={:.3} ms ({warmup}:{runs} runs)",
-        runner.cam_scale(),
-        runner.precision(),
-        runner.generic_steps(),
-        runner.allocated_bytes() >> 20,
-        rep.hot_median_ms,
-        rep.after_idle_ms,
-    );
-    for (name, ms) in &rep.stages {
-        println!("  {name:<20} {ms:.3} ms");
-    }
-    let findings = FINDINGS.load(Ordering::Relaxed);
-    if gpu.debug.is_some() {
-        println!("validation findings: {findings}");
-        if findings != 0 {
-            return Ok(1);
+    let (q, f) = (gpu.queue, gpu.family);
+    let mut total_pairs = 0usize;
+    for ((w, h), rows) in groups {
+        let src = source_buffer(gpu, u64::from(w * h) * 16)?;
+        let mut r = Rife::new_with_options(
+            owner.clone(),
+            &mpath,
+            &msha,
+            [w, h],
+            Some((src.1, u64::from(w * h) * 16)),
+            NN_BUDGET,
+            RifeOptions {
+                hold: false,
+                tmu_input: true,
+                canvas_only: true,
+                internal_scale: 1,
+                ..RifeOptions::default()
+            },
+        )?;
+        let [gw, gh] = r.coarse_flow_size();
+        let (cfb, cfl) = r.coarse_flow_buffer().ok_or("no coarse_flow_buffer")?;
+        let mut last_rgb1: Option<String> = None;
+        for row in rows {
+            if last_rgb1.as_deref() != Some(row.rgb0.as_str()) {
+                let q0 = rgb_to_ycc_quads(&row.rgb0, w, h)?;
+                upload(&*owner, q, f, src.1, &q0)?;
+                let (g0, s0) = r.push(true);
+                r.run(q, f, g0, s0)?;
+                r.confirm(g0);
+            }
+            let q1 = rgb_to_ycc_quads(&row.rgb1, w, h)?;
+            upload(&*owner, q, f, src.1, &q1)?;
+            let (g1, _) = r.push(false);
+            run_cb(gpu, |cb| {
+                unsafe { r.record_detect(g1, cb)? };
+                Ok(())
+            })?;
+            r.confirm(g1);
+            last_rgb1 = Some(row.rgb1.clone());
+            let raw = download(&*owner, q, f, cfb, cfl)?;
+            if let Some(parent) = std::path::Path::new(&row.out).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut blob = Vec::with_capacity(16 + raw.len());
+            blob.extend_from_slice(&w.to_le_bytes());
+            blob.extend_from_slice(&h.to_le_bytes());
+            blob.extend_from_slice(&gw.to_le_bytes());
+            blob.extend_from_slice(&gh.to_le_bytes());
+            blob.extend_from_slice(&raw);
+            std::fs::write(&row.out, &blob)?;
+            total_pairs += 1;
         }
+        drop(r);
+        drop(src);
+        eprintln!("rife-detect-dump: finished {w}x{h} (total={total_pairs})");
     }
+    println!("rife-detect-dump: dumped {total_pairs} pairs");
     Ok(0)
 }
 
@@ -1600,8 +3307,8 @@ fn main() {
             "bundle" => bundle(&args, &gpu),
             "rife-equal" => rife_equal(&args, &gpu),
             "rife-pair" => rife_pair(&args, &gpu),
-            "camflow-equal" => camflow_equal(&args, &gpu),
-            "camflow-time" => camflow_time(&args, &gpu),
+            "rife-canvas-check" => rife_canvas_check(&args, &gpu),
+            "rife-detect-dump" => rife_detect_dump(&args, &gpu),
             other => Err(format!("unknown command {other}").into()),
         }
     })()
