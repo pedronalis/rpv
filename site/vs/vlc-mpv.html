@@ -160,7 +160,7 @@
 
       <section>
         <h2>Install rpv and verify the signature</h2>
-        <p>Download the 42.7 MiB Windows installer, 37.6 MiB zip, or 38.9 MiB Linux AppImage from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">latest release</a> and verify <code>SHA256SUMS.txt</code> with Ed25519:</p>
+        <p>Download the 39.7 MiB Windows installer, 34.6 MiB zip, or 35.9 MiB Linux AppImage from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">latest release</a> and verify <code>SHA256SUMS.txt</code> with Ed25519:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
         <p>Detailed comparisons: <a href="anime4k.html">rpv vs mpv + Anime4K</a>, <a href="svp.html">rpv vs SVP</a>, <a href="lossless-scaling.html">rpv vs Lossless Scaling</a>, and <a href="madvr.html">rpv vs madVR</a>. Guide: <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor</a>. Engineering notes: <a href="../blog/psnr-and-gpu-clocks.html">Why PSNR lied on 2x anime restoration</a>.</p>

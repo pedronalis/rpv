@@ -19,7 +19,7 @@
 
 O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem em 2x com uma rede que a gente mesmo treinou. O modo Câmera (`RIFE-Canvas` sobre RIFE 4.26, 1,63 ms aquecido por instante interpolado em 1080p) faz a interpolação de quadros só nas panorâmicas, e no anime o desenho continua trocando no tempo dele.
 
-É um instalador de 42,7 MiB para Windows 10/11 ou um AppImage de 38,9 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/tag/v0.5.0) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
+É um instalador de 39,7 MiB para Windows 10/11 ou um AppImage de 35,9 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/tag/v0.5.0) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
 
 ## Baixar e ver funcionando
 
@@ -101,7 +101,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (42,7 MiB) e abra. Na página da versão também tem um zip portátil de 37,6 MiB, ou instale via Scoop:
+**Windows:** baixe o `rpv-setup.exe` (39,7 MiB) e abra. Na página da versão também tem um zip portátil de 34,6 MiB, ou instale via Scoop:
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
@@ -112,7 +112,7 @@ Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa n
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` (38,9 MiB):
+**Linux:** baixe o `rpv-x86_64.AppImage` (35,9 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage

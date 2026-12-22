@@ -146,7 +146,7 @@
             <tr><td>Frame generation</td><td>Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26, 1.63 ms warm per instant at 1080p, adaptive stride up to 165 Hz, smooths pans only) and Full mode (RIFE 4.26, anime)</td><td>LSFG 3.1 (X2, X3, X4 multipliers, Adaptive mode, Flow Scale)</td></tr>
             <tr><td>Subtitle handling</td><td>Rendered after interpolation as separate GPU overlays (ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB)</td><td>Captured inside the player window, so frame generation can affect static text or HUD</td></tr>
             <tr><td>HDR handling</td><td>Static BT.2390 IPT HDR-to-SDR tone mapping built in</td><td>WGC/DXGI capture-dependent HDR support on Windows 11</td></tr>
-            <tr><td>Download size</td><td>42.7 MiB installer, 37.6 MiB zip, 38.9 MiB AppImage</td><td>Distributed via Steam</td></tr>
+            <tr><td>Download size</td><td>39.7 MiB installer, 34.6 MiB zip, 35.9 MiB AppImage</td><td>Distributed via Steam</td></tr>
           </tbody>
         </table></div>
         <p class="note">Lossless Scaling pricing, LSFG 3.1 features (Adaptive mode, Flow Scale, X2/X3/X4), and Windows/Linux support verified against Steam and losslessscaling.com documentation in December 2026. No side-by-side frame capture against Lossless Scaling's runtime has been published here; compare both directly on the same panning anime scene.</p>
@@ -161,7 +161,7 @@
 
       <section>
         <h2>Install rpv and verify the signature</h2>
-        <p>Download the 42.7 MiB Windows installer (<code>rpv-setup.exe</code>), 37.6 MiB portable zip, or 38.9 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">latest GitHub release</a>. Every release signs <code>SHA256SUMS.txt</code> with Ed25519:</p>
+        <p>Download the 39.7 MiB Windows installer (<code>rpv-setup.exe</code>), 34.6 MiB portable zip, or 35.9 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">latest GitHub release</a>. Every release signs <code>SHA256SUMS.txt</code> with Ed25519:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
         <p>See the <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor guide</a>, or compare rpv with <a href="svp.html">SVP</a>, <a href="anime4k.html">mpv + Anime4K</a>, <a href="madvr.html">madVR</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>.</p>

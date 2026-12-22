@@ -19,7 +19,7 @@
 
 rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い DVD のリッピング）を再生し、圧縮で傷んだ画質をグラフィックカードできれいにします。ブロックノイズ、バンディング、リンギングを取り除き、グレインは残します。アニメではさらに、私たちが自分で学習させたネットワークで、画面を 2 倍のサイズに再描画できます。カメラワークモードはパンを滑らかにし、アニメでは作画が本来のタイミングのまま動きます。
 
-Windows 10/11 向けは 42.7 MiB のインストーラー 1 つ（37.6 MiB のポータブル zip あり）、Linux 向けは 38.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
+Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB のポータブル zip あり）、Linux 向けは 35.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -99,7 +99,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 ## インストール
 
-**Windows：** `rpv-setup.exe`（42.7 MiB）をダウンロードして開きます。リリースページには 37.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
+**Windows：** `rpv-setup.exe`（39.7 MiB）をダウンロードして開きます。リリースページには 34.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
@@ -110,7 +110,7 @@ scoop install rpv
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
-**Linux：** `rpv-x86_64.AppImage`（38.9 MiB）をダウンロードして実行します。
+**Linux：** `rpv-x86_64.AppImage`（35.9 MiB）をダウンロードして実行します。
 
 ```sh
 chmod +x rpv-x86_64.AppImage

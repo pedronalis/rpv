@@ -19,7 +19,7 @@
 
 rpv 播放你电脑里已有的视频（电影、剧集、动画、老 DVD 压制版），并用显卡清除压缩造成的损伤。色块、色带和振铃会被去掉，颗粒会保留下来。在动画上它还能更进一步，用我们自己训练的网络把画面重绘到两倍尺寸。运镜模式让平移镜头更流畅，而在动画上，作画依然按原来的节拍变化。
 
-Windows 10/11 只需一个 42.7 MiB 的安装程序（另提供 37.6 MiB 便携版 zip），Linux 是一个 38.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[最新版本](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
+Windows 10/11 只需一个 39.7 MiB 的安装程序（另提供 34.6 MiB 便携版 zip），Linux 是一个 35.9 MiB 的 AppImage，不用自己配置 mpv 着色器。GPL-3.0-or-later 授权，无广告，无遥测。可以从[最新版本](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)下载，也可以先试试[前后对比滑块](https://pedronalis.github.io/rpv/zh-CN/)。
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -99,7 +99,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 ## 安装
 
-**Windows：** 下载 `rpv-setup.exe`（42.7 MiB）并打开，发布页也提供 37.6 MiB 便携版 zip，也可通过 Scoop 安装：
+**Windows：** 下载 `rpv-setup.exe`（39.7 MiB）并打开，发布页也提供 34.6 MiB 便携版 zip，也可通过 Scoop 安装：
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
@@ -110,7 +110,7 @@ scoop install rpv
 
 <p align="center"><img alt="rpv 安装程序" src="docs/readme/setup-zh.png" width="560"></p>
 
-**Linux：** 下载 `rpv-x86_64.AppImage`（38.9 MiB）后运行：
+**Linux：** 下载 `rpv-x86_64.AppImage`（35.9 MiB）后运行：
 
 ```sh
 chmod +x rpv-x86_64.AppImage
