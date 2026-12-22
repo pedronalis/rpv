@@ -833,6 +833,7 @@ fn rife_timestep_moves_a_square_through_the_pair() {
             keep_block4_feat: false,
             fused_frame_in: true,
             fused_frame_out: true,
+            ..RifeOptions::default()
         },
     )
     .unwrap();
@@ -950,6 +951,7 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
                 keep_block4_feat: true,
                 fused_frame_in: false,
                 fused_frame_out: false,
+                ..RifeOptions::default()
             },
         )
         .unwrap();
@@ -998,6 +1000,7 @@ fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
                 keep_block4_feat: false,
                 fused_frame_in: true,
                 fused_frame_out: true,
+                ..RifeOptions::default()
             },
         )
         .unwrap();

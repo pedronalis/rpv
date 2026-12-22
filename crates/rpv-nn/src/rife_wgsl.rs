@@ -56,6 +56,16 @@ fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> {{ return nc4(a * (1.0 
     )
 }
 
+fn header_fast_with_extra(extra: &str) -> String {
+    format!(
+        "struct P {{ w: u32, h: u32, pw: u32, ph: u32, zero: u32, hold: u32, matrix: u32, full: u32{extra} }}
+var<immediate> p: P;
+fn mix1(a: f32, b: f32, t: f32) -> f32 {{ return a * (1.0 - t) + b * t; }}
+fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> {{ return a * (1.0 - t) + b * t; }}
+"
+    )
+}
+
 /// The corner arithmetic of `bil` (FORMAT, Sampling) on a `w` x `h` plane at (`cx`, `cy`).
 fn corners(cx: &str, cy: &str, w: &str, h: &str) -> String {
     format!(
@@ -825,11 +835,13 @@ dst[o + 3u] = vec4<f32>(row_stroke[4], row_stroke[5], row_stroke[6], row_stroke[
 /// texels read (60 rows of cells, 8 texel columns), then each adds its 32 rows. `mean_rows` covers a padded
 /// height of 4096.
 pub fn hold_wgsl() -> String {
-    String::from(HEADER)
+    header_with_extra(", ten: u32, uv: u32, t: f32, sigma_bg: f32")
         + "@group(0) @binding(2) var<storage, read> fit: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
 var<workgroup> mean: vec4<f32>;
+var<workgroup> sigma_eff: f32;
 var<workgroup> mean_part: array<vec4<f32>, 64>;
+var<workgroup> hist_bin: array<atomic<u32>, 64>;
 var<workgroup> rows: array<vec2<f32>, 480>;
 var<workgroup> cell_strip: array<vec2<f32>, 480>;
 @compute @workgroup_size(8, 8, 1)
@@ -847,10 +859,19 @@ let hw = cw / 4u;
 let hh = ch / 4u;
 let mw = (rw + 1u) / 4u;
 let mh = (rh + 1u) / 4u;
+atomicStore(&hist_bin[li], 0u);
+workgroupBarrier();
 var part = vec4<f32>(0.0);
+let auto_sigma = p.sigma_bg < 0.0;
 for (var y = li; y < mh; y += 64u) {
 for (var x = 0u; x < mw; x++) {
-part = part + fit[((4u * y + 2u) * cw + 4u * x + 2u) * 4u];
+let base = ((4u * y + 2u) * cw + 4u * x + 2u) * 4u;
+part = part + fit[base];
+if (auto_sigma) {
+let dev = fit[base + 1u].x;
+let bin = u32(clamp(floor(dev / 15.0), 0.0, 15.0));
+atomicAdd(&hist_bin[bin], 1u);
+}
 }
 }
 mean_part[li] = part;
@@ -859,15 +880,30 @@ if (li == 0u) {
 let count = mw * mh;
 if (count == 0u) {
 mean = vec4<f32>(0.0);
+sigma_eff = 0.0;
 } else {
 var sum = vec4<f32>(0.0);
 let n = min(mh, 64u);
 for (var i = 0u; i < n; i++) { sum = sum + mean_part[i]; }
 mean = sum / f32(count);
+if (auto_sigma) {
+let half_cnt = (count * 65u + 99u) / 100u;
+var acc = 0u;
+var med = 0u;
+for (var b = 0u; b < 16u; b++) {
+acc += atomicLoad(&hist_bin[b]);
+if (acc >= half_cnt) { med = b; break; }
+}
+sigma_eff = f32(med) + 0.5;
+} else {
+sigma_eff = max(p.sigma_bg, 0.0);
+}
 }
 }
 workgroupBarrier();
 let mu = mean;
+let noise_dev = max(0.0, sigma_eff - 1.5) * 8.0;
+let noise_tex = max(0.0, sigma_eff - 1.5) * 40.0;
 let base_cx = 32u * wg_id.x - 14u;
 for (var chunk = 0u; chunk < 8u; chunk++) {
  let r0 = chunk * 8u;
@@ -883,8 +919,8 @@ for (var chunk = 0u; chunk < 8u; chunk++) {
     let v = fit[(cy * cw + cx) * 4u];
     let t = fit[(cy * cw + cx) * 4u + 1u];
     let e = abs(v - mu);
-    sv = vec2<f32>(clamp((nc(v.w * ((e.x + e.y) + e.z)) - 18.0) * 0.0625, 0.0, 1.0),
-      clamp(nc(5.0 * t.x) / (t.y + 192.0) - 1.0, 0.0, 1.0));
+    sv = vec2<f32>(clamp((nc(v.w * ((e.x + e.y) + e.z)) - 18.0 - noise_dev) * 0.0625, 0.0, 1.0),
+      clamp(nc(5.0 * max(t.x - noise_tex, 0.0)) / (t.y + 192.0 + noise_tex) - 1.0, 0.0, 1.0));
    }
   }
   cell_strip[i] = sv;
@@ -1330,7 +1366,1196 @@ pub fn final_420_wgsl() -> String {
     final_impl(true)
 }
 
-/// The seventeen passes: colour, input 0..=4, final, fit, hold, close, colour_yuv, final_420, input 1..=4 padded to 32 B, colour_yuv_head0.
+/// TMU colour pass: same as [`colour_wgsl`] plus mirrors RGB into `pic_tex` (`rgba8unorm`) for TMU sampling.
+pub fn colour_tmu_wgsl() -> String {
+    format!(
+        "{HEADER}@group(0) @binding(11) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(12) var pic_tex: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+if (id.x >= p.pw || id.y >= p.ph) {{ return; }}
+let c = src[min(id.y, p.h - 1u) * p.w + min(id.x, p.w - 1u)];
+{}
+dst[id.y * p.pw + id.x] = o;
+textureStore(pic_tex, vec2<i32>(i32(id.x), i32(id.y)), o);
+}}
+",
+        ycc_to_rgb_expr()
+    )
+}
+
+/// Fused FrameIn + Colour pass mirroring RGB into `pic_tex` (`rgba8unorm`).
+pub fn colour_yuv_tmu_wgsl() -> String {
+    format!(
+        "{}@group(0) @binding(0) var luma: texture_2d<f32>;
+@group(0) @binding(1) var chroma: texture_2d<f32>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(12) var pic_tex: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+if (id.x >= p.pw || id.y >= p.ph) {{ return; }}
+let sx = min(id.x, p.w - 1u);
+let sy = min(id.y, p.h - 1u);
+let ly = textureLoad(luma, vec2<u32>(p.cx + sx, p.cy + sy), 0).x;
+let lc = textureLoad(chroma, vec2<u32>(p.cx / 2u + sx / 2u, p.cy / 2u + sy / 2u), 0).xy;
+let c = vec4<f32>(round(vec3<f32>(ly, lc.x, lc.y) * p.scale) / p.unit, 0.0);
+{}
+dst[id.y * p.pw + id.x] = o;
+textureStore(pic_tex, vec2<i32>(i32(id.x), i32(id.y)), o);
+}}
+",
+        header_with_extra(", cx: u32, cy: u32, scale: f32, unit: f32"),
+        ycc_to_rgb_expr()
+    )
+}
+
+/// Fused `colour_yuv + head.0` mirroring RGB into `pic_tex` (`rgba8unorm`).
+pub fn colour_yuv_head0_tmu_wgsl() -> String {
+    let mut s = format!(
+        "{}@group(0) @binding(0) var luma: texture_2d<f32>;
+@group(0) @binding(1) var chroma: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> wts: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> pdst: array<u32>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(12) var pic_tex: texture_storage_2d<rgba8unorm, write>;
+var<workgroup> sm_wt: array<vec4<f32>, 108>;
+var<workgroup> sm_b: array<vec4<f32>, 4>;
+var<workgroup> sm_rgb: array<vec4<f32>, 561>;
+@compute @workgroup_size(16, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {{
+ if (li < 108u) {{ sm_wt[li] = wts[p.w_off / 4u + li]; }}
+ if (li < 4u) {{ sm_b[li] = wts[p.b_off / 4u + li]; }}
+ let tile_x0 = i32(wg_id.x * 32u) - 1;
+ let tile_y0 = i32(wg_id.y * 16u) - 1;
+ for (var i = li; i < 561u; i += 128u) {{
+  let tx = i % 33u;
+  let ty = i / 33u;
+  let gx = tile_x0 + i32(tx);
+  let gy = tile_y0 + i32(ty);
+  var sm_v = vec4<f32>(0.0);
+  if (gx >= 0 && gx < i32(p.pw) && gy >= 0 && gy < i32(p.ph)) {{
+   let sx = min(u32(gx), p.w - 1u);
+   let sy = min(u32(gy), p.h - 1u);
+   let ly = textureLoad(luma, vec2<u32>(p.cx + sx, p.cy + sy), 0).x;
+   let lc = textureLoad(chroma, vec2<u32>(p.cx / 2u + sx / 2u, p.cy / 2u + sy / 2u), 0).xy;
+   let c = vec4<f32>(round(vec3<f32>(ly, lc.x, lc.y) * p.scale) / p.unit, 0.0);
+   {}
+   sm_v = o;
+   if (tx >= 1u && tx <= 32u && ty >= 1u && ty <= 16u) {{
+    dst[u32(gy) * p.pw + u32(gx)] = o;
+    textureStore(pic_tex, vec2<i32>(gx, gy), o);
+   }}
+  }}
+  sm_rgb[i] = sm_v;
+ }}
+ workgroupBarrier();
+ let ow = p.pw / 2u;
+ let oh = p.ph / 2u;
+ if (id.x >= ow || id.y >= oh) {{ return; }}
+ let bx = l.x * 2u;
+ let by = l.y * 2u;
+ var a0 = vec4<f32>(0.0);
+ var a1 = vec4<f32>(0.0);
+ var a2 = vec4<f32>(0.0);
+ var a3 = vec4<f32>(0.0);
+",
+        header_with_extra(
+            ", cx: u32, cy: u32, scale: f32, unit: f32, w_off: u32, b_off: u32, out_scale: f32, slope: u32"
+        ),
+        ycc_to_rgb_expr()
+    );
+    for (ci, lane) in ["x", "y", "z"].iter().enumerate() {
+        for row in 0..3usize {
+            for col in 0..3usize {
+                let wi = ((row * 3 + col) * 3 + ci) * 4;
+                s += &format!(
+                    "{{\nlet v = vec4<f32>(sm_rgb[(by + {row}u) * 33u + (bx + {col}u)].{lane});
+a0 = fma(v, sm_wt[{wi}u], a0);
+a1 = fma(v, sm_wt[{}u], a1);
+a2 = fma(v, sm_wt[{}u], a2);
+a3 = fma(v, sm_wt[{}u], a3);
+}}\n",
+                    wi + 1,
+                    wi + 2,
+                    wi + 3,
+                );
+            }
+        }
+    }
+    s += "let o = (id.y * ow + id.x) * 4u;\nlet slope = bitcast<f32>(p.slope);\n";
+    for j in 0..4u32 {
+        s += &format!(
+            "{{
+var y = a{j} + sm_b[{j}u];
+y = select(y * slope, y, y > vec4<f32>());
+pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));
+}}\n"
+        );
+    }
+    s + "}\n"
+}
+
+/// Generalized colour pass supporting semiplanar/3-plane 4:2:0, 4:2:2, 4:4:0, 4:4:4, GBR,
+/// 8/10/12-bit low- or high-aligned codes, SDR/PQ/HLG neural tone-map, and `internal_scale == 2`
+/// 2x2 box averaging. When `tmu` is true, also stores the result into `pic_tex` (`rgba8unorm`).
+pub fn colour_general_wgsl(tmu: bool) -> String {
+    let tex_decl = if tmu {
+        "@group(0) @binding(12) var pic_tex: texture_storage_2d<rgba8unorm, write>;\n"
+    } else {
+        ""
+    };
+    let tex_store = if tmu {
+        "textureStore(pic_tex, vec2<i32>(i32(id.x), i32(id.y)), out_rgb);\n"
+    } else {
+        ""
+    };
+    let header = header_with_extra(
+        ", cx: u32, cy: u32, scale: f32, unit: f32, layout_flags: u32, src_w: u32, src_h: u32, pad0: u32",
+    );
+    format!(
+        "{header}@group(0) @binding(0) var plane0: texture_2d<f32>;
+@group(0) @binding(1) var plane1: texture_2d<f32>;
+@group(0) @binding(2) var plane2: texture_2d<f32>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+{tex_decl}fn pq_eotf(e: f32) -> f32 {{
+ let ep = pow(clamp(e, 0.0, 1.0), 1.0 / 78.84375);
+ let num = max(ep - 0.8359375, 0.0);
+ let den = max(18.8515625 - 18.6875 * ep, 1e-6);
+ return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}}
+fn hlg_eotf_norm(e: f32) -> f32 {{
+ let v = clamp(e, 0.0, 1.0);
+ if (v <= 0.5) {{ return (v * v) / 3.0; }}
+ return (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}}
+fn tonemap_neural(rgb: vec3<f32>, transfer: u32) -> vec3<f32> {{
+ if (transfer == 1u) {{
+  let n = vec3<f32>(pq_eotf(rgb.x), pq_eotf(rgb.y), pq_eotf(rgb.z)) / 203.0;
+  let m = n / (vec3<f32>(1.0) + n) * 1.2;
+  return pow(clamp(m, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+ }} else if (transfer == 2u) {{
+  let l = vec3<f32>(hlg_eotf_norm(rgb.x), hlg_eotf_norm(rgb.y), hlg_eotf_norm(rgb.z));
+  return pow(clamp(l * 1.2, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+ }}
+ return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}}
+fn load_rgb_src(sx: u32, sy: u32, chroma_kind: u32, transfer: u32) -> vec3<f32> {{
+ let fx = p.cx + sx;
+ let fy = p.cy + sy;
+ if (chroma_kind == 7u) {{
+  let g = round(textureLoad(plane0, vec2<u32>(fx, fy), 0).x * p.scale) / p.unit;
+  let b = round(textureLoad(plane1, vec2<u32>(fx, fy), 0).x * p.scale) / p.unit;
+  let r = round(textureLoad(plane2, vec2<u32>(fx, fy), 0).x * p.scale) / p.unit;
+  return tonemap_neural(vec3<f32>(r, g, b), transfer);
+ }}
+ let ly = textureLoad(plane0, vec2<u32>(fx, fy), 0).x;
+ var cx_i = fx;
+ var cy_i = fy;
+ if (chroma_kind == 0u || chroma_kind == 1u) {{
+  cx_i = p.cx / 2u + sx / 2u;
+  cy_i = p.cy / 2u + sy / 2u;
+ }} else if (chroma_kind == 2u || chroma_kind == 5u) {{
+  cx_i = p.cx / 2u + sx / 2u;
+ }} else if (chroma_kind == 3u) {{
+  cy_i = p.cy / 2u + sy / 2u;
+ }}
+ var cb_raw: f32;
+ var cr_raw: f32;
+ if (chroma_kind == 0u || chroma_kind == 5u || chroma_kind == 6u) {{
+  let lc = textureLoad(plane1, vec2<u32>(cx_i, cy_i), 0).xy;
+  cb_raw = lc.x;
+  cr_raw = lc.y;
+ }} else {{
+  cb_raw = textureLoad(plane1, vec2<u32>(cx_i, cy_i), 0).x;
+  cr_raw = textureLoad(plane2, vec2<u32>(cx_i, cy_i), 0).x;
+ }}
+ let c = vec4<f32>(round(vec3<f32>(ly, cb_raw, cr_raw) * p.scale) / p.unit, 0.0);
+ {}
+ return tonemap_neural(o.xyz, transfer);
+}}
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+ if (id.x >= p.pw || id.y >= p.ph) {{ return; }}
+ let chroma_kind = p.layout_flags & 7u;
+ let transfer = (p.layout_flags >> 4u) & 3u;
+ let iscale = (p.layout_flags >> 7u) & 3u;
+ var rgb = vec3<f32>(0.0);
+ if (iscale == 2u) {{
+  let bx = min(id.x, p.w - 1u) * 2u;
+  let by = min(id.y, p.h - 1u) * 2u;
+  let mx = p.src_w - 1u;
+  let my = p.src_h - 1u;
+  rgb = (load_rgb_src(min(bx, mx), min(by, my), chroma_kind, transfer)
+       + load_rgb_src(min(bx + 1u, mx), min(by, my), chroma_kind, transfer)
+       + load_rgb_src(min(bx, mx), min(by + 1u, my), chroma_kind, transfer)
+       + load_rgb_src(min(bx + 1u, mx), min(by + 1u, my), chroma_kind, transfer)) * 0.25;
+ }} else {{
+  let sx = min(id.x, p.w - 1u);
+  let sy = min(id.y, p.h - 1u);
+  rgb = load_rgb_src(sx, sy, chroma_kind, transfer);
+ }}
+ let out_rgb = vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
+ dst[id.y * p.pw + id.x] = out_rgb;
+ {tex_store}}}
+",
+        ycc_to_rgb_expr()
+    )
+}
+
+/// Repacks `head` output buffer (`k2` layout, 4 quads per `(pw/2+1)x(ph/2+1)` texel) into an
+/// `rgba16float` image of size `pw x ph` for hardware bilinear TMU sampling in `input1..4_tmu`.
+pub fn feat_to_tex_wgsl() -> String {
+    format!(
+        "{HEADER}@group(0) @binding(2) var<storage, read> feat_buf: array<vec4<f32>>;
+@group(0) @binding(12) var feat_tex: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+ if (id.x >= p.pw || id.y >= p.ph) {{ return; }}
+ let x = id.x;
+ let y = id.y;
+ let idx = (((y >> 1u) + (y & 1u)) * (p.pw / 2u + 1u) + (x >> 1u) + (x & 1u)) * 4u + 2u * (y & 1u) + (x & 1u);
+ textureStore(feat_tex, vec2<i32>(i32(x), i32(y)), feat_buf[idx]);
+}}
+"
+    )
+}
+
+/// TMU variant of [`input_wgsl_mode`]: reads `pic0/1` and `feat0/1` from `rgba16float` textures
+/// via hardware bilinear sampling (`textureSampleLevel` for `i >= 1`, exact `textureLoad` for `i == 0`).
+#[allow(clippy::needless_range_loop)]
+pub fn input_tmu_wgsl_mode(i: usize, pad32: bool) -> String {
+    assert!(!(i == 0 && pad32));
+    let s = SCALES[i];
+    let use_v4 = i == 0 || pad32;
+    let dst_ty = if use_v4 { "vec4<u32>" } else { "u32" };
+    let kinds = kinds(i);
+    let quads = kinds.len().div_ceil(4);
+    let mut out = header_fast_with_extra(", ten: u32, uv: u32, t: f32");
+    out += "@group(0) @binding(0) var pic0_tex: texture_2d<f32>;
+@group(0) @binding(1) var pic1_tex: texture_2d<f32>;
+@group(0) @binding(2) var feat0_tex: texture_2d<f32>;
+@group(0) @binding(3) var feat1_tex: texture_2d<f32>;
+";
+    for j in 0..i {
+        out += &format!(
+            "@group(0) @binding({}) var<storage, read> tmp{j}: array<vec4<f32>>;\n",
+            4 + j
+        );
+    }
+    out += &format!(
+        "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read_write> dst: array<{dst_ty}>;
+@group(0) @binding(12) var tmu_samp: sampler;
+"
+    );
+    for j in 0..i {
+        let max_ew = (8 * s).div_ceil(SCALES[j]) + 2;
+        out += &block_planes_cap(j, j + 1 == i, true, (max_ew * max_ew) as usize);
+    }
+    out += &format!(
+        "var<workgroup> sm_mul: array<vec4<f32>, {quads}>;
+fn uv_of(px: f32, py: f32) -> vec2<f32> {{
+ let cx = clamp(px, 0.0, f32(p.pw - 1u));
+ let cy = clamp(py, 0.0, f32(p.ph - 1u));
+ return vec2<f32>((cx + 0.5) / f32(p.pw), (cy + 0.5) / f32(p.ph));
+}}
+fn pk(v: vec4<f32>, q: u32) -> u32 {{
+ let c = vec4<i32>(clamp(round(v * sm_mul[q]), vec4<f32>(-127.0), vec4<f32>(127.0)));
+ return pack4xI8(c);
+}}
+@compute @workgroup_size(8, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {{
+if (li < {quads}u) {{ sm_mul[li] = prm[2u * li] / prm[2u * li + 1u]; }}
+"
+    );
+    let base = if s == 1 { 0 } else { s / 2 - 1 };
+    if i == 0 {
+        out += "workgroupBarrier();\n";
+    } else {
+        let off_hi = if s == 1 { 0 } else { 1 };
+        let px_lo = format!("(wg_id.x * 8u * {s}u + {base}u)");
+        let py_lo = format!("(wg_id.y * 8u * {s}u + {base}u)");
+        let px_hi = format!("((wg_id.x * 8u + 7u) * {s}u + {base}u + {off_hi}u)");
+        let py_hi = format!("((wg_id.y * 8u + 7u) * {s}u + {base}u + {off_hi}u)");
+        for j in 0..i {
+            out += &preload_block(j, j + 1 == i, &px_lo, &px_hi, &py_lo, &py_hi);
+        }
+        out += "workgroupBarrier();\n";
+    }
+    out += &format!(
+        "let gw = p.pw / {s}u;
+let gh = p.ph / {s}u;
+if (id.x >= gw || id.y >= gh) {{ return; }}
+"
+    );
+    if i == 0 {
+        out += "let uv = uv_of(f32(id.x * 16u + 7u) + 0.5, f32(id.y * 16u + 7u) + 0.5);
+let img0 = textureSampleLevel(pic0_tex, tmu_samp, uv, 0.0);
+let img1 = textureSampleLevel(pic1_tex, tmu_samp, uv, 0.0);
+let wf0 = textureSampleLevel(feat0_tex, tmu_samp, uv, 0.0);
+let wf1 = textureSampleLevel(feat1_tex, tmu_samp, uv, 0.0);
+";
+    } else if s > 1 {
+        out += "var mask = 0.0;
+var fa = vec4<f32>(0.0);
+var fb = vec4<f32>(0.0);
+var flow = vec4<f32>(0.0);
+";
+        for (n, (oy, ox)) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)].into_iter().enumerate() {
+            out += &format!(
+                "let px{n} = f32(id.x * {s}u + {}u);
+let py{n} = f32(id.y * {s}u + {}u);
+var fl{n} = vec4<f32>(0.0);
+",
+                base + ox,
+                base + oy
+            );
+            for j in 0..i - 1 {
+                out += &format!(
+                    "fl{n} = fl{n} + upflow{j}(px{n}, py{n}) * {}.0;\n",
+                    SCALES[j]
+                );
+            }
+            out += &format!(
+                "let fm{n} = upflow_m{}(px{n}, py{n});
+fl{n} = fl{n} + fm{n}.flow * {}.0;
+let uv0_{n} = uv_of(px{n} + fl{n}.x, py{n} + fl{n}.y);
+let uv1_{n} = uv_of(px{n} + fl{n}.z, py{n} + fl{n}.w);
+mask = mask + 0.25 * fm{n}.m;
+fa = fa + 0.25 * fm{n}.fa;
+fb = fb + 0.25 * fm{n}.fb;
+flow = flow + 0.25 * (fl{n} / {s}.0);
+",
+                i - 1,
+                SCALES[i - 1]
+            );
+        }
+        out += "let img0 = 0.25 * (
+ textureSampleLevel(pic0_tex, tmu_samp, uv0_0, 0.0) +
+ textureSampleLevel(pic0_tex, tmu_samp, uv0_1, 0.0) +
+ textureSampleLevel(pic0_tex, tmu_samp, uv0_2, 0.0) +
+ textureSampleLevel(pic0_tex, tmu_samp, uv0_3, 0.0));
+let img1 = 0.25 * (
+ textureSampleLevel(pic1_tex, tmu_samp, uv1_0, 0.0) +
+ textureSampleLevel(pic1_tex, tmu_samp, uv1_1, 0.0) +
+ textureSampleLevel(pic1_tex, tmu_samp, uv1_2, 0.0) +
+ textureSampleLevel(pic1_tex, tmu_samp, uv1_3, 0.0));
+let wf0 = 0.25 * (
+ textureSampleLevel(feat0_tex, tmu_samp, uv0_0, 0.0) +
+ textureSampleLevel(feat0_tex, tmu_samp, uv0_1, 0.0) +
+ textureSampleLevel(feat0_tex, tmu_samp, uv0_2, 0.0) +
+ textureSampleLevel(feat0_tex, tmu_samp, uv0_3, 0.0));
+let wf1 = 0.25 * (
+ textureSampleLevel(feat1_tex, tmu_samp, uv1_0, 0.0) +
+ textureSampleLevel(feat1_tex, tmu_samp, uv1_1, 0.0) +
+ textureSampleLevel(feat1_tex, tmu_samp, uv1_2, 0.0) +
+ textureSampleLevel(feat1_tex, tmu_samp, uv1_3, 0.0));
+";
+    } else {
+        out += "let px = f32(id.x);\nlet py = f32(id.y);\nvar fl = vec4<f32>(0.0);\n";
+        for j in 0..i - 1 {
+            out += &format!("fl = fl + upflow{j}(px, py) * {}.0;\n", SCALES[j]);
+        }
+        out += &format!(
+            "let fm = upflow_m{}(px, py);
+fl = fl + fm.flow * {}.0;
+let uv0 = uv_of(px + fl.x, py + fl.y);
+let uv1 = uv_of(px + fl.z, py + fl.w);
+let img0 = textureSampleLevel(pic0_tex, tmu_samp, uv0, 0.0);
+let img1 = textureSampleLevel(pic1_tex, tmu_samp, uv1, 0.0);
+let wf0 = textureSampleLevel(feat0_tex, tmu_samp, uv0, 0.0);
+let wf1 = textureSampleLevel(feat1_tex, tmu_samp, uv1, 0.0);
+let mask = fm.m;
+let fa = fm.fa;
+let fb = fm.fb;
+let flow = fl;
+",
+            i - 1,
+            SCALES[i - 1]
+        );
+    }
+    let mut seen = std::collections::HashMap::new();
+    let values: Vec<String> = kinds
+        .iter()
+        .map(|&k| {
+            let j: usize = *seen.entry(k).and_modify(|j| *j += 1).or_insert(0);
+            let c = ["x", "y", "z", "w"];
+            match k {
+                "img0" | "img1" | "wf0" | "wf1" | "flow" => format!("{k}.{}", c[j]),
+                "f0" => format!("wf0.{}", c[j]),
+                "f1" => format!("wf1.{}", c[j]),
+                "mask" => "mask".into(),
+                "feat" if j < 4 => format!("fa.{}", c[j]),
+                "feat" => format!("fb.{}", c[j - 4]),
+                "timestep" => "p.t".into(),
+                "zero" => "0.0".into(),
+                _ => unreachable!("unknown kind {k}"),
+            }
+        })
+        .collect();
+    if i == 0 {
+        let words: Vec<String> = (0..4)
+            .map(|q| {
+                format!(
+                    "pk(vec4<f32>({}), {q}u)",
+                    values[4 * q..4 * q + 4].join(", ")
+                )
+            })
+            .collect();
+        out += &format!("dst[id.y * gw + id.x] = vec4<u32>({});\n", words.join(", "));
+    } else if pad32 {
+        out += "let o = (id.y * gw + id.x) * 2u;\n";
+        let words: Vec<String> = (0..quads)
+            .map(|q| {
+                format!(
+                    "pk(vec4<f32>({}), {q}u)",
+                    values[4 * q..4 * q + 4].join(", ")
+                )
+            })
+            .collect();
+        out += &format!(
+            "dst[o] = vec4<u32>({}, {}, {}, {});\n",
+            words[0], words[1], words[2], words[3]
+        );
+        out += &format!(
+            "dst[o + 1u] = vec4<u32>({}, {}, {}, 0u);\n",
+            words[4], words[5], words[6]
+        );
+    } else {
+        out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
+        for q in 0..quads {
+            out += &format!(
+                "dst[o + {q}u] = pk(vec4<f32>({}), {q}u);\n",
+                values[4 * q..4 * q + 4].join(", ")
+            );
+        }
+    }
+    out + "}\n"
+}
+
+/// Extracts combined `s=8` neural flow (`upflow0 * 16 + flow1 * 8`) plus per-cell texture energy
+/// and frame-difference MAD for Wave 2's 4-DOF/6-DOF pan detector.
+/// Output: 2 `vec4<f32>` per cell (`(pw/8) x (ph/8)`): `[0]` = full-px flow `(fx0,fy0,fx1,fy1)`,
+/// `[1]` = `(tex_energy, diff_mad, valid, 0.0)`.
+pub fn extract_s8_flow_wgsl() -> String {
+    let mut out = String::from(HEADER);
+    out += "@group(0) @binding(0) var<storage, read> pic0s: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> pic1s: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> tmp0: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> tmp1: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
+";
+    out += &block_planes(0, false, false);
+    out += &block_planes(1, false, false);
+    out += "@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+ let gw = p.pw / 8u;
+ let gh = p.ph / 8u;
+ if (id.x >= gw || id.y >= gh) { return; }
+ let px = f32(id.x * 8u) + 3.5;
+ let py = f32(id.y * 8u) + 3.5;
+ let fl = upflow0(px, py) * 16.0 + flow1(id.x, id.y) * 8.0;
+ let valid = select(0.0, 1.0, id.x * 8u < p.w && id.y * 8u < p.h);
+ var tex = 0.0;
+ var mad = 0.0;
+ if (valid > 0.0) {
+  var cnt = 0.0;
+  for (var dy = 0u; dy < 8u; dy += 2u) {
+   for (var dx = 0u; dx < 8u; dx += 2u) {
+    let x = min(id.x * 8u + dx, p.w - 1u);
+    let y = min(id.y * 8u + dy, p.h - 1u);
+    let x1 = min(x + 2u, p.w - 1u);
+    let y1 = min(y + 2u, p.h - 1u);
+    let a = pic0s[y * p.pw + x];
+    let b = pic1s[y * p.pw + x];
+    let ax = pic0s[y * p.pw + x1];
+    let ay = pic0s[y1 * p.pw + x];
+    let la = 0.299 * a.x + 0.587 * a.y + 0.114 * a.z;
+    let lax = 0.299 * ax.x + 0.587 * ax.y + 0.114 * ax.z;
+    let lay = 0.299 * ay.x + 0.587 * ay.y + 0.114 * ay.z;
+    tex += abs(lax - la) + abs(lay - la);
+    let d = abs(a - b);
+    mad += (d.x + d.y + d.z) * (255.0 / 3.0);
+    cnt += 1.0;
+   }
+  }
+  tex /= max(cnt, 1.0);
+  mad /= max(cnt, 1.0);
+ }
+ let o = (id.y * gw + id.x) * 2u;
+ dst[o] = fl;
+ dst[o + 1u] = vec4<f32>(tex * 255.0, mad, valid, 0.0);
+}
+";
+    out
+}
+
+/// Post-restoration linear `SavedCanvas` synthesis using RIFE's 5-block pyramid, Catmull-Rom 5-tap,
+/// pan-aware `bad_fit` (`H_cam` glide + `sigma_bg`), perceptual guards (`wg`, `fr`, `h_pan`),
+/// and Wave-0 winning `var_b` C1 continuous variance-preserving grain residual (gated by `flags & 4u`).
+/// All threads stay alive across every `workgroupBarrier()` (letterbox pixels return only at the end).
+pub fn final_canvas_wgsl(fp16: bool) -> String {
+    let dst_fmt = if fp16 { "rgba16float" } else { "rgba32float" };
+    let mut out = String::from(
+        "struct P {
+ iw: u32, ih: u32, pw: u32, ph: u32,
+ cw: u32, ch: u32, ox: u32, oy: u32,
+ ow: u32, oh: u32, flags: u32, t: f32,
+ sigma_bg: f32, black_nits: f32, h0: f32, h1: f32,
+ h2: f32, h3: f32, h4: f32, h5: f32,
+ peak_nits: f32,
+}
+var<immediate> p: P;
+fn nc(x: f32) -> f32 { return x; }
+fn nc2(x: vec2<f32>) -> vec2<f32> { return x; }
+fn nc4(x: vec4<f32>) -> vec4<f32> { return x; }
+fn mix1(a: f32, b: f32, t: f32) -> f32 { return a * (1.0 - t) + b * t; }
+fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> { return a * (1.0 - t) + b * t; }
+@group(0) @binding(0) var canvas0: texture_2d<f32>;
+@group(0) @binding(1) var canvas1: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> fit: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> hold: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> tmp0: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> tmp1: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> tmp2: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> tmp3: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> tmp4: array<vec4<f32>>;
+@group(0) @binding(9) var<storage, read> pic0s: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> pic1s: array<vec4<f32>>;
+@group(0) @binding(11) var target_rgb: texture_storage_2d<",
+    );
+    out += dst_fmt;
+    out += ", write>;\n@group(0) @binding(12) var samp: sampler;\n";
+    out += "fn pic0(x: u32, y: u32) -> vec4<f32> { return pic0s[y * p.pw + x]; }\n";
+    out += "fn pic1(x: u32, y: u32) -> vec4<f32> { return pic1s[y * p.pw + x]; }\n";
+    out += &bil4("bil_pic0", "pic0", "px", "py", "p.pw", "p.ph");
+    out += &bil4("bil_pic1", "pic1", "px", "py", "p.pw", "p.ph");
+    for j in 0..5 {
+        out += &block_planes_cap(j, false, false, 36)
+            .replace("p.pw", "p.pw")
+            .replace("p.hold", "p.flags");
+    }
+    out += "fn mask4(x: u32, y: u32) -> f32 { let q = at4(x, y); return tmp4[q.x + 4u][q.y]; }\n";
+    out += &bil4("upmask4_b", "mask4_v", "px", "py", "p.pw", "p.ph").replace(
+        "fn upmask4_b",
+        "fn mask4_v(x: u32, y: u32) -> vec4<f32> { return vec4<f32>(mask4(x, y), 0.0, 0.0, 0.0); }\nfn upmask4_b",
+    );
+    out += "fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0); }
+fn cell(x: i32, y: i32) -> vec2<f32> {
+ let cx = u32(clamp(x, 0, i32((p.iw + 7u) / 8u) - 1));
+ let cy = u32(clamp(y, 0, i32((p.ih + 7u) / 8u) - 1));
+ return fit[(cy * (p.pw / 8u) + cx) * 4u + 1u].zw;
+}
+fn held(x: i32, y: i32) -> vec2<f32> {
+ let hx = u32(clamp(x, 0, i32((p.iw + 31u) / 32u) - 1));
+ let hy = u32(clamp(y, 0, i32((p.ih + 31u) / 32u) - 1));
+ return hold[hy * (p.pw / 32u) + hx].zw;
+}
+";
+    out += &spline("cells", "cell", 8);
+    out += &spline("holds", "held", 32);
+    out += "fn canvas_uv(pos_out: vec2<f32>) -> vec2<f32> {
+ let lo = vec2<f32>(f32(p.ox) + 0.5, f32(p.oy) + 0.5);
+ let hi = vec2<f32>(f32(p.ox + p.ow) - 0.5, f32(p.oy + p.oh) - 0.5);
+ let c = clamp(vec2<f32>(f32(p.ox), f32(p.oy)) + pos_out, lo, hi);
+ return c / vec2<f32>(f32(p.cw), f32(p.ch));
+}
+fn catmull_rom_5tap(tex: texture_2d<f32>, pos_out: vec2<f32>) -> vec4<f32> {
+ let csz = vec2<f32>(f32(p.cw), f32(p.ch));
+ let lo = vec2<f32>(f32(p.ox) + 0.5, f32(p.oy) + 0.5);
+ let hi = vec2<f32>(f32(p.ox + p.ow) - 0.5, f32(p.oy + p.oh) - 0.5);
+ let sp = clamp(vec2<f32>(f32(p.ox), f32(p.oy)) + pos_out, lo, hi);
+ let tp1 = floor(sp - 0.5) + 0.5;
+ let f = sp - tp1;
+ let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+ let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+ let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+ let w3 = f * f * (-0.5 + 0.5 * f);
+ let w12 = w1 + w2;
+ let off12 = w2 / max(w12, vec2<f32>(1e-6));
+ let p0 = clamp(tp1 - 1.0, lo, hi) / csz;
+ let p3 = clamp(tp1 + 2.0, lo, hi) / csz;
+ let p12 = clamp(tp1 + off12, lo, hi) / csz;
+ let wa = w12.x * w0.y;
+ let wb = w0.x * w12.y;
+ let wc = w12.x * w12.y;
+ let wd = w3.x * w12.y;
+ let we = w12.x * w3.y;
+ let wsum = wa + wb + wc + wd + we;
+ let s0 = textureSampleLevel(tex, samp, vec2<f32>(p12.x, p0.y), 0.0);
+ let s1 = textureSampleLevel(tex, samp, vec2<f32>(p0.x, p12.y), 0.0);
+ let s2 = textureSampleLevel(tex, samp, vec2<f32>(p12.x, p12.y), 0.0);
+ let s3 = textureSampleLevel(tex, samp, vec2<f32>(p3.x, p12.y), 0.0);
+ let s4 = textureSampleLevel(tex, samp, vec2<f32>(p12.x, p3.y), 0.0);
+ let lo5 = min(min(s0, s1), min(s2, min(s3, s4)));
+ let hi5 = max(max(s0, s1), max(s2, max(s3, s4)));
+ let v = (s0 * wa + s1 * wb + s2 * wc + s3 * wd + s4 * we) / max(wsum, 1e-6);
+ return max(clamp(v, lo5, hi5), vec4<f32>(0.0));
+}
+fn sample_flow_at(sx: f32, sy: f32) -> vec4<f32> {
+ let px = clamp(sx, 0.0, f32(p.iw - 1u));
+ let py = clamp(sy, 0.0, f32(p.ih - 1u));
+ return upflow0(px, py) * 16.0
+      + upflow1(px, py) * 8.0
+      + upflow2(px, py) * 4.0
+      + upflow3(px, py) * 2.0
+      + upflow4(px, py);
+}
+var<workgroup> sm_base: array<vec3<f32>, 100>;
+@compute @workgroup_size(8, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32
+) {
+ let in_canvas = id.x < p.cw && id.y < p.ch;
+ let in_out = in_canvas && id.x >= p.ox && id.y >= p.oy && id.x < p.ox + p.ow && id.y < p.oy + p.oh;
+ let has_b = (p.flags & 8u) != 0u;
+ let do_grain = (p.flags & 4u) != 0u;
+ let to_src = vec2<f32>(f32(p.iw) / f32(p.ow), f32(p.ih) / f32(p.oh));
+ let to_out = vec2<f32>(f32(p.ow) / f32(p.iw), f32(p.oh) / f32(p.ih));
+ var w0_c = vec3<f32>(0.0);
+ var w1_c = vec3<f32>(0.0);
+ var base_a = vec3<f32>(0.0);
+ var fl = vec4<f32>(0.0);
+ var m = 1.0;
+ var sx = 0.0;
+ var sy = 0.0;
+ var ix = 0u;
+ var iy = 0u;
+ var pos_out = vec2<f32>(0.5);
+ if (in_out && has_b) {
+  let lx = f32(id.x - p.ox);
+  let ly = f32(id.y - p.oy);
+  pos_out = vec2<f32>(lx + 0.5, ly + 0.5);
+  sx = pos_out.x * to_src.x - 0.5;
+  sy = pos_out.y * to_src.y - 0.5;
+  ix = u32(clamp(round(sx), 0.0, f32(p.iw - 1u)));
+  iy = u32(clamp(round(sy), 0.0, f32(p.ih - 1u)));
+  fl = sample_flow_at(sx, sy);
+  let mk = upmask4_b(clamp(sx, 0.0, f32(p.iw - 1u)), clamp(sy, 0.0, f32(p.ih - 1u))).x;
+  m = 1.0 / (1.0 + exp(-mk));
+  w0_c = catmull_rom_5tap(canvas0, pos_out + fl.xy * to_out).xyz;
+  w1_c = catmull_rom_5tap(canvas1, pos_out + fl.zw * to_out).xyz;
+  base_a = w0_c * m + w1_c * (1.0 - m);
+ } else if (in_out) {
+  let lx = f32(id.x - p.ox);
+  let ly = f32(id.y - p.oy);
+  pos_out = vec2<f32>(lx + 0.5, ly + 0.5);
+  base_a = textureSampleLevel(canvas0, samp, canvas_uv(pos_out), 0.0).xyz;
+ }
+ if (do_grain) {
+  sm_base[(l.y + 1u) * 10u + (l.x + 1u)] = sqrt(max(base_a, vec3<f32>(0.0)));
+  if (li < 36u) {
+   var tx: u32;
+   var ty: u32;
+   if (li < 10u) { tx = li; ty = 0u; }
+   else if (li < 20u) { tx = li - 10u; ty = 9u; }
+   else if (li < 28u) { tx = 0u; ty = 1u + (li - 20u); }
+   else { tx = 9u; ty = 1u + (li - 28u); }
+   let gx = i32(wg_id.x * 8u + tx) - 1;
+   let gy = i32(wg_id.y * 8u + ty) - 1;
+   var hv = vec3<f32>(0.0);
+   if (has_b && gx >= i32(p.ox) && gy >= i32(p.oy) && gx < i32(p.ox + p.ow) && gy < i32(p.oy + p.oh)) {
+    let hpos = vec2<f32>(f32(gx - i32(p.ox)) + 0.5, f32(gy - i32(p.oy)) + 0.5);
+    let hsx = hpos.x * to_src.x - 0.5;
+    let hsy = hpos.y * to_src.y - 0.5;
+    let hfl = sample_flow_at(hsx, hsy);
+    let hmk = upmask4_b(clamp(hsx, 0.0, f32(p.iw - 1u)), clamp(hsy, 0.0, f32(p.ih - 1u))).x;
+    let hm = 1.0 / (1.0 + exp(-hmk));
+    let hc0 = catmull_rom_5tap(canvas0, hpos + hfl.xy * to_out).xyz;
+    let hc1 = catmull_rom_5tap(canvas1, hpos + hfl.zw * to_out).xyz;
+    hv = hc0 * hm + hc1 * (1.0 - hm);
+   }
+   sm_base[ty * 10u + tx] = sqrt(max(hv, vec3<f32>(0.0)));
+  }
+  workgroupBarrier();
+ }
+ if (!in_canvas) { return; }
+ if (!in_out) {
+  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(p.black_nits, p.black_nits, p.black_nits, 1.0));
+  return;
+ }
+ if (!has_b) {
+  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(max(base_a, vec3<f32>(0.0)), 1.0));
+  return;
+ }
+ let raw0 = textureSampleLevel(canvas0, samp, canvas_uv(pos_out), 0.0).xyz;
+ let raw1 = textureSampleLevel(canvas1, samp, canvas_uv(pos_out), 0.0).xyz;
+ let plain_t = raw0 * (1.0 - p.t) + raw1 * p.t;
+ var wg = 0.0;
+ let mv = sqrt(max(fl.x * fl.x + fl.y * fl.y, fl.z * fl.z + fl.w * fl.w));
+ let u_mv = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
+ if (u_mv < 1.0) {
+  var d_max = 0.0;
+  for (var dy = -1; dy <= 1; dy++) {
+   for (var dx = -1; dx <= 1; dx++) {
+    let qx = u32(clamp(i32(ix) + dx, 0, i32(p.iw) - 1));
+    let qy = u32(clamp(i32(iy) + dy, 0, i32(p.ih) - 1));
+    let e = abs(level(pic0(qx, qy)) - level(pic1(qx, qy)));
+    d_max = max(d_max, max(e.x, max(e.y, e.z)));
+   }
+  }
+  let td = clamp((d_max - 1.0) / 2.0, 0.0, 1.0);
+  wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv));
+ }
+ var rgb = base_a * (1.0 - wg) + plain_t * wg;
+ let eq = cells(sx, sy);
+ var hs = vec2<f32>(0.0);
+ if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
+ let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv - 0.5, 0.0, 1.0);
+ var fr = 0.0;
+ if (lock > 0.0) {
+  let cw = p.pw / 8u;
+  let c1 = (ix + 5u) / 8u;
+  let sh = 2u * ((ix + 5u) % 8u);
+  var n = 0u;
+  for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
+   if (qo == 0u || qo > p.ph / 4u) { continue; }
+   let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
+   var lo = vec4<f32>(0.0);
+   var hi = vec4<f32>(0.0);
+   if (c1 > 0u) { lo = fit[at - 4u]; }
+   if (c1 < cw) { hi = fit[at]; }
+   for (var k = 0u; k < 4u; k++) {
+    let yo = qo * 4u + k;
+    if (yo < iy + 1u || yo > iy + 7u) { continue; }
+    let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
+    n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+   }
+  }
+  fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+  if (fr > 0.0) { rgb = rgb * (1.0 - fr) + plain_t * fr; }
+ }
+ let h_pan = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
+ if (h_pan > 0.0) {
+  let du_cam = p.h0 * sx + p.h1 * sy + p.h2;
+  let dv_cam = p.h3 * sx + p.h4 * sy + p.h5;
+  let a_pos = pos_out - p.t * vec2<f32>(du_cam, dv_cam) * to_out;
+  let b_pos = pos_out + (1.0 - p.t) * vec2<f32>(du_cam, dv_cam) * to_out;
+  let in_a = a_pos.x >= 0.0 && a_pos.y >= 0.0 && a_pos.x <= f32(p.ow) && a_pos.y <= f32(p.oh);
+  let hold_src = select(
+   catmull_rom_5tap(canvas1, b_pos).xyz,
+   catmull_rom_5tap(canvas0, a_pos).xyz,
+   in_a,
+  );
+  rgb = rgb * (1.0 - h_pan) + hold_src * h_pan;
+ }
+ if (do_grain) {
+  let wp0 = bil_pic0(sx + fl.x, sy + fl.y);
+  let wp1 = bil_pic1(sx + fl.z, sy + fl.w);
+  let ad = abs(wp0 - wp1) * 255.0;
+  let agree_diff = max(ad.x, max(ad.y, ad.z));
+  let noise_ceil = max(6.0, 2.5 * max(p.sigma_bg, 0.0));
+  var s_agree = clamp(1.0 - (agree_diff - 0.5 * noise_ceil) / (0.5 * noise_ceil), 0.0, 1.0);
+  s_agree = s_agree * s_agree * (3.0 - 2.0 * s_agree) * (1.0 - wg) * (1.0 - fr) * (1.0 - h_pan);
+  if (s_agree > 0.0) {
+   var mean9 = vec3<f32>(0.0);
+   var wsum9 = 0.0;
+   let ox_lo = i32(p.ox);
+   let oy_lo = i32(p.oy);
+   let ox_hi = i32(p.ox + p.ow);
+   let oy_hi = i32(p.oy + p.oh);
+   for (var dy = 0u; dy < 3u; dy++) {
+    let ry = i32(id.y) + i32(dy) - 1;
+    if (ry < oy_lo || ry >= oy_hi) { continue; }
+    let wy = select(1.0, 2.0, dy == 1u);
+    let row = (l.y + dy) * 10u + l.x;
+    for (var dx = 0u; dx < 3u; dx++) {
+     let rx = i32(id.x) + i32(dx) - 1;
+     if (rx < ox_lo || rx >= ox_hi) { continue; }
+     let wxy = wy * select(1.0, 2.0, dx == 1u);
+     mean9 += sm_base[row + dx] * wxy;
+     wsum9 += wxy;
+    }
+   }
+   let p_center = sm_base[(l.y + 1u) * 10u + (l.x + 1u)];
+   let hp_p = p_center - mean9 / max(wsum9, 1.0);
+   let hp_mag = max(abs(hp_p.x), max(abs(hp_p.y), abs(hp_p.z)));
+   let tau = (clamp(0.85 * max(p.sigma_bg, 0.0), 3.5, 16.0) / 255.0) * sqrt(max(p.peak_nits, 1e-4));
+   let r = hp_mag / max(tau, 1e-6);
+   let r2 = r * r;
+   let w_edge = 1.0 / (1.0 + r2 * r2);
+   let denom = sqrt(max(m * m + (1.0 - m) * (1.0 - m), 0.5));
+   let gain = (1.0 / denom - 1.0) * s_agree * w_edge;
+   let p_rgb = sqrt(max(rgb, vec3<f32>(0.0)));
+   let p_new = max(p_rgb + hp_p * gain, vec3<f32>(0.0));
+   rgb = max(rgb + (p_new - p_rgb) * (p_new + p_rgb), vec3<f32>(0.0));
+  }
+ }
+ textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(max(rgb, vec3<f32>(0.0)), 1.0));
+}
+";
+    out
+}
+
+/// Direct YUV-to-YUV warp for `Original` / rotated video: warps decoded Y/UV (or Y/U/V) directly
+/// into `FrameOut::layout(src_size, dst_ten)` with zero RGB round-trip. Catmull-Rom 5-tap + `var_b`
+/// grain residual on luma, fast bilinear on chroma.
+pub fn final_yuv_wgsl() -> String {
+    let mut out = String::from(
+        "struct P {
+ iw: u32, ih: u32, pw: u32, ph: u32,
+ sw: u32, sh: u32, cx: u32, cy: u32,
+ uv_off: u32, flags: u32, scale: f32, unit: f32,
+ t: f32, sigma_bg: f32, h0: f32, h1: f32,
+ h2: f32, h3: f32, h4: f32, h5: f32,
+}
+var<immediate> p: P;
+fn nc(x: f32) -> f32 { return x; }
+fn nc2(x: vec2<f32>) -> vec2<f32> { return x; }
+fn nc4(x: vec4<f32>) -> vec4<f32> { return x; }
+fn mix1(a: f32, b: f32, t: f32) -> f32 { return a * (1.0 - t) + b * t; }
+fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> { return a * (1.0 - t) + b * t; }
+@group(0) @binding(0) var y0_tex: texture_2d<f32>;
+@group(0) @binding(1) var u0_tex: texture_2d<f32>;
+@group(0) @binding(2) var v0_tex: texture_2d<f32>;
+@group(0) @binding(3) var y1_tex: texture_2d<f32>;
+@group(0) @binding(4) var u1_tex: texture_2d<f32>;
+@group(0) @binding(5) var v1_tex: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read> tmp0: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> tmp1: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> tmp2: array<vec4<f32>>;
+@group(0) @binding(9) var<storage, read> tmp3: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> tmp4: array<vec4<f32>>;
+@group(0) @binding(11) var<storage, read> fit: array<vec4<f32>>;
+@group(0) @binding(12) var<storage, read> hold: array<vec4<f32>>;
+@group(0) @binding(13) var<storage, read> pic0s: array<vec4<f32>>;
+@group(0) @binding(14) var<storage, read> pic1s: array<vec4<f32>>;
+@group(0) @binding(15) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(16) var samp: sampler;
+",
+    );
+    out += "fn pic0(x: u32, y: u32) -> vec4<f32> { return pic0s[y * p.pw + x]; }\n";
+    out += "fn pic1(x: u32, y: u32) -> vec4<f32> { return pic1s[y * p.pw + x]; }\n";
+    out += &bil4("bil_pic0", "pic0", "px", "py", "p.pw", "p.ph");
+    out += &bil4("bil_pic1", "pic1", "px", "py", "p.pw", "p.ph");
+    for j in 0..5 {
+        out += &block_planes_cap(j, false, false, 36).replace("p.hold", "p.flags");
+    }
+    out += "fn mask4(x: u32, y: u32) -> f32 { let q = at4(x, y); return tmp4[q.x + 4u][q.y]; }\n";
+    out += &bil4("upmask4_b", "mask4_v", "px", "py", "p.pw", "p.ph").replace(
+        "fn upmask4_b",
+        "fn mask4_v(x: u32, y: u32) -> vec4<f32> { return vec4<f32>(mask4(x, y), 0.0, 0.0, 0.0); }\nfn upmask4_b",
+    );
+    out += "fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0); }
+fn cell(x: i32, y: i32) -> vec2<f32> {
+ let cx = u32(clamp(x, 0, i32((p.iw + 7u) / 8u) - 1));
+ let cy = u32(clamp(y, 0, i32((p.ih + 7u) / 8u) - 1));
+ return fit[(cy * (p.pw / 8u) + cx) * 4u + 1u].zw;
+}
+fn held(x: i32, y: i32) -> vec2<f32> {
+ let hx = u32(clamp(x, 0, i32((p.iw + 31u) / 32u) - 1));
+ let hy = u32(clamp(y, 0, i32((p.ih + 31u) / 32u) - 1));
+ return hold[hy * (p.pw / 32u) + hx].zw;
+}
+";
+    out += &spline("cells", "cell", 8);
+    out += &spline("holds", "held", 32);
+    out += "fn norm_code(v: f32) -> f32 { return round(v * p.scale) / p.unit; }
+fn pack_code(v: f32, dst_ten: bool) -> u32 {
+ if (dst_ten) { return u32(clamp(round(v * 1020.0), 0.0, 1023.0)) << 6u; }
+ return u32(clamp(round(v * 255.0), 0.0, 255.0));
+}
+fn cr5_luma(tex: texture_2d<f32>, pos: vec2<f32>) -> f32 {
+ let ts = vec2<f32>(textureDimensions(tex));
+ let lo = vec2<f32>(f32(p.cx) + 0.5, f32(p.cy) + 0.5);
+ let hi = vec2<f32>(f32(p.cx + p.sw) - 0.5, f32(p.cy + p.sh) - 0.5);
+ let sp = clamp(vec2<f32>(f32(p.cx), f32(p.cy)) + pos, lo, hi);
+ let tp1 = floor(sp - 0.5) + 0.5;
+ let f = sp - tp1;
+ let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+ let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+ let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+ let w3 = f * f * (-0.5 + 0.5 * f);
+ let w12 = w1 + w2;
+ let off12 = w2 / max(w12, vec2<f32>(1e-6));
+ let p0 = clamp(tp1 - 1.0, lo, hi) / ts;
+ let p3 = clamp(tp1 + 2.0, lo, hi) / ts;
+ let p12 = clamp(tp1 + off12, lo, hi) / ts;
+ let wa = w12.x * w0.y;
+ let wb = w0.x * w12.y;
+ let wc = w12.x * w12.y;
+ let wd = w3.x * w12.y;
+ let we = w12.x * w3.y;
+ let wsum = wa + wb + wc + wd + we;
+ let s0 = textureSampleLevel(tex, samp, vec2<f32>(p12.x, p0.y), 0.0).x;
+ let s1 = textureSampleLevel(tex, samp, vec2<f32>(p0.x, p12.y), 0.0).x;
+ let s2 = textureSampleLevel(tex, samp, vec2<f32>(p12.x, p12.y), 0.0).x;
+ let s3 = textureSampleLevel(tex, samp, vec2<f32>(p3.x, p12.y), 0.0).x;
+ let s4 = textureSampleLevel(tex, samp, vec2<f32>(p12.x, p3.y), 0.0).x;
+ let lo5 = min(min(s0, s1), min(s2, min(s3, s4)));
+ let hi5 = max(max(s0, s1), max(s2, max(s3, s4)));
+ let v = (s0 * wa + s1 * wb + s2 * wc + s3 * wd + s4 * we) / max(wsum, 1e-6);
+ return norm_code(clamp(v, lo5, hi5));
+}
+fn sample_uv(u_tex: texture_2d<f32>, v_tex: texture_2d<f32>, pos_luma: vec2<f32>, semiplanar: bool) -> vec2<f32> {
+ let csz = vec2<f32>(textureDimensions(u_tex));
+ let lo = vec2<f32>(f32(p.cx / 2u) + 0.5, f32(p.cy / 2u) + 0.5);
+ let hi = vec2<f32>(f32(p.cx / 2u + (p.sw + 1u) / 2u) - 0.5, f32(p.cy / 2u + (p.sh + 1u) / 2u) - 0.5);
+ let uv = clamp(vec2<f32>(f32(p.cx / 2u), f32(p.cy / 2u)) + pos_luma * 0.5, lo, hi) / csz;
+ if (semiplanar) {
+  let c = textureSampleLevel(u_tex, samp, uv, 0.0).xy;
+  return vec2<f32>(norm_code(c.x), norm_code(c.y));
+ }
+ return vec2<f32>(
+  norm_code(textureSampleLevel(u_tex, samp, uv, 0.0).x),
+  norm_code(textureSampleLevel(v_tex, samp, uv, 0.0).x),
+ );
+}
+fn sample_flow_at(sx: f32, sy: f32) -> vec4<f32> {
+ let px = clamp(sx, 0.0, f32(p.iw - 1u));
+ let py = clamp(sy, 0.0, f32(p.ih - 1u));
+ return upflow0(px, py) * 16.0
+      + upflow1(px, py) * 8.0
+      + upflow2(px, py) * 4.0
+      + upflow3(px, py) * 2.0
+      + upflow4(px, py);
+}
+var<workgroup> sm_y: array<f32, 180>;
+var<workgroup> out_y: array<f32, 128>;
+var<workgroup> out_cb: array<f32, 128>;
+var<workgroup> out_cr: array<f32, 128>;
+@compute @workgroup_size(16, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32
+) {
+ let in_pic = id.x < p.sw && id.y < p.sh;
+ let has_b = (p.flags & 8u) != 0u;
+ let do_grain = (p.flags & 4u) != 0u;
+ let semiplanar = (p.flags & 16u) != 0u;
+ let dst_ten = (p.flags & 32u) != 0u;
+ let to_src = vec2<f32>(f32(p.iw) / f32(p.sw), f32(p.ih) / f32(p.sh));
+ let to_out = vec2<f32>(f32(p.sw) / f32(p.iw), f32(p.sh) / f32(p.ih));
+ var pos = vec2<f32>(0.5);
+ var sx = 0.0;
+ var sy = 0.0;
+ var ix = 0u;
+ var iy = 0u;
+ var fl = vec4<f32>(0.0);
+ var m = 1.0;
+ var y_base = 0.0;
+ var uv_base = vec2<f32>(0.5);
+ var y0_w = 0.0;
+ var y1_w = 0.0;
+ if (in_pic && has_b) {
+  pos = vec2<f32>(f32(id.x) + 0.5, f32(id.y) + 0.5);
+  sx = pos.x * to_src.x - 0.5;
+  sy = pos.y * to_src.y - 0.5;
+  ix = u32(clamp(round(sx), 0.0, f32(p.iw - 1u)));
+  iy = u32(clamp(round(sy), 0.0, f32(p.ih - 1u)));
+  fl = sample_flow_at(sx, sy);
+  let mk = upmask4_b(clamp(sx, 0.0, f32(p.iw - 1u)), clamp(sy, 0.0, f32(p.ih - 1u))).x;
+  m = 1.0 / (1.0 + exp(-mk));
+  y0_w = cr5_luma(y0_tex, pos + fl.xy * to_out);
+  y1_w = cr5_luma(y1_tex, pos + fl.zw * to_out);
+  y_base = y0_w * m + y1_w * (1.0 - m);
+  let uv0 = sample_uv(u0_tex, v0_tex, pos + fl.xy * to_out, semiplanar);
+  let uv1 = sample_uv(u1_tex, v1_tex, pos + fl.zw * to_out, semiplanar);
+  uv_base = uv0 * m + uv1 * (1.0 - m);
+ } else if (in_pic) {
+  pos = vec2<f32>(f32(id.x) + 0.5, f32(id.y) + 0.5);
+  y_base = norm_code(textureLoad(y0_tex, vec2<u32>(p.cx + id.x, p.cy + id.y), 0).x);
+  uv_base = sample_uv(u0_tex, v0_tex, pos, semiplanar);
+ }
+ if (do_grain) {
+  sm_y[(l.y + 1u) * 18u + (l.x + 1u)] = y_base;
+  if (li < 52u) {
+   var tx: u32;
+   var ty: u32;
+   if (li < 18u) { tx = li; ty = 0u; }
+   else if (li < 36u) { tx = li - 18u; ty = 9u; }
+   else if (li < 44u) { tx = 0u; ty = 1u + (li - 36u); }
+   else { tx = 17u; ty = 1u + (li - 44u); }
+   let gx = i32(wg_id.x * 16u + tx) - 1;
+   let gy = i32(wg_id.y * 8u + ty) - 1;
+   var hy = 0.0;
+   if (has_b && gx >= 0 && gy >= 0 && gx < i32(p.sw) && gy < i32(p.sh)) {
+    let hpos = vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5);
+    let hsx = hpos.x * to_src.x - 0.5;
+    let hsy = hpos.y * to_src.y - 0.5;
+    let hfl = sample_flow_at(hsx, hsy);
+    let hmk = upmask4_b(clamp(hsx, 0.0, f32(p.iw - 1u)), clamp(hsy, 0.0, f32(p.ih - 1u))).x;
+    let hm = 1.0 / (1.0 + exp(-hmk));
+    hy = cr5_luma(y0_tex, hpos + hfl.xy * to_out) * hm
+       + cr5_luma(y1_tex, hpos + hfl.zw * to_out) * (1.0 - hm);
+   }
+   sm_y[ty * 18u + tx] = hy;
+  }
+  workgroupBarrier();
+ }
+ var y_out = y_base;
+ var uv_out = uv_base;
+ if (in_pic && has_b) {
+  let y0_r = norm_code(textureLoad(y0_tex, vec2<u32>(p.cx + id.x, p.cy + id.y), 0).x);
+  let y1_r = norm_code(textureLoad(y1_tex, vec2<u32>(p.cx + id.x, p.cy + id.y), 0).x);
+  let uv0_r = sample_uv(u0_tex, v0_tex, pos, semiplanar);
+  let uv1_r = sample_uv(u1_tex, v1_tex, pos, semiplanar);
+  let y_plain = y0_r * (1.0 - p.t) + y1_r * p.t;
+  let uv_plain = uv0_r * (1.0 - p.t) + uv1_r * p.t;
+  var wg = 0.0;
+  let mv = sqrt(max(fl.x * fl.x + fl.y * fl.y, fl.z * fl.z + fl.w * fl.w));
+  let u_mv = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
+  if (u_mv < 1.0) {
+   var d_max = 0.0;
+   for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+     let qx = u32(clamp(i32(ix) + dx, 0, i32(p.iw) - 1));
+     let qy = u32(clamp(i32(iy) + dy, 0, i32(p.ih) - 1));
+     let e = abs(level(pic0(qx, qy)) - level(pic1(qx, qy)));
+     d_max = max(d_max, max(e.x, max(e.y, e.z)));
+    }
+   }
+   let td = clamp((d_max - 1.0) / 2.0, 0.0, 1.0);
+   wg = (1.0 - td * td * (3.0 - 2.0 * td)) * (1.0 - u_mv * u_mv * (3.0 - 2.0 * u_mv));
+  }
+  y_out = y_out * (1.0 - wg) + y_plain * wg;
+  uv_out = uv_out * (1.0 - wg) + uv_plain * wg;
+  let eq = cells(sx, sy);
+  var hs = vec2<f32>(0.0);
+  if ((p.flags & 1u) != 0u) { hs = holds(sx, sy); }
+  let lock = clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0) * clamp(8.0 * mv - 0.5, 0.0, 1.0);
+  var fr = 0.0;
+  if (lock > 0.0) {
+   let cw = p.pw / 8u;
+   let c1 = (ix + 5u) / 8u;
+   let sh = 2u * ((ix + 5u) % 8u);
+   var n = 0u;
+   for (var qo = (iy + 1u) / 4u; qo <= (iy + 7u) / 4u; qo++) {
+    if (qo == 0u || qo > p.ph / 4u) { continue; }
+    let at = (((qo - 1u) / 2u) * cw + c1) * 4u + 2u + (qo - 1u) % 2u;
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    if (c1 > 0u) { lo = fit[at - 4u]; }
+    if (c1 < cw) { hi = fit[at]; }
+    for (var k = 0u; k < 4u; k++) {
+     let yo = qo * 4u + k;
+     if (yo < iy + 1u || yo > iy + 7u) { continue; }
+     let win = ((u32(lo[k]) | (u32(hi[k]) << 16u)) >> sh) & 0x3fffu;
+     n += countOneBits(win & 0x1555u) + 2u * countOneBits(win & 0x2aaau);
+    }
+   }
+   fr = clamp((f32(n) - 6.0) / 12.0, 0.0, 1.0) * lock;
+   if (fr > 0.0) {
+    y_out = y_out * (1.0 - fr) + y_plain * fr;
+    uv_out = uv_out * (1.0 - fr) + uv_plain * fr;
+   }
+  }
+  let h_pan = max(clamp((hs.x - 0.34) * 10.0, 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
+  if (h_pan > 0.0) {
+   let du_cam = p.h0 * sx + p.h1 * sy + p.h2;
+   let dv_cam = p.h3 * sx + p.h4 * sy + p.h5;
+   let a_pos = pos - p.t * vec2<f32>(du_cam, dv_cam) * to_out;
+   let b_pos = pos + (1.0 - p.t) * vec2<f32>(du_cam, dv_cam) * to_out;
+   let in_a = a_pos.x >= 0.0 && a_pos.y >= 0.0 && a_pos.x <= f32(p.sw) && a_pos.y <= f32(p.sh);
+   let yh = select(cr5_luma(y1_tex, b_pos), cr5_luma(y0_tex, a_pos), in_a);
+   let uvh = select(
+    sample_uv(u1_tex, v1_tex, b_pos, semiplanar),
+    sample_uv(u0_tex, v0_tex, a_pos, semiplanar),
+    in_a,
+   );
+   y_out = y_out * (1.0 - h_pan) + yh * h_pan;
+   uv_out = uv_out * (1.0 - h_pan) + uvh * h_pan;
+  }
+  if (do_grain) {
+   let wp0 = bil_pic0(sx + fl.x, sy + fl.y);
+   let wp1 = bil_pic1(sx + fl.z, sy + fl.w);
+   let ad = abs(wp0 - wp1) * 255.0;
+   let agree_diff = max(ad.x, max(ad.y, ad.z));
+   let noise_ceil = max(6.0, 2.5 * max(p.sigma_bg, 0.0));
+   var s_agree = clamp(1.0 - (agree_diff - 0.5 * noise_ceil) / (0.5 * noise_ceil), 0.0, 1.0);
+   s_agree = s_agree * s_agree * (3.0 - 2.0 * s_agree) * (1.0 - wg) * (1.0 - fr) * (1.0 - h_pan);
+   if (s_agree > 0.0) {
+    var mean9 = 0.0;
+    var wsum9 = 0.0;
+    for (var dy = 0u; dy < 3u; dy++) {
+     let ry = i32(id.y) + i32(dy) - 1;
+     if (ry < 0 || ry >= i32(p.sh)) { continue; }
+     let wy = select(1.0, 2.0, dy == 1u);
+     let row = (l.y + dy) * 18u + l.x;
+     for (var dx = 0u; dx < 3u; dx++) {
+      let rx = i32(id.x) + i32(dx) - 1;
+      if (rx < 0 || rx >= i32(p.sw)) { continue; }
+      let wxy = wy * select(1.0, 2.0, dx == 1u);
+      mean9 += sm_y[row + dx] * wxy;
+      wsum9 += wxy;
+     }
+    }
+    let hp = y_base - mean9 / max(wsum9, 1.0);
+    let tau = clamp(0.85 * max(p.sigma_bg, 0.0), 3.5, 16.0) / 255.0;
+    let r = abs(hp) / tau;
+    let r2 = r * r;
+    let w_edge = 1.0 / (1.0 + r2 * r2);
+    let denom = sqrt(max(m * m + (1.0 - m) * (1.0 - m), 0.5));
+    y_out = clamp(y_out + hp * ((1.0 / denom - 1.0) * s_agree * w_edge), 0.0, 1.0);
+   }
+  }
+ }
+ out_y[li] = y_out;
+ out_cb[li] = uv_out.x;
+ out_cr[li] = uv_out.y;
+ workgroupBarrier();
+ if (!in_pic) { return; }
+ let base_li = l.y * 16u + l.x;
+ if (dst_ten) {
+  if ((l.x & 1u) == 0u) {
+   let y0 = pack_code(out_y[base_li], true);
+   let y1 = pack_code(out_y[base_li + 1u], true);
+   dst[id.y * (p.sw / 2u) + id.x / 2u] = y0 | (y1 << 16u);
+   if ((l.y & 1u) == 0u) {
+    var s = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[base_li + 1u], out_cr[base_li + 1u]);
+    var n = 2.0;
+    if (id.y + 1u < p.sh) {
+     s += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
+     n += 2.0;
+    }
+    s /= n;
+    dst[p.uv_off + (id.y / 2u) * (p.sw / 2u) + id.x / 2u] = pack_code(s.x, true) | (pack_code(s.y, true) << 16u);
+   }
+  }
+ } else {
+  if ((l.x & 3u) == 0u) {
+   let y0 = pack_code(out_y[base_li], false);
+   let y1 = pack_code(out_y[base_li + 1u], false);
+   let y2 = pack_code(out_y[base_li + 2u], false);
+   let y3 = pack_code(out_y[base_li + 3u], false);
+   dst[id.y * (p.sw / 4u) + id.x / 4u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+   if ((l.y & 1u) == 0u) {
+    var s0 = vec2<f32>(out_cb[base_li], out_cr[base_li]) + vec2<f32>(out_cb[base_li + 1u], out_cr[base_li + 1u]);
+    var s1 = vec2<f32>(out_cb[base_li + 2u], out_cr[base_li + 2u]) + vec2<f32>(out_cb[base_li + 3u], out_cr[base_li + 3u]);
+    var n = 2.0;
+    if (id.y + 1u < p.sh) {
+     s0 += vec2<f32>(out_cb[base_li + 16u], out_cr[base_li + 16u]) + vec2<f32>(out_cb[base_li + 17u], out_cr[base_li + 17u]);
+     s1 += vec2<f32>(out_cb[base_li + 18u], out_cr[base_li + 18u]) + vec2<f32>(out_cb[base_li + 19u], out_cr[base_li + 19u]);
+     n += 2.0;
+    }
+    s0 /= n;
+    s1 /= n;
+    dst[p.uv_off + (id.y / 2u) * (p.sw / 4u) + id.x / 4u] =
+     pack_code(s0.x, false) | (pack_code(s0.y, false) << 8u) | (pack_code(s1.x, false) << 16u) | (pack_code(s1.y, false) << 24u);
+   }
+  }
+ }
+}
+";
+    out
+}
+
+/// All 36 compiled RIFE passes (`rife.rs` includes them by index/name).
 pub fn passes() -> Vec<(String, String)> {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..5).map(|i| (format!("input{i}"), input_wgsl_mode(i, false))));
@@ -1342,5 +2567,17 @@ pub fn passes() -> Vec<(String, String)> {
     v.push(("final_420".into(), final_420_wgsl()));
     v.extend((1..5).map(|i| (format!("input{i}_p32"), input_wgsl_mode(i, true))));
     v.push(("colour_yuv_head0".into(), colour_yuv_head0_wgsl()));
+    v.push(("colour_tmu".into(), colour_tmu_wgsl()));
+    v.push(("colour_yuv_tmu".into(), colour_yuv_tmu_wgsl()));
+    v.push(("colour_yuv_head0_tmu".into(), colour_yuv_head0_tmu_wgsl()));
+    v.push(("colour_general".into(), colour_general_wgsl(false)));
+    v.push(("colour_general_tmu".into(), colour_general_wgsl(true)));
+    v.push(("feat_to_tex".into(), feat_to_tex_wgsl()));
+    v.extend((0..5).map(|i| (format!("input{i}_tmu"), input_tmu_wgsl_mode(i, false))));
+    v.extend((1..5).map(|i| (format!("input{i}_tmu_p32"), input_tmu_wgsl_mode(i, true))));
+    v.push(("extract_s8_flow".into(), extract_s8_flow_wgsl()));
+    v.push(("final_canvas_fp32".into(), final_canvas_wgsl(false)));
+    v.push(("final_canvas_fp16".into(), final_canvas_wgsl(true)));
+    v.push(("final_yuv".into(), final_yuv_wgsl()));
     v
 }

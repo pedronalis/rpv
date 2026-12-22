@@ -70,7 +70,10 @@ pub use exec::{
     upload,
 };
 pub use frame::{FRAME_IN_SETS, FrameIn, FrameOut};
-pub use rife::{ColorMatrix, Counters, Rife, RifeOptions, rife_hold};
+pub use rife::{
+    ChromaLayout, ColorMatrix, Counters, Rife, RifeCanvasTarget, RifeFrameIn, RifeOptions,
+    RifePanParams, RifeYuvTarget, Transfer, rife_hold,
+};
 use serde_json::Value;
 pub use sha256::{Sha256, sha256};
 use std::collections::HashMap;

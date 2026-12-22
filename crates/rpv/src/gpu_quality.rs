@@ -486,6 +486,7 @@ fn build_paired(
         keep_block4_feat: false,
         fused_frame_in: fused_in,
         fused_frame_out: fused_out,
+        ..rpv_nn::RifeOptions::default()
     };
     let rife = rpv_nn::Rife::new_with_options_and_bank(
         owner.clone(),

@@ -2274,6 +2274,7 @@ fn rife_passes_compile_and_validate() {
             let p32 = rest.ends_with("_p32");
             let idx: usize = rest
                 .trim_end_matches("_p32")
+                .trim_end_matches("_tmu")
                 .parse()
                 .unwrap_or_else(|_| panic!("bad input pass {name}"));
             if idx == 0 {
@@ -2288,11 +2289,13 @@ fn rife_passes_compile_and_validate() {
                 );
             }
         }
-        // No builtin that may fuse or reorder what FORMAT spells out (`colour_yuv_head0` preserves `wgsl_first_s2` `fma` order).
+        // No builtin that may fuse or reorder what FORMAT spells out (`colour_yuv_head0*` preserves `wgsl_first_s2` `fma` order).
         assert!(
             !source.contains("mix(")
                 && !source.contains("smoothstep")
-                && (name == "colour_yuv_head0" || !source.contains("fma")),
+                && (name == "colour_yuv_head0"
+                    || name == "colour_yuv_head0_tmu"
+                    || !source.contains("fma")),
             "{name}"
         );
         if i == 0 {
@@ -2669,4 +2672,44 @@ fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
     let bad_hash = crate::sha256(&bytes[..bytes.len() - 4]);
     assert!(Model::parse_header_only_file(&trunc_path, &bad_hash).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rife_wave1_passes_validate_and_internal_scale_and_phases_hold() {
+    let passes = super::rife_wgsl::passes();
+    assert_eq!(passes.len(), 36);
+    for (name, src) in &passes {
+        let m = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name} wgsl parse: {}", e.emit_to_string(src)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .unwrap_or_else(|e| panic!("{name} wgsl validate: {e:?}"));
+    }
+    let fc = super::rife_wgsl::final_canvas_wgsl(true);
+    let barrier_pos = fc.find("workgroupBarrier()").expect("barrier in final_canvas");
+    let ret_pos = fc.find("if (!in_canvas) { return; }").expect("in_canvas return");
+    assert!(
+        ret_pos > barrier_pos,
+        "letterbox/oob threads must stay alive past workgroupBarrier()"
+    );
+    let hold = super::rife_wgsl::hold_wgsl();
+    assert!(hold.contains("hist_bin") && hold.contains("sigma_bg"));
+
+    assert_eq!(super::rife::resolve_internal_scale([1920, 1080], 0).unwrap(), 1);
+    assert_eq!(super::rife::resolve_internal_scale([1280, 720], 0).unwrap(), 1);
+    assert_eq!(super::rife::resolve_internal_scale([2560, 1440], 0).unwrap(), 2);
+    assert_eq!(super::rife::resolve_internal_scale([3840, 2160], 0).unwrap(), 2);
+    assert_eq!(super::rife::resolve_internal_scale([3840, 2160], 1).unwrap(), 1);
+    assert_eq!(super::rife::resolve_internal_scale([1280, 720], 2).unwrap(), 2);
+    assert!(super::rife::resolve_internal_scale([1280, 720], 3).is_err());
+
+    let (steps_full, push) = super::rife::step_list_full(0, 3, [2, 1, 1, 1, 4], true, true);
+    let (steps_canvas, push_c) = super::rife::step_list_full(0, 3, [2, 1, 1, 1, 4], true, false);
+    assert_eq!(push, push_c);
+    assert_eq!(steps_full.len(), steps_canvas.len() + 1);
+    assert_eq!(*steps_full.last().unwrap(), super::rife::Step::Pass(6));
+    assert!(!steps_canvas.contains(&super::rife::Step::Pass(6)));
 }
