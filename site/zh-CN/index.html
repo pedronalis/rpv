@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rpv player | 用显卡清除压缩损伤的电影、剧集和动画视频播放器</title>
-  <meta name="description" content="rpv 是一款适用于 Windows 和 Linux 的免费本地视频播放器，用显卡清除电影、剧集和动画的压缩损伤并保留颗粒，还能把动画实时重绘到两倍尺寸。附 1440p 前后对比。">
+  <title>rpv player | 电影、剧集和动画的 GPU 超分辨率与插帧播放器</title>
+  <meta name="description" content="免费开源的 Windows 和 Linux 本地视频播放器。用 GPU 清除电影、剧集和动画的压缩损伤并保留颗粒，提供动画 2 倍超分辨率与运镜插帧。">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/zh-CN/">
   <link rel="alternate" hreflang="en" href="https://pedronalis.github.io/rpv/">
   <link rel="alternate" hreflang="pt-BR" href="https://pedronalis.github.io/rpv/pt-BR/">
@@ -12,8 +12,10 @@
   <link rel="alternate" hreflang="ja" href="https://pedronalis.github.io/rpv/ja/">
   <link rel="alternate" hreflang="x-default" href="https://pedronalis.github.io/rpv/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="icon" href="../favicon.ico" sizes="any">
   <meta name="google-site-verification" content="Rg0KQNUtUpZ5KAF1kW5YaAchc1JVBvzHSTTlW3v5wJs">
-  <meta property="og:title" content="rpv player | 用显卡修复电影、剧集和动画的视频播放器">
+  <meta property="og:site_name" content="rpv">
+  <meta property="og:title" content="rpv player | 电影、剧集和动画的 GPU 超分辨率与插帧">
   <meta property="og:description" content="在显卡上清除电影、剧集和动画的压缩损伤并保留颗粒，把 480p 和 720p 动画重绘到两倍尺寸。">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="zh_CN">
@@ -22,7 +24,7 @@
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="rpv player | 用显卡修复电影、剧集和动画的视频播放器">
+  <meta name="twitter:title" content="rpv player | 电影、剧集和动画的 GPU 超分辨率与插帧">
   <meta name="twitter:description" content="在显卡上清除电影、剧集和动画的压缩损伤并保留颗粒，把 480p 和 720p 动画重绘到两倍尺寸。">
   <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
   <script type="application/ld+json">
@@ -30,7 +32,7 @@
     "@context": "https://schema.org",
     "@graph": [
       {
-        "@type": "SoftwareApplication",
+        "@type": ["SoftwareApplication", "SoftwareSourceCode"],
         "name": "rpv",
         "alternateName": "rpv player",
         "description": "rpv 是一款适用于 Windows 和 Linux 的免费本地视频播放器，用显卡清除电影、剧集和动画的压缩损伤并保留颗粒，还能把动画实时重绘到两倍尺寸。附 1440p 前后对比。",
@@ -474,7 +476,7 @@
             <text x="38" y="25.5" fill="#F3F1EC" font-family="Georgia, 'Times New Roman', serif" font-size="25">rpv</text>
           </svg>
         </div>
-        <h1 class="tagline">适用于 Windows 和 Linux 的电影、剧集与动画本地视频播放器，基于 Vulkan 实时修复画面。</h1>
+        <h1 class="tagline">适用于 Windows 和 Linux 的电影、剧集与动画 GPU 超分辨率和运镜插帧播放器（Vulkan 1.3）。</h1>
       </div>
       <div class="actions">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows 安装程序</a>
@@ -514,27 +516,27 @@
       <div class="card">
         <h2>保留颗粒的画面清理</h2>
         <p>着色器会减轻电影、剧集和动画中的色块、色带和振铃，并保留颗粒。在动画上，自研的 Rust 和 WGSL 神经网络还能把画面重绘到两倍尺寸。</p>
-        <p><a href="../vs/anime4k.html" style="color: var(--accent)">与 mpv + Anime4K 对比</a></p>
+        <p><a href="../vs/anime4k.html" hreflang="en" style="color: var(--accent)">与 mpv + Anime4K 对比</a></p>
       </div>
       <div class="card">
         <h2>跟随镜头的运动补偿</h2>
         <p>平滑镜头平移，不扭曲角色作画；另有 RIFE 4.26 完整模式和 ASS 字幕。</p>
-        <p><a href="../vs/svp.html" style="color: var(--accent)">与 SVP 对比</a></p>
+        <p><a href="../vs/svp.html" hreflang="en" style="color: var(--accent)">与 SVP 对比</a></p>
       </div>
     </section>
 
     <section class="panel-section" aria-labelledby="proof-heading">
-      <h2 class="section-title" id="proof-heading">同帧实测对比 (v0.3.0)</h2>
+      <h2 class="section-title" id="proof-heading">同帧实测对比</h2>
       <div class="proof-grid">
         <article class="proof-card">
           <h3>原片 vs mpv + Anime4K vs rpv (1440p)</h3>
-          <a href="../vs/anime4k.html"><img src="../assets/vs-anime4k-1440p.png" alt="1440p 同帧对比：原片、mpv + Anime4K Mode A (HQ) 与 rpv v0.3.0 重绘 2x" width="1920" height="1180" loading="lazy"></a>
-          <p>Anime4K Mode A (HQ) 会把 720p 与 480p 动画里的原有胶片颗粒抹平，rpv 在去除色块的同时保留颗粒。<a href="../vs/anime4k.html">查看完整 Anime4K 对比</a></p>
+          <a href="../vs/anime4k.html" hreflang="en"><img src="../assets/vs-anime4k-1440p.webp" alt="1440p 同帧对比：原片、mpv + Anime4K Mode A (HQ) 与 rpv v0.3.0 重绘 2x" width="1920" height="1180" loading="lazy"></a>
+          <p>Anime4K Mode A (HQ) 会把 720p 与 480p 动画里的原有胶片颗粒抹平，rpv 在去除色块的同时保留颗粒。<a href="../vs/anime4k.html" hreflang="en">查看完整 Anime4K 对比</a></p>
         </article>
         <article class="proof-card">
           <h3>24 fps 原片 vs RIFE 4.26 全插帧 vs rpv 运镜模式</h3>
-          <a href="../vs/svp.html"><img src="../assets/vs-motion-camera.png" alt="运动对比：24 fps 原片、RIFE 4.26 抹糊 12 fps 手部作画、rpv 运镜模式保持原画清晰" width="1920" height="1180" loading="lazy"></a>
-          <p>全帧插帧会把 12 fps 角色手部原画合成残影，rpv 运镜模式（CamFlow v1，热态 0.77 ms）只平滑镜头平移，原画保持锐利。<a href="../vs/svp.html">查看完整插帧对比</a></p>
+          <a href="../vs/svp.html" hreflang="en"><img src="../assets/vs-motion-camera.webp" alt="运动对比：24 fps 原片、RIFE 4.26 抹糊 12 fps 手部作画、rpv 运镜模式保持原画清晰" width="1920" height="1180" loading="lazy"></a>
+          <p>全帧插帧会把 12 fps 角色手部原画合成残影，rpv 运镜模式（CamFlow v1，热态 0.77 ms）只平滑镜头平移，原画保持锐利。<a href="../vs/svp.html" hreflang="en">查看完整插帧对比</a></p>
         </article>
       </div>
     </section>
@@ -605,7 +607,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     <footer>
       <span>以 GPL-3.0-or-later 开源。演示画面直接截取自 1440p Vulkan 输出（rpv v0.3.0 与 mpv 0.41 + Anime4K Mode A）。</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">版本与 SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">使用指南（英文）</a> · <a href="../blog/psnr-and-gpu-clocks.html">技术博客</a> · <a href="../vs/svp.html">vs SVP</a> · <a href="../vs/anime4k.html">vs Anime4K</a> · <a href="../vs/madvr.html">vs madVR</a> · <a href="../vs/vlc-mpv.html">vs VLC 与 mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">在1440p上看480p</a> · <a href="https://github.com/pedronalis/rpv/discussions">讨论区</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">版本与 SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">使用指南（英文）</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">技术博客</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC 与 mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">在1440p上看480p</a> · <a href="https://github.com/pedronalis/rpv/discussions">讨论区</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 

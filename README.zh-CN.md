@@ -28,7 +28,7 @@ Windows 10/11 只需一个 42.7 MiB 的安装程序（另提供 37.6 MiB 便携�
 
 <p align="center"><img alt="480p 与 720p 动画显卡画质修复前后对比" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/zh-CN/">1440p 交互式前后对比滑块</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/zh-CN/">1440p 交互式前后对比滑块</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">YouTube 演示视频</a> · <a href="https://pedronalis.github.io/rpv/zh-CN/guide/480p-anime-1440p-monitor.html">1440p 看 480p 指南</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -56,7 +56,7 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 <p align="center"><img alt="60 fps 运动对比：原片 24 fps vs RIFE 4.26 手部重影 vs rpv 运镜模式 CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>rpv v0.3.0 引擎中间帧（t = 0.5）：完整 RIFE 4.26 会在 12 fps 角色换帧时把手指拉成重影，而运镜模式（CamFlow v1，1080p 热态 0.77 ms / 98 MiB 显存）保持作画清晰，同时让 7.1 px/帧的斜向平移平滑推进。</sub></p>
+<p align="center"><sub>rpv v0.3.0 引擎中间帧（t = 0.5）：完整 RIFE 4.26 会在 12 fps 角色换帧时把手指拉成重影，而运镜模式（CamFlow v1，1080p 热态 0.77 ms / 98 MiB 显存）保持作画清晰，同时让 7.1 px/帧的斜向平移平滑推进。参见 <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> 与 <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英文）。</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -99,7 +99,12 @@ rpv 是一个完整的播放器，画质 2 倍修复与插帧都内置其中。A
 
 ## 安装
 
-**Windows：** 下载 `rpv-setup.exe`（42.7 MiB）并打开，发布页也提供 37.6 MiB 便携版 zip。
+**Windows：** 下载 `rpv-setup.exe`（42.7 MiB）并打开，发布页也提供 37.6 MiB 便携版 zip，也可通过 Scoop 安装：
+
+```sh
+scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
+scoop install rpv
+```
 
 安装程序尚未购买 Authenticode 代码签名，因此首次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。
 

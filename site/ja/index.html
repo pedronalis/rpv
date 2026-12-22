@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rpv player | 圧縮ノイズを GPU で取り除く映画・ドラマ・アニメ用動画プレイヤー</title>
-  <meta name="description" content="rpv は Windows と Linux 向けの無料の動画プレイヤーです。映画、ドラマ、アニメの圧縮ノイズをグラフィックカードで取り除き、グレインは残し、アニメは 2 倍に再描画します。1440p のビフォー・アフター比較あり。">
+  <title>rpv player | 映画・ドラマ・アニメの GPU 超解像とフレーム補間プレイヤー</title>
+  <meta name="description" content="Windows・Linux 向けの無料動画プレイヤー。映画・ドラマ・アニメの圧縮ノイズを GPU で除去し、グレインを残したまま 2 倍超解像とカメラワーク補間を行います。">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/ja/">
   <link rel="alternate" hreflang="en" href="https://pedronalis.github.io/rpv/">
   <link rel="alternate" hreflang="pt-BR" href="https://pedronalis.github.io/rpv/pt-BR/">
@@ -12,8 +12,10 @@
   <link rel="alternate" hreflang="ja" href="https://pedronalis.github.io/rpv/ja/">
   <link rel="alternate" hreflang="x-default" href="https://pedronalis.github.io/rpv/">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="icon" href="../favicon.ico" sizes="any">
   <meta name="google-site-verification" content="Rg0KQNUtUpZ5KAF1kW5YaAchc1JVBvzHSTTlW3v5wJs">
-  <meta property="og:title" content="rpv player | 映画・ドラマ・アニメを GPU で修復する動画プレイヤー">
+  <meta property="og:site_name" content="rpv">
+  <meta property="og:title" content="rpv player | 映画・ドラマ・アニメの GPU 超解像とフレーム補間">
   <meta property="og:description" content="映画、ドラマ、アニメの圧縮ノイズをグレインを残したまま GPU で取り除き、480p・720p のアニメを 2 倍に再描画します。">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ja_JP">
@@ -22,7 +24,7 @@
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="rpv player | 映画・ドラマ・アニメを GPU で修復する動画プレイヤー">
+  <meta name="twitter:title" content="rpv player | 映画・ドラマ・アニメの GPU 超解像とフレーム補間">
   <meta name="twitter:description" content="映画、ドラマ、アニメの圧縮ノイズをグレインを残したまま GPU で取り除き、480p・720p のアニメを 2 倍に再描画します。">
   <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
   <script type="application/ld+json">
@@ -30,7 +32,7 @@
     "@context": "https://schema.org",
     "@graph": [
       {
-        "@type": "SoftwareApplication",
+        "@type": ["SoftwareApplication", "SoftwareSourceCode"],
         "name": "rpv",
         "alternateName": "rpv player",
         "description": "rpv は Windows と Linux 向けの無料の動画プレイヤーです。映画、ドラマ、アニメの圧縮ノイズをグラフィックカードで取り除き、グレインは残し、アニメは 2 倍に再描画します。1440p のビフォー・アフター比較あり。",
@@ -474,7 +476,7 @@
             <text x="38" y="25.5" fill="#F3F1EC" font-family="Georgia, 'Times New Roman', serif" font-size="25">rpv</text>
           </svg>
         </div>
-        <h1 class="tagline">映画・ドラマ・アニメ用のローカル動画プレイヤー。Windows と Linux で、Vulkan によるリアルタイム修復に対応。</h1>
+        <h1 class="tagline">映画・ドラマ・アニメ用の GPU 超解像＆フレーム補間動画プレイヤー（Windows・Linux、Vulkan 1.3）。</h1>
       </div>
       <div class="actions">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows インストーラー</a>
@@ -514,27 +516,27 @@
       <div class="card">
         <h2>グレインを残すクリーンアップ</h2>
         <p>シェーダーが映画、ドラマ、アニメのブロックノイズ、バンディング、リンギングを抑え、グレインは残します。アニメでは独自の Rust・WGSL ニューラルモデルで 2 倍に再描画もできます。</p>
-        <p><a href="../vs/anime4k.html" style="color: var(--accent)">mpv + Anime4K と比較</a></p>
+        <p><a href="../vs/anime4k.html" hreflang="en" style="color: var(--accent)">mpv + Anime4K と比較</a></p>
       </div>
       <div class="card">
         <h2>カメラワークに沿った動き</h2>
         <p>キャラクターの作画を崩さずに、カメラのパンを滑らかにします。RIFE 4.26 の完全モードと ASS 字幕にも対応。</p>
-        <p><a href="../vs/svp.html" style="color: var(--accent)">SVP と比較</a></p>
+        <p><a href="../vs/svp.html" hreflang="en" style="color: var(--accent)">SVP と比較</a></p>
       </div>
     </section>
 
     <section class="panel-section" aria-labelledby="proof-heading">
-      <h2 class="section-title" id="proof-heading">実機フレーム比較 (v0.3.0)</h2>
+      <h2 class="section-title" id="proof-heading">実機フレーム比較</h2>
       <div class="proof-grid">
         <article class="proof-card">
           <h3>元映像 vs mpv + Anime4K vs rpv (1440p)</h3>
-          <a href="../vs/anime4k.html"><img src="../assets/vs-anime4k-1440p.png" alt="1440p 実機比較：元映像、mpv + Anime4K Mode A (HQ)、rpv v0.3.0 再描画 2x" width="1920" height="1180" loading="lazy"></a>
-          <p>Anime4K Mode A (HQ) は 720p・480p アニメ本来のグレインを平坦に消してしまいますが、rpv は圧縮ブロックを取り除きながらグレインを残します。<a href="../vs/anime4k.html">Anime4K との詳細比較</a></p>
+          <a href="../vs/anime4k.html" hreflang="en"><img src="../assets/vs-anime4k-1440p.webp" alt="1440p 実機比較：元映像、mpv + Anime4K Mode A (HQ)、rpv v0.3.0 再描画 2x" width="1920" height="1180" loading="lazy"></a>
+          <p>Anime4K Mode A (HQ) は 720p・480p アニメ本来のグレインを平坦に消してしまいますが、rpv は圧縮ブロックを取り除きながらグレインを残します。<a href="../vs/anime4k.html" hreflang="en">Anime4K との詳細比較</a></p>
         </article>
         <article class="proof-card">
           <h3>24 fps 元映像 vs RIFE 4.26 全面補間 vs rpv カメラワーク</h3>
-          <a href="../vs/svp.html"><img src="../assets/vs-motion-camera.png" alt="フレーム補間比較：24 fps 元映像、12 fps 作画が滲む RIFE 4.26、作画を保ったままパンを滑らかにする rpv カメラワーク" width="1920" height="1180" loading="lazy"></a>
-          <p>全面補間では 12 fps の手元の作画が二重に滲みます。カメラワークモード（CamFlow v1、ウォーム時 0.77 ms）はパンだけを滑らかにし、作画はそのまま残します。<a href="../vs/svp.html">SVP・補間の詳細比較</a></p>
+          <a href="../vs/svp.html" hreflang="en"><img src="../assets/vs-motion-camera.webp" alt="フレーム補間比較：24 fps 元映像、12 fps 作画が滲む RIFE 4.26、作画を保ったままパンを滑らかにする rpv カメラワーク" width="1920" height="1180" loading="lazy"></a>
+          <p>全面補間では 12 fps の手元の作画が二重に滲みます。カメラワークモード（CamFlow v1、ウォーム時 0.77 ms）はパンだけを滑らかにし、作画はそのまま残します。<a href="../vs/svp.html" hreflang="en">SVP・補間の詳細比較</a></p>
         </article>
       </div>
     </section>
@@ -605,7 +607,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
     <footer>
       <span>GPL-3.0-or-later のオープンソースソフトウェア。フレームはデモ用に 1440p Vulkan 出力（rpv v0.3.0 および mpv 0.41 + Anime4K Mode A）から直接キャプチャしたものです。</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">リリースと SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">ガイド（英語）</a> · <a href="../blog/psnr-and-gpu-clocks.html">技術ブログ</a> · <a href="../vs/svp.html">vs SVP</a> · <a href="../vs/anime4k.html">vs Anime4K</a> · <a href="../vs/madvr.html">vs madVR</a> · <a href="../vs/vlc-mpv.html">vs VLC・mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">480pを1440pで見る</a> · <a href="https://github.com/pedronalis/rpv/discussions">ディスカッション</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">リリースと SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md" hreflang="en">ガイド（英語）</a> · <a href="../blog/psnr-and-gpu-clocks.html" hreflang="en">技術ブログ</a> · <a href="../vs/svp.html" hreflang="en">vs SVP</a> · <a href="../vs/anime4k.html" hreflang="en">vs Anime4K</a> · <a href="../vs/lossless-scaling.html" hreflang="en">vs Lossless Scaling</a> · <a href="../vs/madvr.html" hreflang="en">vs madVR</a> · <a href="../vs/vlc-mpv.html" hreflang="en">vs VLC・mpv</a> · <a href="guide/480p-anime-1440p-monitor.html">480pを1440pで見る</a> · <a href="https://github.com/pedronalis/rpv/discussions">ディスカッション</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 

@@ -28,7 +28,7 @@ Windows 10/11 向けは 42.7 MiB のインストーラー 1 つ（37.6 MiB の�
 
 <p align="center"><img alt="480p・720p アニメの GPU 修復ビフォー・アフター比較" src="docs/readme/before-after.png" width="900"></p>
 
-<p align="center"><a href="https://pedronalis.github.io/rpv/ja/">1440p インタラクティブ比較スライダー</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
+<p align="center"><a href="https://pedronalis.github.io/rpv/ja/">1440p インタラクティブ比較スライダー</a> · <a href="https://www.youtube.com/watch?v=k862mRyyzOo">YouTube デモ動画</a> · <a href="https://pedronalis.github.io/rpv/ja/guide/480p-anime-1440p-monitor.html">480p を 1440p で見るガイド</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
 
 https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
@@ -56,7 +56,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 <p align="center"><img alt="60 fps 動き比較：オリジナル 24 fps vs RIFE 4.26 の手の残像 vs rpv カメラワークモード CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>rpv v0.3.0 エンジンの中間フレーム（t = 0.5）：完全補間 RIFE 4.26 は 12 fps の作画切り替えで指を二重に滲ませますが、カメラワークモード（CamFlow v1、1080p ウォーム時 0.77 ms / VRAM 98 MiB）は作画を鮮明に保ったまま 7.1 px/フレームの斜めパンを滑らかに補間します。</sub></p>
+<p align="center"><sub>rpv v0.3.0 エンジンの中間フレーム（t = 0.5）：完全補間 RIFE 4.26 は 12 fps の作画切り替えで指を二重に滲ませますが、カメラワークモード（CamFlow v1、1080p ウォーム時 0.77 ms / VRAM 98 MiB）は作画を鮮明に保ったまま 7.1 px/フレームの斜めパンを滑らかに補間します。<a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a>、<a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>（英語）。</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
@@ -99,7 +99,12 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 ## インストール
 
-**Windows：** `rpv-setup.exe`（42.7 MiB）をダウンロードして開きます。リリースページには 37.6 MiB のポータブル zip もあります。
+**Windows：** `rpv-setup.exe`（42.7 MiB）をダウンロードして開きます。リリースページには 37.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
+
+```sh
+scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
+scoop install rpv
+```
 
 インストーラーに Authenticode コード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。
 

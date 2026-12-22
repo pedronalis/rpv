@@ -135,8 +135,14 @@ def check_all(root: Path) -> list[str]:
         else:
             try:
                 ld = json.loads(ld_match.group(1))
+                def _is_software_app(node: dict) -> bool:
+                    t = node.get("@type")
+                    return t == "SoftwareApplication" or (
+                        isinstance(t, list) and "SoftwareApplication" in t
+                    )
+
                 app_node = next(
-                    (n for n in ld.get("@graph", []) if n.get("@type") == "SoftwareApplication"),
+                    (n for n in ld.get("@graph", []) if _is_software_app(n)),
                     None,
                 )
                 if not app_node:

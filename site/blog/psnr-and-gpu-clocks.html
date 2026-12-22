@@ -3,12 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</title>
-  <meta name="description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: why PSNR approved oil-paint upscales, a redrawn-fur motion bug, GPU clock drops after idle, and a silent timestamp query bug.">
+  <title>Why PSNR Lied on 2x Anime Restoration | rpv Engineering</title>
+  <meta name="description" content="Post-mortem from building rpv in Rust and Vulkan 1.3 without FFmpeg: PSNR oil-paint traps, boiling-fur motion bugs, idle clocks, and queries.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
-  <meta property="og:title" content="Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught">
-  <meta property="og:description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten Vulkan timer queries.">
+  <link rel="icon" href="../favicon.ico" sizes="any">
+  <meta property="og:site_name" content="rpv">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Why PSNR Lied on 2x Anime Restoration | rpv Engineering">
+  <meta property="og:description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten timer queries.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html">
   <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png">
@@ -40,7 +43,7 @@
         "@type": "BreadcrumbList",
         "itemListElement": [
           { "@type": "ListItem", "position": 1, "name": "rpv", "item": "https://pedronalis.github.io/rpv/" },
-          { "@type": "ListItem", "position": 2, "name": "Engineering Blog", "item": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html" }
+          { "@type": "ListItem", "position": 2, "name": "Why PSNR Lied on 2x Anime Restoration", "item": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html" }
         ]
       }
     ]
@@ -77,26 +80,34 @@
     .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
     .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
     .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+    .table-wrap { overflow-x: auto; max-width: 100%; margin: 14px 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+    th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    td { color: var(--text); }
   </style>
 </head>
 <body>
   <div class="wrap">
     <nav aria-label="Breadcrumb">
-      <a href="../index.html">rpv Home</a>
+      <a href="../">rpv Home</a>
+      <a href="../guide/480p-anime-on-1440p-monitor.html">480p Guide</a>
       <a href="../vs/anime4k.html">vs Anime4K</a>
       <a href="../vs/svp.html">vs SVP</a>
+      <a href="../vs/lossless-scaling.html">vs Lossless Scaling</a>
       <a href="../vs/madvr.html">vs madVR</a>
       <a href="../vs/vlc-mpv.html">vs VLC &amp; mpv</a>
       <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
     </nav>
 
+    <main>
     <article>
-      <div class="meta">2026-12-14 · Pedro Guina Saltareli · rpv v2026.12.12 (GPL-3.0-or-later)</div>
+      <div class="meta">2026-12-14 · Updated 2026-12-22 · Pedro Guina Saltareli · rpv v2026.12.12 → v0.4.0 (GPL-3.0-or-later)</div>
       <h1>Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</h1>
       <p class="lead">Building rpv, a local desktop anime player in Rust and Vulkan 1.3 with no FFmpeg, turned up four bugs that automated metrics and warm microbenchmarks completely missed.</p>
 
       <figure>
-        <img src="../assets/devto-cover-1000x420.png" alt="480p original anime frame compared to rpv 2x restoration with native grain preserved" width="1000" height="420">
+        <img src="../assets/devto-cover-1000x420.webp" alt="480p original anime frame compared to rpv 2x restoration with native grain preserved" width="1000" height="420" fetchpriority="high">
         <figcaption>480p source rendered to 1440p: original macroblocks on the left, rpv 2x restoration with native grain preserved on the right.</figcaption>
       </figure>
 
@@ -114,7 +125,7 @@
       </ul>
 
       <figure>
-        <img src="../assets/720p-rpv.webp" alt="720p anime frame restored 2x by rpv to 1440p" width="2560" height="1440">
+        <img src="../assets/720p-rpv.webp" alt="720p anime frame restored 2x by rpv to 1440p" width="2560" height="1440" loading="lazy">
         <figcaption>720p output captured directly from rpv's 1440p GPU pipeline. One 2x neural pass runs in 4.3 ms on an RTX 3080 Ti (1.38 ms for the 720p network stage alone).</figcaption>
       </figure>
 
@@ -137,16 +148,30 @@
       <p>The root cause was a batched <code>get_query_pool_results</code> call reading queries <code>0..=5</code> without <code>VK_QUERY_RESULT_WAIT_BIT</code>. When the optional stage profiler was off, the draw only wrote timestamps <code>0</code> and <code>3..=5</code>. Queries <code>1..=2</code> stayed unwritten and returned <code>VK_NOT_READY</code>, which <code>ash</code> turned into <code>Err</code> and caused the whole timing read to abort quietly every frame. Restricting the read range to only the timestamps written in the active mode fixed both adaptive pacing and first-video card fitting.</p>
 
       <div class="box">
-        <h2>What shipped in v2026.12.12 and disclosure</h2>
-        <p>All of these fixes are in <a href="https://github.com/pedronalis/rpv/releases/tag/v2026.12.12">rpv v2026.12.12</a> under <code>GPL-3.0-or-later</code> (Windows 10/11 installer 49.0 MiB, portable zip 42.0 MiB, Linux x86_64 AppImage 41.3 MiB with <code>.zsync</code> delta updates, and Ed25519-signed <code>SHA256SUMS.txt</code>).</p>
+        <h2>Update for v0.4.0 (2026-12-19) and disclosure</h2>
+        <p>The post-mortem above describes the fixes that shipped in <a href="https://github.com/pedronalis/rpv/releases/tag/v2026.12.12">v2026.12.12</a>. Since then, <a href="https://github.com/pedronalis/rpv/releases/latest">rpv v0.4.0</a> further cut CamFlow v1 runtime and package sizes under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
+        <div class="table-wrap"><table>
+          <thead>
+            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>v0.4.0 (current)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>CamFlow v1 Camera mode (1080p warm)</td><td>1.19 ms</td><td>0.77 ms (98 MiB VRAM)</td></tr>
+            <tr><td>Windows installer (<code>rpv-setup.exe</code>)</td><td>49.0 MiB</td><td>42.7 MiB</td></tr>
+            <tr><td>Windows portable zip</td><td>42.0 MiB</td><td>37.6 MiB</td></tr>
+            <tr><td>Linux AppImage</td><td>41.3 MiB</td><td>38.9 MiB</td></tr>
+          </tbody>
+        </table></div>
         <p>Disclosure: a large share of the Rust and WGSL code was written with AI coding agent assistance, verified against <code>VK_LAYER_KHRONOS_validation</code>, isolated Wayland compositor pacing runs, and manual blind 1440p visual gates. I read and answer all feedback and bug reports myself.</p>
         <div class="cta-row">
-          <a class="btn primary" href="../index.html">Try the 1440p before/after slider</a>
-          <a class="btn" href="https://github.com/pedronalis/rpv">GitHub repository</a>
+          <a class="btn primary" href="../">Try the 1440p before/after slider</a>
+          <a class="btn" href="../guide/480p-anime-on-1440p-monitor.html">480p on a 1440p monitor guide</a>
+          <a class="btn" href="../vs/lossless-scaling.html">Compare with Lossless Scaling</a>
           <a class="btn" href="../vs/anime4k.html">Compare with Anime4K</a>
+          <a class="btn" href="https://github.com/pedronalis/rpv">GitHub repository</a>
         </div>
       </div>
     </article>
+    </main>
   </div>
 </body>
 </html>
