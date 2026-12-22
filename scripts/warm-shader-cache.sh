@@ -48,7 +48,7 @@ cp "${XDG_CONFIG_HOME:-$HOME/.config}"/rpv/*.conf "$work/config/rpv/" 2>/dev/nul
 cp -r "$(dirname "$state")" "$work/state/"
 cp -r "${XDG_CACHE_HOME:-$HOME/.cache}/rpv" "$work/cache/" 2>/dev/null || true
 # The flags the desktop entry uses, so the same pipelines are built.
-flags=$(sed -nE 's|^Exec=.*bin/rpv" (.*) %f$|\1|p' "$HOME/.local/share/applications/rpv.desktop" 2>/dev/null || true)
+flags=$(sed -nE 's|^Exec=.*bin/rpv"? (.*) %f$|\1|p' "$HOME/.local/share/applications/rpv.desktop" 2>/dev/null || true)
 
 hypr-isolado up 2560x1440 --bind "$work" --bind "$cache" >/dev/null || {
     echo 'the isolated Hyprland did not start' >&2

@@ -245,6 +245,7 @@ impl Screen {
                     ..track(2, &named("jpn"), "", false)
                 },
             ],
+            audio_fallback_detail: None,
             subtitles: vec![
                 track(3, &named("por"), "Joseph, Hakamatsu & markubex", true),
                 track(4, &named("eng"), "Dekinai", false),

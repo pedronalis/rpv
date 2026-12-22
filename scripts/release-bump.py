@@ -8,7 +8,8 @@ Updated files:
 - packaging/windows/winget/pedronalis.rpv/pedronalis.rpv.yaml
 - packaging/windows/winget/pedronalis.rpv/pedronalis.rpv.locale.en-US.yaml
 - packaging/windows/winget/pedronalis.rpv/pedronalis.rpv.installer.yaml
-- site/index.html
+- Public release links in README translations and the site
+- Site home-page release metadata
 - site/sitemap.xml
 
 All edits are computed and validated in memory before any file is written.
@@ -25,6 +26,8 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+
+from release_links import COMPARISON_PAGES, pin_release_links, public_pages
 
 VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}$")
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -169,25 +172,29 @@ def update_winget_installer(text: str, version: str, date_str: str, inno_sha: st
 SITE_PAGES = ["site/index.html", "site/pt-BR/index.html", "site/ja/index.html", "site/zh-CN/index.html"]
 
 
-def update_site_index(text: str, version: str, date_str: str) -> str:
+def update_site_application(text: str, version: str, date_str: str) -> str:
     text = sub_required(
         r'("softwareVersion":\s*)"[^"]+"',
         rf'\g<1>"{version}"',
         text,
-        "site/index.html softwareVersion",
+        "site JSON-LD softwareVersion",
     )
     text = sub_required(
         r'("dateModified":\s*)"[0-9]{4}-[0-9]{2}-[0-9]{2}"',
         rf'\g<1>"{date_str}"',
         text,
-        "site/index.html dateModified",
+        "site JSON-LD dateModified",
     )
-    text = sub_required(
+    return sub_required(
         r'("downloadUrl":\s*)"https://github\.com/pedronalis/rpv/releases/tag/v[0-9.]+"',
         rf'\g<1>"https://github.com/pedronalis/rpv/releases/tag/v{version}"',
         text,
-        "site/index.html downloadUrl",
+        "site JSON-LD downloadUrl",
     )
+
+
+def update_site_index(text: str, version: str, date_str: str) -> str:
+    text = update_site_application(text, version, date_str)
     text = sub_required(
         r'(id="specs-heading">[^<(]*\(v)[0-9.]+(\))',
         rf"\g<1>{version}\g<2>",
@@ -203,7 +210,7 @@ def update_site_index(text: str, version: str, date_str: str) -> str:
     return text
 
 
-def update_sitemap(text: str, date_str: str) -> str:
+def update_sitemap(text: str, date_str: str, changed_articles: list[str]) -> str:
     # The home page in every language carries the release facts.
     text, n = re.subn(
         r"(<loc>https://pedronalis\.github\.io/rpv/(?:pt-BR/|ja/|zh-CN/)?</loc>\s*<lastmod>)[0-9]{4}-[0-9]{2}-[0-9]{2}(</lastmod>)",
@@ -212,6 +219,13 @@ def update_sitemap(text: str, date_str: str) -> str:
     )
     if n != len(SITE_PAGES):
         raise ValueError(f"site/sitemap.xml lastmod: expected {len(SITE_PAGES)} home pages, found {n}")
+    if changed_articles:
+        pages = "|".join(re.escape(path) for path in changed_articles)
+        text = re.sub(
+            rf"(<loc>https://pedronalis\.github\.io/rpv/(?:{pages})</loc>\s*<lastmod>)[0-9-]+(</lastmod>)",
+            rf"\g<1>{date_str}\g<2>",
+            text,
+        )
     return text
 
 
@@ -310,13 +324,33 @@ def main() -> int:
             lambda t: update_winget_installer(t, version, args.date, inno_sha),
         ),
         *((root / page, lambda t: update_site_index(t, version, args.date)) for page in SITE_PAGES),
-        (root / "site/sitemap.xml", lambda t: update_sitemap(t, args.date)),
+        *((root / page, lambda t: update_site_application(t, version, args.date))
+          for page in COMPARISON_PAGES),
     ]
 
     for path, updater in plan:
         old = path.read_text(encoding="utf-8")
-        new = updater(old)
+        new = pin_release_links(updater(old), version)
         targets.append((path, old, new))
+
+    planned = {path for path, _, _ in targets}
+    for path in public_pages(root):
+        if path not in planned:
+            old = path.read_text(encoding="utf-8")
+            new = pin_release_links(old, version)
+            if new != old:
+                targets.append((path, old, new))
+
+    site = root / "site"
+    articles = [
+        path.relative_to(site).as_posix()
+        for path, old, new in targets
+        if path.is_relative_to(site) and path.suffix == ".html" and path.name != "index.html"
+        and old != new
+    ]
+    sitemap = site / "sitemap.xml"
+    old = sitemap.read_text(encoding="utf-8")
+    targets.append((sitemap, old, update_sitemap(old, args.date, articles)))
 
     if args.dry_run:
         for path, old, new in targets:

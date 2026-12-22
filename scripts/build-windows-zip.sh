@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the portable Windows release zip (rpv-windows-<version>.zip) reproducibly from source,
 # packaging/rpv.conf, and SHA-256-verified models (crates/rpv-nn/models.sha256 + rife426.json) from
-# packaging/models and lab/nn/camflow/bundle.
+# packaging/models.
 # Run through the CPU guard:
 #   python3 scripts/cpu-proof-guard.py --heavy -- scripts/build-windows-zip.sh <version> [models-dir] [out-zip]
 set -euo pipefail
@@ -71,8 +71,8 @@ PY
 # `settings::packaged_path_for("<prefix>/bin/rpv.exe")` loads it automatically (never abrir.bat / LEIA.txt).
 sed 's/$/\r/' "$root/packaging/rpv.conf" > "$stage/rpv/share/rpv/rpv.conf"
 
-# Copy ONLY verified models listed in crates/rpv-nn/models.sha256, rife426.json, and camflow-v1.json.
-python3 - "$root/crates/rpv-nn/models.sha256" "$models_dir" "$stage/rpv/share/rpv/models" "$root/lab/nn/camflow/bundle" <<'PY'
+# Copy ONLY verified models listed in crates/rpv-nn/models.sha256 and rife426.json.
+python3 - "$root/crates/rpv-nn/models.sha256" "$models_dir" "$stage/rpv/share/rpv/models" <<'PY'
 import hashlib
 import json
 import shutil
@@ -82,7 +82,6 @@ from pathlib import Path
 manifest_path = Path(sys.argv[1])
 src_dir = Path(sys.argv[2])
 dst_dir = Path(sys.argv[3])
-cam_fallback = Path(sys.argv[4])
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -92,13 +91,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 def locate(name: str) -> Path:
-    p = src_dir / name
-    if p.is_file():
-        return p
-    fb = cam_fallback / name
-    if fb.is_file():
-        return fb
-    return p
+    return src_dir / name
 
 expected: dict[str, str] = {}
 for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
@@ -110,7 +103,7 @@ for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
         raise SystemExit(f"malformed models.sha256 line: {raw_line}")
     expected[parts[1]] = parts[0].lower()
 
-for man_name in ("rife426.json", "camflow-v1.json"):
+for man_name in ("rife426.json",):
     if man_name not in expected:
         raise SystemExit(f"models.sha256 missing {man_name}")
     man_path = locate(man_name)

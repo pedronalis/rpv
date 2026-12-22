@@ -1,7 +1,7 @@
 //! Proof output of the classic in-between path, off unless `RPV_INTERP_DEBUG` names a directory.
 //!
 //! `pairs.csv`: one row per pair the analysis answered (the time of its second picture, verdict,
-//! statistics and whether CamFlow ran). `blends.csv`: one row per blend tried. Pairs that get
+//! and statistics). `blends.csv`: one row per blend tried. Pairs that get
 //! in-between pictures are also built at three fixed fractions, with the shift the camera path
 //! gives there, and saved beside their two pictures as raw 8-bit 4:2:0 (`<a_ns>-<q12>.yuv`, size in
 //! `dumps.csv`), chosen by source time so any run picks the same ones:
@@ -38,12 +38,12 @@ impl Debug {
         Some(Self {
             pairs: file(
                 "pairs.csv",
-                "b_ns,verdict,gx,gy,consistent,camera,diff_mean,diff_max,camflow",
+                "b_ns,verdict,gx,gy,consistent,camera,diff_mean,diff_max,is_pan,run,m_cam,sigma_bg,stride",
             )?,
             blends: file("blends.csv", "ns,result,taps")?,
             dumps: file(
                 "dumps.csv",
-                "a_ns,b_ns,q12,shift_x,shift_y,taps_a,taps_b,w,h,camflow",
+                "a_ns,b_ns,q12,shift_x,shift_y,taps_a,taps_b,w,h",
             )?,
             every: std::env::var("RPV_INTERP_DUMP_EVERY")
                 .ok()
@@ -57,18 +57,55 @@ impl Debug {
             dir,
         })
     }
-    pub fn pair(&mut self, b_ns: i64, s: &PairStats, camflow: bool) {
+    pub fn pair(&mut self, b_ns: i64, s: &PairStats) {
         let _ = writeln!(
             self.pairs,
-            "{b_ns},{:?},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{}",
+            "{b_ns},{:?},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},0,0,0,0,1",
             s.verdict(),
             s.global[0],
             s.global[1],
             s.consistent,
             s.camera,
             s.diff_mean,
-            s.diff_max,
-            u8::from(camflow)
+            s.diff_max
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_camera_rife(
+        &mut self,
+        b_ns: i64,
+        verdict: &str,
+        gx: f32,
+        gy: f32,
+        is_pan: bool,
+        run: u32,
+        m_cam: f32,
+        sigma_bg: f32,
+        stride: u8,
+    ) {
+        let _ = writeln!(
+            self.pairs,
+            "{b_ns},{verdict},{gx:.3},{gy:.3},0,0,0,0,{},{run},{m_cam:.4},{sigma_bg:.4},{stride}",
+            u8::from(is_pan)
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_yuv420_bytes(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        a_ns: i64,
+        b_ns: i64,
+        q12: i64,
+        shift: [f32; 2],
+        w: u32,
+        h: u32,
+    ) {
+        let _ = std::fs::write(self.dir.join(format!("{name}.yuv")), bytes);
+        let _ = writeln!(
+            self.dumps,
+            "{a_ns},{b_ns},{q12},{:.3},{:.3},1,1,{w},{h}",
+            shift[0], shift[1]
         );
     }
     /// Why no blend was tried, written when the reason changes.
@@ -100,7 +137,6 @@ impl Debug {
         q12: i64,
         shift: [f32; 2],
         taps: (u8, u8),
-        camflow: bool,
     ) {
         let v = f.download();
         let ten = !matches!(v.format, rpv_core::PixelFormat::Yuv420p);
@@ -127,12 +163,8 @@ impl Debug {
         let _ = std::fs::write(self.dir.join(format!("{name}.yuv")), out);
         let _ = writeln!(
             self.dumps,
-            "{a_ns},{b_ns},{q12},{:.3},{:.3},{},{},{w},{h},{}",
-            shift[0],
-            shift[1],
-            taps.0,
-            taps.1,
-            u8::from(camflow)
+            "{a_ns},{b_ns},{q12},{:.3},{:.3},{},{},{w},{h}",
+            shift[0], shift[1], taps.0, taps.1
         );
     }
 }

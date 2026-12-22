@@ -8,7 +8,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="Última versão" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="Última versão" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#feito-do-zero-sem-ffmpeg"><img alt="Rust, sem FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#requisitos"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="Licença GPL-3.0" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -17,15 +17,15 @@
 
 # rpv: player de filmes, séries e animes com upscaler e interpolação na GPU
 
-O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem em 2x com uma rede que a gente mesmo treinou. O modo Câmera (`CamFlow v1`, 0,77 ms aquecido em 1080p) faz a interpolação de quadros só nas panorâmicas, e no anime o desenho continua trocando no tempo dele.
+O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem em 2x com uma rede que a gente mesmo treinou. O modo Câmera (`RIFE-Canvas` sobre RIFE 4.26, 1,63 ms aquecido por instante interpolado em 1080p) faz a interpolação de quadros só nas panorâmicas, e no anime o desenho continua trocando no tempo dele.
 
-É um instalador de 42,7 MiB para Windows 10/11 ou um AppImage de 38,9 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
+É um instalador de 39,7 MiB para Windows 10/11 ou um AppImage de 35,9 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/tag/v0.5.0) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/pt-BR/).
 
 ## Baixar e ver funcionando
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="Comparação antes e depois da restauração de anime 480p e 720p na placa de vídeo" src="docs/readme/before-after.png" width="900"></p>
@@ -74,7 +74,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 - **mpv** roda no macOS, no Android e em BSDs, onde o rpv não tem versão. Se a maior parte dos seus arquivos é 1080p nativo, a fonte para a qual o Anime4K foi feito, o mpv com Anime4K, onde houver suporte, atende melhor, e o mpv deixa carregar seus próprios shaders GLSL com `--glsl-shaders`.
 - **SVP** atende melhor se você quer interpolação RIFE em filmes e live-action, onde o modo Completa do rpv ainda não roda, se assiste no macOS ou se quer o movimento suavizado no celular ou na TV pelos apps vendidos à parte. Ele também oferece NVIDIA Optical Flow e suporte a HDR.
 - **madVR** atende melhor se você já usa o MPC-HC no Windows e depende dos ajustes de mapeamento de HDR e de calibração de tela dele.
-- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. Numa RTX 3080 Ti no Linux Wayland medimos 4,3 ms por passada de restauração 2x em 1080p (1,26 ms em 720p, 0,63 ms em 480p) e 0,77 ms aquecido / 98 MiB de VRAM no modo Câmera (`CamFlow v1`). Acima há capturas alinhadas em 1440p contra `mpv + Anime4K Mode A (HQ)`; SVP e madVR seguem apenas nas especificações oficiais.
+- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. Numa RTX 3080 Ti no Linux Wayland medimos 4,3 ms por passada de restauração 2x em 1080p (1,26 ms em 720p, 0,63 ms em 480p) e 1,63 ms aquecido por instante interpolado em 1080p no modo Câmera (`RIFE-Canvas` sobre RIFE 4.26, passo adaptativo até 165 Hz). Acima há capturas alinhadas em 1440p contra `mpv + Anime4K Mode A (HQ)`; SVP e madVR seguem apenas nas especificações oficiais.
 
 ## O que ele faz
 
@@ -91,7 +91,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 - **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA e outros.
 - **Decodificação em hardware via Vulkan Video:** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video (`ash`), com queda automática para os decodificadores próprios em Rust quando a placa não suporta.
-- **Pipeline neural próprio em WGSL/SPIR-V:** `Restore1xAnime`, `Restore2xAnime` e a rede de câmera CamFlow rodam em pipeline linear `rgba16f` no Vulkan (com aceleração INT8 por matriz cooperativa quando disponível), dividindo o orçamento de quadro com a interpolação de movimento.
+- **Pipeline neural próprio em WGSL/SPIR-V:** `Restore1xAnime`, `Restore2xAnime` e o modo Câmera `RIFE-Canvas` (sobre RIFE 4.26) rodam em pipeline linear `rgba16f` no Vulkan (com aceleração INT8 por matriz cooperativa quando disponível), dividindo o orçamento de quadro com a interpolação de movimento.
 - **Legendas e interface próprias:** renderizador próprio de ASS/SSA, SRT, WebVTT, PGS, VobSub e DVB direto em overlays na GPU.
 
 ## Requisitos
@@ -101,7 +101,7 @@ O rpv é um player completo, com restauração 2x e interpolação de quadros em
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (42,7 MiB) e abra. Na página da versão também tem um zip portátil de 37,6 MiB, ou instale via Scoop:
+**Windows:** baixe o `rpv-setup.exe` (39,7 MiB) e abra. Na página da versão também tem um zip portátil de 34,6 MiB, ou instale via Scoop:
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
@@ -112,7 +112,7 @@ Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa n
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` (38,9 MiB):
+**Linux:** baixe o `rpv-x86_64.AppImage` (35,9 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -142,7 +142,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-Os arquivos das redes ficam em `packaging/models` e `lab/nn/camflow/bundle`: aponte `RPV_MODELS_DIR` para uma pasta com os dois conjuntos para rodar uma build do código. O `scripts/install.sh` instala uma build em `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
+Os arquivos das redes ficam em `packaging/models` (9 arquivos): aponte `RPV_MODELS_DIR` para essa pasta para rodar uma build do código. O `scripts/install.sh` instala uma build em `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
 
 ## Guia de recursos
 

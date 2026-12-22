@@ -1905,7 +1905,11 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             p.text(style, &value, x, p.mid(baseline), 0.0);
         }
         Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => {}
-        Notice::Audio | Notice::Subtitle | Notice::Interp(_) | Notice::DolbyVisionProfile5 => {
+        Notice::Audio
+        | Notice::AudioFallback
+        | Notice::Subtitle
+        | Notice::Interp(_)
+        | Notice::DolbyVisionProfile5 => {
             let (label, name, detail) = match notice {
                 Notice::DolbyVisionProfile5 => (
                     Msg::DolbyVision.text(p.lang),
@@ -1925,30 +1929,30 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     None,
                 ),
                 _ => {
-                    let (label, items, empty) = if notice == Notice::Audio {
-                        (
-                            Msg::Audio.text(p.lang),
-                            &data.audio,
-                            Msg::NoAudio.text(p.lang),
-                        )
-                    } else {
-                        (
-                            Msg::Subtitles.text(p.lang),
-                            &data.subtitles,
-                            Msg::NoSubtitles.text(p.lang),
-                        )
+                    let (label, items, empty) = match notice {
+                        Notice::Audio => (Msg::Audio, &data.audio, Msg::NoAudio),
+                        Notice::AudioFallback => (Msg::AudioFallback, &data.audio, Msg::NoAudio),
+                        _ => (Msg::Subtitles, &data.subtitles, Msg::NoSubtitles),
                     };
                     let active = items.iter().find(|t| t.active);
-                    let name = active.map_or(empty, |t| t.name.as_str());
-                    (label, name, active.and_then(|t| t.detail.as_deref()))
+                    let name = active.map_or_else(|| empty.text(p.lang), |t| t.name.as_str());
+                    let detail = active.and_then(|t| {
+                        if notice == Notice::AudioFallback {
+                            data.audio_fallback_detail.as_deref()
+                        } else {
+                            t.detail.as_deref()
+                        }
+                    });
+                    (label.text(p.lang), name, detail)
                 }
             };
             // The panel's column head over its entry name, centered on the middle: a 38 px
             // line, 14 px, an 85.68 px line.
             let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
             let head = p.style(38.0, 400.0, white(DIM)).italic();
-            let x = right - measure(&head, label, 0.0);
-            p.text(head, label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
+            let label = fit(label, &head, (right - p.v(EDGE)).max(0.0), measure);
+            let x = right - measure(&head, &label, 0.0);
+            p.text(head, &label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
             let style = p.style(84.0, 350.0, white(1.0)).opsz(72.0);
             let name = fit(name, &style, p.v(760.0), measure);
             let x = right - measure(&style, &name, 0.0);
@@ -4003,6 +4007,104 @@ mod tests {
         assert!(
             matches!(items.last(), Some(DrawItem::Text { text, .. }) if text == "\u{2212}1 min")
         );
+    }
+
+    #[test]
+    fn audio_fallback_notice_shows_the_selected_track_in_each_language() {
+        let stream = |index, codec, language: &str, channels| rpv_core::StreamInfo {
+            index,
+            kind: rpv_core::StreamKind::Audio,
+            codec,
+            time_base: rpv_core::Rational { num: 1, den: 1000 },
+            language: Some(language.into()),
+            title: None,
+            default: false,
+            forced: false,
+            extradata: vec![],
+            width: 0,
+            height: 0,
+            sample_rate: 48000,
+            channels,
+        };
+        let streams = [
+            stream(2, rpv_core::Codec::Dts, "por", 6),
+            stream(1, rpv_core::Codec::Ac3, "jpn", 2),
+        ];
+        let now = std::time::Instant::now();
+        let mut state = UiState::default();
+        state.notify(Notice::AudioFallback, now);
+        for (lang, label, name) in [
+            (UiLang::Pt, "Áudio alternativo", "Japonês"),
+            (UiLang::En, "Alternate audio", "Japanese"),
+            (UiLang::Zh, "备用音频", "日语"),
+            (UiLang::Ja, "代替音声", "日本語"),
+        ] {
+            let mut d = UiData {
+                lang,
+                audio: crate::ui::data::track_items(
+                    &streams,
+                    rpv_core::StreamKind::Audio,
+                    Some(1),
+                    &["por".into()],
+                    None,
+                    lang,
+                ),
+                audio_fallback_detail: Some(crate::ui::data::audio_codec_detail(&streams[1], lang)),
+                ..Default::default()
+            };
+            let (items, _) = layout(&state, &d, (2560, 1440), &mut fixed);
+            let rows = texts(&items);
+            let words: Vec<_> = rows.iter().map(|(text, ..)| text.as_str()).collect();
+            assert_eq!(words, [label, name, "AC3 2.0"]);
+
+            let mut unlabelled = streams[1].clone();
+            unlabelled.language = None;
+            let active_track = |stream: &rpv_core::StreamInfo| {
+                crate::ui::data::track_items(
+                    std::slice::from_ref(stream),
+                    rpv_core::StreamKind::Audio,
+                    Some(1),
+                    &[],
+                    None,
+                    lang,
+                )
+            };
+            d.audio = active_track(&unlabelled);
+            let (items, _) = layout(&state, &d, (390, 219), &mut fixed);
+            let words = texts(&items);
+            assert_eq!(words[1].0, Msg::Track.fill(lang, 1));
+            assert_eq!(words[2].0, "AC3 2.0");
+
+            unlabelled.title = Some("長いトラック名".repeat(20));
+            d.audio = active_track(&unlabelled);
+            let (items, _) = layout(&state, &d, (390, 219), &mut fixed);
+            let words = texts(&items);
+            assert!(words[1].0.ends_with('…'));
+            assert!(words.iter().all(|(_, x, ..)| *x >= 0.0));
+            assert_eq!(words[2].0, "AC3 2.0");
+        }
+    }
+
+    #[test]
+    fn seek_notice_keeps_nonwhole_minutes_in_seconds() {
+        for (lang, unit) in [
+            (UiLang::Pt, "s"),
+            (UiLang::En, "s"),
+            (UiLang::Zh, "秒"),
+            (UiLang::Ja, "秒"),
+        ] {
+            let d = UiData {
+                lang,
+                ..Default::default()
+            };
+            for (seconds, amount) in [(8, "+8"), (68, "+68"), (-68, "−68")] {
+                let mut state = UiState::default();
+                state.notify(Notice::Seek(seconds), std::time::Instant::now());
+                let (items, _) = layout(&state, &d, (2560, 1440), &mut fixed);
+                let words: Vec<_> = texts(&items).into_iter().map(|(text, ..)| text).collect();
+                assert_eq!(words, [format!("{amount} {unit}")]);
+            }
+        }
     }
 
     #[test]

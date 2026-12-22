@@ -672,13 +672,10 @@ impl PreparedShaders {
                 .collect();
             let settings = &self.settings;
             let layout = self.layout;
-            let mut patched_words = Vec::with_capacity(jobs.len());
-            for &(index, bytes) in &jobs {
-                patched_words.push(prepare_production_spv(settings, index, bytes)?);
-            }
-            let specs: Vec<ComputePipelineSpec<'_>> = patched_words
+            let prepared = prepare_quality_pipeline_jobs(settings, &jobs)?;
+            let specs: Vec<ComputePipelineSpec<'_>> = prepared
                 .iter()
-                .map(|words| ComputePipelineSpec {
+                .map(|(_, words)| ComputePipelineSpec {
                     layout,
                     words,
                     entry: c"main",
@@ -687,7 +684,7 @@ impl PreparedShaders {
                 })
                 .collect();
             let built = compile_compute_pipelines_cached(&*self.owner, &specs, false)?;
-            for (&(index, _), pipeline) in jobs.iter().zip(built) {
+            for ((index, _), pipeline) in prepared.into_iter().zip(built) {
                 self.pipelines[index] = pipeline;
             }
         }
@@ -3821,19 +3818,24 @@ pub struct ComputePipelineSpec<'a> {
     pub required_subgroup_size: Option<u32>,
 }
 
-fn prepare_production_spv(
+fn prepare_quality_pipeline_jobs(
     settings: &crate::graph::Settings,
-    index: usize,
-    bytes: &[u8],
-) -> Result<Vec<u32>> {
-    let mut words = crate::decompress_spv(bytes)?;
-    if linear_fp16_for(settings) && pipeline_targets_linear(settings, index) {
-        crate::patch_storage_format_rgba16f(&mut words);
+    jobs: &[(usize, &[u8])],
+) -> Result<Vec<(usize, Vec<u32>)>> {
+    let mut prepared = Vec::with_capacity(jobs.len());
+    for &(index, bytes) in jobs {
+        let mut words = crate::decompress_spv(bytes)?;
+        if linear_fp16_for(settings) && pipeline_targets_linear(settings, index) {
+            crate::patch_storage_format_rgba16f(&mut words);
+        }
+        if (CONVERT_ENCODE..=TONE_ENCODE).contains(&index) && settings.target.bit_depth > 8 {
+            crate::patch_storage_format_rgba16(&mut words);
+        }
+        prepared.push((index, words));
     }
-    if (CONVERT_ENCODE..=TONE_ENCODE).contains(&index) && settings.target.bit_depth > 8 {
-        crate::patch_storage_format_rgba16(&mut words);
-    }
-    Ok(words)
+    // Start the longest expected compilations while the parallel workers are free.
+    prepared.sort_by_key(|(_, words)| std::cmp::Reverse(words.len()));
+    Ok(prepared)
 }
 
 pub(crate) type PipelineProbePartition =
@@ -4363,6 +4365,21 @@ mod tests {
     thread_local! { static BAD_STAGES: Cell<usize> = const { Cell::new(0) }; }
     thread_local! { static BINDS: RefCell<Vec<vk::Pipeline>> = const { RefCell::new(Vec::new()) }; }
     thread_local! { static CLEARS: Cell<usize> = const { Cell::new(0) }; }
+
+    #[test]
+    fn quality_prepares_large_shaders_first_with_their_pass_indices() {
+        let settings = crate::graph::tests::settings([8, 8], [8, 8]);
+        let encode = include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8.spv.z"));
+        let edge = include_bytes!(concat!(env!("OUT_DIR"), "/production-edge-convert-1.spv.z"));
+        let prepared = prepare_quality_pipeline_jobs(
+            &settings,
+            &[(4, encode.as_slice()), (14, edge.as_slice())],
+        )
+        .unwrap();
+        assert_eq!([prepared[0].0, prepared[1].0], [14, 4]);
+        assert!(prepared[0].1.len() > prepared[1].1.len());
+    }
+
     unsafe extern "system" fn barrier(_: vk::CommandBuffer, info: *const vk::DependencyInfo<'_>) {
         let info = unsafe { &*info };
         let forbidden = vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST;

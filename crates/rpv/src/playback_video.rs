@@ -33,9 +33,65 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
     demux
         .seek(Duration::from_secs_f64(at.max(0.0)), SeekMode::Keyframe)
         .ok()?;
+    first_picture_at(demux.as_mut(), &mut decoder, &info, at, || true).map(shaped)
+}
+
+/// Look at the selected video without touching the playing decoder or its audio queue.
+pub(super) fn startup_picture(
+    path: &Path,
+    stream: u32,
+    cleanup_codec: Option<rpv_core::video_metadata::CleanupCodec>,
+    still_current: impl Fn() -> bool,
+) -> Option<Frame> {
+    // A long audio-only introduction must be allowed to start while the real decoder catches up.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let keep_reading = || still_current() && Instant::now() < deadline;
+    if !keep_reading() {
+        return None;
+    }
+    let source = crate::playback_source::open(path).ok()?;
+    if !keep_reading() {
+        return None;
+    }
+    let mut demux = crate::playback_source::rebase(source.demux);
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.index == stream && s.kind == StreamKind::Video)?
+        .clone();
+    if !keep_reading() {
+        return None;
+    }
+    let mut decoder = Software::new(&info).ok()?;
+    decoder.set_seeking(true);
+    let picture = first_picture_at(
+        demux.as_mut(),
+        &mut decoder,
+        &info,
+        f64::NEG_INFINITY,
+        keep_reading,
+    )?;
+    let mut picture = Frame::Cpu(picture);
+    picture.set_cleanup_codec(cleanup_codec);
+    picture.set_container_metadata(demux.video_metadata(stream));
+    picture.set_display_shape(demux.display_shape(stream));
+    picture.set_rotation(demux.rotation_degrees(stream));
+    Some(picture)
+}
+
+fn first_picture_at(
+    demux: &mut dyn Demuxer,
+    decoder: &mut Software,
+    info: &StreamInfo,
+    at: f64,
+    keep_reading: impl Fn() -> bool,
+) -> Option<VideoFrame> {
     let mut last = None;
     // A GOP of ten seconds at 60 fps, with room for the other streams' packets.
     for _ in 0..20_000 {
+        if !keep_reading() {
+            break;
+        }
         let packet = match demux.read_packet() {
             Ok(Some(p)) => p,
             _ => {
@@ -43,7 +99,7 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
                 while let Ok(Some(f)) = decoder.receive() {
                     last = Some(f);
                 }
-                return last.map(shaped);
+                return last;
             }
         };
         if packet.stream != info.index || decoder.send(&packet).is_err() {
@@ -53,11 +109,11 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
             let reached = seconds(f.pts, info.time_base) >= at;
             last = Some(f);
             if reached {
-                return last.map(shaped);
+                return last;
             }
         }
     }
-    last.map(shaped)
+    last
 }
 enum Decoder {
     Pending,

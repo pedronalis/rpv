@@ -10,7 +10,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="最新リリース" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="最新リリース" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#ffmpeg-なしのゼロベース設計"><img alt="Rust — FFmpeg なし" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#動作環境"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 ライセンス" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -19,11 +19,11 @@
 
 rpv は、パソコンにある動画（映画、ドラマ、アニメ、古い DVD のリッピング）を再生し、圧縮で傷んだ画質をグラフィックカードできれいにします。ブロックノイズ、バンディング、リンギングを取り除き、グレインは残します。アニメではさらに、私たちが自分で学習させたネットワークで、画面を 2 倍のサイズに再描画できます。カメラワークモードはパンを滑らかにし、アニメでは作画が本来のタイミングのまま動きます。
 
-Windows 10/11 向けは 42.7 MiB のインストーラー 1 つ（37.6 MiB のポータブル zip あり）、Linux 向けは 38.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/latest)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
+Windows 10/11 向けは 39.7 MiB のインストーラー 1 つ（34.6 MiB のポータブル zip あり）、Linux 向けは 35.9 MiB の AppImage で、mpv のシェーダー設定は要りません。GPL-3.0-or-later、広告なし、テレメトリなし。[最新リリース](https://github.com/pedronalis/rpv/releases/tag/v0.5.0)からダウンロードするか、先に[ビフォー・アフター比較スライダー](https://pedronalis.github.io/rpv/ja/)で確かめてみてください。
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
-  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
 <p align="center"><img alt="480p・720p アニメの GPU 修復ビフォー・アフター比較" src="docs/readme/before-after.png" width="900"></p>
@@ -72,7 +72,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 - **mpv** は macOS、Android、BSD で動きますが、rpv にはそれらの版がありません。手持ちのファイルの多くが、Anime4K の想定するネイティブ 1080p なら、対応環境で mpv と Anime4K を使うほうが合っています。mpv は `--glsl-shaders` で自分の GLSL シェーダーも読み込めます。
 - **SVP** は、rpv の完全モードがまだ動かない映画や実写で RIFE 補間を使いたい場合、macOS で観る場合、別売アプリでスマートフォンやテレビでも動きを滑らかにしたい場合に向いています。NVIDIA Optical Flow と HDR にも対応しています。
 - **madVR** は、Windows ですでに MPC-HC を使っていて、その HDR トーンマッピングやディスプレイのキャリブレーション設定に頼っている場合に向いています。
-- **rpv 自身の制限：** Vulkan 1.3 対応のグラフィックカードが必要で、macOS 版はなく、Windows インストーラーにはまだ Authenticode 署名がないため、初回起動時に SmartScreen の警告が出ます。Linux Wayland 上の RTX 3080 Ti で 1080p の 2 倍修復は 4.3 ms（720p で 1.26 ms、480p で 0.63 ms）、カメラワークモード（`CamFlow v1`）はウォーム時 0.77 ms / VRAM 98 MiB を計測しました。上に `mpv + Anime4K Mode A (HQ)` との同一フレーム 1440p 比較を掲載しており、SVP と madVR は公式仕様の比較にとどめています。
+- **rpv 自身の制限：** Vulkan 1.3 対応のグラフィックカードが必要で、macOS 版はなく、Windows インストーラーにはまだ Authenticode 署名がないため、初回起動時に SmartScreen の警告が出ます。Linux Wayland 上の RTX 3080 Ti で 1080p の 2 倍修復は 4.3 ms（720p で 1.26 ms、480p で 0.63 ms）、カメラワークモード（RIFE 4.26 上の `RIFE-Canvas`）は 1080p ウォーム時 1 補間あたり 1.63 ms（最大 165 Hz の適応ステップ）を計測しました。上に `mpv + Anime4K Mode A (HQ)` との同一フレーム 1440p 比較を掲載しており、SVP と madVR は公式仕様の比較にとどめています。
 
 ## できること
 
@@ -89,7 +89,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 - **純 Rust 製デマルチプレクサー＆ソフトウェアデコーダー：** MKV、WebM、MP4、MOV、AVI、TS/M2TS、VOB、WMV、FLV、Ogg、H.264（10bit Hi10p 含む）、HEVC、AV1、VP9、VP8、MPEG-2、DivX/Xvid、VC-1、ProRes、DNxHD、Theora、AAC、AC-3、DTS、TrueHD、FLAC、Opus、MP3、Vorbis、PCM、ALAC、WMA などを自前で処理。
 - **Vulkan Video ハードウェアデコード：** H.264、HEVC、AV1、VP9 は Vulkan Video（`ash`）でデコードし、非対応の映像は自動的に Rust ソフトウェアデコーダーへフォールバック。
-- **独自開発 WGSL/SPIR-V ニューラルパイプライン：** `Restore1xAnime`、`Restore2xAnime`、カメラワーク用ネットワーク CamFlow が Vulkan リニア `rgba16f` パイプライン上で動作（対応 GPU では INT8 協調行列演算を使用）し、フレーム補間と GPU 予算を統合管理。
+- **独自開発 WGSL/SPIR-V ニューラルパイプライン：** `Restore1xAnime`、`Restore2xAnime`、RIFE 4.26 上の `RIFE-Canvas` カメラワーク補間が Vulkan リニア `rgba16f` パイプライン上で動作（対応 GPU では INT8 協調行列演算を使用）し、フレーム補間と GPU 予算を統合管理。
 - **独自字幕＆UI レンダラー：** ASS/SSA、SRT、WebVTT、PGS、VobSub、DVB を GPU オーバーレイへ直接描画。
 
 ## 動作環境
@@ -99,7 +99,7 @@ rpv は 2 倍修復とフレーム補間を内蔵した、単体で完結する�
 
 ## インストール
 
-**Windows：** `rpv-setup.exe`（42.7 MiB）をダウンロードして開きます。リリースページには 37.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
+**Windows：** `rpv-setup.exe`（39.7 MiB）をダウンロードして開きます。リリースページには 34.6 MiB のポータブル zip もあり、Scoop からもインストールできます：
 
 ```sh
 scoop bucket add pedronalis https://github.com/pedronalis/scoop-bucket
@@ -110,7 +110,7 @@ scoop install rpv
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
-**Linux：** `rpv-x86_64.AppImage`（38.9 MiB）をダウンロードして実行します。
+**Linux：** `rpv-x86_64.AppImage`（35.9 MiB）をダウンロードして実行します。
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -140,7 +140,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-ネットワークのファイルは `packaging/models` と `lab/nn/camflow/bundle` にあります。ソースからビルドしたものを動かすときは、両方を入れたフォルダーを `RPV_MODELS_DIR` に指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`scripts/build-windows-zip.sh`、`packaging/windows/build.sh`、`packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
+ネットワークのファイルは `packaging/models`（9 ファイル）にあります。ソースからビルドしたものを動かすときは、そのフォルダーを `RPV_MODELS_DIR` に指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`scripts/build-windows-zip.sh`、`packaging/windows/build.sh`、`packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
 
 ## ガイド
 

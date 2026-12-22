@@ -84,10 +84,6 @@ fn flag(set: &BTreeMap<String, String>, key: &str) -> Result<bool, Fail> {
         Some(v) => Err(format!("{key}={v}: expected yes or no").into()),
     }
 }
-#[allow(dead_code)]
-fn not_merged(key: &str) -> Fail {
-    format!("{key}: not merged yet (the stage arrives from another slice)").into()
-}
 
 /// Keys the binary knows. Anything else is an error: an ignored key would render as today.
 const KNOWN: &[&str] = &[

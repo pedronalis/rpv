@@ -12,8 +12,6 @@ spec=importlib.util.spec_from_file_location('activity',Path(__file__).with_name(
 activity=importlib.util.module_from_spec(spec);spec.loader.exec_module(activity)
 wait_spec=importlib.util.spec_from_file_location('activity_wait',Path(__file__).with_name('wait-phase3-episodes.py'))
 wait=importlib.util.module_from_spec(wait_spec);wait_spec.loader.exec_module(wait)
-seq_spec=importlib.util.spec_from_file_location('activity_sequence',Path(__file__).with_name('phase3-startup-sequence.py'))
-sequence=importlib.util.module_from_spec(seq_spec);seq_spec.loader.exec_module(sequence)
 guard_spec=importlib.util.spec_from_file_location('activity_guard',Path(__file__).with_name('phase3-screen-guard.py'))
 guard=importlib.util.module_from_spec(guard_spec);guard_spec.loader.exec_module(guard)
 
@@ -94,8 +92,6 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(self.review()['state'],'INTERRUPTED')
         self.assertEqual(wait.attempt_verdict(1,self.outcome),'retry')
         self.assertTrue(activity.retry_interruption(1,self.outcome))
-        self.assertEqual(sequence.short_verdict(dict(state='STOPPED',exit_code=1,outcome=self.outcome),'candidate'),'pending')
-        self.assertEqual(sequence.functional_verdict(1,self.outcome),'retry')
         self.outcome.update(state='PASSED',checker_exit=0);self.raw.write_text(json.dumps(self.outcome))
         self.review();self.assertEqual(wait.attempt_verdict(0,self.outcome),'retry')
 

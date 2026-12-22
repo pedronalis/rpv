@@ -145,7 +145,7 @@ for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
         raise SystemExit(f"malformed models.sha256 line: {raw_line}")
     expected[parts[1]] = parts[0].lower()
 
-for man_name in ("rife426.json", "camflow-v1.json"):
+for man_name in ("rife426.json",):
     if man_name not in expected:
         raise SystemExit(f"models.sha256 missing {man_name}")
     man_path = src_dir / man_name

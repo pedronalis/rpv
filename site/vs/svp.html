@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>rpv vs SVP: Free Open-Source Frame Interpolation Alternative</title>
-  <meta name="description" content="Free GPL-3.0 alternative to SVP 4 for Windows and Linux. Camera mode smooths anime pans at 0.77 ms without smearing 12 fps drawings.">
+  <meta name="description" content="Free GPL-3.0 alternative to SVP 4 for Windows and Linux. Camera mode (RIFE-Canvas on RIFE 4.26) smooths anime pans without smearing 12 fps drawings.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/vs/svp.html">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <meta property="og:site_name" content="rpv">
   <meta property="og:locale" content="en_US">
   <meta property="og:title" content="rpv vs SVP: Free Open-Source Frame Interpolation Alternative">
-  <meta property="og:description" content="Compare rpv v0.4.0 Camera mode (CamFlow v1, smooth pans with crisp 12 fps drawings) and Full RIFE 4.26 against SVP 4.7.2.325.">
+  <meta property="og:description" content="Compare rpv v0.5.0 Camera mode (RIFE-Canvas on RIFE 4.26, smooth pans with crisp 12 fps drawings) and Full RIFE 4.26 against SVP 4.7.2.325.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/vs/svp.html">
   <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/vs-motion-camera.png">
@@ -19,7 +19,7 @@
   <meta property="og:image:height" content="1180">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="rpv vs SVP: Free Open-Source Frame Interpolation Alternative">
-  <meta name="twitter:description" content="Compare rpv v0.4.0 Camera mode (CamFlow v1, smooth pans with crisp 12 fps drawings) and Full RIFE 4.26 against SVP 4.7.2.325.">
+  <meta name="twitter:description" content="Compare rpv v0.5.0 Camera mode (RIFE-Canvas on RIFE 4.26, smooth pans with crisp 12 fps drawings) and Full RIFE 4.26 against SVP 4.7.2.325.">
   <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/vs-motion-camera.png">
   <script type="application/ld+json">
   {
@@ -31,13 +31,12 @@
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
-        "softwareVersion": "0.4.0",
-        "dateModified": "2026-12-19",
-        "fileSize": "42.7 MiB",
+        "softwareVersion": "0.5.0",
+        "dateModified": "2026-12-22",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
         "url": "https://pedronalis.github.io/rpv/",
-        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.4.0",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.5.0",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
         "screenshot": "https://pedronalis.github.io/rpv/assets/vs-motion-camera.png",
@@ -117,8 +116,8 @@
       <h1>rpv vs SVP: an open-source anime player whose Camera mode smooths only the pans</h1>
       <p class="lead">If you want an SVP alternative for anime files you already have on your PC, rpv is a free player for Windows 10/11 and Linux with its own interpolation built in. Its Camera mode smooths continuous camera pans to your display refresh rate and lets character drawings step at their authored timing. rpv is a player, not a converter: if you need to export smoothed video to a new file, it will not do that.</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (42.7 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (38.9 MiB)</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe">Download Windows installer</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../">Interactive 1440p comparison</a>
       </div>
       <figure>
@@ -128,13 +127,13 @@
 
       <section>
         <h2>What changes when you swap SVP for rpv?</h2>
-        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 42.7 MiB Windows installer or a 38.9 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
+        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 39.7 MiB Windows installer or a 35.9 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
         <p>The trade is flexibility. SVP keeps the player you already use (svp-team.com names VLC, IINA, and mpv on macOS, and VLC and mpv on Linux) and adds motion on top of it. rpv replaces that player: it reads MKV, WebM, MP4, AVI, and TS with built-in Rust demuxers, decodes H.264 (including 10-bit Hi10p), HEVC, AV1, and VP9 with built-in software decoders paired with Vulkan Video hardware decoding, and renders ASS/SSA subtitles on the GPU, so nothing else has to be configured.</p>
       </section>
 
       <section>
         <h2>How does Camera mode treat anime motion differently?</h2>
-        <p>Camera mode runs a dedicated camera-flow network (<code>CamFlow v1</code>) measured at 0.77 ms warm per 1080p pair in 98 MiB of VRAM on an RTX 3080 Ti, skipping 83.1% of pairs on held or static anime shots so character drawings keep their authored timing. Full neural interpolation is reserved for a separate Full mode based on RIFE 4.26 on anime, so you choose per episode which behavior you want.</p>
+        <p>Camera mode runs unified <code>RIFE-Canvas</code> on RIFE 4.26, measured at 1.63 ms warm per interpolated instant at 1080p on an RTX 3080 Ti with adaptive stride up to 165 Hz, aligning camera pans so character drawings keep their authored timing. Full neural interpolation is reserved for a separate Full mode based on RIFE 4.26 on anime, so you choose per episode which behavior you want.</p>
         <p>As the midpoint dumps above show, full-frame neural interpolation (like RIFE 4.26) generates intermediate hand and limb ghosts whenever anime changes pose on 12 fps twos or 8 fps threes. Camera mode avoids that artifact on static-camera action while still interpolating continuous pans on movies, series, and anime.</p>
         <p>SVP also offers RIFE on all three systems it supports alongside NVIDIA Optical Flow. No side-by-side capture against SVP's own runtime has been published here, so compare both on the same panning and action scenes yourself.</p>
       </section>
@@ -144,7 +143,7 @@
         <p>rpv costs US$0 under GPL-3.0-or-later, with no ads, telemetry, or account. SVP 4.7.2.325 costs US$12.99 for a lifetime license on one Windows or macOS computer, plus US$15 for each extra computer, after a 30-day free trial. SVP runs on Windows 10+, macOS 13+, and Linux; rpv runs on Windows 10/11 and Linux x86_64 with a Vulkan 1.3 GPU.</p>
         <div class="table-wrap" style="overflow-x:auto;max-width:100%"><table>
           <thead>
-            <tr><th>Feature</th><th>rpv v0.4.0</th><th>SVP 4.7.2.325</th></tr>
+            <tr><th>Feature</th><th>rpv v0.5.0</th><th>SVP 4.7.2.325</th></tr>
           </thead>
           <tbody>
             <tr><td>What it is</td><td>Standalone local video player</td><td>Interpolation add-on for an existing player</td></tr>
@@ -152,22 +151,22 @@
             <tr><td>License</td><td>GPL-3.0-or-later, no ads, telemetry, or account</td><td>Paid license for Windows and macOS; Linux terms not stated on svp-team.com/get/</td></tr>
             <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+)</td><td>Windows 10+, macOS 13+, Linux</td></tr>
             <tr><td>GPU requirement</td><td>Vulkan 1.3</td><td>Not compared here</td></tr>
-            <tr><td>Interpolation modes</td><td>Camera (<code>CamFlow v1</code>, 0.77 ms warm / 98 MiB VRAM, movies/series/anime pans) and Full (RIFE 4.26, anime)</td><td>RIFE on all three systems; NVIDIA Optical Flow on Windows and Linux</td></tr>
+            <tr><td>Interpolation modes</td><td>Camera (<code>RIFE-Canvas</code> on RIFE 4.26, 1.63 ms warm per instant at 1080p, adaptive stride up to 165 Hz, movies/series/anime pans) and Full (RIFE 4.26, anime)</td><td>RIFE on all three systems; NVIDIA Optical Flow on Windows and Linux</td></tr>
             <tr><td>Works inside</td><td>Its own player window</td><td>VLC, IINA, mpv on macOS; VLC, mpv on Linux; several players on Windows</td></tr>
             <tr><td>2x restoration</td><td>Built in, 4.3 ms per pass on an RTX 3080 Ti</td><td>Not compared here</td></tr>
             <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB</td><td>Handled by the host player</td></tr>
             <tr><td>HDR, VR, BD3D</td><td>Static BT.2390 IPT HDR-to-SDR tone mapping built in; no per-frame dynamic tone mapping, VR, or BD3D</td><td>Windows only</td></tr>
             <tr><td>Phones and TV</td><td>Not available</td><td>SVPlayer, sold separately</td></tr>
-            <tr><td>Download size</td><td>42.7 MiB installer, 37.6 MiB zip, 38.9 MiB AppImage</td><td>Not compared here</td></tr>
+            <tr><td>Download size</td><td>39.7 MiB installer, 34.6 MiB zip, 35.9 MiB AppImage</td><td>Not compared here</td></tr>
           </tbody>
         </table></div>
-        <p class="note">SVP prices, version, and platforms were read on <a href="https://www.svp-team.com/get/">svp-team.com/get/</a> on 2026-12-13 and may change. rpv figures come from the v0.4.0 technical specifications on the <a href="../">rpv home page</a>.</p>
+        <p class="note">SVP prices, version, and platforms were read on <a href="https://www.svp-team.com/get/">svp-team.com/get/</a> on 2026-12-13 and may change. rpv figures come from the v0.5.0 technical specifications on the <a href="../">rpv home page</a>.</p>
       </section>
 
       <section>
         <h2>Does rpv also clean up low-resolution anime?</h2>
         <p>Yes. Besides motion, rpv runs a 2x neural restoration pass that measured 4.3 ms per pass on an RTX 3080 Ti under Linux Wayland, targeting compression blocks, banding, and ringing in 480p and 720p sources. image-denoise stays off by default, so native animation grain is kept instead of being smoothed into a plastic texture.</p>
-        <p>That 4.3 ms figure covers 2x neural restoration on 1080p frames (1.26 ms at 720p, 0.63 ms at 480p); Camera mode (<code>CamFlow v1</code>) adds 0.77 ms warm at 1080p in 98 MiB of VRAM. Warm startup on the RTX 3080 Ti takes 0.6 to 1.0 s. See the <a href="anime4k.html">rpv vs mpv + Anime4K</a> page for 1440p restoration crops.</p>
+        <p>That 4.3 ms figure covers 2x neural restoration on 1080p frames (1.26 ms at 720p, 0.63 ms at 480p); Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26) adds 1.63 ms warm per interpolated instant at 1080p with adaptive stride up to 165 Hz. Warm startup on the RTX 3080 Ti takes 0.6 to 1.0 s. See the <a href="anime4k.html">rpv vs mpv + Anime4K</a> page for 1440p restoration crops.</p>
       </section>
 
       <section>
@@ -179,7 +178,7 @@
 
       <section>
         <h2>How do I install rpv and verify the download?</h2>
-        <p>On Windows, download the 42.7 MiB installer (<code>rpv-setup.exe</code>) or 37.6 MiB portable zip from the <a href="https://github.com/pedronalis/rpv/releases/latest">latest GitHub release</a>; on Linux, download the 38.9 MiB <code>rpv-x86_64.AppImage</code> (with <code>.zsync</code> delta updates). Every release signs <code>SHA256SUMS.txt</code> with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
+        <p>On Windows, download the 39.7 MiB installer (<code>rpv-setup.exe</code>) or 34.6 MiB portable zip from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">latest GitHub release</a>; on Linux, download the 35.9 MiB <code>rpv-x86_64.AppImage</code> (with <code>.zsync</code> delta updates). Every release signs <code>SHA256SUMS.txt</code> with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
         <p>SmartScreen warns because the installer does not carry a paid Authenticode certificate yet. Check the signature and the hash with:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>

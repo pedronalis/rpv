@@ -1140,13 +1140,7 @@ impl Audio {
     }
     #[cfg(test)]
     pub(crate) fn test_fill(&self, data: &mut [f32]) {
-        fill(
-            data,
-            &mut self.state.lock().unwrap(),
-            self.rate,
-            self.channels,
-            0.0,
-        );
+        self.control().test_fill(data);
     }
     pub fn clock(&self) -> f64 {
         self.control().clock()
@@ -2330,6 +2324,12 @@ impl AudioControl {
     pub fn clock(&self) -> f64 {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.clock_locked(&s)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_fill(&self, data: &mut [f32]) {
+        let mut state = self.state.lock().unwrap();
+        let (rate, channels) = (state.rate, state.channels);
+        fill(data, &mut state, rate, channels, 0.0);
     }
     #[cfg(test)]
     pub(crate) fn test_queued_samples(&self) -> Vec<f32> {

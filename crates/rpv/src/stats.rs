@@ -184,6 +184,7 @@ pub struct Stats {
     /// The mode that runs (`Off` when none does) and whether it is "rife2x".
     pub interp: Mode,
     pub rife2x: bool,
+    pub interp_stride: u8,
     pub interp_off: Option<InterpOff>,
     /// The motion engine is being built: nothing is invented yet.
     pub interp_preparing: bool,
@@ -288,6 +289,7 @@ pub struct StateKey {
     interp_setting: Mode,
     interp: Mode,
     rife2x: bool,
+    interp_stride: u8,
     interp_off: Option<InterpOff>,
     interp_preparing: bool,
     image_mode: ImageMode,
@@ -306,6 +308,7 @@ impl Stats {
         self.interp_setting == key.interp_setting
             && self.interp == key.interp
             && self.rife2x == key.rife2x
+            && self.interp_stride == key.interp_stride
             && self.interp_off == key.interp_off
             && self.interp_preparing == key.interp_preparing
             && self.image_mode == key.image_mode
@@ -324,6 +327,7 @@ impl Stats {
             interp_setting: self.interp_setting,
             interp: self.interp,
             rife2x: self.rife2x,
+            interp_stride: self.interp_stride,
             interp_off: self.interp_off.clone(),
             interp_preparing: self.interp_preparing,
             image_mode: self.image_mode,
@@ -341,10 +345,11 @@ impl Stats {
     /// The snapshot without its counters, on one line: the log says it when it changes.
     pub fn state(&self) -> String {
         format!(
-            "interp {}->{}{} off={:?} preparing={} | image mode={} active={} restore={} rotated={} off={:?} | net {:?} off={:?} skipped={:?} ms={:?}",
+            "interp {}->{}{} stride={} off={:?} preparing={} | image mode={} active={} restore={} rotated={} off={:?} | net {:?} off={:?} skipped={:?} ms={:?}",
             self.interp_setting.name(),
             self.interp.name(),
             if self.rife2x { " (rife2x)" } else { "" },
+            self.interp_stride,
             self.interp_off,
             self.interp_preparing,
             self.image_mode.name(),

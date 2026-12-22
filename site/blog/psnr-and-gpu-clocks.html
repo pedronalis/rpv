@@ -102,7 +102,7 @@
 
     <main>
     <article>
-      <div class="meta">2026-12-14 · Updated 2026-12-22 · Pedro Guina Saltareli · rpv v2026.12.12 → v0.4.0 (GPL-3.0-or-later)</div>
+      <div class="meta">2026-12-14 · Updated 2026-12-22 · Pedro Guina Saltareli · rpv v2026.12.12 → v0.5.0 (GPL-3.0-or-later)</div>
       <h1>Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</h1>
       <p class="lead">Building rpv, a local desktop anime player in Rust and Vulkan 1.3 with no FFmpeg, turned up four bugs that automated metrics and warm microbenchmarks completely missed.</p>
 
@@ -148,17 +148,17 @@
       <p>The root cause was a batched <code>get_query_pool_results</code> call reading queries <code>0..=5</code> without <code>VK_QUERY_RESULT_WAIT_BIT</code>. When the optional stage profiler was off, the draw only wrote timestamps <code>0</code> and <code>3..=5</code>. Queries <code>1..=2</code> stayed unwritten and returned <code>VK_NOT_READY</code>, which <code>ash</code> turned into <code>Err</code> and caused the whole timing read to abort quietly every frame. Restricting the read range to only the timestamps written in the active mode fixed both adaptive pacing and first-video card fitting.</p>
 
       <div class="box">
-        <h2>Update for v0.4.0 (2026-12-19) and disclosure</h2>
-        <p>The post-mortem above describes the fixes that shipped in <a href="https://github.com/pedronalis/rpv/releases/tag/v2026.12.12">v2026.12.12</a>. Since then, <a href="https://github.com/pedronalis/rpv/releases/latest">rpv v0.4.0</a> further cut CamFlow v1 runtime and package sizes under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
+        <h2>Update for v0.5.0 (2026-12-22) and disclosure</h2>
+        <p>The post-mortem above describes the fixes that shipped in <code>v2026.12.12</code>. Since then, <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">rpv v0.5.0</a> replaced CamFlow v1 with unified <code>RIFE-Canvas</code> Camera mode on RIFE 4.26 and ships under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>v0.4.0 (current)</th></tr>
+            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>v0.5.0 (current)</th></tr>
           </thead>
           <tbody>
-            <tr><td>CamFlow v1 Camera mode (1080p warm)</td><td>1.19 ms</td><td>0.77 ms (98 MiB VRAM)</td></tr>
-            <tr><td>Windows installer (<code>rpv-setup.exe</code>)</td><td>49.0 MiB</td><td>42.7 MiB</td></tr>
-            <tr><td>Windows portable zip</td><td>42.0 MiB</td><td>37.6 MiB</td></tr>
-            <tr><td>Linux AppImage</td><td>41.3 MiB</td><td>38.9 MiB</td></tr>
+            <tr><td>Camera mode (1080p warm)</td><td>CamFlow v1, 1.19 ms</td><td>RIFE-Canvas (RIFE 4.26), 1.63 ms per instant</td></tr>
+            <tr><td>Windows installer (<code>rpv-setup.exe</code>)</td><td>49.0 MiB</td><td>39.7 MiB</td></tr>
+            <tr><td>Windows portable zip</td><td>42.0 MiB</td><td>34.6 MiB</td></tr>
+            <tr><td>Linux AppImage</td><td>41.3 MiB</td><td>35.9 MiB</td></tr>
           </tbody>
         </table></div>
         <p>Disclosure: a large share of the Rust and WGSL code was written with AI coding agent assistance, verified against <code>VK_LAYER_KHRONOS_validation</code>, isolated Wayland compositor pacing runs, and manual blind 1440p visual gates. I read and answer all feedback and bug reports myself.</p>

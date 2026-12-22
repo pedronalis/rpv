@@ -57,7 +57,7 @@ def load_expected_models(manifest: Path, models_dir: Path) -> dict[str, str]:
             continue
         digest, name = line.split(None, 1)
         expected[name.strip()] = digest.lower()
-    for man_name in ("rife426.json", "camflow-v1.json"):
+    for man_name in ("rife426.json",):
         man_path = models_dir / man_name
         if not man_path.is_file():
             raise RuntimeError(f"AppImage missing {man_path.name}")

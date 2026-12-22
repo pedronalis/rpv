@@ -59,6 +59,109 @@ fn lookahead_gap(pics_len: usize, interval_ns: u64) -> u64 {
     }
 }
 
+/// Parameters for unified `RIFE-Canvas` synthesis in `Mode::Camera`.
+#[derive(Clone, Debug)]
+pub struct CameraRifeSynth {
+    pub id: u64,
+    pub pts: i64,
+    pub pair: (u64, u64),
+    pub t: f32,
+    pub stride: u8,
+    pub is_pan: bool,
+    pub run: u32,
+}
+
+/// Readback snapshot handed from `Gpu` (`CameraRife`) to `Interp` each refresh.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CameraRifeInput {
+    pub pan_pair: Option<(u64, u64)>,
+    pub is_pan: bool,
+    pub is_dup: bool,
+    pub is_cut: bool,
+    pub run: u32,
+    pub m_cam: f32,
+    pub sigma_bg: f32,
+    pub h_cam_xy: [f32; 2],
+    pub rep_ready: bool,
+    pub no_coop: bool,
+    pub last_was_sliced: bool,
+    pub pair_ready: bool,
+    /// Distinct pair `(a_ns, b_ns)` spanning any skipped 2s/3s duplicates.
+    pub span: Option<(i64, i64)>,
+}
+
+/// Source identity helper for `Pic` (GPU handle or CPU `32x32` luma thumbnail).
+#[allow(clippy::large_enum_variant)]
+pub enum PicSource {
+    Gpu(GpuFrame),
+    Cpu {
+        id: u64,
+        pts: i64,
+        luma_thumb: [u16; 1024],
+    },
+}
+
+/// Downsamples a CPU `VideoFrame` luma plane into a normalized `32x32` 8-bit-scaled thumbnail.
+pub fn sample_luma_thumb_32x32(frame: &rpv_core::VideoFrame) -> [u16; 1024] {
+    let mut out = [0u16; 1024];
+    let Some(plane) = frame.planes.first() else {
+        return out;
+    };
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let bd = frame.format.bit_depth();
+    let is_16 = bd > 8;
+    let shift = if bd == 10 && matches!(frame.format, rpv_core::PixelFormat::P010) {
+        8
+    } else if is_16 {
+        bd.saturating_sub(8)
+    } else {
+        0
+    };
+    for ty in 0..32 {
+        let y = (ty * h + h / 2) / 32;
+        let y = y.min(h - 1);
+        for tx in 0..32 {
+            let x = (tx * w + w / 2) / 32;
+            let x = x.min(w - 1);
+            let sample = if is_16 {
+                let at = y * plane.stride + x * 2;
+                if at + 1 < plane.data.len() {
+                    u16::from_le_bytes([plane.data[at], plane.data[at + 1]]) >> shift
+                } else {
+                    0
+                }
+            } else {
+                let at = y * plane.stride + x;
+                if at < plane.data.len() {
+                    u16::from(plane.data[at])
+                } else {
+                    0
+                }
+            };
+            out[ty * 32 + tx] = sample;
+        }
+    }
+    out
+}
+
+/// Returns `true` when two CPU luma thumbnails represent a duplicate frame.
+pub fn cpu_frames_duplicate(a: &[u16; 1024], b: &[u16; 1024]) -> bool {
+    let mut sum = 0u64;
+    let mut max = 0u16;
+    for i in 0..1024 {
+        let d = a[i].abs_diff(b[i]);
+        sum += u64::from(d);
+        if d > max {
+            max = d;
+        }
+    }
+    (sum as f32 / 1024.0) < 1.0 && f32::from(max) < 8.0
+}
+
 /// Parameters for screen-space interpolation from already-restored canvas images `(A, B)` inside `Gpu`.
 #[derive(Clone)]
 pub struct CanvasSynth {
@@ -337,19 +440,14 @@ pub struct Interp {
     /// "rife2x" (`mode` stays `All` for the label and the analysis): the file frame or the picture
     /// RIFE invented, never `Motion::synth`.
     pub rife2x: bool,
+    /// Unified `RIFE-Canvas` Camera mode active: suppresses legacy `blends`.
+    pub camera_rife: bool,
+    last_camera_rife: Option<(CameraRifeSynth, u64, (f32, [f32; 2]))>,
+    last_camera_rife_debug_pair: Option<(u64, u64)>,
     motion: Option<Motion>,
-    /// Shared neural pipeline bank reused across rebuilds and `CamFlow` mode switches.
-    nn_bank: Option<Arc<rpv_nn::PipelineBank>>,
     /// The engine being built on another thread for a size: its shaders compile while the first
     /// picture's do. Nothing is interpolated until it is in.
     building: Option<(MotionBuild, (u32, u32), bool)>,
-    /// Lazy background `CamFlow` builder spawned when switching into `Mode::Camera`.
-    #[allow(clippy::type_complexity)]
-    camflow_building: Option<(
-        std::thread::JoinHandle<rpv_nn::Result<rpv_nn::CamFlow>>,
-        (u32, u32),
-    )>,
-    camflow_failed: bool,
     /// The device `motion` (or the one being built) was built on.
     device: Option<Arc<DeviceContext>>,
     size: (u32, u32),
@@ -469,6 +567,11 @@ impl Interp {
     pub fn stride(&self) -> u64 {
         self.stride.current
     }
+    /// True when the next refresh is due to synthesize a new `Stride >= 2` picture (so the
+    /// current reuse refresh should slice `InstantHalf1` ahead).
+    pub fn next_refresh_will_synth(&self) -> bool {
+        self.stride.current >= 2 && self.built_ago.is_some_and(|n| n + 1 >= self.stride.current)
+    }
     pub fn reset(&mut self) {
         self.pics.clear();
         self.links.clear();
@@ -477,6 +580,9 @@ impl Interp {
         self.path.reset();
         self.last = None;
         self.last_canvas = None;
+        self.last_camera_rife = None;
+        self.last_camera_rife_debug_pair = None;
+        self.stride.note_reset();
         self.shift_at_a_cache = None;
         self.copies.clear();
         self.flight = None;
@@ -494,8 +600,6 @@ impl Interp {
     pub fn release(&mut self) {
         self.device = None;
         self.drop_building();
-        self.nn_bank = None;
-        self.camflow_failed = false;
         if self.motion.take().is_some() {
             self.reset();
         }
@@ -539,54 +643,6 @@ impl Interp {
         if let Some((build, _, _)) = self.building.take() {
             let _ = build.join();
         }
-        if let Some((cf_build, _)) = self.camflow_building.take() {
-            let _ = cf_build.join();
-        }
-    }
-    fn ensure_nn_bank(&mut self, ctx: &Arc<DeviceContext>) -> Option<Arc<rpv_nn::PipelineBank>> {
-        if let Some(bank) = &self.nn_bank {
-            return Some(bank.clone());
-        }
-        let owner: Arc<dyn rpv_image_vk::production::DeviceOwner> = ctx.clone();
-        match rpv_nn::PipelineBank::new(owner) {
-            Ok(bank) => {
-                let bank = Arc::new(bank);
-                self.nn_bank = Some(bank.clone());
-                Some(bank)
-            }
-            Err(_) => None,
-        }
-    }
-    fn collect_camflow(&mut self) {
-        if self
-            .camflow_building
-            .as_ref()
-            .is_some_and(|(h, _)| h.is_finished())
-        {
-            let (handle, size) = self.camflow_building.take().unwrap();
-            match handle.join() {
-                Ok(Ok(cf))
-                    if self.size == size && matches!(self.mode, Mode::Camera) && !self.rife2x =>
-                {
-                    if let Some(motion) = self.motion.as_mut()
-                        && motion.has_flow()
-                    {
-                        motion.attach_camflow(cf);
-                        self.last = None;
-                        self.last_canvas = None;
-                    }
-                }
-                Ok(Err(e)) => {
-                    eprintln!("rpv-vkvideo: CamFlow unavailable, using legacy camera flow: {e}");
-                    self.camflow_failed = true;
-                }
-                Err(_) => {
-                    eprintln!("rpv-vkvideo: CamFlow builder panicked, using legacy camera flow");
-                    self.camflow_failed = true;
-                }
-                Ok(Ok(_)) => {}
-            }
-        }
     }
     /// Takes in the engine built on another thread once it is done (`wait`: waits for it).
     fn collect(&mut self, wait: bool) -> rpv_core::Result<()> {
@@ -603,9 +659,7 @@ impl Interp {
             .map_err(|_| rpv_core::Error::Invalid("motion engine build panicked".into()))??;
         self.motion = Some(motion);
         self.size = size;
-        self.camflow_failed = false;
         self.reset();
-        self.collect_camflow();
         Ok(())
     }
     /// Non-blocking [`Interp::collect`]: collects a finished background build without stalling
@@ -673,6 +727,30 @@ impl Interp {
         }
     }
 
+    /// Returns `true` when the next `CameraRife` refresh will reuse the previous synthesized frame
+    /// instead of synthesizing a new one (so pre-draw must not block on an in-flight pair slice).
+    pub fn will_reuse_camera_rife(
+        &self,
+        pair_a: u64,
+        rep_ready: bool,
+        is_pan: bool,
+        is_cut: bool,
+        is_dup: bool,
+    ) -> bool {
+        let next_built_ago = self.built_ago.map(|n| n + 1);
+        camera_rife_try_reuse(
+            self.last_camera_rife.as_ref(),
+            pair_a,
+            next_built_ago,
+            self.stride.current.max(1),
+            is_cut,
+            is_dup,
+            rep_ready,
+            is_pan,
+        )
+        .is_some()
+    }
+
     /// Convenience wrapper that polls, picks, and immediately submits lookahead (used by tests).
     /// The live player loop calls [`Self::poll_and_pick`] before drawing and
     /// [`Self::pump_after_draw`] after `present()` so lookahead never blocks `render_done`.
@@ -688,6 +766,143 @@ impl Interp {
         let picked = self.poll_and_pick(ctx, media, t, interval_ns, held, invented, Target::Canvas);
         self.pump_after_draw(ctx, media, interval_ns);
         picked
+    }
+
+    /// Pre-draw phase for unified `RIFE-Canvas` `Mode::Camera`. Uses linear `t` (no parabola shift),
+    /// skips legacy `blends`, and runs the cold-GPU-guarded adaptive stride ladder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_and_pick_camera_rife(
+        &mut self,
+        media: &Playback,
+        t: f64,
+        interval_ns: u64,
+        held: bool,
+        input: CameraRifeInput,
+    ) -> (Option<CameraRifeSynth>, Kind) {
+        self.proof_pause = std::time::Duration::ZERO;
+        self.last_taps = 1;
+        self.encoded_dump_tag = None;
+        self.lock_shift = None;
+        let built_ago = self.built_ago.take().map(|n| n + 1);
+        if held {
+            self.stride.note_hold(interval_ns);
+            return (None, Kind::HoldOff);
+        }
+        let Some(frame_a) = media.current.as_ref() else {
+            return (None, Kind::HoldGap);
+        };
+        let Some(frame_b) = media.upcoming().next() else {
+            return (None, Kind::HoldGap);
+        };
+        let to_ns = |f: &Frame| (seconds(f.pts(), media.time_base) * 1e9).round() as i64;
+        let (a_ns, b_ns) = input
+            .span
+            .unwrap_or_else(|| (to_ns(frame_a), to_ns(frame_b)));
+        let t_ns = (t * 1e9).round() as i64;
+        let pair = input
+            .pan_pair
+            .unwrap_or((frame_a.identity(), frame_b.identity()));
+        let pixels = f64::from(frame_a.width()) * f64::from(frame_a.height());
+        let min_floor = if input.no_coop || (pixels > 1920.0 * 1080.0 && interval_ns <= 10_000_000)
+        {
+            2
+        } else {
+            1
+        };
+        let eff_synth_ns = self.synth_ns.map(|s| {
+            if self.stride.current >= 2 && input.last_was_sliced {
+                s.saturating_add(self.stride.sliced_half1_est_ns.max(400_000))
+            } else {
+                s
+            }
+        });
+        let fits = stride(
+            pixels,
+            self.picture_ns,
+            eff_synth_ns,
+            self.slice_ns,
+            interval_ns,
+        );
+        let cur_stride = self.stride.next_camera_rife(fits, min_floor, interval_ns);
+        if let Some(d) = self.debug.as_mut()
+            && let Some(pan_pair) = input.pan_pair
+            && input.rep_ready
+            && self.last_camera_rife_debug_pair != Some(pan_pair)
+        {
+            self.last_camera_rife_debug_pair = Some(pan_pair);
+            let verdict = if input.is_cut {
+                "Cut"
+            } else if input.is_dup {
+                "Duplicate"
+            } else if input.is_pan {
+                "Motion"
+            } else {
+                "Hold"
+            };
+            d.pair_camera_rife(
+                b_ns,
+                verdict,
+                input.h_cam_xy[0],
+                input.h_cam_xy[1],
+                input.is_pan,
+                input.run,
+                input.m_cam,
+                input.sigma_bg,
+                cur_stride as u8,
+            );
+        }
+        if let Some((cs, step)) = camera_rife_try_reuse(
+            self.last_camera_rife.as_ref(),
+            pair.0,
+            built_ago,
+            cur_stride,
+            input.is_cut,
+            input.is_dup,
+            input.rep_ready,
+            input.is_pan,
+        ) {
+            self.built_ago = built_ago;
+            self.last_step = step;
+            self.last_instant_ns = Some(t_ns);
+            return (Some(cs), Kind::Interp);
+        }
+        if input.is_cut {
+            return (None, Kind::HoldCut);
+        }
+        if input.is_dup {
+            return (None, Kind::HoldDup);
+        }
+        if !input.is_pan {
+            return (None, Kind::Source);
+        }
+        if !input.pair_ready {
+            return (None, Kind::LatePair);
+        }
+        let t_frac = ((t_ns - a_ns) as f64 / (b_ns - a_ns).max(1) as f64)
+            .clamp(1.0 / 128.0, 127.0 / 128.0) as f32;
+        let pts = ((a_ns + ((b_ns - a_ns) as f64 * f64::from(t_frac)).round() as i64) as f64 / 1e9
+            * (media.time_base.den as f64 / media.time_base.num.max(1) as f64))
+            .round() as i64;
+        if let Some(enc) = self.encoded_dump.as_mut()
+            && enc.want(a_ns, b_ns, t_ns)
+        {
+            self.encoded_dump_tag = Some((a_ns, b_ns, input.h_cam_xy, [0.0, 0.0], 1, 1));
+        }
+        let cs = CameraRifeSynth {
+            id: rpv_core::next_picture_id(),
+            pts,
+            pair,
+            t: t_frac,
+            stride: cur_stride.min(255) as u8,
+            is_pan: true,
+            run: input.run,
+        };
+        let step = (t_frac, [0.0, 0.0]);
+        self.last_camera_rife = Some((cs.clone(), pair.0, step));
+        self.built_ago = Some(0);
+        self.last_step = step;
+        self.last_instant_ns = Some(t_ns);
+        (Some(cs), Kind::Interp)
     }
 
     /// Pre-draw phase: polls finished motion analysis and selects the frame or `CanvasSynth`
@@ -792,9 +1007,12 @@ impl Interp {
                 .is_some_and(|d| d.want(a_ns, b_ns, t_ns));
         if dump_encoded {
             alpha = 0.5;
-            shift = self
-                .path
-                .shift(a_ns, b_ns, a_ns + (b_ns - a_ns) / 2, self.mode != Mode::All);
+            shift = if self.mode == Mode::Camera {
+                [0.0, 0.0]
+            } else {
+                self.path
+                    .shift(a_ns, b_ns, a_ns + (b_ns - a_ns) / 2, self.mode != Mode::All)
+            };
             if let Some(Some(pair)) = self.links.front() {
                 self.encoded_dump_tag = Some((
                     a_ns,
@@ -856,16 +1074,20 @@ impl Interp {
             let taps = self.pics[usize::from(alpha > 0.5 && self.mode == Mode::All)].taps;
             let keep_shake = self.mode != Mode::All;
             let path_gen = self.path.generation();
-            let shift_at_a = match self.shift_at_a_cache {
-                Some((g, a, b, ks, v))
-                    if g == path_gen && a == a_ns && b == b_ns && ks == keep_shake =>
-                {
-                    v
-                }
-                _ => {
-                    let v = self.path.shift(a_ns, b_ns, a_ns, keep_shake);
-                    self.shift_at_a_cache = Some((path_gen, a_ns, b_ns, keep_shake, v));
-                    v
+            let shift_at_a = if camera {
+                [0.0, 0.0]
+            } else {
+                match self.shift_at_a_cache {
+                    Some((g, a, b, ks, v))
+                        if g == path_gen && a == a_ns && b == b_ns && ks == keep_shake =>
+                    {
+                        v
+                    }
+                    _ => {
+                        let v = self.path.shift(a_ns, b_ns, a_ns, keep_shake);
+                        self.shift_at_a_cache = Some((path_gen, a_ns, b_ns, keep_shake, v));
+                        v
+                    }
                 }
             };
             let synth = CanvasSynth {
@@ -935,7 +1157,11 @@ impl Interp {
             shown(&self.pics[1], camera),
             alpha,
             shift,
-            self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All),
+            if camera {
+                [0.0, 0.0]
+            } else {
+                self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All)
+            },
             self.mode == Mode::All,
         ) {
             Ok(frame) => {
@@ -972,6 +1198,18 @@ impl Interp {
 
     pub fn encoded_dump_dir(&self) -> Option<&std::path::Path> {
         self.encoded_dump.as_ref().map(|d| d.dir.as_path())
+    }
+
+    pub fn built_ago(&self) -> Option<u64> {
+        self.built_ago
+    }
+
+    pub fn want_camera_rife_dump(&mut self, a_ns: i64, b_ns: i64) -> bool {
+        self.debug.as_mut().is_some_and(|d| d.wants(a_ns, b_ns))
+    }
+
+    pub fn debug_mut(&mut self) -> Option<&mut crate::interp_debug::Debug> {
+        self.debug.as_mut()
     }
 
     /// The decoded (and in Camera mode, blended) frame the restoration network should slice ahead
@@ -1015,6 +1253,7 @@ impl Interp {
                 && self.mode != Mode::Off
                 && self.unavailable.is_none()
                 && !self.rife2x
+                && !self.camera_rife
                 && !self.pics.is_empty(),
             at,
         ) else {
@@ -1138,17 +1377,7 @@ impl Interp {
         };
         let taps = (a.taps, b.taps);
         let none = [0.0; 2];
-        let ran = motion.camflow_ran(pair);
-        debug.save(
-            &format!("{}-a", a.ns),
-            &a.frame,
-            a.ns,
-            b.ns,
-            -1,
-            none,
-            taps,
-            ran,
-        );
+        debug.save(&format!("{}-a", a.ns), &a.frame, a.ns, b.ns, -1, none, taps);
         debug.save(
             &format!("{}-b", a.ns),
             &b.frame,
@@ -1157,11 +1386,14 @@ impl Interp {
             4097,
             none,
             taps,
-            ran,
         );
         for alpha in crate::interp_debug::DUMP_ALPHAS {
             let instant = a.ns + ((b.ns - a.ns) as f64 * f64::from(alpha)).round() as i64;
-            let shift = self.path.shift(a.ns, b.ns, instant, self.mode != Mode::All);
+            let shift = if camera {
+                [0.0, 0.0]
+            } else {
+                self.path.shift(a.ns, b.ns, instant, self.mode != Mode::All)
+            };
             let q12 = (alpha * 4096.0).round() as i64;
             let built = motion.synth(
                 pair,
@@ -1171,20 +1403,15 @@ impl Interp {
                 &shown(b),
                 alpha,
                 shift,
-                self.path.shift(a.ns, b.ns, a.ns, self.mode != Mode::All),
+                if camera {
+                    [0.0, 0.0]
+                } else {
+                    self.path.shift(a.ns, b.ns, a.ns, self.mode != Mode::All)
+                },
                 self.mode == Mode::All,
             );
             if let Ok(f) = built {
-                debug.save(
-                    &format!("{}-{q12}", a.ns),
-                    &f,
-                    a.ns,
-                    b.ns,
-                    q12,
-                    shift,
-                    taps,
-                    ran,
-                );
+                debug.save(&format!("{}-{q12}", a.ns), &f, a.ns, b.ns, q12, shift, taps);
             }
         }
     }
@@ -1200,13 +1427,7 @@ impl Interp {
         // one in analysis, if any, comes later.
         let repeats = !self.pics.is_empty() && self.flight.as_ref().is_none_or(|f| f.ns > t_ns);
         let moves = crate::motion_path::scaler_moves();
-        let camflow = self.mode == Mode::Camera
-            && self
-                .links
-                .front()
-                .and_then(Option::as_ref)
-                .is_some_and(|p| self.motion.as_ref().is_some_and(|m| m.camflow_ran(p)));
-        decide(self.mode, &self.path, span, repeats, t_ns, moves, camflow)
+        decide(self.mode, &self.path, span, repeats, t_ns, moves)
     }
 
     /// Builds the blend of one picture, the first waiting for it (see [`blend_target`]): camera
@@ -1319,37 +1540,17 @@ impl Interp {
         if self.device.as_ref().is_some_and(|d| !Arc::ptr_eq(d, ctx)) {
             self.drop_building();
             self.motion = None;
-            self.nn_bank = None;
-            self.camflow_failed = false;
             self.device = None;
             self.reset();
         }
-        // Leaving `rife2x` on a diff-only engine needs a full build before synthesis.
-        if self.motion.as_ref().is_some_and(|m| !m.has_flow()) && !self.rife2x {
+        // Leaving `rife2x` or `camera_rife` on a diff-only engine needs a full build before synthesis.
+        if self.motion.as_ref().is_some_and(|m| !m.has_flow()) && !self.rife2x && !self.camera_rife
+        {
             self.motion = None;
             self.reset();
         }
         // An engine built on another thread comes in here, before a frame is picked.
         self.collect(false)?;
-        self.collect_camflow();
-        if matches!(self.mode, Mode::Camera)
-            && !self.rife2x
-            && !self.camflow_failed
-            && self.camflow_building.is_none()
-            && self
-                .motion
-                .as_ref()
-                .is_some_and(|m| m.has_flow() && !m.has_camflow())
-            && std::env::var_os("RPV_CAMFLOW").as_deref() != Some(std::ffi::OsStr::new("0"))
-        {
-            let size = self.size;
-            let owner: Arc<dyn rpv_image_vk::production::DeviceOwner> = ctx.clone();
-            let bank = self.ensure_nn_bank(ctx);
-            let handle = std::thread::spawn(move || {
-                rpv_nn::CamFlow::new_with_bank(owner, [size.0, size.1], rpv_nn::NN_BUDGET, bank)
-            });
-            self.camflow_building = Some((handle, size));
-        }
         if let Some(motion) = self.motion.as_mut()
             && let Some(pair) = motion.poll()?
         {
@@ -1362,7 +1563,7 @@ impl Interp {
                 && b.frame.identity() == pair.b
             {
                 if let Some(d) = self.debug.as_mut() {
-                    d.pair(b.ns, &pair.stats, motion.camflow_ran(&pair));
+                    d.pair(b.ns, &pair.stats);
                 }
                 match pair.stats.verdict() {
                     PairVerdict::Duplicate => {
@@ -1451,22 +1652,10 @@ impl Interp {
         };
         if self.motion.is_none() || self.size != size {
             self.motion = None;
-            if self
-                .building
-                .as_ref()
-                .is_some_and(|(_, s, diff_only)| *s != size || (*diff_only && !self.rife2x))
-            {
+            if self.building.as_ref().is_some_and(|(_, s, diff_only)| {
+                *s != size || (*diff_only && !self.rife2x && !self.camera_rife)
+            }) {
                 self.drop_building();
-            }
-            if self
-                .camflow_building
-                .as_ref()
-                .is_some_and(|(_, s)| *s != size)
-            {
-                if let Some((h, _)) = self.camflow_building.take() {
-                    let _ = h.join();
-                }
-                self.camflow_failed = false;
             }
             // The flow's quality level follows the time between source pictures.
             let times: Vec<i64> = media
@@ -1481,26 +1670,16 @@ impl Interp {
                 _ => 41_708_333,
             };
             if self.building.is_none() {
-                let want_camflow = matches!(self.mode, Mode::Camera) && !self.rife2x;
-                let bank = if want_camflow {
-                    self.ensure_nn_bank(ctx)
-                } else {
-                    None
-                };
-                let (device, decoded, diff_only) =
-                    (ctx.clone(), model.map(GpuFrame::extent), self.rife2x);
+                let (device, decoded, diff_only) = (
+                    ctx.clone(),
+                    model.map(GpuFrame::extent),
+                    self.rife2x || self.camera_rife,
+                );
                 let build = std::thread::spawn(move || {
                     let mut motion = if diff_only {
                         Motion::new_diff_only(&device, size.0, size.1)?
                     } else {
-                        Motion::new_with_options(
-                            &device,
-                            size.0,
-                            size.1,
-                            source_ns,
-                            want_camflow,
-                            bank,
-                        )?
+                        Motion::new(&device, size.0, size.1, source_ns)?
                     };
                     motion.prepare(ten, decoded)?;
                     Ok(motion)
@@ -1892,7 +2071,6 @@ fn decide(
     repeats: bool,
     t_ns: i64,
     scaler_moves: bool,
-    camflow: bool,
 ) -> Choice {
     let Some((a, b, link)) = span else {
         return Choice::Hold(if repeats {
@@ -1930,7 +2108,12 @@ fn decide(
     let stands = path.stands(a);
     let settled = |v: [f32; 2]| v[0].hypot(v[1]) < if stands { SETTLED } else { STILL };
     // Three frames at 24000/1001 fps span 125.125 ms, alternating 125 and 126 in millisecond files.
-    if b - a > GAP_NS && !(camflow && b - a <= GAP_NS + 1_000_000 && path.on_threes(a, b)) {
+    if b - a > GAP_NS
+        && !(mode == Mode::Camera && b - a <= GAP_NS + 1_000_000 && path.on_threes(a, b))
+    {
+        if mode == Mode::Camera {
+            return Choice::Hold(Kind::HoldGap);
+        }
         let shift = path.shift(a, b, a, keep_shake);
         if stands && !path.brief(a) && !settled(rest(shift)) {
             return Choice::Between { alpha: 0.0, shift };
@@ -1949,15 +2132,50 @@ fn decide(
         }
         return Choice::Between { alpha: 0.0, shift };
     }
-    let shift = path.shift(a, b, t_ns, keep_shake);
-    if mode == Mode::Camera && still(global) && settled(rest(shift)) {
-        return Choice::Hold(Kind::Source);
+    if mode == Mode::Camera {
+        if still(global) {
+            return Choice::Hold(Kind::Source);
+        }
+        let alpha = (t_ns - a) as f64 / (b - a) as f64;
+        return Choice::Between {
+            alpha: ((alpha * 4096.0).round() / 4096.0) as f32,
+            shift: [0.0, 0.0],
+        };
     }
+    let shift = path.shift(a, b, t_ns, keep_shake);
     let alpha = (t_ns - a) as f64 / (b - a) as f64;
     Choice::Between {
         alpha: ((alpha * 4096.0).round() / 4096.0) as f32,
         shift,
     }
+}
+
+/// Returns the cached `CameraRifeSynth` when a reuse refresh keeps it on screen
+/// (including after `SharedRife` has already handed over to the next pair), while
+/// still blocking reuse on cuts, duplicates, and confirmed non-panning new pairs.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn camera_rife_try_reuse(
+    last: Option<&(CameraRifeSynth, u64, (f32, [f32; 2]))>,
+    pair_a: u64,
+    built_ago: Option<u64>,
+    cur_stride: u64,
+    is_cut: bool,
+    is_dup: bool,
+    rep_ready: bool,
+    is_pan: bool,
+) -> Option<(CameraRifeSynth, (f32, [f32; 2]))> {
+    if is_cut || is_dup {
+        return None;
+    }
+    let (last_cs, last_pair, step) = last?;
+    let same_pair = *last_pair == pair_a;
+    if same_pair && reuses(Mode::Camera, true, built_ago, cur_stride) {
+        return Some((last_cs.clone(), *step));
+    }
+    if !same_pair && (!rep_ready || is_pan) && reuses(Mode::Camera, false, built_ago, cur_stride) {
+        return Some((last_cs.clone(), *step));
+    }
+    None
 }
 
 /// Refreshes each built picture must stay on screen: the synthesis, the draw of the new picture
@@ -1992,9 +2210,58 @@ struct Stride {
     current: u64,
     /// How long a shorter stride has fitted without a break.
     shorter_ns: u64,
+    /// Cold-GPU / post-pause floor (`>= 2` for `500 ms`).
+    floor: u64,
+    floor_ns: u64,
+    paused_held_ns: u64,
+    sliced_half1_est_ns: u64,
+    last_active_at: Option<std::time::Instant>,
 }
 
 impl Stride {
+    fn note_reset(&mut self) {
+        self.floor = self.floor.max(2);
+        self.floor_ns = 500_000_000;
+        self.paused_held_ns = 0;
+        self.last_active_at = None;
+    }
+
+    fn note_idle_gap(&mut self, gap_ns: u64) {
+        if gap_ns >= 1_000_000_000 {
+            self.floor = self.floor.max(2);
+            self.floor_ns = 500_000_000;
+        }
+    }
+
+    fn note_hold(&mut self, interval_ns: u64) {
+        self.paused_held_ns = self.paused_held_ns.saturating_add(interval_ns);
+        if self.paused_held_ns >= 1_000_000_000 {
+            self.floor = self.floor.max(2);
+            self.floor_ns = 500_000_000;
+        }
+    }
+
+    fn next_camera_rife(&mut self, fits: u64, min_floor: u64, interval_ns: u64) -> u64 {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_active_at {
+            let gap_ns = now
+                .saturating_duration_since(prev)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            self.note_idle_gap(gap_ns);
+        }
+        self.last_active_at = Some(now);
+        self.paused_held_ns = 0;
+        if self.floor_ns > 0 {
+            self.floor_ns = self.floor_ns.saturating_sub(interval_ns);
+            if self.floor_ns == 0 {
+                self.floor = 1;
+            }
+        }
+        let target_floor = self.floor.max(min_floor);
+        self.next(fits.max(target_floor), interval_ns)
+    }
+
     /// This refresh's stride, given the one that fits now: a longer one at once, a shorter one
     /// once it has fitted for [`HOLD_NS`].
     fn next(&mut self, fits: u64, interval_ns: u64) -> u64 {
@@ -2033,7 +2300,7 @@ mod tests {
         repeats: bool,
         t_ns: i64,
     ) -> Choice {
-        super::decide(mode, path, span, repeats, t_ns, true, false)
+        super::decide(mode, path, span, repeats, t_ns, true)
     }
 
     /// Pedro's 720p anime with the whole image graph on a 165 Hz screen: a new picture's draw took
@@ -2099,6 +2366,150 @@ mod tests {
         // Steady still keeps one picture per source picture.
         assert!(reuses(Mode::Steady, true, None, 1));
         assert!(!reuses(Mode::Steady, false, Some(0), 4));
+    }
+
+    #[test]
+    fn camera_rife_cold_gpu_guard_and_floor() {
+        let ms10 = 10_000_000;
+        let mut st = Stride::default();
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
+        // Pause >= 1.0 s triggers cold-GPU floor >= 2 for 500 ms.
+        for _ in 0..100 {
+            st.note_hold(ms10);
+        }
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
+        // Still holding floor >= 2 during the 500 ms window.
+        for _ in 0..48 {
+            assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
+        }
+        // After floor expires, must still fit HOLD_NS (1.0 s) before dropping to 1.
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
+        for _ in 0..100 {
+            st.next_camera_rife(1, 1, ms10);
+        }
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
+        // Non-coop floor keeps Stride >= 2 permanently.
+        assert_eq!(st.next_camera_rife(1, 2, ms10), 2);
+    }
+
+    #[test]
+    fn camera_rife_idle_gap_raises_cold_gpu_floor() {
+        let ms10 = 10_000_000;
+        let mut st = Stride::default();
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
+        // Zero note_hold calls (hold_still pause): wall-clock idle gap >= 1.0 s triggers floor >= 2 for 500 ms.
+        st.note_idle_gap(2_000_000_000);
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
+        for _ in 0..48 {
+            assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
+        }
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 2);
+        for _ in 0..100 {
+            st.next_camera_rife(1, 1, ms10);
+        }
+        assert_eq!(st.next_camera_rife(1, 1, ms10), 1);
+    }
+
+    #[test]
+    fn camera_rife_stride_non_oscillating_when_sliced() {
+        let refresh = 6_060_606;
+        let hd = 1920.0 * 1080.0;
+        // Unsliced synth (2.4 ms) fits in room = 0.95*6.06 - 2.6 = 3.16 ms -> stride 1.
+        // Sliced eff_synth (2.4 ms half2 + 1.0 ms half1 floor = 3.4 ms) exceeds room 3.16 ms -> stride 2.
+        let slice_ns = 2_600_000;
+        let s_unsliced = stride(hd, Some(3_000_000), Some(2_400_000), slice_ns, refresh);
+        let s_sliced = stride(
+            hd,
+            Some(3_000_000),
+            Some(2_400_000 + 1_000_000),
+            slice_ns,
+            refresh,
+        );
+        assert_eq!(s_unsliced, 1);
+        assert!(
+            s_sliced >= 2,
+            "expected sliced eff_synth estimate to hold stride >= 2, got {s_sliced}"
+        );
+    }
+
+    #[test]
+    fn camera_rife_next_refresh_will_synth_matches_stride_2() {
+        let mut interp = Interp::new(Mode::Camera);
+        interp.camera_rife = true;
+        interp.stride.current = 2;
+        interp.built_ago = Some(0);
+        assert!(!interp.next_refresh_will_synth());
+        interp.built_ago = Some(1);
+        assert!(interp.next_refresh_will_synth());
+        interp.stride.current = 1;
+        interp.built_ago = Some(1);
+        assert!(!interp.next_refresh_will_synth());
+    }
+
+    #[test]
+    fn camera_rife_reuses_after_handover_when_not_cut() {
+        let cached = CameraRifeSynth {
+            id: 777,
+            pts: 10,
+            pair: (100, 101),
+            t: 0.25,
+            stride: 2,
+            is_pan: true,
+            run: 3,
+        };
+        let last = Some((cached, 100u64, (0.25f32, [0.0f32, 0.0f32])));
+        // Same pair at stride 2 with built_ago=1 reuses even after handover dropped pair_ready/is_pan.
+        let got = camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, false, false, false, false);
+        assert_eq!(got.map(|(c, _)| c.id), Some(777));
+        // Confirmed cut or duplicate never reuses the cached synthesis.
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, true, false, false, false)
+                .is_none()
+        );
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 100, Some(1), 2, false, true, false, false)
+                .is_none()
+        );
+        // Cross-pair reuse blocks a confirmed non-panning new pair, allows pending rep_ready=false.
+        assert!(
+            camera_rife_try_reuse(last.as_ref(), 101, Some(1), 2, false, false, true, false)
+                .is_none()
+        );
+        assert_eq!(
+            camera_rife_try_reuse(last.as_ref(), 101, Some(1), 2, false, false, false, false)
+                .map(|(c, _)| c.id),
+            Some(777)
+        );
+    }
+
+    #[test]
+    fn cpu_luma_thumb_duplicate_detection() {
+        let a = [100u16; 1024];
+        let mut b = [100u16; 1024];
+        assert!(cpu_frames_duplicate(&a, &b));
+        b[0] = 109;
+        assert!(!cpu_frames_duplicate(&a, &b));
+        b[0] = 100;
+        for v in b.iter_mut().take(512) {
+            *v = 103;
+        }
+        assert!(!cpu_frames_duplicate(&a, &b));
+    }
+
+    #[test]
+    fn target_for_image_allows_camera_on_original() {
+        use crate::stats::QualityOff;
+        let off = QualityOff::Setting;
+        assert_eq!(
+            Target::for_image(Mode::Camera, None, true),
+            Ok(Target::Canvas)
+        );
+        assert_eq!(
+            Target::for_image(Mode::Camera, Some(&off), true),
+            Ok(Target::Video)
+        );
+        assert!(Target::for_image(Mode::All, Some(&off), true).is_err());
+        assert!(Target::for_image(Mode::Camera, Some(&off), false).is_err());
     }
 
     const STEP: i64 = 41_708_333;
@@ -2206,14 +2617,19 @@ mod tests {
             decide(Mode::All, &p, span, false, 7 * STEP),
             Choice::Hold(Kind::HoldGap)
         );
-        // A scaler that cannot move the frame (an axis at its own size): every mode builds it.
-        for mode in [Mode::Camera, Mode::Steady, Mode::All] {
-            let built = super::decide(mode, &p, span, false, 7 * STEP, false, false);
+        // A scaler that cannot move the frame (an axis at its own size): Steady and All build it;
+        // Camera no longer applies parabola shifts across a 4-frame gap.
+        for mode in [Mode::Steady, Mode::All] {
+            let built = super::decide(mode, &p, span, false, 7 * STEP, false);
             assert!(
                 matches!(built, Choice::Between { .. }),
                 "{mode:?} {built:?}"
             );
         }
+        assert_eq!(
+            super::decide(Mode::Camera, &p, span, false, 7 * STEP, false),
+            Choice::Hold(Kind::HoldGap)
+        );
     }
 
     /// Through arming, pinning, a pan that lets go, the hand-back and the relock, a held frame
@@ -2265,7 +2681,7 @@ mod tests {
                     };
                     let (a, b) = (steps[j].0, steps[j + 1].0);
                     seen.insert(p.stands(a) as u8 + 2 * p.pinned(a, None) as u8);
-                    for mode in [Mode::Camera, Mode::Steady] {
+                    for mode in [Mode::Steady] {
                         for t in [a, a + STEP / 3, a + 2 * STEP / 3] {
                             let t = if mode == Mode::Steady { a } else { t };
                             let span = Some((a, b, steps[j + 1].1));
@@ -2346,36 +2762,61 @@ mod tests {
     #[test]
     fn camera_at_24p_keeps_even_threes_across_millisecond_rounding() {
         let step = [4.0, 0.0];
-        let at = |camflow, repeats: &[i64], end: i64| {
+        let at = |mode, repeats: &[i64], end: i64| {
             let mut p = CameraPath::default();
             p.push(0, None);
             for &t in repeats {
                 p.push_repeat(t, [0.0; 2]);
             }
             p.push(end, Some(step));
-            super::decide(
-                Mode::Camera,
-                &p,
-                Some((0, end, Some(step))),
-                false,
-                end / 2,
-                true,
-                camflow,
-            )
+            super::decide(mode, &p, Some((0, end, Some(step))), false, end / 2, true)
         };
         for (repeats, end) in [
             ([42_000_000, 84_000_000], 126_000_000),
+            ([41_000_000, 83_000_000], 126_000_000),
             ([41_708_333, 83_416_667], 125_125_000),
         ] {
             assert!(matches!(
-                at(true, &repeats, end),
-                Choice::Between { alpha: 0.5, .. }
+                at(Mode::Camera, &repeats, end),
+                Choice::Between {
+                    alpha: 0.5,
+                    shift: [0.0, 0.0],
+                }
             ));
-            assert_eq!(at(false, &repeats, end), Choice::Hold(Kind::HoldGap));
+            assert_eq!(at(Mode::Steady, &repeats, end), Choice::Hold(Kind::HoldGap));
+            assert_eq!(at(Mode::All, &repeats, end), Choice::Hold(Kind::HoldGap));
         }
         for repeats in [&[][..], &[42_000_000], &[30_000_000, 84_000_000]] {
-            assert_eq!(at(true, repeats, 126_000_000), Choice::Hold(Kind::HoldGap));
+            assert_eq!(
+                at(Mode::Camera, repeats, 126_000_000),
+                Choice::Hold(Kind::HoldGap)
+            );
         }
+    }
+
+    #[test]
+    fn camera_mode_never_applies_parabola_shift() {
+        let p = path(&[
+            (0, None),
+            (STEP, Some([1.0, 0.0])),
+            (2 * STEP, Some([4.0, 0.0])),
+            (3 * STEP, Some([12.0, 0.0])),
+            (4 * STEP, Some([24.0, 0.0])),
+        ]);
+        let span = Some((STEP, 2 * STEP, Some([4.0, 0.0])));
+        let mid = STEP + STEP / 2;
+        assert_ne!(p.shift(STEP, 2 * STEP, mid, true), [0.0, 0.0]);
+        assert!(matches!(
+            decide(Mode::Camera, &p, span, false, mid),
+            Choice::Between {
+                alpha: 0.5,
+                shift: [0.0, 0.0],
+            }
+        ));
+        let Choice::Between { shift, .. } = decide(Mode::All, &p, span, false, mid) else {
+            panic!("expected Mode::All Between")
+        };
+        assert!(shift[0].hypot(shift[1]) > 0.01);
     }
 
     #[test]
@@ -3068,5 +3509,29 @@ mod rife2x_tests {
         assert_eq!(lookahead_gap(4, 6_060_606), 2);
         // 240 Hz (4.17 ms): 3 refreshes (~12.5 ms) once full.
         assert_eq!(lookahead_gap(4, 4_166_667), 3);
+    }
+
+    #[test]
+    fn will_reuse_camera_rife_matches_reuse_contract() {
+        let mut interp = Interp::new(Mode::Camera);
+        let cs = CameraRifeSynth {
+            id: 99,
+            pts: 1000,
+            pair: (10, 20),
+            t: 0.5,
+            stride: 2,
+            is_pan: true,
+            run: 3,
+        };
+        interp.last_camera_rife = Some((cs, 10, (0.5, [0.0, 0.0])));
+        interp.built_ago = Some(0);
+        interp.stride.current = 2;
+        assert!(interp.will_reuse_camera_rife(10, true, true, false, false));
+        assert!(interp.will_reuse_camera_rife(20, false, false, false, false));
+        assert!(!interp.will_reuse_camera_rife(20, true, false, false, false));
+        assert!(!interp.will_reuse_camera_rife(10, true, true, true, false));
+        assert!(!interp.will_reuse_camera_rife(10, true, true, false, true));
+        interp.stride.current = 1;
+        assert!(!interp.will_reuse_camera_rife(10, true, true, false, false));
     }
 }

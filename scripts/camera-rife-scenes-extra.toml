@@ -1,0 +1,120 @@
+# Extra Wave 0 scenes (verified visually via verified_motion_sheet.jpg & verified_motion_sheet2.jpg)
+# Covers zoom/dolly, 3D stop-motion push-in, grainy film pans, close-up still-camera dialogue, and explosion.
+
+[videos]
+touch_evil = "/media/SSD/Filmes/Touch.of.Evil.1958.Reconstructed.1080p.BluRay.REMUX.AVC.FLAC2.0-CALiGARi.DUAL-wastaken.mkv"
+madness = "/media/SSD/Filmes/A Beira da Loucura.1994.1080p.BluRay.X264-AMIABLE.Dual.Tontom.mkv"
+dragonslayer = "/media/SSD/Filmes/Dragonslayer.1981.1080p.BluRay.Remux.AVC.TrueHD.7.1.Atmos-oldtime.Dual-CM.mkv"
+kubo = "/media/SSD/Filmes/Kubo e as Cordas Mágicas (2016)/Kubo e as Cordas Mágicas (2016) - 1080p Dublado.mp4"
+coraline = "/media/SSD/Filmes/Coraline e o Mundo Secreto (2009)/Coraline e o Mundo Secreto (2009) - 1080p Dual Áudio.mkv"
+orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv"
+
+[[scene]]
+name = "touch_evil_crane_112"
+video = "touch_evil"
+start = 112.0
+duration = 1.5
+tier = "extra"
+category = "zoom_dolly"
+expected_pan = true
+complaint = "Grainy B&W crane/dolly sweep following car down street (Touch of Evil 1958)"
+
+[[scene]]
+name = "touch_evil_dolly_162"
+video = "touch_evil"
+start = 162.0
+duration = 1.5
+tier = "extra"
+category = "rotation_3d_sweep"
+expected_pan = true
+complaint = "Continuous 3D dolly tracking convertible and pedestrians in heavy film grain"
+
+[[scene]]
+name = "touch_evil_border_206"
+video = "touch_evil"
+start = 206.0
+duration = 1.5
+tier = "extra"
+category = "grainy_film_pan"
+expected_pan = true
+complaint = "Continuous grainy B&W dolly/pan across border checkpoint"
+
+[[scene]]
+name = "madness_grain_pan_903"
+video = "madness"
+start = 903.0
+duration = 1.0
+tier = "extra"
+category = "grainy_film_pan"
+expected_pan = true
+complaint = "Fast grainy 1994 film whip-pan from close-up face to lobby"
+
+[[scene]]
+name = "dragonslayer_grain_drift_1200"
+video = "dragonslayer"
+start = 1200.0
+duration = 1.5
+tier = "extra"
+category = "grainy_film_pan"
+expected_pan = true
+complaint = "Heavy 1981 film grain slow camera drift across forest trees"
+
+[[scene]]
+name = "kubo_push_in_128"
+video = "kubo"
+start = 128.0
+duration = 1.5
+tier = "extra"
+category = "zoom_dolly"
+expected_pan = true
+complaint = "Smooth 3D stop-motion push-in/dolly toward woman's face"
+
+[[scene]]
+name = "dragonslayer_closeup_821"
+video = "dragonslayer"
+start = 821.0
+duration = 1.5
+tier = "extra"
+category = "closeup_still"
+expected_pan = false
+complaint = "Still camera close-up with moving actor (~55% frame) against grainy stone wall"
+
+[[scene]]
+name = "madness_closeup_181"
+video = "madness"
+start = 178.5
+duration = 2.0
+tier = "extra"
+category = "closeup_still"
+expected_pan = false
+complaint = "Still camera interior with moving doctor in heavy 1994 film grain"
+
+[[scene]]
+name = "orb_dialogue_520"
+video = "orb"
+start = 520.0
+duration = 1.5
+tier = "extra"
+category = "closeup_still"
+expected_pan = false
+complaint = "Still camera dialogue with gesturing hands and head over static brick wall"
+
+[[scene]]
+name = "coraline_still_fg_300"
+video = "coraline"
+start = 300.0
+duration = 1.5
+tier = "extra"
+category = "still_fg_motion"
+expected_pan = false
+complaint = "Still camera 3D stop-motion cat moving in foreground"
+
+[[scene]]
+name = "touch_evil_explosion_258"
+video = "touch_evil"
+start = 258.0
+duration = 1.0
+tier = "extra"
+category = "explosion_still"
+expected_pan = false
+complaint = "Still camera car explosion stress test for false camera pan detection"

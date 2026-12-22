@@ -96,3 +96,5 @@ bash /home/pedro/dev/despachos/rpv-restauro/placa.sh run
 ```
 
 Custo conjunto, prova visual dos arquivos reais e calibração de HDR continuam na etapa apropriada: custo/capturas na etapa 7; HDR fora desta versão.
+
+> Scripts de medição citados aqui (`restauro-grain-measure.py`) saíram do repositório em 22/12/2026; seguem no histórico do git.

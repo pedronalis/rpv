@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>rpv vs madVR: Open-Source Vulkan Anime Player for Windows and Linux</title>
-  <meta name="description" content="Compare rpv v0.4.0 (GPL-3.0 Rust/Vulkan 1.3 player, static BT.2390 HDR) with madVR v0.92.17 DirectShow renderer on Windows and Linux.">
+  <meta name="description" content="Compare rpv v0.5.0 (GPL-3.0 Rust/Vulkan 1.3 player, static BT.2390 HDR) with madVR v0.92.17 DirectShow renderer on Windows and Linux.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/vs/madvr.html">
   <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <meta property="og:site_name" content="rpv">
   <meta property="og:locale" content="en_US">
   <meta property="og:title" content="rpv vs madVR: Open-Source Vulkan Anime Player for Windows and Linux">
-  <meta property="og:description" content="Compare rpv v0.4.0 (GPL-3.0 Rust/Vulkan 1.3 player, static BT.2390 HDR) with madVR v0.92.17 DirectShow renderer on Windows and Linux.">
+  <meta property="og:description" content="Compare rpv v0.5.0 (GPL-3.0 Rust/Vulkan 1.3 player, static BT.2390 HDR) with madVR v0.92.17 DirectShow renderer on Windows and Linux.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/vs/madvr.html">
   <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
@@ -19,7 +19,7 @@
   <meta property="og:image:height" content="640">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="rpv vs madVR: Open-Source Vulkan Anime Player for Windows and Linux">
-  <meta name="twitter:description" content="Compare rpv v0.4.0 (GPL-3.0 Rust/Vulkan 1.3 player, static BT.2390 HDR) with madVR v0.92.17 DirectShow renderer on Windows and Linux.">
+  <meta name="twitter:description" content="Compare rpv v0.5.0 (GPL-3.0 Rust/Vulkan 1.3 player, static BT.2390 HDR) with madVR v0.92.17 DirectShow renderer on Windows and Linux.">
   <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
   <script type="application/ld+json">
   {
@@ -31,13 +31,12 @@
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
-        "softwareVersion": "0.4.0",
-        "dateModified": "2026-12-19",
-        "fileSize": "42.7 MiB",
+        "softwareVersion": "0.5.0",
+        "dateModified": "2026-12-22",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
         "url": "https://pedronalis.github.io/rpv/",
-        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.4.0",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.5.0",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
         "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
@@ -117,8 +116,8 @@
       <h1>rpv vs madVR: an open-source Vulkan anime player for Windows and Linux</h1>
       <p class="lead">madVR is a closed-source DirectShow video renderer for Windows, widely paired with MPC-HC for NGU upscaling and HDR tone mapping. rpv is a standalone GPL-3.0-or-later player written in Rust and Vulkan 1.3 that runs on both Windows and Linux without DirectShow filter chains.</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (42.7 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (38.9 MiB)</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe">Download Windows installer</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../">Interactive 1440p comparison</a>
       </div>
       <figure>
@@ -136,15 +135,15 @@
         <h2>License, platform, and feature comparison</h2>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Feature</th><th>rpv v0.4.0</th><th>madVR (v0.92.17 / test builds)</th></tr>
+            <tr><th>Feature</th><th>rpv v0.5.0</th><th>madVR (v0.92.17 / test builds)</th></tr>
           </thead>
           <tbody>
             <tr><td>What it is</td><td>Standalone local video player</td><td>DirectShow video renderer used inside MPC-HC or compatible host players</td></tr>
             <tr><td>License and source</td><td>GPL-3.0-or-later; source, WGSL shaders, and weights on GitHub</td><td>Freeware for personal use; closed source</td></tr>
             <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+)</td><td>Windows only (DirectShow / Direct3D 9 GPU path)</td></tr>
-            <tr><td>Setup</td><td>One Windows installer (42.7 MiB), portable zip (37.6 MiB), or Linux AppImage (38.9 MiB)</td><td>Host player + LAV Filters + unzip madVR + admin <code>install.bat</code></td></tr>
+            <tr><td>Setup</td><td>One Windows installer (39.7 MiB), portable zip (34.6 MiB), or Linux AppImage (35.9 MiB)</td><td>Host player + LAV Filters + unzip madVR + admin <code>install.bat</code></td></tr>
             <tr><td>Anime restoration</td><td>2x neural redraw + block/banding/ringing cleanup with per-tile grain guard (4.3 ms at 1080p, 1.26 ms at 720p on RTX 3080 Ti); shader cleanup runs on any video</td><td>NGU scaling, reduce compression artifacts, debanding, and sharpening options</td></tr>
-            <tr><td>Motion interpolation</td><td>Built-in Camera mode (<code>CamFlow v1</code>, 0.77 ms warm / 98 MiB VRAM, pans only) and Full mode (RIFE 4.26, anime)</td><td>Smooth motion frame blending (no neural RIFE / camera-pan separation)</td></tr>
+            <tr><td>Motion interpolation</td><td>Built-in Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26, 1.63 ms warm per instant at 1080p, adaptive stride up to 165 Hz, pans only) and Full mode (RIFE 4.26, anime)</td><td>Smooth motion frame blending (no neural RIFE / camera-pan separation)</td></tr>
             <tr><td>HDR and 3DLUT</td><td>Static BT.2390 IPT HDR-to-SDR tone mapping built in; no per-frame dynamic tone mapping, 3DLUT, or projector profiles</td><td>Extensive HDR dynamic tone mapping, 3DLUT calibration, and projector profiles</td></tr>
             <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB</td><td>Handled by the host player / XySubFilter</td></tr>
           </tbody>
@@ -160,7 +159,7 @@
 
       <section>
         <h2>Install rpv and verify the signature</h2>
-        <p>Every release on <a href="https://github.com/pedronalis/rpv/releases/latest">GitHub</a> publishes Windows and Linux binaries alongside an Ed25519-signed <code>SHA256SUMS.txt</code>:</p>
+        <p>Every release on <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">GitHub</a> publishes Windows and Linux binaries alongside an Ed25519-signed <code>SHA256SUMS.txt</code>:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
         <p>Also compare rpv with <a href="anime4k.html">mpv + Anime4K</a>, <a href="svp.html">SVP</a>, <a href="lossless-scaling.html">Lossless Scaling</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>, read the <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor guide</a>, or check the <a href="../blog/psnr-and-gpu-clocks.html">engineering post-mortem</a>.</p>

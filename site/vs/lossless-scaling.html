@@ -31,13 +31,12 @@
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
-        "softwareVersion": "0.4.0",
+        "softwareVersion": "0.5.0",
         "dateModified": "2026-12-22",
-        "fileSize": "42.7 MiB",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
         "url": "https://pedronalis.github.io/rpv/",
-        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.4.0",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v0.5.0",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
         "screenshot": "https://pedronalis.github.io/rpv/assets/vs-motion-camera.png",
@@ -117,8 +116,8 @@
       <h1>rpv vs Lossless Scaling: dedicated video player vs screen-capture frame generation</h1>
       <p class="lead">Lossless Scaling (US$6.99 on Steam) captures any Windows application window to upscale games, browsers, and videos with LSFG 3.1, LS1, FSR, or Anime4K. rpv is a free GPL-3.0-or-later local video player for Windows and Linux that restores compressed video inside the decoder pipeline before scaling, and interpolates only camera pans in Camera mode.</p>
       <div class="cta-row">
-        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (42.7 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (38.9 MiB)</a>
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-setup.exe">Download Windows installer</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/download/v0.5.0/rpv-x86_64.AppImage">Linux AppImage</a>
         <a class="btn" href="../">Interactive 1440p comparison</a>
       </div>
       <figure>
@@ -136,7 +135,7 @@
         <h2>Feature, price, and platform comparison</h2>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Feature</th><th>rpv v0.4.0</th><th>Lossless Scaling (LSFG 3.1)</th></tr>
+            <tr><th>Feature</th><th>rpv v0.5.0</th><th>Lossless Scaling (LSFG 3.1)</th></tr>
           </thead>
           <tbody>
             <tr><td>What it is</td><td>Standalone local video player (Windows and Linux)</td><td>Universal window-capture upscaler and frame generator (Steam)</td></tr>
@@ -144,10 +143,10 @@
             <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+, Vulkan 1.3)</td><td>Windows 10 (2004+) / Windows 11 64-bit native; Linux via community <code>lsfg-vk</code></td></tr>
             <tr><td>Works with</td><td>Local files (MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg)</td><td>Games, emulators, browser streams, and windowed video players</td></tr>
             <tr><td>Upscaling and cleanup</td><td>Built-in shader cleanup with grain guard on all video + 2x neural anime redraw (4.3 ms at 1080p, 1.26 ms at 720p, 0.63 ms at 480p on RTX 3080 Ti)</td><td>LS1, AMD FSR, NVIDIA Image Scaling (NIS), Integer Scaling, and Anime4K shaders on captured windows</td></tr>
-            <tr><td>Frame generation</td><td>Camera mode (<code>CamFlow v1</code>, 0.77 ms warm / 98 MiB VRAM, smooths pans only) and Full mode (RIFE 4.26, anime)</td><td>LSFG 3.1 (X2, X3, X4 multipliers, Adaptive mode, Flow Scale)</td></tr>
+            <tr><td>Frame generation</td><td>Camera mode (<code>RIFE-Canvas</code> on RIFE 4.26, 1.63 ms warm per instant at 1080p, adaptive stride up to 165 Hz, smooths pans only) and Full mode (RIFE 4.26, anime)</td><td>LSFG 3.1 (X2, X3, X4 multipliers, Adaptive mode, Flow Scale)</td></tr>
             <tr><td>Subtitle handling</td><td>Rendered after interpolation as separate GPU overlays (ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB)</td><td>Captured inside the player window, so frame generation can affect static text or HUD</td></tr>
             <tr><td>HDR handling</td><td>Static BT.2390 IPT HDR-to-SDR tone mapping built in</td><td>WGC/DXGI capture-dependent HDR support on Windows 11</td></tr>
-            <tr><td>Download size</td><td>42.7 MiB installer, 37.6 MiB zip, 38.9 MiB AppImage</td><td>Distributed via Steam</td></tr>
+            <tr><td>Download size</td><td>39.7 MiB installer, 34.6 MiB zip, 35.9 MiB AppImage</td><td>Distributed via Steam</td></tr>
           </tbody>
         </table></div>
         <p class="note">Lossless Scaling pricing, LSFG 3.1 features (Adaptive mode, Flow Scale, X2/X3/X4), and Windows/Linux support verified against Steam and losslessscaling.com documentation in December 2026. No side-by-side frame capture against Lossless Scaling's runtime has been published here; compare both directly on the same panning anime scene.</p>
@@ -162,7 +161,7 @@
 
       <section>
         <h2>Install rpv and verify the signature</h2>
-        <p>Download the 42.7 MiB Windows installer (<code>rpv-setup.exe</code>), 37.6 MiB portable zip, or 38.9 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/latest">latest GitHub release</a>. Every release signs <code>SHA256SUMS.txt</code> with Ed25519:</p>
+        <p>Download the 39.7 MiB Windows installer (<code>rpv-setup.exe</code>), 34.6 MiB portable zip, or 35.9 MiB Linux AppImage (with <code>.zsync</code> delta updates) from the <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0">latest GitHub release</a>. Every release signs <code>SHA256SUMS.txt</code> with Ed25519:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
         <p>See the <a href="../guide/480p-anime-on-1440p-monitor.html">480p anime on a 1440p monitor guide</a>, or compare rpv with <a href="svp.html">SVP</a>, <a href="anime4k.html">mpv + Anime4K</a>, <a href="madvr.html">madVR</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>.</p>

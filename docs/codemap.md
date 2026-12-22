@@ -10,6 +10,7 @@ The player: window, Vulkan presentation, playback pipeline, pacing, interpolatio
 - `rpv/src/pacing.rs`: exact pacing, each source frame on N equally spaced presents, VRR handling. Know `Mode`, `slots`, `VrrSeen`, `PresentCaps`.
 - `rpv/src/selection.rs`: `SelectionClock`, frame selection locked to the previous vblank phase.
 - `rpv/src/interp.rs`: in-between pictures on the GPU (`--interp`, `u` key). Know `Mode`, `Kind`, `Interp`.
+- `rpv/src/camera_rife.rs`: unified `RIFE-Canvas` `Mode::Camera` engine over shared RIFE 4.26 (`SharedRife`, planar uploads, `SavedCanvas` + `final_yuv`, 165 Hz adaptive stride handover).
 - `rpv/src/motion_path.rs`: `CameraPath`, the camera's even path through measured picture positions.
 - `rpv/src/gpu.rs` (+ `gpu_video`, `gpu_swapchain`, `gpu_osd`, `gpu_subtitle`, `gpu_output`, `gpu_hdr`, `gpu_profile`, `gpu_quality`, `gpu_resources`): Vulkan renderer. Know `Gpu`; shaders are `video.wgsl`, `osd.wgsl`, `subtitle.wgsl`.
 - `rpv/src/hdr_output.rs`, `rpv/src/hdr_wayland.rs`, `rpv/src/hypr_vrr.rs`: per-surface HDR transactions (`OutputKey`, `SupportCache`) and Hyprland VRR detection (`VrrWatch`).
@@ -26,7 +27,7 @@ Shared types and traits for every other crate; `rpv-core/src/lib.rs` holds almos
 - `rpv-core/src/bits.rs` (`BitReader`, `nal_units`), `container.rs` (`Input`, EBML helpers), `best_effort.rs`, `clock.rs` (`monotonic_ns`), `cover.rs`, `hdr.rs`, `md5.rs`, `video_metadata.rs`.
 
 ## GPU video and image
-- `rpv-vkvideo`: Vulkan Video device context and hardware decoders, plus motion. `lib.rs` (`DeviceContext`, `CodecCaps`), `decoder.rs` (`H264Decoder`, `VkDecoder`), `hevc_decoder.rs`, `av1_decoder.rs`, `vp9_decoder.rs`, `frame.rs` (`GpuFrame`, `Lease`), `video_session.rs`, `recovery.rs`, `grain.rs` (AV1 grain), `motion.rs` + `motion.wgsl` (optical flow, `Motion`, `Pair`, `PairVerdict`). Bins: `rpv-vkprobe`, `rpv-vkbench`, `rpv-vkmd5`.
+- `rpv-vkvideo`: Vulkan Video device context and hardware decoders, plus motion. `lib.rs` (`DeviceContext`, `CodecCaps`), `decoder.rs` (`H264Decoder`, `VkDecoder`), `hevc_decoder.rs`, `av1_decoder.rs`, `vp9_decoder.rs`, `frame.rs` (`GpuFrame`, `Lease`), `video_session.rs`, `recovery.rs`, `grain.rs` (AV1 grain), `pan_detect.rs` (4-DOF/6-DOF flow-space pan detector), `motion.rs` + `motion.wgsl` (optical flow fallback for `Steady`/`Light`/non-INT8, `Motion`, `Pair`, `PairVerdict`). Bins: `rpv-vkprobe`, `rpv-vkbench`, `rpv-vkmd5`, `rpv-motion-bench`.
 - `rpv-image-vk`: windowless Vulkan image kernels behind a guarded lease (`Engine`, `Context`, `Precision`; `graph.rs`, `production.rs`). Bins: `rpv-image-check`, `rpv-image-probe`, `rpv-image-production-check`.
 - `rpv-image`: CPU-only image references and GPU parameter generation (`color.rs`, `filter.rs`, `noise.rs`, `tone.rs`, `metadata.rs`).
 - `rpv-still`: JPEG and PNG cover-art decoding. `rpv-text`: font catalog, shaping and glyph outlines (`catalog.rs`, `shape.rs`, `outline.rs`).
@@ -52,4 +53,4 @@ Shared DSP: `rpv-dsp` (FFT, IMDCT), `rpv-resample` (sample-rate conversion and r
 - `scripts/cpu-proof-guard.py`: runs every CPU build, test, fuzz and oracle (`--heavy -- <command>`); exit 75 means it yielded.
 - `scripts/phase3-screen-guard.py`: timing proofs, drains owned CPU work before starting the player.
 - `scripts/phase7-offscreen-guard.py`: GPU/offscreen proof guard (shared GPU lock and display guards).
-- Other proof scripts: `scripts/phase7-production-suite.py`, `scripts/phase7-timing.py`, `scripts/run-phase3-episodes.py`, `scripts/ui-timing.py`; each has a `test_*.py` beside it.
+- Other proof scripts: `scripts/phase7-production-suite.py`, `scripts/phase7-timing.py`; each has a `test_*.py` beside it.

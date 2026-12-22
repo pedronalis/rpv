@@ -196,15 +196,16 @@ impl HevcBatch {
 }
 impl VideoDecoder for HevcBatch {
     fn send(&mut self, packet: &Packet) -> Result<()> {
-        if packet.keyframe {
+        if packet.keyframe || self.seek_preview_pending {
             self.submit()?;
         }
         self.draining = false;
+        if self.seek_preview_pending {
+            // The keyframe can stay in reorder until later packets reach the decoder.
+            return self.inner.send(packet);
+        }
         self.pending.push(packet.clone());
-        if self.seeking && self.seek_preview_pending && packet.keyframe {
-            self.seek_preview_pending = false;
-            self.submit()?;
-        } else if self.pending.len() >= self.effective_limit() {
+        if self.pending.len() >= self.effective_limit() {
             self.submit()?;
         }
         Ok(())
@@ -219,6 +220,7 @@ impl VideoDecoder for HevcBatch {
             frame = self.inner.receive()?;
         }
         if let Some(frame) = &frame {
+            self.seek_preview_pending = false;
             let bytes = frame.planes.iter().map(|p| p.data.len()).sum();
             self.limit = Self::limit_for(bytes);
         }
@@ -681,30 +683,48 @@ mod selection {
         }
     }
     #[test]
-    fn hevc_batch_submits_first_seek_keyframe_immediately_and_caps_seek_batch() {
+    fn hevc_seek_submits_each_packet_until_the_preview_is_ready() {
         let (info, packets) = oracle::inputs("../test-data/hevc.mkv");
         let mut batch = HevcBatch::new(&info).unwrap();
+        let mut single = rpv_hevcsw::Decoder::with_threads(&info, 1).unwrap();
         assert!(packets[0].keyframe);
+        let (index, expected) = packets
+            .iter()
+            .enumerate()
+            .find_map(|(index, packet)| {
+                single.send(packet).unwrap();
+                single.receive().unwrap().map(|frame| (index, frame))
+            })
+            .expect("one-packet decoding must yield a picture before EOF");
+        assert!(index > 0, "fixture must delay the keyframe in reorder");
         batch.set_seeking(true);
         assert_eq!(batch.effective_limit(), batch.limit.min(HEVC_SEEK_BATCH));
-        // First keyframe during seek flushes immediately (batch size 1) for instant preview.
-        batch.send(&packets[0]).unwrap();
-        assert!(
-            batch.pending.is_empty(),
-            "first seek keyframe must submit immediately"
-        );
-        // Feed packets until the first picture is available (reordering delay only, not 24-packet batch).
-        let mut got_preview = batch.receive().unwrap().is_some();
-        let mut sent = 1;
-        while !got_preview && sent < packets.len().min(10) {
-            batch.send(&packets[sent]).unwrap();
-            sent += 1;
-            got_preview = batch.receive().unwrap().is_some();
+        for _ in 0..2 {
+            batch.send(&packets[0]).unwrap();
+            assert!(
+                batch.pending.is_empty(),
+                "seek must submit its keyframe at once"
+            );
+            assert!(batch.receive().unwrap().is_none());
+            let actual = packets[1..=index]
+                .iter()
+                .find_map(|packet| {
+                    batch.send(packet).unwrap();
+                    batch.receive().unwrap()
+                })
+                .unwrap_or_else(|| panic!("seek withheld its preview after {} packets", index + 1));
+            assert_eq!(actual.pts, expected.pts);
+            assert_eq!(actual.planes[0].data, expected.planes[0].data);
+
+            assert!(!packets[index + 1].keyframe);
+            batch.send(&packets[index + 1]).unwrap();
+            assert_eq!(
+                batch.pending.len(),
+                1,
+                "batching must resume after the preview"
+            );
+            batch.flush();
         }
-        assert!(
-            got_preview,
-            "seek preview must emerge within the smaller seek batch (sent {sent} packets)"
-        );
         batch.set_seeking(false);
         assert_eq!(batch.effective_limit(), batch.limit);
     }
