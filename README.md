@@ -8,7 +8,7 @@
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v0.5.0"><img alt="Latest release" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="Latest release" src="https://img.shields.io/badge/Release-v0.5.0-27272a?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#built-from-scratch-no-ffmpeg"><img alt="Rust, no FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#requirements"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 license" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
@@ -19,7 +19,14 @@
 
 rpv plays the videos already on your computer (movies, series, anime, old DVD rips) and uses the graphics card to clean up compression damage. Blocks, banding and ringing go away, and the grain stays. On anime it goes further as a real-time 2x GPU upscaler that redraws compressed 480p and 720p frames with a network we trained ourselves. Camera mode handles frame interpolation on continuous pans (`RIFE-Canvas` on RIFE 4.26, 1.63 ms warm per interpolated instant at 1080p) while anime drawings keep their own timing.
 
-It's one 39.7 MiB installer for Windows 10/11 or a 35.9 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [latest release](https://github.com/pedronalis/rpv/releases/tag/v0.5.0), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
+It's one 39.7 MiB installer for Windows 10/11 or a 35.9 MiB AppImage for Linux, with no mpv shaders to set up. GPL-3.0-or-later, no ads, no telemetry. Get it from the [latest release](https://github.com/pedronalis/rpv/releases/latest), or try the [before/after slider](https://pedronalis.github.io/rpv/) first.
+
+| Pass / Build | 480p | 720p | 1080p | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `Redrawn 2x` (317 KB neural) | 0.63 ms | 1.26 ms | 4.30 ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
+| `Camera` (`RIFE-Canvas` 4.26) | - | - | 1.63 ms | Warm GPU, skips 12 fps character steps |
+| Cold-to-warm launch | - | - | 0.6 to 1.0 s | Shader cache warm, zero FFmpeg deps |
+| Binaries (`v0.5.0`) | - | - | 35.9 / 39.7 MiB | Linux AppImage / Windows setup, Ed25519-signed |
 
 ## Download and see it
 
@@ -50,7 +57,7 @@ rpv plays any video on your computer and checks on its own whether a file is ani
 
 ## rpv vs mpv + Anime4K, SVP and madVR
 
-rpv is a complete player with 2x restoration and frame interpolation built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. Below are aligned 1440p captures from 2026-12-17 comparing Original, `mpv 0.41` + official Anime4K v4 Mode A (HQ), and `rpv v0.3.0`, plus 60 fps midpoint dumps comparing Original 24 fps, Full interpolation (RIFE 4.26), and rpv Camera mode (`CamFlow v1`). For SVP and madVR we did not run comparative captures, so those columns stick to their official documentation (read on 2026-12-14).
+rpv is a complete player with 2x restoration and frame interpolation built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. Below are aligned 1440p captures from 2026-12-17 comparing Original, `mpv 0.41` + official Anime4K v4 Mode A (HQ), and `rpv v0.3.0`, plus 60 fps midpoint dumps comparing Original 24 fps, Full interpolation (RIFE 4.26), and rpv Camera mode (captured on `v0.3.0` with `CamFlow v1`, while `v0.5.0` unifies Camera mode onto `RIFE-Canvas` on RIFE 4.26). For SVP and madVR we did not run comparative captures, so those columns stick to their official documentation (read on 2026-12-14).
 
 <p align="center"><img alt="1440p comparison of Original 720p and 480p anime vs mpv + Anime4K v4 Mode A (HQ) vs rpv v0.3.0 Redrawn 2x" src="site/assets/vs-anime4k-1440p.png" width="900"></p>
 
@@ -58,7 +65,7 @@ rpv is a complete player with 2x restoration and frame interpolation built in. A
 
 <p align="center"><img alt="60 fps motion comparison of Original 24 fps vs Full RIFE 4.26 smearing 12 fps drawings vs rpv Camera mode CamFlow v1" src="site/assets/vs-motion-camera.png" width="900"></p>
 
-<p align="center"><sub>Engine midpoint dumps (t = 0.5) from rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode (CamFlow v1, 0.77 ms warm / 98 MiB VRAM) keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. See <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> and <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>.</sub></p>
+<p align="center"><sub>Engine midpoint dumps (t = 0.5) captured on rpv v0.3.0: Full RIFE 4.26 smears a 12 fps character hand into double ghost fingers, while Camera mode (CamFlow v1 on v0.3.0, 0.77 ms warm / 98 MiB VRAM) keeps drawings crisp and advances a 7.1 px/frame diagonal pan smoothly. Starting in v0.5.0, Camera mode runs on unified RIFE-Canvas (RIFE 4.26, 1.63 ms warm per interpolated instant at 1080p). See <a href="https://pedronalis.github.io/rpv/vs/svp.html">rpv vs SVP</a> and <a href="https://pedronalis.github.io/rpv/vs/lossless-scaling.html">rpv vs Lossless Scaling</a>.</sub></p>
 
 | | rpv | mpv + Anime4K | SVP 4 | madVR |
 |---|---|---|---|---|
