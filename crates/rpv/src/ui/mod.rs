@@ -31,8 +31,26 @@ pub fn draw(
     screen: (u32, u32),
     fonts: &mut Fonts,
 ) -> Result<(Vec<u32>, Vec<HitRect>), String> {
-    fonts.trim_system_faces();
+    fonts.begin_frame(screen, data.scale_factor);
     fonts.set_lang(data.lang);
+    match draw_frame(state, data, screen, fonts) {
+        Err(e) if e == draw::GLYPH_ATLAS_FULL => {
+            // Canvas keys include face indices and atlas coordinates. Retry
+            // only after dropping the entire failed layout and its click areas.
+            // A frame that cannot fit by itself must still return its error.
+            fonts.discard_rasters();
+            draw_frame(state, data, screen, fonts)
+        }
+        result => result,
+    }
+}
+
+fn draw_frame(
+    state: &UiState,
+    data: &UiData,
+    screen: (u32, u32),
+    fonts: &mut Fonts,
+) -> Result<(Vec<u32>, Vec<HitRect>), String> {
     let mut error = None;
     let (items, hits) = layout(state, data, screen, &mut |style, text, tracking| {
         fonts.advance(style, text, tracking).unwrap_or_else(|e| {
@@ -611,9 +629,56 @@ mod tests {
     }
 
     #[test]
+    fn resizing_the_home_screen_keeps_the_controls_and_click_targets() {
+        let mut fonts = Fonts::new(None);
+        let (state, mut data, _) = Screen::Inicio.fixture((3840, 2160)).unwrap();
+        data.scale_factor = 1.5;
+        // Reuse the same renderer throughout a drag. Large episode numbers use
+        // one optical size and used to exhaust that face's atlas in a few dozen draws.
+        for height in (2060..=2160).step_by(4) {
+            let screen = (3840, height);
+            let (words, hits) = draw(&state, &data, screen, &mut fonts).unwrap();
+            assert!(words[1] > 0);
+            for action in [
+                Action::Continue,
+                Action::Close,
+                Action::Maximize,
+                Action::OpenPicker,
+            ] {
+                assert!(
+                    hits.iter().any(|h| h.action == action),
+                    "{action:?} at {screen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn warm_ui_matches_fresh_rasters_and_hits_across_scale_and_screen_changes() {
+        let mut warm = Fonts::new(None);
+        for (view, width, scale) in [
+            (Screen::Inicio, 1280, 1.5),
+            (Screen::Inicio, 1281, 1.5),
+            (Screen::Inicio, 1280, 1.0),
+            (Screen::Barra, 1280, 1.5),
+            (Screen::Inicio, 1280, 1.5),
+        ] {
+            let size = (width, 720);
+            let (state, mut data, _) = view.fixture(size).unwrap();
+            data.scale_factor = scale;
+            if let Some(home) = &mut data.home {
+                home.recents[1].episode.serie = Some("Uma série de títulos longos ".repeat(3));
+            }
+            let got = draw(&state, &data, size, &mut warm).unwrap();
+            let fresh = draw(&state, &data, size, &mut Fonts::new(None)).unwrap();
+            assert_eq!(got.1, fresh.1);
+            assert!(got.0 == fresh.0, "{view:?} {size:?} at {scale}");
+        }
+    }
+
+    #[test]
     fn mockup_screens_pack_inside_the_screen_at_every_height() {
-        // One player session draws at one screen size, and its glyph caches keep every screen
-        // it has shown: each size starts from fresh fonts and goes through all the screens.
+        // Reuse each size's glyph cache across all screens.
         for (width, height) in [(2560, 1440), (1920, 1080), (3840, 2160), (1280, 1024)] {
             let mut fonts = Fonts::new(None);
             for screen in [

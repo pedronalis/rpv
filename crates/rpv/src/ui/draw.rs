@@ -15,6 +15,13 @@ pub const NEWSREADER_ITALIC: &[u8] = include_bytes!("../../assets/fonts/Newsread
 
 const ATLAS_WIDTH: u32 = 1024;
 const ATLAS_ROWS: u32 = 4096;
+// Font::layout currently reports capacity errors as strings. An exhausted
+// raster cache does not mean the selected system font is unusable.
+pub(super) const GLYPH_ATLAS_FULL: &str = "glyph atlas full";
+// Bound both the number of measurements and the size of retained UI strings.
+const MAX_ADVANCES: usize = 256;
+const MAX_MEASURED_BYTES: usize = 256;
+const MAX_CACHED_FACES: usize = 96;
 
 const KIND_SHAPE: u32 = 2;
 const KIND_GLYPH: u32 = 3;
@@ -306,6 +313,8 @@ pub struct Fonts {
     roman: std::sync::Arc<[u8]>,
     italic: std::sync::Arc<[u8]>,
     faces: Vec<(FaceKey, Font)>,
+    raster_target: Option<((u32, u32), f64)>,
+    advances: std::collections::HashMap<Box<str>, (TextStyle, f32)>,
     lang: super::text::UiLang,
     /// The system's faces, read the first time a character falls back.
     catalog: Option<rpv_text::catalog::Catalog>,
@@ -336,6 +345,8 @@ impl Fonts {
             roman,
             italic,
             faces: Vec::new(),
+            raster_target: None,
+            advances: Default::default(),
             lang: super::text::UiLang::from_env(),
             catalog: None,
             fallback: Default::default(),
@@ -347,6 +358,7 @@ impl Fonts {
         if lang != self.lang {
             self.lang = lang;
             self.fallback.clear();
+            self.advances.clear();
         }
     }
     pub fn lang(&self) -> super::text::UiLang {
@@ -441,17 +453,40 @@ impl Fonts {
         self.families.insert(key, found.clone());
         found
     }
-    /// Removes cached system faces when the list grows large (e.g., scrolling hundreds of
-    /// fonts), keeping only the bundled interface faces. Call only between frames.
+    /// Glyphs already carry their exact pixel size. Retain small atlases when
+    /// the window changes, retiring only large ones between canvases. The
+    /// episode number alone can fill a face with dozens of different sizes.
+    pub(super) fn begin_frame(&mut self, screen: (u32, u32), scale: f64) {
+        self.trim_system_faces();
+        let target = (screen, scale);
+        if self.raster_target != Some(target) {
+            self.faces
+                .retain(|(_, font)| font.atlas.height < ATLAS_ROWS / 4);
+            self.raster_target = Some(target);
+        }
+    }
+
+    pub(super) fn discard_rasters(&mut self) {
+        self.faces.clear();
+        self.advances.clear();
+    }
+
+    /// Drop system faces first when scrolling through a large font list.
+    /// Call only between frames, when no canvas holds face indices.
     pub fn trim_system_faces(&mut self) {
-        if self.faces.len() > 96 {
+        if self.faces.len() > MAX_CACHED_FACES {
             self.faces.retain(|(k, _)| k.0.is_none());
+            // Variable optical sizes also create distinct bundled faces.
+            if self.faces.len() > MAX_CACHED_FACES {
+                self.faces.clear();
+            }
         }
     }
     fn invalidate_system_face(&mut self, face: usize, style: &TextStyle) -> bool {
         let Some(order) = self.faces.get(face).and_then(|(k, _)| k.0) else {
             return false;
         };
+        self.advances.clear();
         if let Some(family) = style.family {
             let weight = style.weight.round().clamp(100.0, 900.0) as u16;
             if self
@@ -482,6 +517,7 @@ impl Fonts {
                 Ok(idx) => idx,
                 Err(e) => {
                     eprintln!("rpv: fonte {:?}: {e}", style.family);
+                    self.advances.clear();
                     if let Some(family) = style.family {
                         let weight = style.weight.round().clamp(100.0, 900.0) as u16;
                         self.families.insert((family, weight, style.italic), None);
@@ -504,6 +540,7 @@ impl Fonts {
                         Ok(idx) => idx,
                         Err(e) => {
                             eprintln!("rpv: fonte fallback '{}': {e}", c);
+                            self.advances.clear();
                             self.fallback.insert(c, None);
                             own
                         }
@@ -530,11 +567,21 @@ impl Fonts {
     /// Exact advance of `text` with `tracking` pixels added after every character, like CSS
     /// `letter-spacing`.
     pub fn advance(&mut self, style: &TextStyle, text: &str, tracking: f32) -> Result<f32, String> {
+        // fit() often measures the same prefixes on successive layouts. Cache
+        // their shaped advances, never glyph indices or the chosen line break.
+        let cacheable = text.len() <= MAX_MEASURED_BYTES;
+        let spacing = tracking * text.chars().count() as f32;
+        if cacheable
+            && let Some((previous, advance)) = self.advances.get(text)
+            && previous == style
+        {
+            return Ok(advance + spacing);
+        }
         let mut advance = 0.0;
         for (face, run) in self.runs(style, text)? {
             let layout = match self.faces[face].1.layout(run, style.size) {
                 Ok(layout) => layout,
-                Err(e) if self.invalidate_system_face(face, style) => {
+                Err(e) if e != GLYPH_ATLAS_FULL && self.invalidate_system_face(face, style) => {
                     eprintln!("rpv: fonte {:?}: {e}", style.family);
                     let fallback = self.face(style)?;
                     self.faces[fallback].1.layout(run, style.size)?
@@ -543,7 +590,17 @@ impl Fonts {
             };
             advance += layout.advance;
         }
-        Ok(advance + tracking * text.chars().count() as f32)
+        if cacheable {
+            if let Some(entry) = self.advances.get_mut(text) {
+                *entry = (*style, advance);
+            } else {
+                if self.advances.len() >= MAX_ADVANCES {
+                    self.advances.clear();
+                }
+                self.advances.insert(text.into(), (*style, advance));
+            }
+        }
+        Ok(advance + spacing)
     }
 }
 
@@ -628,7 +685,7 @@ impl Canvas {
     ) -> Result<f32, String> {
         let (face, layout) = match fonts.faces[face].1.layout(text, style.size) {
             Ok(layout) => (face, layout),
-            Err(e) if fonts.invalidate_system_face(face, style) => {
+            Err(e) if e != GLYPH_ATLAS_FULL && fonts.invalidate_system_face(face, style) => {
                 eprintln!("rpv: fonte {:?}: {e}", style.family);
                 let fallback = fonts.face(style)?;
                 let layout = fonts.faces[fallback].1.layout(text, style.size)?;
@@ -650,7 +707,8 @@ impl Canvas {
                         (sx, sy, row) = (0, sy + row, 0);
                     }
                     if q.width > ATLAS_WIDTH || sy + q.height > ATLAS_ROWS {
-                        return Err("glyph atlas full".into());
+                        // This frame alone is too large. Retrying with fresh faces cannot help.
+                        return Err("interface glyph atlas full".into());
                     }
                     let rows = ((sy + q.height) * ATLAS_WIDTH) as usize;
                     if self.glyphs.len() < rows {
@@ -725,9 +783,10 @@ impl Canvas {
         // before it: the advance of the run up to and with it, less its own advance.
         let mut pen = x;
         for (mut face, run) in runs {
-            if fonts.faces[face].1.layout(run, style.size).is_err()
-                && fonts.invalidate_system_face(face, style)
-            {
+            if let Err(e) = fonts.faces[face].1.layout(run, style.size) {
+                if e == GLYPH_ATLAS_FULL || !fonts.invalidate_system_face(face, style) {
+                    return Err(e);
+                }
                 face = fonts.face(style)?;
             }
             let start = pen;
@@ -1075,6 +1134,77 @@ mod tests {
             ..Shape::solid(rect, 0.0, 7)
         };
         assert_eq!(shade.words()[7] & 0xff, KIND_SHADE);
+    }
+
+    #[test]
+    fn a_one_pixel_resize_reuses_small_glyph_atlases() {
+        let mut fonts = Fonts::new(None);
+        let style = TextStyle::new(24.0, 400.0, white(1.0));
+        fonts.begin_frame((1280, 720), 1.5);
+        fonts.width(&style, "12").unwrap();
+        let face = fonts.face(&style).unwrap();
+        let raster = fonts.faces[face].1.atlas.alpha.clone();
+        assert!(raster.iter().any(|&a| a != 0));
+        fonts.begin_frame((1281, 720), 1.5);
+        assert_eq!(fonts.faces.len(), 1);
+        assert!(fonts.faces[face].1.atlas.alpha == raster);
+    }
+
+    #[test]
+    fn measured_widths_keep_exact_style_and_tracking_and_stay_bounded() {
+        use crate::ui::UiLang;
+        let mut fonts = Fonts::new(None);
+        fonts.set_lang(UiLang::Pt);
+        let text = "Afição…";
+        let regular = TextStyle::new(28.0, 400.0, white(1.0));
+        for style in [
+            regular,
+            regular.italic(),
+            regular.opsz(14.0),
+            TextStyle::new(28.25, 600.0, white(1.0)),
+            regular,
+        ] {
+            let mut fresh = Fonts::new(None);
+            let width = fresh.advance(&style, text, 0.0).unwrap();
+            assert_eq!(fonts.advance(&style, text, 0.0).unwrap(), width);
+            assert_eq!(
+                fonts.advance(&style, text, -0.5).unwrap(),
+                width - 0.5 * text.chars().count() as f32
+            );
+        }
+        assert_eq!(fonts.advances.len(), 1);
+        fonts.set_lang(UiLang::Ja);
+        assert!(fonts.advances.is_empty());
+        fonts
+            .width(&regular, &"A".repeat(MAX_MEASURED_BYTES + 1))
+            .unwrap();
+        assert!(fonts.advances.is_empty());
+        for n in 0..=MAX_ADVANCES {
+            fonts.width(&regular, &format!("Title {n}")).unwrap();
+        }
+        assert!(fonts.advances.len() <= MAX_ADVANCES);
+    }
+
+    #[test]
+    fn full_atlas_recovers_before_publishing_the_frame() {
+        use crate::ui::{Screen, draw};
+        let screen = (2560, 1440);
+        let (state, data, _) = Screen::Inicio.fixture(screen).unwrap();
+        let mut fonts = Fonts::new(None);
+        fonts.begin_frame(screen, data.scale_factor);
+        let style = TextStyle::new(236.0, 330.0, white(1.0)).opsz(72.0);
+        let face = fonts.face(&style).unwrap();
+        // Fill the same face used by the episode number without caching its digits.
+        let font = &mut fonts.faces[face].1;
+        assert!((0..100).any(|n| font.layout("WM", 310.0 + n as f32).is_err()));
+        assert_eq!(
+            font.layout("18", 236.0).err().as_deref(),
+            Some(GLYPH_ATLAS_FULL)
+        );
+        let got = draw(&state, &data, screen, &mut fonts).unwrap();
+        let fresh = draw(&state, &data, screen, &mut Fonts::new(None)).unwrap();
+        assert_eq!(got.1, fresh.1);
+        assert!(got.0 == fresh.0);
     }
 
     #[test]
