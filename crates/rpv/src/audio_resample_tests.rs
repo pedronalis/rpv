@@ -347,7 +347,13 @@ fn rates_outside_the_sinc_design_keep_playing() {
 }
 
 fn ffmpeg() -> std::ffi::OsString {
-    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into())
+    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| {
+        if cfg!(windows) {
+            "ffmpeg".into()
+        } else {
+            "/usr/bin/ffmpeg".into()
+        }
+    })
 }
 
 /// Runs FFmpeg's `aresample` on mono f32 input through pipes; `None` when it cannot run.

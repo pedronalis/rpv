@@ -35,8 +35,13 @@ fn whole_file_pcm_matches_ffmpeg() {
         .clone();
     let mut decoder = Decoder::from_demux(&stream, source.demux.as_ref(), true).unwrap();
     assert_eq!(decoder.backend(), "native");
-    let mut cmd =
-        Command::new(std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()));
+    let mut cmd = Command::new(std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| {
+        if cfg!(windows) {
+            "ffmpeg".into()
+        } else {
+            "/usr/bin/ffmpeg".into()
+        }
+    }));
     cmd.args(["-nostdin", "-v", "error", "-threads", "1"]);
     if stream.codec == Codec::Opus {
         cmd.args(["-c:a", "opus"]);

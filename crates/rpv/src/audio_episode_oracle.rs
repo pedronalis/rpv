@@ -101,8 +101,13 @@ fn whole_episode_output_keeps_time_with_ffmpeg_soxr() {
         crate::playback_audio::Decoder::from_demux(&stream, source.demux.as_ref(), true).unwrap();
     assert_eq!(decoder.backend(), "native");
 
-    let mut cmd =
-        Command::new(std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()));
+    let mut cmd = Command::new(std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| {
+        if cfg!(windows) {
+            "ffmpeg".into()
+        } else {
+            "/usr/bin/ffmpeg".into()
+        }
+    }));
     cmd.args(["-nostdin", "-v", "error", "-threads", "1", "-i"])
         .arg(&path)
         .args(["-map", &format!("0:a:{ordinal}"), "-ac", "2", "-af"])

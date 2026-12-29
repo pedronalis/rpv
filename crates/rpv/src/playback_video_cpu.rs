@@ -284,7 +284,7 @@ enum Inner {
     Native(Box<dyn Native>),
     Bridge(BridgeVideoDecoder),
     /// FFmpeg as the tests' reference, in builds with or without the `ffmpeg` feature.
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     Oracle(rpv_bridge::BridgeVideoDecoder),
 }
 pub(super) struct Software {
@@ -422,7 +422,7 @@ impl Software {
         })
     }
     /// The real FFmpeg decoder the tests compare with.
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub fn oracle(info: &StreamInfo) -> Result<Self> {
         Ok(Self {
             inner: Inner::Oracle(rpv_bridge::BridgeVideoDecoder::new(info)?),
@@ -439,7 +439,7 @@ impl Software {
         match &self.inner {
             Inner::Native(d) => d.error_delay(),
             Inner::Bridge(_) => 0,
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Inner::Oracle(_) => 0,
         }
     }
@@ -455,7 +455,7 @@ impl Software {
                 d.send(packet)
             }
             Inner::Bridge(d) => d.send(packet),
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Inner::Oracle(d) => d.send(packet),
         }
     }
@@ -470,7 +470,7 @@ impl Software {
                 })
             }
             Inner::Bridge(d) => d.receive(),
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Inner::Oracle(d) => d.receive(),
         }
     }
@@ -478,7 +478,7 @@ impl Software {
         match &mut self.inner {
             Inner::Native(d) => d.finish(),
             Inner::Bridge(d) => d.finish(),
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Inner::Oracle(d) => d.finish(),
         }
     }
@@ -497,7 +497,7 @@ impl Software {
         match &mut self.inner {
             Inner::Native(d) => d.flush(),
             Inner::Bridge(d) => d.flush(),
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Inner::Oracle(d) => d.flush(),
         }
         self.needs_initialization = self.is_native();
