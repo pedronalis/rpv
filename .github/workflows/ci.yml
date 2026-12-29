@@ -51,6 +51,7 @@ jobs:
           done
           cargo check --locked "${pure_pkgs[@]}" --all-targets
           cargo test --locked "${pure_pkgs[@]}" --lib
+          cargo test --locked -p rpv-test-data
 
       - name: Verify rpv-setup headless frame rendering
         run: |
@@ -146,6 +147,14 @@ jobs:
           cargo build --profile dist --locked --target x86_64-pc-windows-gnu -p rpv --bin rpv
           cargo build --profile dist --locked --target x86_64-pc-windows-gnu -p rpv-setup
 
+      - name: Cross-check Windows test targets compile cleanly
+        env:
+          RPV_SETUP_ALLOW_EMPTY: "1"
+        run: |
+          cargo check --locked --target x86_64-pc-windows-gnu \
+            -p rpv-test-data -p rpv-text -p rpv-setup -p rpv \
+            --lib --bins --tests
+
       - name: Verify Windows binaries link zero FFmpeg DLLs
         run: |
           for exe in target/x86_64-pc-windows-gnu/dist/rpv.exe target/x86_64-pc-windows-gnu/dist/rpv-setup.exe; do
@@ -155,6 +164,52 @@ jobs:
               exit 1
             fi
           done
+
+  windows-tests:
+    name: Windows x86_64 native tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust 1.98.0
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+
+      - name: Run self-contained Windows tests
+        env:
+          RPV_SETUP_ALLOW_EMPTY: "1"
+        run: |
+          cargo test --locked -p rpv-test-data -p rpv-text -p rpv-setup
+          pure_pkgs=()
+          for toml in crates/*/Cargo.toml; do
+            dir=$(dirname "$toml")
+            if ! grep -qE 'rpv-bridge|ffmpeg-sys-next' "$toml" \
+              && ! grep -rq 'test-data' "$dir/src"; then
+              pure_pkgs+=(-p "$(basename "$dir")")
+            fi
+          done
+          cargo test --locked "${pure_pkgs[@]}" --lib
+          cargo test --locked -p rpv --bin rpv \
+            --test release_signing --test subtitle_formats --test subtitle_worker \
+            --test subtitle_priority --test subtitle_priority_denied \
+            --test timing_check --test ui_scale -- \
+            --skip webvtt_split_required_ligatures_follow_their_first_character \
+            --skip a_doubled_desktop_scale_draws_the_same_picture_twice_as_large
+          cargo test --locked -p rpv-mpeg4v --test basic spark_escape_widths
+          cargo test --locked -p rpv --lib aiff_keeps_center_dialogue
+          cargo test --locked -p rpv --lib -- \
+            --skip playback_audio:: --skip playback::video::cpu:: \
+            playback::native_audio_tests::unsupported_preferred_audio playback_source::tests::mixed_ogg \
+            playback::native_audio_tests::theora_holds playback::resume_eof_tests::sidecars_follow \
+            playback::sample_tests::late_audio_survives playback::sample_tests::missing_mpeg_timestamps \
+            file_picker:: playback::buffered::still_tests:: fit:: audio:: controls:: crash_win32:: ed25519:: hdr_output:: hdr_win32:: \
+            image_quality:: motion_path:: neural:: neural_slices:: overlay:: pacing:: pipeline_cache:: \
+            plan_cost:: selection:: settings:: stats:: sub_style:: subtitle:: \
+            subtitle_decode:: subtitle_vtt:: tracks:: ui:: update::
 
   packaging-and-metadata:
     name: Packaging, AppStream, desktop & metadata checks
