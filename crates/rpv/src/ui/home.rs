@@ -93,7 +93,7 @@ fn start(
 ) {
     let (w, h) = (p.width, p.height);
     let stacked = p.class != Class::Wide;
-    let listed = p.class == Class::Tall || (p.compact && p.v(CARD) < 120.0 * p.density());
+    let listed = uses_list(p);
     p.fill(0.0, 0.0, w, h, rgba(4, 5, 8, 0.16));
     let top = p.rect(0.0, 0.0, w, p.v(280.0));
     p.vignette(top, &[(0.0, 0.50), (1.0, 0.0)], FULL);
@@ -133,28 +133,26 @@ fn start(
     );
     let (card, card_height) = (p.v(CARD), p.v(162.0));
     let count = others.len() + 1;
-    let (block_left, block_height) = if listed {
+    let (block_width, block_height) = if listed {
+        // Keep at least half of a compact wide window for the current file.
+        // Use the same bounded width for captions and their click targets.
+        let room = if stacked {
+            w - 2.0 * edge
+        } else {
+            w / 2.0 - edge - p.v(64.0)
+        };
         let width = card + p.f(28.0, 8.0) + list_captions(p, others, measure);
         let gap = p.f(36.0, 8.0);
         let height = count as f32 * card_height + (count - 1) as f32 * gap;
-        (
-            if stacked {
-                p.v(EDGE)
-            } else {
-                w - p.v(EDGE) - width
-            },
-            height,
-        )
+        (width.min(room), height)
     } else {
         let width = count as f32 * card + (count - 1) as f32 * p.v(CARD_GAP);
-        (
-            if stacked {
-                p.v(EDGE)
-            } else {
-                w - p.v(EDGE) - width
-            },
-            p.v(216.0),
-        )
+        (width, p.v(216.0))
+    };
+    let block_left = if stacked {
+        edge
+    } else {
+        w - edge - block_width
     };
     // `.col`: stacked, the newest file rises over the others and its 110 px margin.
     let lift = if stacked {
@@ -169,7 +167,14 @@ fn start(
     };
     hero(p, newest, right, lift, measure);
     if listed {
-        list(p, others, block_left, h - p.v(75.0) - block_height, measure);
+        list(
+            p,
+            others,
+            block_left,
+            h - p.v(75.0) - block_height,
+            block_width,
+            measure,
+        );
         return;
     }
     let mut x = block_left;
@@ -181,9 +186,13 @@ fn start(
         x += p.v(CARD + CARD_GAP);
     }
     open_picture(p, x, y(p, 1149.0));
-    open_caption(p, x, y(p, ROW_BASELINE), measure);
+    open_caption(p, x, y(p, ROW_BASELINE), card, measure);
     let rect = p.rect(x, y(p, 1149.0), x + card, y(p, 1400.0));
     p.hit(rect, 0.0, Action::OpenPicker);
+}
+
+fn uses_list(p: &Page) -> bool {
+    p.class == Class::Tall || (p.compact && p.v(CARD) < 120.0 * p.density())
 }
 
 /// The widest caption of the list: the others and "Abrir Ctrl+O".
@@ -210,12 +219,12 @@ fn list_captions(p: &Page, others: &[Recent], measure: &mut Measure) -> f32 {
 
 /// The others in a column from `top`: each picture with its caption beside it, centered on
 /// it, then "Abrir".
-fn list(p: &mut Page, others: &[Recent], x: f32, top: f32, measure: &mut Measure) {
+fn list(p: &mut Page, others: &[Recent], x: f32, top: f32, width: f32, measure: &mut Measure) {
     let (card, card_height) = (p.v(CARD), p.v(162.0));
     let (gap, beside) = (p.f(36.0, 8.0), p.f(28.0, 8.0));
     let (number, _) = caption_styles(p);
-    let room = p.width - p.v(EDGE) - (x + card + beside);
-    let row_right = x + card + beside + list_captions(p, others, measure);
+    let room = width - (card + beside);
+    let row_right = x + width;
     let baseline = |top: f32| top + card_height / 2.0 + (ASCENT - 0.5) * number.size;
     let mut row_top = top;
     for (i, recent) in others.iter().enumerate() {
@@ -227,7 +236,7 @@ fn list(p: &mut Page, others: &[Recent], x: f32, top: f32, measure: &mut Measure
         row_top += card_height + gap;
     }
     open_picture(p, x, row_top);
-    open_caption(p, x + card + beside, baseline(row_top), measure);
+    open_caption(p, x + card + beside, baseline(row_top), room, measure);
     let rect = p.rect(x, row_top, row_right, row_top + card_height);
     p.hit(rect, 0.0, Action::OpenPicker);
 }
@@ -236,7 +245,14 @@ fn list(p: &mut Page, others: &[Recent], x: f32, top: f32, measure: &mut Measure
 /// stops at `right`, where the row of recent files begins; `lift` raises it over the others.
 fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Measure) {
     let y = |p: &Page, design: f32| y(p, design) - lift;
-    let baseline = y(p, HERO_BASELINE);
+    // The clock stops shrinking at its text floor. Leave room for the
+    // episode number's descent when a long timestamp reaches underneath it.
+    let baseline = if recent.duration.is_some_and(|d| d > 0.0) && recent.episode.numero.is_some() {
+        let clock_top = y(p, ROW_BASELINE) - ASCENT * p.f(60.0, FLOOR_TIME);
+        y(p, HERO_BASELINE).min(clock_top - (1.0 - ASCENT) * p.f(236.0, FLOOR_PRIMARY) - 1.0)
+    } else {
+        y(p, HERO_BASELINE)
+    };
     // The zero of the big number starts 8 px into its advance: its ink stands on the margin.
     let mut x = p.v(EDGE - 8.0);
     let e = &recent.episode;
@@ -283,25 +299,38 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
     };
     let step = p.v(100.0).max(1.14 * style.size);
     let first = baseline - (lines.len() - 1) as f32 * step;
+    let badge = recent
+        .up_next
+        .then(|| {
+            let style = p.style_min(22.0, 14.0, 500.0, white(1.0));
+            let width = measure(&style, Msg::UpNext.text(p.lang), 0.0) + 2.0 * p.f(14.0, 8.0);
+            (style, width)
+        })
+        .filter(|&(_, width)| width <= room);
     if let Some(series) = series {
         let series_style = p.style(46.0, 500.0, white(1.0)).italic();
-        let series = fit(series, &series_style, room, measure);
+        let gap = p.f(20.0, 8.0);
+        let badge =
+            badge.filter(|&(_, width)| width + gap + measure(&series_style, "…", 0.0) <= room);
+        let reserved = badge.map_or(0.0, |(_, width)| width + gap);
+        let series = fit(series, &series_style, room - reserved, measure);
         // At the floors the series is larger than the title's scale: it keeps above it.
         let clear = first - ASCENT * style.size - (1.0 - ASCENT) * series_style.size - 1.0;
         let series_y = y(p, 1091.0).min(clear);
         p.text(series_style, &series, x, series_y, 0.0);
-        if recent.up_next {
+        if let Some((badge_style, width)) = badge {
             let sw = measure(&series_style, &series, 0.0);
             up_next_badge(
                 p,
-                x + sw + p.f(20.0, 8.0),
+                x + sw + gap,
                 series_y - 0.36 * series_style.size,
-                measure,
+                badge_style,
+                width,
             );
         }
-    } else if recent.up_next {
+    } else if let Some((badge_style, width)) = badge {
         let clear = first - ASCENT * style.size - p.f(26.0, 14.0);
-        up_next_badge(p, x, clear, measure);
+        up_next_badge(p, x, clear, badge_style, width);
     }
     for (i, line) in lines.iter().enumerate() {
         p.text(style, line, x, first + i as f32 * step, tracking);
@@ -311,40 +340,37 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
     let center = y(p, 1342.0);
     p.icon(icons::PLAY, p.v(75.5), center, 76.0, 3.0);
     if let Some(duration) = recent.duration.filter(|d| *d > 0.0) {
-        let (left, line) = (p.v(192.0), p.v(600.0));
+        // The time has a logical font-size floor. Shorten the rail first so
+        // both timestamps stay inside the continue target at high DPI.
+        let style = p.style_min(60.0, FLOOR_TIME, 380.0, white(1.0)).opsz(72.0);
+        let elapsed = time_text(recent.position, Some(duration));
+        let total_style = p.style(32.0, 450.0, white(DIM));
+        let total = format!("/ {}", time_text(duration, Some(duration)));
+        let advance = measure(&style, &elapsed, 0.0) + p.f(14.0, 4.0);
+        let times = advance + measure(&total_style, &total, 0.0);
+        let left = p.v(192.0);
+        let gap = p.f(40.0, 10.0);
+        let line = (right - left - gap - times).clamp(0.0, p.v(600.0));
         let thick = p.f(5.0, 3.0);
         let (top, bottom) = (center - thick / 2.0, center + thick / 2.0);
         // White at 30 % over black at 40 %.
         p.fill(left, top, left + line, bottom, rgba(132, 132, 132, 0.58));
         let at = left + line * (recent.position / duration).clamp(0.0, 1.0) as f32;
         p.fill(left, top, at, bottom, white(1.0));
-        let style = p.style_min(60.0, FLOOR_TIME, 380.0, white(1.0)).opsz(72.0);
-        let elapsed = time_text(recent.position, Some(duration));
-        let x = left + line + p.f(40.0, 10.0);
-        let advance = measure(&style, &elapsed, 0.0);
+        let x = left + line + gap;
         p.text(style, &elapsed, x, y(p, ROW_BASELINE), 0.0);
-        let style = p.style(32.0, 450.0, white(DIM));
-        let total = format!("/ {}", time_text(duration, Some(duration)));
-        p.text(
-            style,
-            &total,
-            x + advance + p.f(14.0, 4.0),
-            y(p, ROW_BASELINE),
-            0.0,
-        );
+        p.text(total_style, &total, x + advance, y(p, ROW_BASELINE), 0.0);
     }
     let top = y(p, 1040.0).min(first - style.size);
     let rect = p.rect(p.v(75.5), top, right, y(p, 1384.0));
     p.hit(rect, 0.0, Action::Continue);
 }
 
-/// Compact amber-bordered "Up next" pill (uniform 1 px border, tonal fill, no thick sidebar).
-fn up_next_badge(p: &mut Page, left: f32, center_y: f32, measure: &mut Measure) {
+/// Use the same measured width that the title reserved for the pill.
+fn up_next_badge(p: &mut Page, left: f32, center_y: f32, style: TextStyle, w: f32) {
     let text = Msg::UpNext.text(p.lang);
-    let style = p.style_min(22.0, 14.0, 500.0, white(1.0));
     let pad_x = p.f(14.0, 8.0);
     let h = p.f(34.0, 22.0);
-    let w = measure(&style, text, 0.0) + 2.0 * pad_x;
     let rect = p.rect(left, center_y - h / 2.0, left + w, center_y + h / 2.0);
     pill(p, rect, h / 2.0, PILL, PILL_BORDER);
     let baseline = pill_baseline(center_y, style.size);
@@ -414,22 +440,38 @@ fn caption(p: &mut Page, e: &Episode, x: f32, baseline: f32, room: f32, measure:
     let rest = e.serie.as_deref().or(e.titulo.as_deref()).unwrap_or("");
     let (style, series) = caption_styles(p);
     let second = p.style(24.0, 400.0, white(SOFT)).italic();
-    let (first, gap) = match e.numero {
-        Some(n) => {
-            let text = number(n);
-            p.text(style, &text, x, baseline, 0.0);
-            (series, measure(&style, &text, 0.0) + p.f(14.0, 6.0))
-        }
+    let number = e.numero.map(number);
+    let (first, gap) = match &number {
+        Some(text) => (series, measure(&style, text, 0.0) + p.f(14.0, 6.0)),
         None => (style, 0.0),
     };
     let room = room - gap;
-    if measure(&first, rest, 0.0) <= room {
-        p.text(first, rest, x + gap, baseline, 0.0);
-        return;
+    let down = p.f(32.0, 18.0);
+    let listed = uses_list(p);
+    // Adding and subtracting the thumbnail and gap can lose a fraction
+    // of a pixel. Do not wrap the widest caption as the window moves by 1 px.
+    let overflow = measure(&first, rest, 0.0) > room + 0.5;
+    // Beside a thumbnail, center the whole caption, including the number.
+    // On the shortest rows a second line would reach the next click target.
+    let lines = (overflow && (!listed || style.size + down <= p.v(162.0)))
+        .then(|| two_lines(rest, &first, &second, room, measure));
+    let baseline = if listed && lines.as_ref().is_some_and(|lines| lines.len() == 2) {
+        baseline - down / 2.0
+    } else {
+        baseline
+    };
+    if let Some(text) = &number {
+        p.text(style, text, x, baseline, 0.0);
     }
-    let lines = two_lines(rest, &first, &second, room, measure);
-    for (line, (style, down)) in lines.iter().zip([(first, 0.0), (second, p.f(32.0, 18.0))]) {
-        p.text(style, line, x + gap, baseline + down, 0.0);
+    if let Some(lines) = lines {
+        for (line, (style, dy)) in lines.iter().zip([(first, 0.0), (second, down)]) {
+            p.text(style, line, x + gap, baseline + dy, 0.0);
+        }
+    } else if overflow {
+        let line = fit(rest, &first, room, measure);
+        p.text(first, &line, x + gap, baseline, 0.0);
+    } else {
+        p.text(first, rest, x + gap, baseline, 0.0);
     }
 }
 
@@ -449,11 +491,14 @@ fn open_picture(p: &mut Page, x: f32, top: f32) {
 }
 
 /// `.card.open .cap`: "Abrir Ctrl+O".
-fn open_caption(p: &mut Page, x: f32, baseline: f32, measure: &mut Measure) {
+fn open_caption(p: &mut Page, x: f32, baseline: f32, room: f32, measure: &mut Measure) {
     let style = open_style(p);
     let open = Msg::Open.text(p.lang);
     let advance = measure(&style, open, 0.0);
     p.text(style, open, x, baseline, 0.0);
+    if advance + p.v(14.0) + key_width(p, measure) > room + 0.5 {
+        return;
+    }
     key(
         p,
         x + advance + p.v(14.0),
@@ -788,6 +833,130 @@ mod tests {
                 "Ctrl+O",
             ] {
                 assert!(words.contains(&word), "{word} at {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_home_keeps_a_short_title_beside_long_recent_names() {
+        let mut data = home(crate::ui::Screen::Inicio);
+        data.scale_factor = 1.5;
+        let recents = &mut data.home.as_mut().unwrap().recents;
+        recents[0].episode.serie = Some("A Short Story".into());
+        recents[0].episode.titulo = None;
+        recents[1].episode.serie = Some("Recent ".repeat(24));
+        let (items, _) = layout(&Default::default(), &data, (1280, 720), &mut fixed);
+        assert!(texts(&items).contains(&"A Short Story"));
+    }
+
+    #[test]
+    fn a_recent_that_fits_stays_on_one_line_during_resize() {
+        let mut data = home(crate::ui::Screen::Inicio);
+        data.scale_factor = 1.5;
+        let recents = &mut data.home.as_mut().unwrap().recents;
+        recents[1].episode.serie = Some("A Short Story".into());
+        recents[2].episode.serie = Some("Film".into());
+        for w in 960..1160 {
+            let size = (w, w * 9 / 16);
+            let (items, _) = layout(&Default::default(), &data, size, &mut fixed);
+            assert!(texts(&items).contains(&"A Short Story"), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn long_names_and_hour_long_times_stay_in_their_home_columns_at_high_dpi() {
+        let mut data = home(crate::ui::Screen::Inicio);
+        let recents = &mut data.home.as_mut().unwrap().recents;
+        recents[0].episode.serie = Some("Series ".repeat(24));
+        recents[0].episode.titulo = Some("Title ".repeat(24));
+        recents[0].up_next = true;
+        recents[0].position = 4612.0;
+        recents[0].duration = Some(8000.0);
+        recents[1].episode.serie = Some("Recent ".repeat(24));
+        recents[2].episode.numero = None;
+        recents[2].episode.serie = Some("Film ".repeat(24));
+        for (screen, scale) in [
+            ((480, 270), 1.0),
+            ((640, 360), 1.0),
+            ((640, 400), 1.0),
+            ((640, 401), 1.0),
+            ((960, 540), 1.5),
+            ((1280, 720), 1.5),
+            ((1280, 720), 2.0),
+            ((720, 1280), 1.5),
+            ((1920, 1080), 1.0),
+            ((3840, 2160), 1.5),
+        ] {
+            data.scale_factor = scale;
+            let (items, hits) = layout(&Default::default(), &data, screen, &mut fixed);
+            let area = |action| hits.iter().find(|h| h.action == action).unwrap().rect;
+            let hero = area(Action::Continue);
+            for action in [
+                Action::OpenRecent(1),
+                Action::OpenRecent(2),
+                Action::OpenPicker,
+            ] {
+                let row = area(action);
+                assert!(row.x >= 0 && row.x + row.w as i32 <= screen.0 as i32);
+                assert!(
+                    hero.x + hero.w as i32 <= row.x || hero.y + hero.h as i32 <= row.y,
+                    "{hero:?} over {row:?} at {screen:?} x {scale}"
+                );
+            }
+            let bounds = |word| {
+                items
+                    .iter()
+                    .find_map(|item| match item {
+                        DrawItem::Text {
+                            text,
+                            baseline,
+                            style,
+                            ..
+                        } if text == word => {
+                            let top = *baseline as f32 - ASCENT * style.size;
+                            Some((top, top + style.size))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert!(
+                bounds("18").1 <= bounds("1:16:52").0,
+                "clock at {screen:?} x {scale}"
+            );
+            // Test the glyph advances too. The rail and time can overflow even
+            // when the click targets do not overlap.
+            for (prefix, action) in [
+                ("Series", Action::Continue),
+                ("Title", Action::Continue),
+                (Msg::UpNext.text(data.lang), Action::Continue),
+                ("1:16:52", Action::Continue),
+                ("/ 2:13:20", Action::Continue),
+                ("Recent", Action::OpenRecent(1)),
+                ("Film", Action::OpenRecent(2)),
+                (Msg::Open.text(data.lang), Action::OpenPicker),
+                (KEY, Action::OpenPicker),
+            ] {
+                let rect = area(action);
+                let (x, end) = items
+                    .iter()
+                    .find_map(|item| match item {
+                        DrawItem::Text {
+                            text,
+                            x,
+                            style,
+                            tracking,
+                            ..
+                        } if text.starts_with(prefix) => {
+                            Some((*x, *x + fixed(style, text, *tracking)))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {prefix:?} at {screen:?} x {scale}"));
+                assert!(
+                    x >= rect.x as f32 - 1.0 && end <= rect.x as f32 + rect.w as f32 + 1.0,
+                    "{prefix:?} {x}..{end} outside {rect:?} at {screen:?} x {scale}"
+                );
             }
         }
     }
