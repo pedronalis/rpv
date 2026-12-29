@@ -2072,12 +2072,12 @@ mod tests {
         let dir = folder("load");
         let name = Net::Restore1xAnime.file_name();
         let listed = format!("{}  {name}\n", hex(rpv_nn::sha256(SELFTEST)));
-        // Missing.
-        assert!(
-            load_net(&dir, Net::Restore1xAnime, &listed)
-                .err()
-                .unwrap()
-                .contains("No such file")
+        // The OS supplies the localised part of the diagnostic.
+        let missing = std::fs::metadata(dir.join(name)).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            load_net(&dir, Net::Restore1xAnime, &listed).err().unwrap(),
+            format!("{name}: {missing}")
         );
         // Present, listed, valid.
         std::fs::write(dir.join(name), SELFTEST).unwrap();

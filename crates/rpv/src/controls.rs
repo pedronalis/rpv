@@ -80,6 +80,31 @@ mod tests {
     }
     #[test]
     fn the_last_frame_is_cut_to_the_middle_kept_whole_and_read_back() {
+        // Give only this test a temporary cache, without changing the environment
+        // of other threads or writing a test thumbnail into the user's cache.
+        let Some(dir) = std::env::var_os("RPV_PICTURE_TEST_DIR") else {
+            let dir = std::env::temp_dir().join(format!("rpv-picture-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let cache = if cfg!(windows) {
+                "LOCALAPPDATA"
+            } else {
+                "XDG_CACHE_HOME"
+            };
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(
+                    "controls::tests::the_last_frame_is_cut_to_the_middle_kept_whole_and_read_back",
+                )
+                .env("RPV_PICTURE_TEST_DIR", &dir)
+                .env(cache, &dir)
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            assert!(dir.join("rpv/quadros").is_dir());
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let dir = PathBuf::from(dir);
         // A 4:3 frame, gray with a white middle: its 16:9 cut keeps the middle rows only.
         let (w, h) = (768u32, 576u32);
         let mut rgba = vec![128u8; (w * h * 4) as usize];
@@ -92,22 +117,18 @@ mod tests {
         let rgb = picture_of(&rgba, w, h);
         assert_eq!(rgb.len(), (PICTURE.0 * PICTURE.1 * 3) as usize);
         assert!(rgb.iter().all(|&c| c == 255));
-        let dir = std::env::temp_dir().join(format!("rpv-picture-{}", std::process::id()));
         let video = dir.join("a.mkv");
-        // SAFETY: this test alone reads XDG_CACHE_HOME.
-        unsafe { std::env::set_var("XDG_CACHE_HOME", &dir) };
+        assert!(picture_path(&video).starts_with(dir.join("rpv/quadros")));
         assert!(load_picture(&video).is_none());
         save_picture(&video, &rgb).unwrap();
         assert!(save_picture(&video, &rgb[3..]).is_err());
         let (pw, ph, back) = load_picture(&video).unwrap();
         assert_eq!((pw, ph), PICTURE);
         assert_eq!(back, rgb);
-        assert!(picture_path(&video).starts_with(dir.join("rpv/quadros")));
         assert_ne!(picture_path(&video), picture_path(&dir.join("b.mkv")));
         // A cut file is not a picture.
         std::fs::write(picture_path(&video), [0u8; 20]).unwrap();
         assert!(load_picture(&video).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn recent_files_come_newest_first_without_missing_files() {

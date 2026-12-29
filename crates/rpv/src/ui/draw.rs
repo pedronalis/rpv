@@ -1427,10 +1427,11 @@ mod tests {
     fn japanese_and_chinese_titles_fall_back_to_their_system_face_by_language() {
         use crate::ui::text::UiLang;
         let style = TextStyle::new(44.0, 500.0, white(1.0));
-        for (lang, title, han, family) in [
+        for (lang, title, han, preferred) in [
             (UiLang::Ja, "ぼくらの 18 · 現実", '現', "Noto Serif CJK JP"),
             (UiLang::Zh, "我们的 18 · 现实", '现', "Noto Serif CJK SC"),
         ] {
+            assert_eq!(lang.cjk_families()[0], preferred);
             let mut fonts = Fonts::new(None);
             fonts.set_lang(lang);
             let mut canvas = Canvas::new(1280, 720);
@@ -1439,10 +1440,21 @@ mod tests {
             let inked = title.chars().filter(|c| !c.is_whitespace()).count();
             assert_eq!(glyphs(&canvas), inked, "{title}");
             assert_eq!(width, fonts.width(&style, title).unwrap(), "{title}");
-            assert_eq!(
-                fonts.fallback[&han].as_ref().map(|f| f.family.as_str()),
-                Some(family)
-            );
+            // Check language preference among installed faces. Windows often
+            // provides Meiryo or YaHei instead of Noto.
+            let catalog = fonts.catalog.as_ref().unwrap();
+            let expected = lang
+                .cjk_families()
+                .into_iter()
+                .find_map(|family| {
+                    catalog
+                        .select(family, 500, false, han)
+                        .filter(|face| face.family.eq_ignore_ascii_case(family))
+                })
+                .or_else(|| catalog.select("", 500, false, han))
+                .expect("a system font covering the title");
+            let chosen = fonts.fallback[&han].as_ref().unwrap();
+            assert_eq!(chosen.family, expected.family, "{title}");
             // The digits stay in Newsreader with its tabular figures.
             assert!(fonts.faces.iter().any(|(k, _)| k.0.is_none()));
             canvas.pack(&fonts).unwrap();
@@ -1460,9 +1472,13 @@ mod tests {
         let style = TextStyle::new(44.0, 400.0, white(1.0));
         let mut fonts = Fonts::new(None);
         let mut canvas = Canvas::new(640, 360);
-        // A noncharacter: no font maps it.
-        let text = "A\u{FFFF}B";
-        let width = canvas.text(&mut fonts, &style, text, 0, 100).unwrap();
+        // Some system fonts map U+FFFF to a glyph.
+        let missing = ['\u{10FFFF}', '\u{10FFFE}', '\u{FDD0}']
+            .into_iter()
+            .find(|&c| fonts.system_face(c, &style).is_none())
+            .expect("a noncharacter without a system glyph");
+        let text = format!("A{missing}B");
+        let width = canvas.text(&mut fonts, &style, &text, 0, 100).unwrap();
         assert_eq!(glyphs(&canvas), 2);
         assert!(width >= fonts.width(&style, "AB").unwrap());
         canvas.pack(&fonts).unwrap();
