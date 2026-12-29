@@ -879,6 +879,8 @@ fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
         media.eof = true;
     }
     let mut clock = media.audio.control();
+    let rest = Arc::new(Rest::default());
+    let worker_rest = rest.clone();
     let (commands_tx, commands_rx) = mpsc::channel();
     let (frames_tx, frames_rx) = mpsc::sync_channel(4);
     let (output_tx, output_rx) = mpsc::channel();
@@ -889,7 +891,7 @@ fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
             commands_rx,
             frames_tx,
             output_tx,
-            Default::default(),
+            worker_rest,
             Default::default(),
         )
     });
@@ -906,7 +908,9 @@ fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
         thread::sleep(Duration::from_millis(100));
     }
     clock.reset(6.0);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    // Resetting the clock does not wake a paused decoder. Allow one complete
+    // polling interval plus scheduling time before declaring a missed cue.
+    let deadline = std::time::Instant::now() + PAUSED_REST + PROMPT;
     let mut cleared = false;
     while std::time::Instant::now() < deadline {
         if let Ok(Output::Cues(slot)) = output_rx.recv_timeout(Duration::from_millis(20)) {
@@ -928,6 +932,7 @@ fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
     drop(commands_tx);
     drop(frames_rx);
     drop(output_rx);
+    rest.wake();
     worker.join().unwrap();
     assert!(cleared, "subtitle reader stopped while video EOF={eof}");
 }
