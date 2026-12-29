@@ -318,13 +318,21 @@ pub fn sps(nal: &[u8]) -> Result<Sps> {
                 .set_sps_palette_predictor_initializers_present_flag(r.u(1)?);
             if data.flags.sps_palette_predictor_initializers_present_flag() != 0 {
                 data.sps_num_palette_predictor_initializers_minus1 = bounded(&mut r, 127)? as u8;
-                for c in 0..if chroma == 0 { 1 } else { 3 } {
-                    for i in 0..=data.sps_num_palette_predictor_initializers_minus1 as usize {
-                        palette.PredictorPaletteEntries[c][i] = r.u(if c == 0 {
-                            depth as u32
-                        } else {
-                            data.bit_depth_chroma_minus8 as u32 + 8
-                        })? as u16;
+                let comps = if chroma == 0 { 1 } else { 3 };
+                let inits = data.sps_num_palette_predictor_initializers_minus1 as usize + 1;
+                for (c, entries) in palette
+                    .PredictorPaletteEntries
+                    .iter_mut()
+                    .take(comps)
+                    .enumerate()
+                {
+                    let bits = if c == 0 {
+                        depth as u32
+                    } else {
+                        data.bit_depth_chroma_minus8 as u32 + 8
+                    };
+                    for entry in entries.iter_mut().take(inits) {
+                        *entry = r.u(bits)? as u16;
                     }
                 }
             }
@@ -583,17 +591,25 @@ fn parse_pps(nal: &[u8], range_profile: bool) -> Result<Pps> {
                 if data.flags.monochrome_palette_flag() == 0 {
                     data.chroma_bit_depth_entry_minus8 = bounded(&mut r, 8)? as u8;
                 }
-                for c in 0..if data.flags.monochrome_palette_flag() != 0 {
+                let comps = if data.flags.monochrome_palette_flag() != 0 {
                     1
                 } else {
                     3
-                } {
-                    for i in 0..data.pps_num_palette_predictor_initializers as usize {
-                        palette.PredictorPaletteEntries[c][i] = r.u(if c == 0 {
-                            data.luma_bit_depth_entry_minus8 as u32 + 8
-                        } else {
-                            data.chroma_bit_depth_entry_minus8 as u32 + 8
-                        })? as u16;
+                };
+                let inits = data.pps_num_palette_predictor_initializers as usize;
+                for (c, entries) in palette
+                    .PredictorPaletteEntries
+                    .iter_mut()
+                    .take(comps)
+                    .enumerate()
+                {
+                    let bits = if c == 0 {
+                        data.luma_bit_depth_entry_minus8 as u32 + 8
+                    } else {
+                        data.chroma_bit_depth_entry_minus8 as u32 + 8
+                    };
+                    for entry in entries.iter_mut().take(inits) {
+                        *entry = r.u(bits)? as u16;
                     }
                 }
             }

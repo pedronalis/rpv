@@ -1644,9 +1644,9 @@ fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Re
         four,
         ..Default::default()
     };
-    for i8 in 0..4 {
+    for (i8, out_row) in out.blocks.iter_mut().enumerate() {
         let count = if four { 4 } else { 1 };
-        for i4 in 0..count {
+        for (i4, out_blk) in out_row.iter_mut().take(count).enumerate() {
             let mut blk = neighbours;
             let near_zero = |v: [i32; 2]| v[0].abs() <= 1 && v[1].abs() <= 1;
             let (col_mb, col_i8, col_blk) = if mixed {
@@ -1681,7 +1681,7 @@ fn direct_spatial(ctx: &InterCtx, pic: &Picture, mb: usize, is_b8x8: bool) -> Re
                     }
                 }
             }
-            out.blocks[i8][i4] = blk;
+            *out_blk = blk;
         }
     }
     Ok(out)
@@ -1714,9 +1714,9 @@ fn direct_temporal(
         four,
         ..Default::default()
     };
-    for i8 in 0..4 {
+    for (i8, out_row) in out.blocks.iter_mut().enumerate() {
         let count = if four { 4 } else { 1 };
-        for i4 in 0..count {
+        for (i4, out_blk) in out_row.iter_mut().take(count).enumerate() {
             let (col_mb, col_i8, col_blk) = if mixed {
                 col_coords_for(ctx, pic, &target, mb, i8, four.then_some(i4))
             } else {
@@ -1768,7 +1768,7 @@ fn direct_temporal(
                     mv: [mv0_wrap, [mv0[0] - mv_col[0], mv0[1] - mv_col[1]]],
                 }
             };
-            out.blocks[i8][i4] = blk;
+            *out_blk = blk;
         }
     }
     Ok(out)

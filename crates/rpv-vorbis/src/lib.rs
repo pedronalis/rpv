@@ -282,8 +282,8 @@ impl Decoder {
         for submap in 0..mapping.submap_floor.len() {
             let mut list = [0usize; 8];
             let mut count = 0usize;
-            for channel in 0..channels {
-                if mapping.mux[channel] == submap {
+            for (channel, &mux) in mapping.mux.iter().enumerate().take(channels) {
+                if mux == submap {
                     list[count] = channel;
                     count += 1;
                 }

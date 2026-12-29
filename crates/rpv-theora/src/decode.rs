@@ -486,13 +486,13 @@ impl Decoder {
         }
         let n = br.read(3)?;
         if n != 0 {
-            for i in 0..64 {
-                self.filter_limit_values[i] = br.read(n)? as u8;
+            for value in &mut self.filter_limit_values {
+                *value = br.read(n)? as u8;
             }
         }
         let n = br.read(4)? + 1;
-        for i in 0..64 {
-            self.coded_ac_scale[i] = br.read(n)? as u16;
+        for value in &mut self.coded_ac_scale {
+            *value = br.read(n)? as u16;
         }
         let n = br.read(4)? + 1;
         for i in 0..64 {
@@ -1326,15 +1326,17 @@ impl Decoder {
                 if coeff_index as i32 + zero_run >= 64 {
                     zero_run = 63 - coeff_index as i32;
                 }
-                for level in coeff_index + 1..=coeff_index + zero_run as usize {
-                    self.num_coded_frags[plane][level] -= 1;
+                for slot in &mut self.num_coded_frags[plane]
+                    [coeff_index + 1..=coeff_index + zero_run as usize]
+                {
+                    *slot -= 1;
                 }
                 coeff_i += 1;
             }
         }
         if blocks_ended > 0 {
-            for level in coeff_index + 1..64 {
-                self.num_coded_frags[plane][level] -= blocks_ended as i32;
+            for slot in &mut self.num_coded_frags[plane][coeff_index + 1..64] {
+                *slot -= blocks_ended as i32;
             }
         }
         self.dct_tokens[plane][coeff_index] = tokens;

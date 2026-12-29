@@ -61,16 +61,16 @@ impl FrameDecoder {
         let mut bits = Bits::new(data);
         let header = self.header(&mut bits, data)?;
 
-        for channel in 0..header.channels {
+        for (channel, samples) in self.channels.iter_mut().enumerate().take(header.channels) {
             let extra = match (header.assignment, channel) {
                 (8, 1) | (9, 0) | (10, 1) => 1,
                 _ => 0,
             };
-            self.channels[channel].resize(header.block_size, 0);
+            samples.resize(header.block_size, 0);
             subframe(
                 &mut bits,
                 header.bits_per_sample + extra,
-                &mut self.channels[channel][..header.block_size],
+                &mut samples[..header.block_size],
             )?;
         }
         bits.align();

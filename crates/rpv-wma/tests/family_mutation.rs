@@ -158,8 +158,8 @@ fn campaign(only: Option<Kind>, duration: Duration) {
         let count = 1 + next(&mut state) as usize % 6;
         let first = next(&mut state) as usize % stream.packets.len();
         let mut inputs: Vec<Vec<u8>> = Vec::new();
-        for index in first..(first + count).min(stream.packets.len()) {
-            let mut data = stream.packets[index].clone();
+        for packet in &stream.packets[first..(first + count).min(stream.packets.len())] {
+            let mut data = packet.clone();
             if !next(&mut state).is_multiple_of(3) {
                 for _ in 0..=next(&mut state) % 6 {
                     if data.is_empty() {

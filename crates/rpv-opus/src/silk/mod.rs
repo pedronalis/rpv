@@ -278,8 +278,8 @@ impl SilkDecoder {
 
         // VAD and LBRR flags, one set per internal channel.
         for channel in 0..self.channels {
-            for frame in 0..n_frames {
-                self.state[channel].vad_flags[frame] = range.decode_bit_logp(1);
+            for flag in self.state[channel].vad_flags.iter_mut().take(n_frames) {
+                *flag = range.decode_bit_logp(1);
             }
             self.state[channel].lbrr_flag = range.decode_bit_logp(1);
         }
@@ -295,8 +295,13 @@ impl SilkDecoder {
                         &SILK_LBRR_FLAGS_3_ICDF
                     };
                     let symbol = range.decode_icdf(table, 8) as u32 + 1;
-                    for frame in 0..n_frames {
-                        self.state[channel].lbrr_flags[frame] = (symbol >> frame) & 1 != 0;
+                    for (frame, flag) in self.state[channel]
+                        .lbrr_flags
+                        .iter_mut()
+                        .enumerate()
+                        .take(n_frames)
+                    {
+                        *flag = (symbol >> frame) & 1 != 0;
                     }
                 }
             }
@@ -450,8 +455,8 @@ impl SilkDecoder {
         self.prev_channels = self.channels;
 
         for channel in 0..self.channels {
-            for frame in 0..n_frames {
-                self.state[channel].vad_flags[frame] = range.decode_bit_logp(1);
+            for flag in self.state[channel].vad_flags.iter_mut().take(n_frames) {
+                *flag = range.decode_bit_logp(1);
             }
             self.state[channel].lbrr_flag = range.decode_bit_logp(1);
         }
@@ -467,8 +472,13 @@ impl SilkDecoder {
                         &SILK_LBRR_FLAGS_3_ICDF
                     };
                     let symbol = range.decode_icdf(table, 8) as u32 + 1;
-                    for frame in 0..n_frames {
-                        self.state[channel].lbrr_flags[frame] = (symbol >> frame) & 1 != 0;
+                    for (frame, flag) in self.state[channel]
+                        .lbrr_flags
+                        .iter_mut()
+                        .enumerate()
+                        .take(n_frames)
+                    {
+                        *flag = (symbol >> frame) & 1 != 0;
                     }
                 }
             }
@@ -630,8 +640,8 @@ impl SilkDecoder {
         let fs_khz = self.state[0].fs_khz;
         // payloadSize_ms = max(10, 1000 * audiosize / 48000), snapped to 10 or 20 ms.
         let nb_subfr = if samples >= 960 { 4 } else { 2 };
-        for channel in 0..channels {
-            self.state[channel].set_fs(fs_khz, 48_000, nb_subfr);
+        for state in self.state.iter_mut().take(channels) {
+            state.set_fs(fs_khz, 48_000, nb_subfr);
         }
         let frame_length = self.state[0].frame_length;
         let has_side = !self.prev_decode_only_middle;

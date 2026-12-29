@@ -424,8 +424,8 @@ impl Resampler {
                     let offset = (center + first_tap - self.base) as usize;
                     let row_start = self.exact_phase * taps;
                     let row = &table[row_start..row_start + taps];
-                    for channel in 0..self.channels {
-                        let window = &self.history[channel][offset..offset + taps];
+                    for history in &self.history[..self.channels] {
+                        let window = &history[offset..offset + taps];
                         output.push(dot_channel(window, row));
                     }
                     self.numerator += in_rate;

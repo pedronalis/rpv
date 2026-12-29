@@ -1843,9 +1843,9 @@ fn decode_slice(
                         let mut bits = 0u8;
                         // Only the coded quadrants were parsed this
                         // macroblock; the others count as empty.
-                        for i8 in 0..4 {
+                        for (i8, block) in residual.y.luma8.iter().enumerate() {
                             let coded = cbp_luma & (1 << i8) != 0;
-                            bits |= u8::from(coded && residual.y.luma8[i8].total > 0) << i8;
+                            bits |= u8::from(coded && block.total > 0) << i8;
                         }
                         pic.mb[mb_addr].cbp8 = bits;
                     }
@@ -1962,9 +1962,9 @@ fn decode_coded_inter_mb(
     }
     if cabac && transform8 && pic.chroma444 {
         let mut bits = 0u8;
-        for i8 in 0..4 {
+        for (i8, block) in residual.y.luma8.iter().enumerate() {
             let coded = cbp_luma & (1 << i8) != 0;
-            bits |= u8::from(coded && residual.y.luma8[i8].total > 0) << i8;
+            bits |= u8::from(coded && block.total > 0) << i8;
         }
         pic.mb[mb_addr].cbp8 = bits;
     }
@@ -2425,7 +2425,7 @@ fn write_inter_chroma(
     let stride = pic.chroma_stride;
     let field_mb = pic.is_field_mb(mb_addr);
     let (x0, y0, row_stride) = pic.chroma_mb_geom(mb_addr);
-    for comp in 0..2usize {
+    for (comp, pred_chroma) in mb.pred_chroma.iter().enumerate() {
         let scale = if comp == 0 {
             &scaling.cb[1]
         } else {
@@ -2449,7 +2449,7 @@ fn write_inter_chroma(
         let format = (height, pic.depth_chroma);
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
         let samples = &mut plane[y0 * stride + x0..];
-        let rows = mb.pred_chroma[comp].as_chunks::<8>().0;
+        let rows = pred_chroma.as_chunks::<8>().0;
         for (y, row) in rows.iter().take(height).enumerate() {
             samples[y * row_stride..][..8].copy_from_slice(row);
         }
@@ -2908,9 +2908,9 @@ fn parse_residual(
         front.residual_block(kind, 0, BlockNb { left, above }, cur_intra, field_mb)
     };
     if cbp_chroma > 0 {
-        for comp in 0..2 {
+        for (comp, chroma_dc) in out.chroma_dc.iter_mut().enumerate() {
             let (left, above) = pic.chroma_dc_nb(mb_addr, comp);
-            out.chroma_dc[comp] = block(
+            *chroma_dc = block(
                 front,
                 if pic.chroma_mb_height == 16 {
                     ResKind::ChromaDc422
@@ -2920,7 +2920,7 @@ fn parse_residual(
                 left,
                 above,
             )?;
-            dc |= u8::from(out.chroma_dc[comp].total > 0) << (1 + comp);
+            dc |= u8::from(chroma_dc.total > 0) << (1 + comp);
         }
     }
     if cbp_chroma == 2 {

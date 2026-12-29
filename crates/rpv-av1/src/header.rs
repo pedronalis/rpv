@@ -513,46 +513,6 @@ fn reference_sizes(h: &Header, refs: &[Option<Reference>; 8]) -> HeaderResult<()
     }
     Ok(())
 }
-#[cfg(test)]
-mod scale_tests {
-    use super::*;
-    #[test]
-    fn each_inter_reference_must_fit_the_two_to_sixteen_scaling_range() {
-        let h = Header {
-            width: 320,
-            height: 180,
-            upscaled: 320,
-            refs: [0, 1, 2, 3, 4, 5, 6],
-            ..Default::default()
-        };
-        let refs = std::array::from_fn(|_| {
-            Some(Reference {
-                slot: 0,
-                header: Arc::new(h.clone()),
-                valid: true,
-            })
-        });
-        assert!(reference_sizes(&h, &refs).is_ok());
-        for (w, y) in [(641, 180), (19, 180), (320, 361), (320, 11)] {
-            let mut bad = refs.clone();
-            let r = bad[6].as_mut().unwrap();
-            let header = Arc::make_mut(&mut r.header);
-            header.upscaled = w;
-            header.height = y;
-            assert!(
-                reference_sizes(&h, &bad).is_err(),
-                "accepted reference {w}x{y}"
-            );
-        }
-        for (w, y) in [(640, 360), (20, 12)] {
-            let mut valid = refs.clone();
-            let header = Arc::make_mut(&mut valid[6].as_mut().unwrap().header);
-            header.upscaled = w;
-            header.height = y;
-            assert!(reference_sizes(&h, &valid).is_ok());
-        }
-    }
-}
 
 #[derive(Debug)]
 pub(crate) enum HeaderError {
@@ -597,5 +557,46 @@ pub(crate) fn parse_recovering(
         Ok(h) => Ok((Some(h), 0)),
         Err(HeaderError::MissingReference) => Ok((None, refresh)),
         Err(e) => Err(e.core()),
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+    #[test]
+    fn each_inter_reference_must_fit_the_two_to_sixteen_scaling_range() {
+        let h = Header {
+            width: 320,
+            height: 180,
+            upscaled: 320,
+            refs: [0, 1, 2, 3, 4, 5, 6],
+            ..Default::default()
+        };
+        let refs = std::array::from_fn(|_| {
+            Some(Reference {
+                slot: 0,
+                header: Arc::new(h.clone()),
+                valid: true,
+            })
+        });
+        assert!(reference_sizes(&h, &refs).is_ok());
+        for (w, y) in [(641, 180), (19, 180), (320, 361), (320, 11)] {
+            let mut bad = refs.clone();
+            let r = bad[6].as_mut().unwrap();
+            let header = Arc::make_mut(&mut r.header);
+            header.upscaled = w;
+            header.height = y;
+            assert!(
+                reference_sizes(&h, &bad).is_err(),
+                "accepted reference {w}x{y}"
+            );
+        }
+        for (w, y) in [(640, 360), (20, 12)] {
+            let mut valid = refs.clone();
+            let header = Arc::make_mut(&mut valid[6].as_mut().unwrap().header);
+            header.upscaled = w;
+            header.height = y;
+            assert!(reference_sizes(&h, &valid).is_ok());
+        }
     }
 }
