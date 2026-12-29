@@ -94,6 +94,16 @@ fn windows_resources(out: &Path) {
 "#,
     )
     .unwrap();
+    let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var_os("WINDRES").is_none();
+    let fmt_rc_path = |p: &Path| {
+        let s = p.display().to_string();
+        if is_msvc {
+            s.replace('/', "\\").replace('\\', "\\\\")
+        } else {
+            s.replace('\\', "/")
+        }
+    };
     let rc = out.join("rpv-setup.rc");
     std::fs::write(
         &rc,
@@ -122,20 +132,63 @@ BEGIN
   END
 END
 "#,
-            icon = icon.display().to_string().replace('\\', "/"),
-            manifest = manifest.display().to_string().replace('\\', "/"),
+            icon = fmt_rc_path(&icon),
+            manifest = fmt_rc_path(&manifest),
         ),
     )
     .unwrap();
-    let object = out.join("rpv-setup-resources.o");
-    let windres = std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
-    let status = std::process::Command::new(&windres)
-        .args(["-O", "coff", "-i"])
-        .arg(&rc)
-        .arg("-o")
-        .arg(&object)
-        .status()
-        .unwrap_or_else(|e| panic!("{windres}: {e}"));
-    assert!(status.success(), "{windres} failed on {}", rc.display());
-    println!("cargo:rustc-link-arg-bins={}", object.display());
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var_os("WINDRES").is_none()
+    {
+        let res = out.join("rpv-setup-resources.res");
+        let rc_tool = find_msvc_rc();
+        let status = std::process::Command::new(&rc_tool)
+            .args(["/nologo", "/fo"])
+            .arg(&res)
+            .arg(&rc)
+            .status()
+            .unwrap_or_else(|e| panic!("{}: {e}", rc_tool.display()));
+        assert!(
+            status.success(),
+            "{} failed on {}",
+            rc_tool.display(),
+            rc.display()
+        );
+        println!("cargo:rustc-link-arg-bins={}", res.display());
+    } else {
+        let object = out.join("rpv-setup-resources.o");
+        let windres =
+            std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+        let status = std::process::Command::new(&windres)
+            .args(["-O", "coff", "-i"])
+            .arg(&rc)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .unwrap_or_else(|e| panic!("{windres}: {e}"));
+        assert!(status.success(), "{windres} failed on {}", rc.display());
+        println!("cargo:rustc-link-arg-bins={}", object.display());
+    }
+}
+
+fn find_msvc_rc() -> PathBuf {
+    if let Some(rc) = std::env::var_os("RC").filter(|v| !v.is_empty()) {
+        return PathBuf::from(rc);
+    }
+    let kits = std::env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
+        .join(r"Windows Kits\10\bin");
+    if let Ok(entries) = std::fs::read_dir(&kits) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path().join(r"x64\rc.exe"))
+            .filter(|p| p.is_file())
+            .collect();
+        versions.sort();
+        if let Some(newest) = versions.pop() {
+            return newest;
+        }
+    }
+    PathBuf::from("rc.exe")
 }
