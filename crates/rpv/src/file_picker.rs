@@ -49,8 +49,12 @@ pub fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     #[cfg(not(unix))]
     {
         let s = String::from_utf8_lossy(&bytes);
-        let s = s.strip_prefix('/').unwrap_or(&s);
-        Some(PathBuf::from(s))
+        // The slash in /C:/ is URI syntax. Keep the root of other paths.
+        let path = match s.as_bytes() {
+            [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &s[1..],
+            _ => &s,
+        };
+        Some(PathBuf::from(path))
     }
 }
 
@@ -450,6 +454,21 @@ mod tests {
         let p2 = decode_file_uri("file://localhost/tmp/test.mp4").unwrap();
         assert_eq!(p2, PathBuf::from("/tmp/test.mp4"));
         assert_eq!(decode_file_uri("https://example.com/a.mkv"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_uri_keeps_windows_drives_and_rooted_paths() {
+        for uri in [
+            "file:///C:/Films/Test%201.mkv",
+            "file://localhost/C%3A/Films/Test%201.mkv",
+        ] {
+            assert_eq!(
+                decode_file_uri(uri),
+                Some(PathBuf::from(r"C:\Films\Test 1.mkv"))
+            );
+        }
+        assert!(decode_file_uri("file:///").unwrap().has_root());
     }
 
     #[test]
