@@ -1754,15 +1754,15 @@ fn fills_monitor(inner: (u32, u32), monitor: (u32, u32)) -> bool {
 
 /// Whether a window is actually maximized (Hyprland sends MAXIMIZED state on small floating windows too).
 fn window_is_maximized(w: &Window) -> bool {
-    if !w.is_maximized() {
-        return false;
-    }
     #[cfg(windows)]
     {
-        true
+        w.is_maximized()
     }
     #[cfg(not(windows))]
     {
+        if !w.is_maximized() {
+            return false;
+        }
         let Some(mon) = w
             .current_monitor()
             .or_else(|| w.available_monitors().next())
@@ -5058,32 +5058,39 @@ impl App {
         // Hyprland turns VRR on a few hundred ms before the panel follows: the first picture
         // waits for the panel, at most 500 ms, so playing starts on the even spacing. A monitor
         // where VRR never turns on only waits for the watcher to read it (and 150 ms).
-        #[allow(unused_mut)]
-        let (mut vrr_expected, mut vrr_read) = (false, true);
         #[cfg(unix)]
-        if let Some(watch) = &self.vrr_watch {
-            vrr_read = watch.read();
-            vrr_expected = watch.expects()
-                && self
-                    .window
-                    .as_ref()
-                    .is_some_and(|w| w.fullscreen().is_some())
-                && !building
-                && self.settings.pacing != rpv::pacing::Mode::Nearest;
-        }
+        let (vrr_expected, vrr_read) = if let Some(watch) = &self.vrr_watch {
+            (
+                watch.expects()
+                    && self
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| w.fullscreen().is_some())
+                    && !building
+                    && self.settings.pacing != rpv::pacing::Mode::Nearest,
+                watch.read(),
+            )
+        } else {
+            (false, true)
+        };
         #[cfg(windows)]
-        {
+        let (vrr_expected, vrr_read) = {
             let fullscreen = self
                 .window
                 .as_ref()
                 .is_some_and(|w| w.fullscreen().is_some());
-            vrr_expected = rpv::hdr_win32::windows_vrr_expects(
-                self.hdr_win32.allow_tearing(),
-                gpu.safe_mode(),
-                fullscreen,
-            ) && !building
-                && self.settings.pacing != rpv::pacing::Mode::Nearest;
-        }
+            (
+                rpv::hdr_win32::windows_vrr_expects(
+                    self.hdr_win32.allow_tearing(),
+                    gpu.safe_mode(),
+                    fullscreen,
+                ) && !building
+                    && self.settings.pacing != rpv::pacing::Mode::Nearest,
+                true,
+            )
+        };
+        #[cfg(not(any(unix, windows)))]
+        let (vrr_expected, vrr_read) = (false, true);
         let media_ready_before = self.playback.as_ref().is_some_and(|m| {
             m.seeking().is_none() && (m.current.is_some() || m.video_index == u32::MAX)
         });

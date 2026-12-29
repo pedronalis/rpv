@@ -96,7 +96,8 @@ impl Clut {
         clut.clut4[3] = rgba(127, 127, 127, 255);
 
         clut.clut16[0] = rgba(0, 0, 0, 0);
-        for i in 1..16 {
+        for (offset, entry) in clut.clut16[1..16].iter_mut().enumerate() {
+            let i = offset + 1;
             let (r, g, b) = if i < 8 {
                 (
                     if i & 1 != 0 { 255 } else { 0 },
@@ -110,11 +111,12 @@ impl Clut {
                     if i & 4 != 0 { 127 } else { 0 },
                 )
             };
-            clut.clut16[i] = rgba(r, g, b, 255);
+            *entry = rgba(r, g, b, 255);
         }
 
         clut.clut256[0] = rgba(0, 0, 0, 0);
-        for i in 1..256 {
+        for (offset, entry) in clut.clut256[1..256].iter_mut().enumerate() {
+            let i = offset + 1;
             let (r, g, b, a) = if i < 8 {
                 (
                     if i & 1 != 0 { 255 } else { 0 },
@@ -153,7 +155,7 @@ impl Clut {
                     ),
                 }
             };
-            clut.clut256[i] = rgba(r, g, b, a);
+            *entry = rgba(r, g, b, a);
         }
         clut
     }

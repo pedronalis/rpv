@@ -143,9 +143,9 @@ impl Parser {
             pts,
             missing: false,
         }));
-        for i in 0..8 {
+        for (i, ref_slot) in self.refs.iter_mut().enumerate() {
             if h.data.refresh_frame_flags & (1 << i) != 0 {
-                self.refs[i] = Some(Reference {
+                *ref_slot = Some(Reference {
                     slot,
                     header: h.clone(),
                 });

@@ -1129,14 +1129,14 @@ fn join_transient_gap(s: &mut State, next: i64) {
             continue;
         }
         let mut end = start;
-        for i in first..n {
-            end = end.saturating_add(s.blocks[i].1 as i64);
+        for block in s.blocks.range(first..n) {
+            end = end.saturating_add(block.1 as i64);
         }
         if end.abs_diff(next) <= tolerance {
             let mut at = start;
-            for i in first..n {
-                s.blocks[i].0 = at;
-                at = at.saturating_add(s.blocks[i].1 as i64);
+            for block in s.blocks.range_mut(first..n) {
+                block.0 = at;
+                at = at.saturating_add(block.1 as i64);
             }
             s.queued_end = Some(end);
             break;

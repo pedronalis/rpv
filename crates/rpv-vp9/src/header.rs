@@ -297,13 +297,13 @@ pub fn parse(
         let update = r.flag()?;
         seg.flags.set_segmentation_update_map(update as u32);
         if update {
-            for i in 0..7 {
-                seg.segmentation_tree_probs[i] = if r.flag()? { r.u(8)? as u8 } else { 255 };
+            for slot in &mut seg.segmentation_tree_probs {
+                *slot = if r.flag()? { r.u(8)? as u8 } else { 255 };
             }
             let temporal = r.flag()?;
             seg.flags.set_segmentation_temporal_update(temporal as u32);
-            for i in 0..3 {
-                seg.segmentation_pred_prob[i] = if temporal && r.flag()? {
+            for slot in &mut seg.segmentation_pred_prob {
+                *slot = if temporal && r.flag()? {
                     r.u(8)? as u8
                 } else {
                     255

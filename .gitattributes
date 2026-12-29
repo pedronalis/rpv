@@ -1,2 +1,3 @@
 lab/** linguist-vendored
 site/** linguist-documentation
+packaging/rpv.conf text eol=lf

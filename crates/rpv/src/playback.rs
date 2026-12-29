@@ -856,12 +856,12 @@ impl Decoder {
                 }
                 self.subtitle_pending.extend(rec.future);
                 self.subtitle_pending
-                    .extend(self.subtitle_demux_deferred.drain(..));
+                    .append(&mut self.subtitle_demux_deferred);
             }
             Err(error) => {
                 eprintln!("rpv: subtitle recovery: {error}");
                 self.subtitle_pending
-                    .extend(self.subtitle_demux_deferred.drain(..));
+                    .append(&mut self.subtitle_demux_deferred);
             }
         }
     }
@@ -1101,12 +1101,12 @@ impl Decoder {
                 }
                 self.secondary_subtitle_pending.extend(rec.future);
                 self.secondary_subtitle_pending
-                    .extend(self.secondary_subtitle_demux_deferred.drain(..));
+                    .append(&mut self.secondary_subtitle_demux_deferred);
             }
             Err(error) => {
                 eprintln!("rpv: secondary subtitle recovery: {error}");
                 self.secondary_subtitle_pending
-                    .extend(self.secondary_subtitle_demux_deferred.drain(..));
+                    .append(&mut self.secondary_subtitle_demux_deferred);
             }
         }
     }

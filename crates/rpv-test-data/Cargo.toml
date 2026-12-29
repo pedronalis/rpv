@@ -1,0 +1,13 @@
+[package]
+name = "rpv-test-data"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rpv-test-data"
+path = "src/main.rs"
+
+[dependencies]

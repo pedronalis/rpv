@@ -738,11 +738,10 @@ mod tests {
         assert_eq!(p.choices(&hd), Some([3, 4]));
         assert_eq!(p.choices(&uhd), Some([1, 3]));
         assert!(may_fit(&path));
-        std::fs::write(
-            &path,
-            include_str!("../../../packaging/rpv.conf").replace('\n', "\r\n"),
-        )
-        .unwrap();
+        let crlf = include_str!("../../../packaging/rpv.conf")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        std::fs::write(&path, crlf).unwrap();
         assert!(may_fit(&path));
         std::fs::write(&path, "interp=camera\n").unwrap();
         assert!(!may_fit(&path));

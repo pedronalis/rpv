@@ -768,9 +768,9 @@ impl Parser {
                         let target = (s.frame_num as u32 + max - (a + 1) % max) % max;
                         if op == 3 {
                             for e in &mut self.dpb {
-                                for f in 0..2 {
-                                    if e.field_ref[f] == FieldRef::LongTerm(b) {
-                                        e.field_ref[f] = FieldRef::Unused;
+                                for slot in &mut e.field_ref {
+                                    if *slot == FieldRef::LongTerm(b) {
+                                        *slot = FieldRef::Unused;
                                     }
                                 }
                             }
@@ -780,9 +780,9 @@ impl Parser {
                             .iter_mut()
                             .find(|e| e.has_short() && e.frame_num as u32 == target)
                         {
-                            for f in 0..2 {
-                                if e.field_ref[f].is_short() {
-                                    e.field_ref[f] = if op == 1 {
+                            for slot in &mut e.field_ref {
+                                if slot.is_short() {
+                                    *slot = if op == 1 {
                                         FieldRef::Unused
                                     } else {
                                         FieldRef::LongTerm(b)
@@ -808,9 +808,9 @@ impl Parser {
                         }
                     } else {
                         for e in &mut self.dpb {
-                            for f in 0..2 {
-                                if e.field_ref[f] == FieldRef::LongTerm(a) {
-                                    e.field_ref[f] = FieldRef::Unused;
+                            for slot in &mut e.field_ref {
+                                if *slot == FieldRef::LongTerm(a) {
+                                    *slot = FieldRef::Unused;
                                 }
                             }
                         }
@@ -818,9 +818,9 @@ impl Parser {
                 }
                 4 => {
                     for e in &mut self.dpb {
-                        for f in 0..2 {
-                            if e.field_ref[f].long_term().is_some_and(|n| n >= a) {
-                                e.field_ref[f] = FieldRef::Unused;
+                        for slot in &mut e.field_ref {
+                            if slot.long_term().is_some_and(|n| n >= a) {
+                                *slot = FieldRef::Unused;
                             }
                         }
                     }
@@ -835,9 +835,9 @@ impl Parser {
                         if s.field && Some(e.slot) == complementary {
                             continue;
                         }
-                        for f in 0..2 {
-                            if e.field_ref[f] == FieldRef::LongTerm(a) {
-                                e.field_ref[f] = FieldRef::Unused;
+                        for slot in &mut e.field_ref {
+                            if *slot == FieldRef::LongTerm(a) {
+                                *slot = FieldRef::Unused;
                             }
                         }
                     }
@@ -865,9 +865,9 @@ impl Parser {
                 })
                 .map(|(i, _)| i)
         {
-            for f in 0..2 {
-                if self.dpb[i].field_ref[f].is_short() {
-                    self.dpb[i].field_ref[f] = FieldRef::Unused;
+            for slot in &mut self.dpb[i].field_ref {
+                if slot.is_short() {
+                    *slot = FieldRef::Unused;
                 }
             }
         }

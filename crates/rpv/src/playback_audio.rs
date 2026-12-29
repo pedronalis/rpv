@@ -23,7 +23,7 @@ enum Inner {
     Native(Box<dyn AudioDecoder>),
     Bridge(BridgeAudioDecoder),
     /// FFmpeg as the tests' reference, in builds with or without the `ffmpeg` feature.
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     Oracle(rpv_bridge::BridgeAudioDecoder),
 }
 impl Inner {
@@ -41,7 +41,7 @@ impl Inner {
             Self::WmaVoice(d) => d.as_mut(),
             Self::Native(d) => d.as_mut(),
             Self::Bridge(d) => d,
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Self::Oracle(d) => d,
         }
     }
@@ -213,7 +213,7 @@ impl Decoder {
         BridgeAudioDecoder::with_coding(&Self::bridge_info(info), coding)
     }
     /// The real FFmpeg decoder the tests compare with, set up as `bridge` would be.
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn oracle(info: &StreamInfo, coding: AudioCoding) -> Result<Inner> {
         rpv_bridge::BridgeAudioDecoder::with_coding(&Self::bridge_info(info), coding)
             .map(Inner::Oracle)
@@ -231,7 +231,7 @@ impl Decoder {
         info
     }
     fn is_bridge(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(all(test, not(windows)))]
         if matches!(self.inner, Inner::Oracle(_)) {
             return true;
         }
@@ -467,7 +467,7 @@ impl Decoder {
                 _ => None,
             },
             Inner::Bridge(_) => Some(3),
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Inner::Oracle(_) => Some(3),
         }
     }
@@ -587,7 +587,7 @@ impl Decoder {
     pub fn finish(&mut self) -> Result<()> {
         let result = match &mut self.inner {
             Inner::Bridge(decoder) => decoder.finish(),
-            #[cfg(test)]
+            #[cfg(all(test, not(windows)))]
             Inner::Oracle(decoder) => decoder.finish(),
             // The overlap tail of the last frame, as FFmpeg's drain.
             Inner::Wma(decoder) => {
@@ -784,7 +784,6 @@ mod tests {
             let path = root.join(name);
             // Every container carries the WAVEFORMATEX block alignment and bit rate.
             let source = crate::playback_source::open(&path).unwrap();
-            let reference = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
             let audio = |streams: &[StreamInfo]| {
                 streams
                     .iter()
@@ -798,13 +797,17 @@ mod tests {
                 coding.block_align > 0 && coding.bit_rate > 0,
                 "{name}: {coding:?}"
             );
-            assert_eq!(
-                coding,
-                reference.audio_coding(audio(reference.streams())),
-                "{name}"
-            );
             assert_eq!(source.demux.audio_coding(u32::MAX), AudioCoding::default());
-            assert_eq!(reference.audio_coding(u32::MAX), AudioCoding::default());
+            #[cfg(not(windows))]
+            {
+                let reference = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+                assert_eq!(
+                    coding,
+                    reference.audio_coding(audio(reference.streams())),
+                    "{name}"
+                );
+                assert_eq!(reference.audio_coding(u32::MAX), AudioCoding::default());
+            }
             let (native, bridge) = native_and_bridge_pcm(&path, codec);
             assert!(native.len() > 10_000, "{name}");
             assert!(native.iter().any(|sample| sample.abs() > 0.05), "{name}");
@@ -1259,19 +1262,45 @@ mod tests {
         let first = decoder.receive().unwrap().unwrap();
         let second = decoder.receive().unwrap().unwrap();
         assert!(first.samples.iter().any(|sample| sample.abs() > 0.01));
-        let mut bridge = rpv_bridge::BridgeAudioDecoder::new(&stream).unwrap();
-        bridge.send(&packet).unwrap();
-        let reference_first = bridge.receive().unwrap().unwrap();
-        let reference_second = bridge.receive().unwrap().unwrap();
-        for (frame, reference) in [(&first, &reference_first), (&second, &reference_second)] {
-            assert_eq!(frame.samples.len(), reference.samples.len());
-            assert!(
-                frame
-                    .samples
-                    .iter()
-                    .zip(&reference.samples)
-                    .all(|(a, b)| (a - b).abs() < 3e-5)
-            );
+        #[cfg(not(windows))]
+        {
+            let mut bridge = rpv_bridge::BridgeAudioDecoder::new(&stream).unwrap();
+            bridge.send(&packet).unwrap();
+            let reference_first = bridge.receive().unwrap().unwrap();
+            let reference_second = bridge.receive().unwrap().unwrap();
+            for (frame, reference) in [(&first, &reference_first), (&second, &reference_second)] {
+                assert_eq!(frame.samples.len(), reference.samples.len());
+                assert!(
+                    frame
+                        .samples
+                        .iter()
+                        .zip(&reference.samples)
+                        .all(|(a, b)| (a - b).abs() < 3e-5)
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut c_alone = rpv_mkv::MkvDemuxer::open(&root.join("center30.mka")).unwrap();
+            let mut l_alone = rpv_mkv::MkvDemuxer::open(&root.join("lfe21.mka")).unwrap();
+            let mut d_c = Decoder::new(&c_alone.streams()[0], None, true).unwrap();
+            d_c.send(&c_alone.read_packet().unwrap().unwrap(), None)
+                .unwrap();
+            let reference_first = d_c.receive().unwrap().unwrap();
+            let mut d_l = Decoder::new(&l_alone.streams()[0], None, true).unwrap();
+            d_l.send(&l_alone.read_packet().unwrap().unwrap(), None)
+                .unwrap();
+            let reference_second = d_l.receive().unwrap().unwrap();
+            for (frame, reference) in [(&first, &reference_first), (&second, &reference_second)] {
+                assert_eq!(frame.samples.len(), reference.samples.len());
+                assert!(
+                    frame
+                        .samples
+                        .iter()
+                        .zip(&reference.samples)
+                        .all(|(a, b)| (a - b).abs() < 3e-5)
+                );
+            }
         }
         assert!(decoder.receive().unwrap().is_none());
     }
@@ -1473,9 +1502,7 @@ mod tests {
             while let Some(frame) = decoder.receive().unwrap() {
                 samples.extend(frame.samples);
             }
-            let mut command = std::process::Command::new(
-                std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()),
-            );
+            let mut command = std::process::Command::new(ffmpeg_bin());
             command.args(["-v", "error", "-threads", "1"]);
             // MOV's edit-list skip counter uses ticks as samples in FFmpeg 8/9.
             // Decode the unedited payload, then apply the independently specified
@@ -1574,7 +1601,41 @@ mod tests {
         (player, bridge)
     }
 
+    fn ffmpeg_bin() -> std::ffi::OsString {
+        std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| {
+            if cfg!(windows) {
+                "ffmpeg".into()
+            } else {
+                "/usr/bin/ffmpeg".into()
+            }
+        })
+    }
+
+    fn ffmpeg_cli_pcm(path: &Path) -> Vec<f32> {
+        let output = std::process::Command::new(ffmpeg_bin())
+            .args(["-nostdin", "-v", "error", "-threads", "1", "-i"])
+            .arg(path)
+            .args(["-map", "0:a:0", "-ac", "2", "-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.len().is_multiple_of(4), "{}", path.display());
+        output
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    }
+
     /// As `player_and_bridge_pcm`, with the backend the player's decoder ended on.
+    #[cfg(not(windows))]
     fn player_bridge_and_final_backend(
         path: &Path,
         codec: &str,
@@ -1625,6 +1686,100 @@ mod tests {
         }
         let reference = outputs.pop().unwrap();
         (outputs.pop().unwrap(), reference, actual.backend())
+    }
+
+    #[cfg(windows)]
+    fn player_bridge_and_final_backend(
+        path: &Path,
+        codec: &str,
+        backend: &str,
+    ) -> (Vec<f32>, Vec<f32>, &'static str) {
+        let mut source = crate::playback_source::open(path).unwrap();
+        let info = source
+            .demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        assert_eq!(info.codec, Codec::Other(codec.into()), "{path:?}");
+        let mut actual = Decoder::from_demux(&info, source.demux.as_ref(), true).unwrap();
+        assert_eq!(actual.backend(), backend, "{path:?}");
+        let mut pcm = Vec::new();
+        while let Some(packet) = source.demux.read_packet().unwrap() {
+            if packet.stream == info.index {
+                actual.send(&packet, None).unwrap();
+                while let Some(frame) = actual.receive().unwrap() {
+                    assert_eq!(frame.channels, 2);
+                    pcm.extend(frame.samples);
+                }
+            }
+        }
+        actual.finish().unwrap();
+        while let Some(frame) = actual.receive().unwrap() {
+            pcm.extend(frame.samples);
+        }
+        let reference = ffmpeg_cli_pcm(path);
+        (pcm, reference, actual.backend())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ffmpeg_cli_pcm_matches_bridge_across_codec_families() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (rel, codec, tol) in [
+            ("tests/fixtures/audio/adpcm-ms.avi", "adpcm_ms", 0.0f32),
+            ("tests/fixtures/audio/container.asf", "wmav2", 2e-6),
+            ("tests/fixtures/audio/tta-stereo16.tta", "tta", 0.0),
+            ("tests/fixtures/audio/wavpack-stereo16.wv", "wavpack", 0.0),
+            ("tests/fixtures/audio/wavpack-dsd.wv", "wavpack", 0.0),
+            (
+                "../rpv-dsd/tests/data/stereo-lsbf.dsf",
+                "dsd_lsbf_planar",
+                0.0,
+            ),
+            ("../rpv-dsd/tests/data/surround51.dff", "dsd_msbf", 0.0),
+            ("tests/fixtures/audio/ape-stereo16.ape", "ape", 0.0),
+            ("../rpv-ape/tests/data/old/v3800-c2000.ape", "ape", 0.0),
+            ("tests/fixtures/audio/amr-nb.amr", "amr_nb", 0.0),
+            ("../rpv-wma/tests/data/pro-48k-7.1.wma", "wmapro", 2e-6),
+            (
+                "../rpv-wma/tests/data/lossless-44k-16bit.wma",
+                "wmalossless",
+                0.0,
+            ),
+            (
+                "../rpv-wma/tests/data/voice-8k-cbr-7k.wma",
+                "wmavoice",
+                1e-4,
+            ),
+            ("../rpv-speex/tests/data/wb-vbr.spx", "speex", 0.0),
+            ("tests/fixtures/audio/mp1.mka", "mp1", 1e-4),
+        ] {
+            let path = root.join(rel);
+            let (native, bridge, _) = player_bridge_and_final_backend(&path, codec, "native");
+            let cli = ffmpeg_cli_pcm(&path);
+            assert_eq!(cli.len(), bridge.len(), "{rel}: cli vs bridge length");
+            let peak_cli_bridge = cli
+                .iter()
+                .zip(&bridge)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                peak_cli_bridge <= tol,
+                "{rel}: cli vs bridge peak {peak_cli_bridge} > {tol}"
+            );
+            assert_eq!(native.len(), cli.len(), "{rel}: native vs cli length");
+            let peak_native_cli = native
+                .iter()
+                .zip(&cli)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                peak_native_cli <= tol,
+                "{rel}: native vs cli peak {peak_native_cli} > {tol}"
+            );
+        }
     }
 
     #[test]
@@ -2484,7 +2639,13 @@ mod ogg_segment_tests {
                     .join("tests/fixtures/ogg")
                     .join(name);
                 let mut command = std::process::Command::new(
-                    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| "/usr/bin/ffmpeg".into()),
+                    std::env::var_os("RPV_FFMPEG").unwrap_or_else(|| {
+                        if cfg!(windows) {
+                            "ffmpeg".into()
+                        } else {
+                            "/usr/bin/ffmpeg".into()
+                        }
+                    }),
                 );
                 command.args(["-nostdin", "-v", "error", "-threads", "1"]);
                 if *name == "c.ogv" {

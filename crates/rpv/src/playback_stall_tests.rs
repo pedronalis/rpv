@@ -521,7 +521,6 @@ fn a_real_file_with_leading_audio_reaches_its_first_picture() {
 
 #[test]
 fn buffered_output_preserves_every_frame_plane_pts_and_eof_duration() {
-    use rpv_bridge::BridgeVideoDecoder;
     let mut demux = rpv_mkv::MkvDemuxer::open(&fixture()).unwrap();
     let info = demux
         .streams()
@@ -529,7 +528,7 @@ fn buffered_output_preserves_every_frame_plane_pts_and_eof_duration() {
         .find(|s| s.kind == StreamKind::Video)
         .unwrap()
         .clone();
-    let mut oracle = BridgeVideoDecoder::new(&info).unwrap();
+    let mut oracle = rpv_h264sw::Decoder::new(&info).unwrap();
     let mut expected = Vec::new();
     while let Some(packet) = demux.read_packet().unwrap() {
         if packet.stream == info.index {

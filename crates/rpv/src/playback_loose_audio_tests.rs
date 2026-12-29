@@ -26,7 +26,53 @@ fn tool(name: &str) -> std::ffi::OsString {
     } else {
         "RPV_FFPROBE"
     };
-    std::env::var_os(variable).unwrap_or_else(|| format!("/usr/bin/{name}").into())
+    std::env::var_os(variable).unwrap_or_else(|| {
+        if cfg!(windows) {
+            name.into()
+        } else {
+            format!("/usr/bin/{name}").into()
+        }
+    })
+}
+
+fn attached_picture_cli(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
+    let listing = probe(
+        path,
+        &[
+            "-select_streams",
+            "v",
+            "-show_entries",
+            "stream=index:stream_disposition=attached_pic",
+            "-of",
+            "csv=p=0",
+        ],
+    )?;
+    let Some(index) = listing.lines().find_map(|line| {
+        let (idx, flag) = line.trim().split_once(',')?;
+        (flag == "1").then_some(idx)
+    }) else {
+        return Ok(None);
+    };
+    let output = Command::new(tool("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-threads", "1", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            &format!("0:{index}"),
+            "-frames:v",
+            "1",
+            "-c",
+            "copy",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(Some(output.stdout))
 }
 
 struct Oracle(Child);
@@ -235,17 +281,13 @@ fn check(path: &Path) -> std::result::Result<Report, String> {
     }
 
     // Cover: the bytes FFmpeg exposes as the first attached picture.
-    let bridge = rpv_bridge::BridgeDemuxer::open(path).map_err(|e| e.to_string())?;
-    let theirs = bridge
-        .streams()
-        .iter()
-        .find_map(|s| bridge.attached_picture(s.index));
+    let theirs = attached_picture_cli(path)?;
     let ours = rpv_core::cover::choose(source.demux.attachments()).map(|a| a.data.as_ref());
-    if ours != theirs {
+    if ours != theirs.as_deref() {
         return fail(format!(
             "cover of {:?} bytes instead of {:?}",
             ours.map(<[u8]>::len),
-            theirs.map(<[u8]>::len)
+            theirs.as_deref().map(<[u8]>::len)
         ));
     }
     Ok(Report {
@@ -297,6 +339,7 @@ const FIXTURES: &[&str] = &[
 
 /// Raw ADTS, AC-3/E-AC-3 and DTS fixtures, surround included: FFmpeg's `-ac 2` downmix is
 /// not the player's, so these compare packets with FFmpeg's demuxer and parser instead.
+#[cfg(not(windows))]
 const RAW_ELEMENTARY: &[&str] = &[
     "adts-stereo-id3.aac",
     "adts-mono-22k.aac",
@@ -307,6 +350,7 @@ const RAW_ELEMENTARY: &[&str] = &[
 ];
 
 /// The same packet bytes as FFmpeg's raw demuxer, at the same times; returns the count.
+#[cfg(not(windows))]
 fn same_packets(path: &Path) -> std::result::Result<usize, String> {
     let source = crate::playback_source::open(path).map_err(|e| format!("open: {e}"))?;
     if source.backend != "native" {
@@ -372,7 +416,9 @@ fn same_packets(path: &Path) -> std::result::Result<usize, String> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "requires rpv-bridge (libav* not linked on Windows)")]
 fn raw_elementary_audio_packets_match_ffmpeg() {
+    #[cfg(not(windows))]
     for name in RAW_ELEMENTARY {
         let count = same_packets(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         eprintln!("{name}: {count} packets");
@@ -383,19 +429,24 @@ fn raw_elementary_audio_packets_match_ffmpeg() {
 #[test]
 #[ignore = "raw DTS/AC-3/ADTS files listed in RPV_RAW_AUDIO_LIST, read-only"]
 fn raw_elementary_audio_files_match_ffmpeg() {
-    let list = std::env::var("RPV_RAW_AUDIO_LIST").expect("RPV_RAW_AUDIO_LIST");
-    let list = std::fs::read_to_string(list).unwrap();
-    let mut different = Vec::new();
-    for line in list.lines().filter(|l| !l.trim().is_empty()) {
-        match same_packets(Path::new(line.trim())) {
-            Ok(count) => eprintln!("EQUAL {line}: {count} packets"),
-            Err(error) => {
-                eprintln!("DIFFERENT {line}: {error}");
-                different.push(line.to_owned());
+    #[cfg(windows)]
+    panic!("requires rpv-bridge (libav* not linked on Windows)");
+    #[cfg(not(windows))]
+    {
+        let list = std::env::var("RPV_RAW_AUDIO_LIST").expect("RPV_RAW_AUDIO_LIST");
+        let list = std::fs::read_to_string(list).unwrap();
+        let mut different = Vec::new();
+        for line in list.lines().filter(|l| !l.trim().is_empty()) {
+            match same_packets(Path::new(line.trim())) {
+                Ok(count) => eprintln!("EQUAL {line}: {count} packets"),
+                Err(error) => {
+                    eprintln!("DIFFERENT {line}: {error}");
+                    different.push(line.to_owned());
+                }
             }
         }
+        assert!(different.is_empty(), "{different:?}");
     }
-    assert!(different.is_empty(), "{different:?}");
 }
 
 #[test]

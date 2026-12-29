@@ -1,11 +1,390 @@
 //! CPU-only proofs through the exact video facade used by the media worker.
 use super::*;
-// The Windows bridge cannot hash frames. Use the player's equivalent
-// checksum for native decoder comparisons on that platform.
-#[cfg(not(windows))]
-use rpv_bridge::md5 as frame_md5;
-#[cfg(windows)]
 use rpv_core::md5::md5_hex as frame_md5;
+
+fn annex_b_start_codes(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut positions = Vec::new();
+    let mut at = 0usize;
+    while at + 3 <= data.len() {
+        if data[at] == 0 && data[at + 1] == 0 {
+            if data[at + 2] == 1 {
+                positions.push((at, 3));
+                at += 3;
+                continue;
+            }
+            if at + 4 <= data.len() && data[at + 2] == 0 && data[at + 3] == 1 {
+                positions.push((at, 4));
+                at += 4;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    positions
+}
+
+fn skip_h264_scaling_list(r: &mut rpv_core::bits::BitReader<'_>, size: usize) -> Option<()> {
+    let mut last = 8i32;
+    let mut next = 8i32;
+    for _ in 0..size {
+        if next != 0 {
+            let delta = r.se().ok()?;
+            next = (last + delta + 256) % 256;
+        }
+        last = if next == 0 { last } else { next };
+    }
+    Some(())
+}
+
+fn h264_sps_max_num_ref_frames(nal: &[u8]) -> Option<(u32, u32)> {
+    let rbsp = rpv_core::bits::unescape(nal.get(1..)?);
+    let mut r = rpv_core::bits::BitReader::new(&rbsp);
+    let profile_idc = r.u(8).ok()?;
+    let _constraint_and_reserved = r.u(8).ok()?;
+    let _level_idc = r.u(8).ok()?;
+    let sps_id = r.ue().ok()?;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = r.ue().ok()?;
+        if chroma_format_idc == 3 {
+            let _separate_colour_plane = r.flag().ok()?;
+        }
+        let _bit_depth_luma_minus8 = r.ue().ok()?;
+        let _bit_depth_chroma_minus8 = r.ue().ok()?;
+        let _qpprime_y_zero_transform_bypass = r.flag().ok()?;
+        if r.flag().ok()? {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if r.flag().ok()? {
+                    skip_h264_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    let _log2_max_frame_num_minus4 = r.ue().ok()?;
+    let pic_order_cnt_type = r.ue().ok()?;
+    if pic_order_cnt_type == 0 {
+        let _log2_max_pic_order_cnt_lsb_minus4 = r.ue().ok()?;
+    } else if pic_order_cnt_type == 1 {
+        let _delta_pic_order_always_zero = r.flag().ok()?;
+        let _offset_for_non_ref_pic = r.se().ok()?;
+        let _offset_for_top_to_bottom_field = r.se().ok()?;
+        let num_ref_frames_in_pic_order_cnt_cycle = r.ue().ok()?;
+        for _ in 0..num_ref_frames_in_pic_order_cnt_cycle {
+            let _ = r.se().ok()?;
+        }
+    }
+    let max_num_ref_frames = r.ue().ok()?;
+    Some((sps_id, max_num_ref_frames))
+}
+
+fn h264_pps_ref_count0(nal: &[u8]) -> Option<(u32, u32, u32)> {
+    let rbsp = rpv_core::bits::unescape(nal.get(1..)?);
+    let mut r = rpv_core::bits::BitReader::new(&rbsp);
+    let pps_id = r.ue().ok()?;
+    let sps_id = r.ue().ok()?;
+    let _entropy_coding_mode = r.flag().ok()?;
+    let _bottom_field_pic_order_in_frame_present = r.flag().ok()?;
+    let num_slice_groups_minus1 = r.ue().ok()?;
+    if num_slice_groups_minus1 > 0 {
+        let map_type = r.ue().ok()?;
+        match map_type {
+            0 => {
+                for _ in 0..=num_slice_groups_minus1 {
+                    let _ = r.ue().ok()?;
+                }
+            }
+            2 => {
+                for _ in 0..num_slice_groups_minus1 {
+                    let _ = r.ue().ok()?;
+                    let _ = r.ue().ok()?;
+                }
+            }
+            3..=5 => {
+                let _ = r.flag().ok()?;
+                let _ = r.ue().ok()?;
+            }
+            6 => {
+                let pic_size_in_map_units_minus1 = r.ue().ok()?;
+                let bits = 32 - num_slice_groups_minus1.leading_zeros();
+                for _ in 0..=pic_size_in_map_units_minus1 {
+                    let _ = r.u(bits).ok()?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let num_ref_idx_l0_default_active_minus1 = r.ue().ok()?;
+    Some((pps_id, sps_id, num_ref_idx_l0_default_active_minus1 + 1))
+}
+
+fn h264_nal_is_keyframe(
+    nal: &[u8],
+    sps_refs: &std::collections::HashMap<u32, u32>,
+    pps_refs: &std::collections::HashMap<u32, (u32, u32)>,
+) -> bool {
+    if nal.is_empty() {
+        return false;
+    }
+    let kind = nal[0] & 0x1f;
+    if kind == 5 {
+        return true;
+    }
+    if kind != 1 || nal.len() < 2 {
+        return false;
+    }
+    let rbsp = rpv_core::bits::unescape(&nal[1..]);
+    let mut r = rpv_core::bits::BitReader::new(&rbsp);
+    if r.ue().is_err() {
+        return false;
+    }
+    let Ok(slice_type) = r.ue() else {
+        return false;
+    };
+    if slice_type % 5 != 2 {
+        return false;
+    }
+    // Mirror FFmpeg's h264_parser.c heuristic for non-IDR I-slices: only treat
+    // them as keyframes when SPS max_num_ref_frames <= 1 and PPS ref_count[0] <= 1.
+    let Ok(pps_id) = r.ue() else {
+        return false;
+    };
+    let Some(&(sps_id, ref_count0)) = pps_refs.get(&pps_id) else {
+        return false;
+    };
+    let Some(&ref_frame_count) = sps_refs.get(&sps_id) else {
+        return false;
+    };
+    ref_frame_count <= 1 && ref_count0 <= 1
+}
+
+fn raw_annex_b_inputs(path: &Path, hevc: bool) -> (StreamInfo, Vec<Packet>) {
+    let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let positions = annex_b_start_codes(&data);
+    let mut cuts = Vec::new();
+    let mut has_vcl = false;
+    let mut candidate: Option<usize> = None;
+    let mut nal_ranges = Vec::with_capacity(positions.len());
+
+    for (i, &(start, code)) in positions.iter().enumerate() {
+        let header = start + code;
+        if header >= data.len() {
+            break;
+        }
+        let end = positions
+            .get(i + 1)
+            .map(|&(pos, _)| pos)
+            .unwrap_or(data.len());
+        let kind = if hevc {
+            (data[header] >> 1) & 0x3f
+        } else {
+            data[header] & 0x1f
+        };
+        let vcl = if hevc {
+            kind < 32
+        } else {
+            (1..=5).contains(&kind)
+        };
+        let first_slice = if vcl {
+            if hevc {
+                header + 2 < end && (data[header + 2] >> 7) & 1 == 1
+            } else {
+                header + 1 < end && (data[header + 1] >> 7) & 1 == 1
+            }
+        } else {
+            false
+        };
+        nal_ranges.push((start, header, end, kind, vcl));
+
+        if kind == if hevc { 35 } else { 9 } {
+            let cut = candidate.take().unwrap_or(start);
+            if cut > 0 && cuts.last().copied() != Some(cut) {
+                cuts.push(cut);
+            }
+            has_vcl = false;
+            continue;
+        }
+        if vcl {
+            if first_slice {
+                if has_vcl {
+                    let cut = candidate.take().unwrap_or(start);
+                    if cut > 0 && cuts.last().copied() != Some(cut) {
+                        cuts.push(cut);
+                    }
+                }
+                has_vcl = true;
+            } else {
+                has_vcl = true;
+            }
+        } else if has_vcl
+            && candidate.is_none()
+            && if hevc {
+                matches!(kind, 32..=34 | 39 | 41..=44 | 48..=55)
+            } else {
+                matches!(kind, 6..=8 | 13..=15)
+            }
+        {
+            candidate = Some(start);
+        }
+    }
+
+    let first_start = nal_ranges.first().map(|&(s, _, _, _, _)| s).unwrap_or(0);
+    let mut packets = Vec::new();
+    let mut sps_refs = std::collections::HashMap::new();
+    let mut pps_refs = std::collections::HashMap::new();
+    let mut au_start = first_start;
+    cuts.push(data.len());
+    for cut in cuts {
+        if cut <= au_start {
+            continue;
+        }
+        let mut keyframe = false;
+        for &(s, h, e, kind, _) in &nal_ranges {
+            if s < au_start || s >= cut {
+                continue;
+            }
+            if hevc {
+                if (16..=21).contains(&kind) {
+                    keyframe = true;
+                }
+            } else {
+                match kind {
+                    7 => {
+                        if let Some((sps_id, refs)) = h264_sps_max_num_ref_frames(&data[h..e]) {
+                            sps_refs.insert(sps_id, refs);
+                        }
+                    }
+                    8 => {
+                        if let Some((pps_id, sps_id, ref0)) = h264_pps_ref_count0(&data[h..e]) {
+                            pps_refs.insert(pps_id, (sps_id, ref0));
+                        }
+                    }
+                    1 | 5 if h264_nal_is_keyframe(&data[h..e], &sps_refs, &pps_refs) => {
+                        keyframe = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        packets.push(Packet {
+            stream: 0,
+            pts: None,
+            dts: None,
+            duration: None,
+            keyframe,
+            data: data[au_start..cut].to_vec(),
+        });
+        au_start = cut;
+    }
+
+    let info = StreamInfo {
+        index: 0,
+        kind: StreamKind::Video,
+        codec: if hevc { Codec::Hevc } else { Codec::H264 },
+        time_base: Rational { num: 1, den: 25 },
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        channels: 0,
+        extradata: Vec::new(),
+        language: None,
+        title: None,
+        default: false,
+        forced: false,
+    };
+    (info, packets)
+}
+
+fn raw_ivf_inputs(path: &Path) -> (StreamInfo, Vec<Packet>) {
+    let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert!(
+        data.len() >= 32 && &data[..4] == b"DKIF",
+        "{}",
+        path.display()
+    );
+    let fourcc = &data[8..12];
+    let codec = match fourcc {
+        b"VP80" => Codec::Vp8,
+        b"VP90" => Codec::Vp9,
+        b"AV01" => Codec::Av1,
+        other => panic!("{}: unsupported IVF fourcc {other:?}", path.display()),
+    };
+    let width = u16::from_le_bytes([data[12], data[13]]) as u32;
+    let height = u16::from_le_bytes([data[14], data[15]]) as u32;
+    let rate_num = i64::from(u32::from_le_bytes([data[16], data[17], data[18], data[19]]));
+    let rate_den = i64::from(u32::from_le_bytes([data[20], data[21], data[22], data[23]]));
+    let mut at = 32usize;
+    let mut packets = Vec::new();
+    while at + 12 <= data.len() {
+        let size = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let pts = u64::from_le_bytes(data[at + 4..at + 12].try_into().unwrap()) as i64;
+        at += 12;
+        if size == 0 || at + size > data.len() {
+            break;
+        }
+        let payload = &data[at..at + size];
+        let keyframe = match &codec {
+            Codec::Vp8 => payload[0] & 1 == 0,
+            Codec::Vp9 => {
+                let b = payload[0];
+                if (b >> 6) == 2 {
+                    let profile = ((b >> 4) & 1) | (((b >> 5) & 1) << 1);
+                    if profile == 3 {
+                        (b & 0x04) == 0 && (b & 0x02) == 0
+                    } else {
+                        (b & 0x08) == 0 && (b & 0x04) == 0
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => packets.is_empty(),
+        };
+        packets.push(Packet {
+            stream: 0,
+            pts: Some(pts),
+            dts: Some(pts),
+            duration: None,
+            keyframe,
+            data: payload.to_vec(),
+        });
+        at += size;
+    }
+    let info = StreamInfo {
+        index: 0,
+        kind: StreamKind::Video,
+        codec,
+        time_base: Rational {
+            num: rate_den.max(1),
+            den: rate_num.max(1),
+        },
+        width,
+        height,
+        sample_rate: 0,
+        channels: 0,
+        extradata: Vec::new(),
+        language: None,
+        title: None,
+        default: false,
+        forced: false,
+    };
+    (info, packets)
+}
+
+fn raw_video_inputs(path: &Path) -> Option<(StreamInfo, Vec<Packet>)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match ext.as_str() {
+        "ivf" => Some(raw_ivf_inputs(path)),
+        "h264" | "264" | "jsv" => Some(raw_annex_b_inputs(path, false)),
+        "hevc" => Some(raw_annex_b_inputs(path, true)),
+        _ => None,
+    }
+}
 
 pub(super) fn inputs(relative: &str) -> (StreamInfo, Vec<Packet>) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -14,10 +393,27 @@ pub(super) fn inputs(relative: &str) -> (StreamInfo, Vec<Packet>) {
     inputs_path(&path)
 }
 fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
-    // Raw elementary video has no native demuxer; FFmpeg's only carries the packets here.
+    // Raw elementary video has no native demuxer; use pure-Rust test readers for
+    // IVF/H.264/HEVC on all platforms and fall back to the bridge for legacy raw formats.
     let mut demux = match crate::playback_source::open(path) {
         Ok(source) => source.demux,
-        Err(Error::Unsupported(_)) => Box::new(rpv_bridge::BridgeDemuxer::open(path).unwrap()),
+        Err(Error::Unsupported(_)) => {
+            if let Some(raw) = raw_video_inputs(path) {
+                assert!(!raw.1.is_empty(), "{}", path.display());
+                return raw;
+            }
+            #[cfg(not(windows))]
+            {
+                Box::new(rpv_bridge::BridgeDemuxer::open(path).unwrap())
+            }
+            #[cfg(windows)]
+            {
+                panic!(
+                    "{}: unsupported raw stream without rpv-bridge on Windows",
+                    path.display()
+                );
+            }
+        }
         Err(error) => panic!("{}: {error}", path.display()),
     };
     let info = demux
@@ -41,8 +437,9 @@ fn inputs_path(path: &Path) -> (StreamInfo, Vec<Packet>) {
     assert!(!packets.is_empty(), "{}", path.display());
     (info, packets)
 }
-pub(super) fn fixtures() -> [&'static str; 25] {
-    [
+#[cfg(not(windows))]
+pub(super) fn fixtures() -> &'static [&'static str] {
+    &[
         "rpv-vp8/tests/data/tiny.ivf",
         "rpv-mpeg2v/tests/data/syn.m2v",
         "rpv-mpeg2v/tests/data/tiny.m1v",
@@ -75,6 +472,95 @@ pub(super) fn fixtures() -> [&'static str; 25] {
         // MS-MPEG-4 v3 with the DivX ;-) 3.11 fourcc and MP3 audio.
         "rpv-mpeg4v/tests/data/msmpeg4/v3-div3-mp3.avi",
     ]
+}
+
+#[cfg(windows)]
+pub(super) fn fixtures() -> &'static [&'static str] {
+    &[
+        "rpv-vp8/tests/data/tiny.ivf",
+        "rpv-mpeg4v/tests/data/tiny.avi",
+        "rpv-theora/tests/data/tiny.ogv",
+        "rpv-prores/tests/data/prores-422.mov",
+        "rpv-prores/tests/data/prores-4444.mov",
+        "rpv-dnxhd/tests/data/dnxhr-hqx.mov",
+        "rpv-vp9sw/tests/data/tiny.webm",
+        "rpv-vc1/tests/data/field-480i.mkv",
+        // HEVC: Annex-B with B reordering (8 bit), TS (8 bit), MKV hvcC (10 bit).
+        "rpv-hevcsw/tests/data/tiny.hevc",
+        "../test-data/ts-hevc-ac3.ts",
+        "../test-data/hevc.mkv",
+        "rpv-av1sw/tests/data/tiny.ivf",
+        // H.264: Hi10p 4:2:0 with weighted prediction, 8 bit with B
+        // reordering, 4:2:2 and 4:4:4 10 bit (Annex B), 4:4:4 lossless
+        // (transform bypass), MKV avcC 8 bit.
+        "rpv-h264sw/tests/data/hi10-weighted-fade.h264",
+        "rpv-h264sw/tests/data/synth-high8-cabac.h264",
+        "rpv-h264sw/tests/data/yuv422p10le-cabac.h264",
+        "rpv-h264sw/tests/data/yuv444p10le-cavlc-tools.h264",
+        "rpv-h264sw/tests/data/yuv444p-cabac-lossless.h264",
+        "../test-data/h264.mkv",
+        // MS-MPEG-4 v3 with the DivX ;-) 3.11 fourcc and MP3 audio.
+        "rpv-mpeg4v/tests/data/msmpeg4/v3-div3-mp3.avi",
+    ]
+}
+
+#[cfg(not(windows))]
+#[test]
+fn raw_video_readers_match_bridge_demuxer() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for rel in [
+        "rpv-vp8/tests/data/tiny.ivf",
+        "rpv-av1sw/tests/data/tiny.ivf",
+        "rpv-hevcsw/tests/data/tiny.hevc",
+        "rpv-h264sw/tests/data/hi10-weighted-fade.h264",
+        "rpv-h264sw/tests/data/synth-high8-cabac.h264",
+        "rpv-h264sw/tests/data/yuv422p10le-cabac.h264",
+        "rpv-h264sw/tests/data/yuv444p10le-cavlc-tools.h264",
+        "rpv-h264sw/tests/data/yuv444p-cabac-lossless.h264",
+        "../test-data/conformance/h264/fate/BA1_Sony_D.jsv",
+        "../test-data/conformance/h264/fate/BA_MW_D.264",
+        "../test-data/conformance/h264/fate/CABA1_Sony_D.jsv",
+        "../test-data/conformance/h264/fate/FRext/HPCV_BRCM_A.264",
+        "../test-data/conformance/h264/fate/MIDR_MW_D.264",
+    ] {
+        let path = manifest_dir.join(rel);
+        let (raw_info, raw_packets) = raw_video_inputs(&path).expect(rel);
+        let mut bridge = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let b_info = bridge
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut b_packets = Vec::new();
+        while let Some(pkt) = bridge.read_packet().unwrap() {
+            if pkt.stream == b_info.index {
+                b_packets.push(pkt);
+            }
+        }
+        assert_eq!(raw_info.codec, b_info.codec, "{rel}: codec");
+        assert_eq!(raw_packets.len(), b_packets.len(), "{rel}: packet count");
+        for (i, (a, b)) in raw_packets.iter().zip(&b_packets).enumerate() {
+            assert_eq!(a.data, b.data, "{rel}: packet {i} bytes");
+            assert_eq!(a.keyframe, b.keyframe, "{rel}: packet {i} keyframe");
+            assert_eq!(a.pts, b.pts, "{rel}: packet {i} pts");
+        }
+    }
+
+    // FM1_BT_B.h264 uses FMO slice groups; FFmpeg's h264_parser reports
+    // "non-existing PPS referenced" and splits it into 582 fragments.
+    let fm1_path = manifest_dir.join("../test-data/conformance/h264/fate/FM1_BT_B.h264");
+    let fm1_bytes = std::fs::read(&fm1_path).unwrap();
+    let first_start = annex_b_start_codes(&fm1_bytes)[0].0;
+    let (fm1_info, fm1_packets) = raw_video_inputs(&fm1_path).unwrap();
+    assert_eq!(fm1_info.codec, Codec::H264);
+    assert_eq!(fm1_packets.len(), 400);
+    assert!(fm1_packets.iter().all(|p| !p.data.is_empty()));
+    let joined: Vec<u8> = fm1_packets
+        .iter()
+        .flat_map(|p| p.data.iter().copied())
+        .collect();
+    assert_eq!(joined, fm1_bytes[first_start..]);
 }
 const AV1: &str = "rpv-av1sw/tests/data/tiny.ivf";
 const H264: &str = "rpv-h264sw/tests/data/synth-high10-cabac.h264";
@@ -552,6 +1038,7 @@ fn decoded_replay_output_is_bounded_and_recovers_at_the_next_key() {
     assert_eq!(video.receive().unwrap().unwrap().pts(), 1000);
 }
 
+#[cfg(not(windows))]
 #[test]
 #[ignore = "external: pinned interlaced VC-1 decodes natively, equal to the bridge"]
 fn interlaced_vc1_decodes_natively_equal_to_the_bridge() {
@@ -928,6 +1415,7 @@ fn hevc_conformance_through_the_player_equals_ffmpeg_framemd5() {
 
 /// Decode speed of a real file through the CPU facade, for the first
 /// `RPV_HEVC_PERF_SECONDS` of video. Reports, never asserts real time.
+#[cfg(not(windows))]
 #[test]
 #[ignore = "external: set RPV_HEVC_PERF_FILE (and optionally RPV_HEVC_PERF_SECONDS)"]
 fn hevc_cpu_decode_speed_of_a_real_file() {
@@ -1563,48 +2051,52 @@ fn corrupt_packet_mid_gop_is_not_decoded_again() {
 /// bridge's best-effort timestamp, the dts of the access unit decoded when
 /// FFmpeg outputs it, which stays in display order with B-frames too.
 #[test]
+#[cfg_attr(windows, ignore = "requires rpv-bridge (libav* not linked on Windows)")]
 fn pictures_without_pts_take_the_bridges_timestamps() {
-    for (name, codec) in [
-        ("gen-h264-mp3vbr.avi", "H.264"),
-        ("h5-review/h264-bframes.avi", "H.264 B-frames"),
-        ("h5-review/hevc-g20.avi", "HEVC B-frames"),
-        // No VUI reorder hint: the delay is the reorder seen, not the DPB size.
-        ("h5-review/ba-novui.avi", "H.264 without VUI"),
-    ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data")
-            .join(name);
-        let (result, backend, got) = media_worker_records(&path);
-        result.unwrap();
-        assert_eq!(backend, "native", "{codec}");
-        let (info, packets) = inputs_path(&path);
-        assert!(packets.iter().all(|p| p.pts.is_none() && p.dts.is_some()));
-        let want = bridge_player(&info, &packets);
-        assert_eq!(got.len(), want.len(), "{codec}");
-        // The bridge drains its last pictures without a timestamp (0); they
-        // continue the decoded spacing here instead.
-        let tail = want.iter().rev().take_while(|r| r.0 == 0).count();
-        let shown = want.len() - tail;
-        assert!(shown > 1, "{codec}");
-        assert_eq!(got[..shown], want[..shown], "{codec}");
-        for (g, w) in got[shown..].iter().zip(&want[shown..]) {
-            assert_eq!(
-                (g.1, g.2, &g.3, g.4, &g.5),
-                (w.1, w.2, &w.3, w.4, &w.5),
-                "{codec}"
-            );
+    #[cfg(not(windows))]
+    {
+        for (name, codec) in [
+            ("gen-h264-mp3vbr.avi", "H.264"),
+            ("h5-review/h264-bframes.avi", "H.264 B-frames"),
+            ("h5-review/hevc-g20.avi", "HEVC B-frames"),
+            // No VUI reorder hint: the delay is the reorder seen, not the DPB size.
+            ("h5-review/ba-novui.avi", "H.264 without VUI"),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-data")
+                .join(name);
+            let (result, backend, got) = media_worker_records(&path);
+            result.unwrap();
+            assert_eq!(backend, "native", "{codec}");
+            let (info, packets) = inputs_path(&path);
+            assert!(packets.iter().all(|p| p.pts.is_none() && p.dts.is_some()));
+            let want = bridge_player(&info, &packets);
+            assert_eq!(got.len(), want.len(), "{codec}");
+            // The bridge drains its last pictures without a timestamp (0); they
+            // continue the decoded spacing here instead.
+            let tail = want.iter().rev().take_while(|r| r.0 == 0).count();
+            let shown = want.len() - tail;
+            assert!(shown > 1, "{codec}");
+            assert_eq!(got[..shown], want[..shown], "{codec}");
+            for (g, w) in got[shown..].iter().zip(&want[shown..]) {
+                assert_eq!(
+                    (g.1, g.2, &g.3, g.4, &g.5),
+                    (w.1, w.2, &w.3, w.4, &w.5),
+                    "{codec}"
+                );
+            }
+            assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{codec}");
         }
-        assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{codec}");
+        let (info, mut packets) = inputs("../test-data/ts-h264-aac.ts");
+        for p in packets.iter_mut().skip(1).step_by(2) {
+            p.pts = None;
+            p.dts = None;
+        }
+        let mut video = Video::new(&info, None).unwrap();
+        let got = tolerant_records(&mut video, &packets);
+        assert_eq!(video.backend(), "native");
+        assert_eq!(got, bridge_player(&info, &packets), "TS");
     }
-    let (info, mut packets) = inputs("../test-data/ts-h264-aac.ts");
-    for p in packets.iter_mut().skip(1).step_by(2) {
-        p.pts = None;
-        p.dts = None;
-    }
-    let mut video = Video::new(&info, None).unwrap();
-    let got = tolerant_records(&mut video, &packets);
-    assert_eq!(video.backend(), "native");
-    assert_eq!(got, bridge_player(&info, &packets), "TS");
 }
 
 /// Frames of one GOP in `records`, by the timestamps of its first packet
@@ -1695,6 +2187,7 @@ fn with_pts(packet: &Packet, pts: i64) -> Packet {
 
 /// What the player showed before rpv-h264sw: the facade on the bridge,
 /// skipping packets the bridge reports as corrupt like the media worker.
+#[cfg(any(feature = "ffmpeg", not(windows)))]
 fn bridge_player(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
     let mut video = Video::new(info, None).unwrap();
     video.inner = super::Decoder::Cpu(super::Software::oracle(info).unwrap());
@@ -1703,6 +2196,7 @@ fn bridge_player(info: &StreamInfo, packets: &[Packet]) -> Vec<Record> {
 
 /// Pictures of `path` through the player's media worker until EOF, and the
 /// backend that decoded them.
+#[cfg(any(feature = "ffmpeg", not(windows)))]
 fn media_worker_records(path: &Path) -> (Result<()>, &'static str, Vec<Record>) {
     let mut media = crate::playback::Decoder::open(path).unwrap();
     let mut got = Vec::new();
@@ -1739,6 +2233,7 @@ fn media_worker_records(path: &Path) -> (Result<()>, &'static str, Vec<Record>) 
 /// refused there. `RPV_H264SW_YAMATO=<chunk index>` adds a real Hi10p
 /// episode chunk, compared with the complete FFmpeg framemd5 of the episode
 /// (segments under `RPV_H264SW_YAMATO_DIR`, default this checkout's target).
+#[cfg(not(windows))]
 #[test]
 #[ignore = "external: pinned H.264 corpus, Yamato chunks and /usr/bin/ffmpeg oracles"]
 fn h264_vectors_through_the_media_worker_equal_the_crate_or_the_bridge() {
@@ -1874,6 +2369,7 @@ fn h264_unsupported_picture_reported_on_the_next_keyframe_is_replayed() {
 
 /// Records after a seek: `packets[..cut]` played, a flush, then
 /// `packets[from..]` to the end.
+#[cfg(not(windows))]
 fn seek_records(video: &mut Video, packets: &[Packet], cut: usize, from: usize) -> Vec<Record> {
     let mut got = Vec::new();
     for packet in &packets[..cut] {
@@ -1898,6 +2394,7 @@ fn seek_records(video: &mut Video, packets: &[Packet], cut: usize, from: usize) 
 }
 
 /// Whether an Annex B packet carries an IDR slice.
+#[cfg(not(windows))]
 fn has_idr(data: &[u8]) -> bool {
     data.windows(4)
         .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x9f == 5)
@@ -1908,7 +2405,9 @@ fn has_idr(data: &[u8]) -> bool {
 /// instead of showing nothing until the next IDR (or the end, when the
 /// stream has no other).
 #[test]
+#[cfg_attr(windows, ignore = "requires rpv-bridge (libav* not linked on Windows)")]
 fn h264_seek_to_a_non_idr_keyframe_resumes_like_the_bridge() {
+    #[cfg(not(windows))]
     for name in [
         "BA1_Sony_D.jsv",
         "CABA1_Sony_D.jsv",

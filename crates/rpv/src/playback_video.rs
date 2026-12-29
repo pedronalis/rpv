@@ -3,7 +3,7 @@ use super::*;
 #[path = "playback_video_cpu.rs"]
 mod cpu;
 use cpu::Software;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "ffmpeg", not(windows))))]
 use rpv_bridge::BridgeVideoDecoder;
 const REPLAY_LIMIT: usize = 64 * 1024 * 1024;
 

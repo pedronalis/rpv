@@ -234,17 +234,20 @@ fn assert_cover(frame: &Frame, file: &str) {
         );
     }
     // The FFmpeg bridge, which decoded covers before, gives the same picture within rounding.
-    let bridge = rpv_bridge::decode_picture(&cover_png(), Still::MAX_SIDE).unwrap();
-    for (plane, expected) in planes.iter().zip(&bridge.planes) {
-        let worst = plane
-            .iter()
-            .zip(&expected.data)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max();
-        assert!(
-            worst <= Some(1),
-            "{file}: {worst:?} from the bridge picture"
-        );
+    #[cfg(not(windows))]
+    {
+        let bridge = rpv_bridge::decode_picture(&cover_png(), Still::MAX_SIDE).unwrap();
+        for (plane, expected) in planes.iter().zip(&bridge.planes) {
+            let worst = plane
+                .iter()
+                .zip(&expected.data)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            assert!(
+                worst <= Some(1),
+                "{file}: {worst:?} from the bridge picture"
+            );
+        }
     }
     for (corner, (x, y)) in [(8, 8), (24, 8), (8, 24), (24, 24)].into_iter().enumerate() {
         for (component, plane) in planes.iter().enumerate() {
@@ -370,27 +373,39 @@ fn an_undecodable_cover_falls_back_to_black() {
 
 #[test]
 fn a_video_with_a_cover_still_plays_its_real_video() {
-    for (file, bridge) in [
+    #[cfg(not(windows))]
+    let cases = [
         ("tests/fixtures/audio-only/video-cover.mkv", false),
         ("tests/fixtures/audio-only/video-cover.mp4", false),
         ("tests/fixtures/audio-only/video-cover.mkv", true),
         ("tests/fixtures/audio-only/video-cover.mp4", true),
-    ] {
+    ];
+    #[cfg(windows)]
+    let cases = [
+        ("tests/fixtures/audio-only/video-cover.mkv", false),
+        ("tests/fixtures/audio-only/video-cover.mp4", false),
+    ];
+    for (file, bridge) in cases {
         let file = path(file);
         let source = if bridge {
-            let demux = rpv_bridge::BridgeDemuxer::open(&file).unwrap();
-            let cover = demux
-                .streams()
-                .iter()
-                .find(|s| demux.attached_picture(s.index).is_some())
-                .expect("FFmpeg exposes the cover as an attached picture");
-            assert_eq!(cover.kind, StreamKind::Video);
-            assert_eq!(demux.attached_picture(cover.index).unwrap(), cover_png());
-            crate::playback_source::Source {
-                demux: Box::new(demux),
-                matroska: false,
-                backend: "ffmpeg",
+            #[cfg(not(windows))]
+            {
+                let demux = rpv_bridge::BridgeDemuxer::open(&file).unwrap();
+                let cover = demux
+                    .streams()
+                    .iter()
+                    .find(|s| demux.attached_picture(s.index).is_some())
+                    .expect("FFmpeg exposes the cover as an attached picture");
+                assert_eq!(cover.kind, StreamKind::Video);
+                assert_eq!(demux.attached_picture(cover.index).unwrap(), cover_png());
+                crate::playback_source::Source {
+                    demux: Box::new(demux),
+                    matroska: false,
+                    backend: "ffmpeg",
+                }
             }
+            #[cfg(windows)]
+            unreachable!("bridge cases are excluded on Windows")
         } else {
             crate::playback_source::open(&file).unwrap()
         };
@@ -415,6 +430,7 @@ fn a_video_with_a_cover_still_plays_its_real_video() {
 
 #[test]
 fn bridge_marks_attached_pictures_and_native_demuxers_keep_covers_out_of_the_catalog() {
+    #[cfg(not(windows))]
     for file in ["cover.mp3", "cover.flac"] {
         let demux =
             rpv_bridge::BridgeDemuxer::open(&path("tests/fixtures/audio-only").join(file)).unwrap();
@@ -548,6 +564,7 @@ impl Demuxer for Undated {
 /// plus every sample and every forward jump between frames: WMA Voice stamps a superframe
 /// that spills into the next packet with that packet's time), the samples per channel it
 /// produced, the sample rate and the time base tick.
+#[cfg(not(windows))]
 fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
     let mut demux = rpv_bridge::BridgeDemuxer::open(file).unwrap();
     let info = demux
@@ -589,13 +606,99 @@ fn ffmpeg_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
     (end, samples, info.sample_rate, tick)
 }
 
+/// Pinned `(end_secs, samples, sample_rate, tick)` values from `ffmpeg_audio_extent`
+/// on Linux, used on Windows where `rpv-bridge` is not linked.
+#[cfg_attr(not(windows), allow(dead_code))]
+type AudioExtent = (f64, usize, u32, f64);
+
+const GOLDEN_AUDIO_EXTENTS: &[(&str, AudioExtent)] = &[
+    ("wb-vbr.spx", (2.9910625, 48_000, 16_000, 6.25e-5)),
+    (
+        "pro-48k-7.1.wma",
+        (0.9813333333333333, 47_104, 48_000, 0.001),
+    ),
+    (
+        "lossless-44k-16bit.wma",
+        (0.7422789115646258, 24_576, 44_100, 0.001),
+    ),
+    (
+        "voice-8k-cbr-7k.wma",
+        (4.079999999999999, 32_160, 8_000, 0.001),
+    ),
+    (
+        "main-5.1.m4a",
+        (0.5108390022675737, 22_528, 44_100, 2.2675736961451248e-5),
+    ),
+    (
+        "er-ld-5.1.m4a",
+        (0.5108390022675737, 22_528, 44_100, 2.2675736961451248e-5),
+    ),
+    (
+        "v1-44k-stereo-64k.wma",
+        (1.578077097505669, 65_536, 44_100, 0.001),
+    ),
+    (
+        "adpcm-ima.wav",
+        (0.16031746031746033, 3_535, 22_050, 4.5351473922902495e-5),
+    ),
+    (
+        "mp1.mp1",
+        (0.06965986394557823, 3_072, 44_100, 7.086167800453515e-8),
+    ),
+    ("amr-wb.awb", (6.0, 96_000, 16_000, 6.25e-5)),
+    (
+        "wavpack-dsd.wv",
+        (0.02, 7_056, 352_800, 2.834467120181406e-6),
+    ),
+    (
+        "aac-ssr",
+        (0.13931972789115646, 6_144, 44_100, 3.543083900226757e-8),
+    ),
+];
+
+#[cfg(windows)]
+fn golden_audio_extent(file: &Path) -> (f64, usize, u32, f64) {
+    let raw = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| panic!("non-UTF-8 fixture name: {}", file.display()));
+    let key = if raw.starts_with("rpv-ssr-") && raw.ends_with(".aac") {
+        "aac-ssr"
+    } else {
+        raw
+    };
+    GOLDEN_AUDIO_EXTENTS
+        .iter()
+        .find(|&&(name, _)| name == key)
+        .map(|&(_, extent)| extent)
+        .unwrap_or_else(|| panic!("missing golden audio extent for {key}"))
+}
+
+fn write_aac_ssr_fixture(tag: &str) -> std::path::PathBuf {
+    let mut data = std::fs::read(path("../rpv-aac/tests/data/mono.aac")).unwrap();
+    let mut pos = 0;
+    while pos + 7 <= data.len() {
+        assert_eq!(data[pos], 0xff, "ADTS sync");
+        data[pos + 2] = (data[pos + 2] & 0x3f) | (2 << 6);
+        pos += (usize::from(data[pos + 3] & 3) << 11)
+            | (usize::from(data[pos + 4]) << 3)
+            | usize::from(data[pos + 5] >> 5);
+    }
+    let file = std::env::temp_dir().join(format!("rpv-ssr-{tag}-{}.aac", std::process::id()));
+    std::fs::write(&file, &data).unwrap();
+    file
+}
+
 /// Plays `file` through the media worker with the container duration hidden (`placeholder`
 /// stands in for the demuxer while it is wrapped) on the native decoder, and checks that
 /// the audio it decoded ends where FFmpeg's decode of the same file does, to half a sample
 /// or one time base tick.
 /// Returns FFmpeg's samples per channel.
 fn plays_to_ffmpegs_end_natively(file: &Path, placeholder: Box<dyn Demuxer>) -> usize {
+    #[cfg(not(windows))]
     let (expected, samples, rate, tick) = ffmpeg_audio_extent(file);
+    #[cfg(windows)]
+    let (expected, samples, rate, tick) = golden_audio_extent(file);
     let mut media = Decoder::open(file).unwrap();
     assert_eq!(media.audio_decoder.as_ref().unwrap().backend(), "native");
     // Wrap the demuxer the decoder already reads from; the placeholder is never read.
@@ -678,19 +781,66 @@ fn later_decoders_play_to_their_end_natively_in_the_media_worker() {
 /// FFmpeg skips the gain control data, and the media worker plays it natively to the same end.
 #[test]
 fn aac_ssr_plays_to_its_end_natively_in_the_media_worker() {
-    let mut data = std::fs::read(path("../rpv-aac/tests/data/mono.aac")).unwrap();
-    let mut pos = 0;
-    while pos + 7 <= data.len() {
-        assert_eq!(data[pos], 0xff, "ADTS sync");
-        data[pos + 2] = (data[pos + 2] & 0x3f) | (2 << 6);
-        pos += (usize::from(data[pos + 3] & 3) << 11)
-            | (usize::from(data[pos + 4]) << 3)
-            | usize::from(data[pos + 5] >> 5);
-    }
-    let file = std::env::temp_dir().join(format!("rpv-ssr-{}.aac", std::process::id()));
-    std::fs::write(&file, &data).unwrap();
+    let file = write_aac_ssr_fixture("worker");
     let placeholder = crate::playback_source::open(&file).unwrap().demux;
     let samples = plays_to_ffmpegs_end_natively(&file, placeholder);
     std::fs::remove_file(&file).unwrap();
     assert!(samples > 0, "FFmpeg decodes nothing");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn golden_audio_extents_match_ffmpeg_bridge() {
+    let ssr = write_aac_ssr_fixture("audit");
+    let cases = [
+        ("wb-vbr.spx", path("../rpv-speex/tests/data/wb-vbr.spx")),
+        (
+            "pro-48k-7.1.wma",
+            path("../rpv-wma/tests/data/pro-48k-7.1.wma"),
+        ),
+        (
+            "lossless-44k-16bit.wma",
+            path("../rpv-wma/tests/data/lossless-44k-16bit.wma"),
+        ),
+        (
+            "voice-8k-cbr-7k.wma",
+            path("../rpv-wma/tests/data/voice-8k-cbr-7k.wma"),
+        ),
+        (
+            "main-5.1.m4a",
+            path("../rpv-aac/tests/data/family/main-5.1.m4a"),
+        ),
+        (
+            "er-ld-5.1.m4a",
+            path("../rpv-aac/tests/data/family/er-ld-5.1.m4a"),
+        ),
+        (
+            "v1-44k-stereo-64k.wma",
+            path("../rpv-wma/tests/data/v1-44k-stereo-64k.wma"),
+        ),
+        ("adpcm-ima.wav", path("tests/fixtures/audio/adpcm-ima.wav")),
+        ("mp1.mp1", path("tests/fixtures/audio/mp1.mp1")),
+        ("amr-wb.awb", path("tests/fixtures/audio/amr-wb.awb")),
+        (
+            "wavpack-dsd.wv",
+            path("tests/fixtures/audio/wavpack-dsd.wv"),
+        ),
+        ("aac-ssr", ssr.clone()),
+    ];
+    assert_eq!(cases.len(), GOLDEN_AUDIO_EXTENTS.len());
+    for (key, file) in cases {
+        let &(_, (g_end, g_samples, g_rate, g_tick)) = GOLDEN_AUDIO_EXTENTS
+            .iter()
+            .find(|&&(name, _)| name == key)
+            .unwrap_or_else(|| panic!("missing golden entry for {key}"));
+        let (end, samples, rate, tick) = ffmpeg_audio_extent(&file);
+        assert_eq!(samples, g_samples, "{key}: samples");
+        assert_eq!(rate, g_rate, "{key}: rate");
+        assert!((end - g_end).abs() < 1e-12, "{key}: end {end} vs {g_end}");
+        assert!(
+            (tick - g_tick).abs() < 1e-12,
+            "{key}: tick {tick} vs {g_tick}"
+        );
+    }
+    let _ = std::fs::remove_file(&ssr);
 }

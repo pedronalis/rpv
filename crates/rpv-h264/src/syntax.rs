@@ -533,215 +533,6 @@ pub fn parse_pps(nal: &[u8], sps: &Sps) -> Result<Pps> {
     trailing(&mut r)?;
     Ok(p)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn poc_zero_wraps_and_only_reference_pictures_advance_history() {
-        let mut sps = parse_sps(&[
-            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
-            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
-        ])
-        .unwrap();
-        sps.poc_type = 0;
-        sps.log2_poc = 4;
-        let mut s = Slice {
-            first_mb: 0,
-            kind: 2,
-            pps_id: 0,
-            frame_num: 0,
-            field: false,
-            bottom: false,
-            idr: true,
-            idr_id: 0,
-            reference: true,
-            poc_lsb: 0,
-            delta_bottom: 0,
-            delta: [0; 2],
-            no_prior_output: false,
-            long_term: false,
-            adaptive: false,
-            mmco: Vec::new(),
-            modifications: [Vec::new(), Vec::new()],
-            active_refs: [1; 2],
-            direct_spatial: false,
-            init_idc: 0,
-            weights: None,
-            qp_delta: 0,
-            disable_deblock: 0,
-            alpha_offset: 0,
-            beta_offset: 0,
-            header_bits: 0,
-        };
-        let mut p = Poc::default();
-        assert_eq!(p.compute(&sps, &s).unwrap(), [0, 0]);
-        s.idr = false;
-        s.poc_lsb = 6;
-        assert_eq!(p.compute(&sps, &s).unwrap(), [6, 6]);
-        s.poc_lsb = 12;
-        assert_eq!(p.compute(&sps, &s).unwrap(), [12, 12]);
-        s.poc_lsb = 2;
-        assert_eq!(p.compute(&sps, &s).unwrap(), [18, 18]);
-        s.reference = false;
-        s.poc_lsb = 14;
-        assert_eq!(p.compute(&sps, &s).unwrap(), [14, 14]);
-        s.reference = true;
-        s.poc_lsb = 4;
-        assert_eq!(p.compute(&sps, &s).unwrap(), [20, 20]);
-    }
-    #[test]
-    fn poc_one_and_two_handle_wrap_nonreferences_and_mmco_five() {
-        let mut sps = parse_sps(&[
-            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
-            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
-        ])
-        .unwrap();
-        sps.poc_type = 1;
-        sps.offsets = vec![2, 3];
-        sps.offset_top_bottom = 1;
-        sps.offset_non_ref = -2;
-        sps.log2_frame_num = 4;
-        let mut slice = Slice {
-            first_mb: 0,
-            kind: 2,
-            pps_id: 0,
-            frame_num: 0,
-            field: false,
-            bottom: false,
-            idr: true,
-            idr_id: 0,
-            reference: true,
-            poc_lsb: 0,
-            delta_bottom: 0,
-            delta: [0; 2],
-            no_prior_output: false,
-            long_term: false,
-            adaptive: false,
-            mmco: Vec::new(),
-            modifications: [Vec::new(), Vec::new()],
-            active_refs: [1; 2],
-            direct_spatial: false,
-            init_idc: 0,
-            weights: None,
-            qp_delta: 0,
-            disable_deblock: 0,
-            alpha_offset: 0,
-            beta_offset: 0,
-            header_bits: 0,
-        };
-        let mut p = Poc::default();
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [0, 1]);
-        slice.idr = false;
-        slice.frame_num = 1;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [2, 3]);
-        slice.frame_num = 2;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [5, 6]);
-        slice.frame_num = 3;
-        slice.reference = false;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [3, 4]);
-        slice.reference = true;
-        slice.frame_num = 15;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [37, 38]);
-        slice.frame_num = 0;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [40, 41]);
-        sps.poc_type = 2;
-        p = Poc::default();
-        slice.frame_num = 1;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [2, 2]);
-        slice.reference = false;
-        slice.frame_num = 2;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [3, 3]);
-        slice.reference = true;
-        slice.mmco = vec![(5, 0, 0)];
-        slice.frame_num = 3;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [0, 0]);
-        slice.mmco.clear();
-        slice.frame_num = 1;
-        assert_eq!(p.compute(&sps, &slice).unwrap(), [2, 2]);
-    }
-    #[test]
-    fn reserved_weighted_biprediction_mode_is_rejected() {
-        let sps = parse_sps(&[
-            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
-            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
-        ])
-        .unwrap();
-        assert!(parse_pps(&[0x68, 0xce, 0x0f, 0xc8], &sps).is_ok());
-        assert!(parse_pps(&[0x68, 0xce, 0xcf, 0xc8], &sps).is_err());
-    }
-    #[test]
-    fn a_well_formed_slice_header_still_requires_idr_reference_marking() {
-        let mut sps = parse_sps(&[
-            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
-            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
-        ])
-        .unwrap();
-        sps.poc_type = 2;
-        sps.log2_frame_num = 4;
-        let pps = parse_pps(&[0x68, 0xce, 0x0f, 0xc8], &sps).unwrap();
-        // first_mb=0, I slice, PPS=0, frame_num=0, idr_pic_id=0, QP delta=0, deblock=1.
-        assert!(parse_slice(&[0x65, 0xb8, 0x4a, 0x80], &sps, &pps).is_ok());
-        assert!(parse_slice(&[0x05, 0xb8, 0x6a], &sps, &pps).is_err());
-        assert!(parse_slice(&[0x65, 0xb8, 0xca, 0x80], &sps, &pps).is_err());
-    }
-    #[test]
-    fn the_head_of_a_slice_reads_the_same_header_as_the_whole_slice() {
-        let mut sps = parse_sps(&[
-            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
-            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
-        ])
-        .unwrap();
-        sps.poc_type = 2;
-        sps.log2_frame_num = 4;
-        let pps = parse_pps(&[0x68, 0xce, 0x0f, 0xc8], &sps).unwrap();
-        let mut nal = vec![0x65, 0xb8, 0x4a, 0x80];
-        nal.extend([0, 0, 3, 1, 0, 0, 3, 0, 0, 3].repeat(40));
-        let show = |r: Result<Slice>| format!("{r:?}");
-        for end in 1..nal.len() {
-            let nal = &nal[..end];
-            let whole = show(parse_payload(nal, &nal[1..], &sps, &pps));
-            for head in 0..24 {
-                assert_eq!(
-                    show(parse_head(nal, &sps, &pps, head)),
-                    whole,
-                    "{end} {head}"
-                );
-            }
-        }
-        assert_eq!(slice_pps_id(&nal).unwrap(), 0);
-        // Long Exp-Golomb codes keep their value: 31 leading zeros in the first code.
-        assert!(slice_pps_id(&[0x65, 0, 0, 3, 0, 0]).is_err());
-    }
-    #[test]
-    fn absent_pps_scaling_lists_use_defaults_without_an_sps_matrix() {
-        // Clause 7.4.2.2: pic_scaling_matrix_present_flag=1 with every
-        // list absent and no SPS matrix selects fall-back rule A (the
-        // default lists), as x264 --cqm jvt streams rely on.
-        let sps = parse_sps(&[
-            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
-            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
-        ])
-        .unwrap();
-        assert!(!sps.scaling_present);
-        let pps = parse_pps(&[0x68, 0xce, 0x3c, 0xc0, 0x30], &sps).unwrap();
-        assert!(pps.scaling_present && pps.transform8);
-        assert_eq!(pps.scaling.ScalingList4x4[0], DEFAULT_4_INTRA);
-        assert_eq!(pps.scaling.ScalingList4x4[2], DEFAULT_4_INTRA);
-        assert_eq!(pps.scaling.ScalingList4x4[3], DEFAULT_4_INTER);
-        assert_eq!(pps.scaling.ScalingList8x8[0], DEFAULT_8_INTRA);
-        assert_eq!(pps.scaling.ScalingList8x8[1], DEFAULT_8_INTER);
-    }
-    #[test]
-    fn baseline_sps_crops_coded_height_and_reads_vui() {
-        let s = parse_sps(&[
-            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
-            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
-        ])
-        .unwrap();
-        assert_eq!((s.width, s.height), (320, 180));
-        assert!(parse_sps(&[0x67, 0x42]).is_err());
-    }
-}
 
 #[derive(Clone, Debug)]
 /// `pred_weight_table` (clause 7.3.3.2) of one slice: explicit weighted
@@ -1126,5 +917,215 @@ impl Poc {
             i32::try_from(fields[1]).map_err(|_| invalid("POC overflow"))?,
         ];
         Ok((raw, stored, mmco5_offset))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn poc_zero_wraps_and_only_reference_pictures_advance_history() {
+        let mut sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        sps.poc_type = 0;
+        sps.log2_poc = 4;
+        let mut s = Slice {
+            first_mb: 0,
+            kind: 2,
+            pps_id: 0,
+            frame_num: 0,
+            field: false,
+            bottom: false,
+            idr: true,
+            idr_id: 0,
+            reference: true,
+            poc_lsb: 0,
+            delta_bottom: 0,
+            delta: [0; 2],
+            no_prior_output: false,
+            long_term: false,
+            adaptive: false,
+            mmco: Vec::new(),
+            modifications: [Vec::new(), Vec::new()],
+            active_refs: [1; 2],
+            direct_spatial: false,
+            init_idc: 0,
+            weights: None,
+            qp_delta: 0,
+            disable_deblock: 0,
+            alpha_offset: 0,
+            beta_offset: 0,
+            header_bits: 0,
+        };
+        let mut p = Poc::default();
+        assert_eq!(p.compute(&sps, &s).unwrap(), [0, 0]);
+        s.idr = false;
+        s.poc_lsb = 6;
+        assert_eq!(p.compute(&sps, &s).unwrap(), [6, 6]);
+        s.poc_lsb = 12;
+        assert_eq!(p.compute(&sps, &s).unwrap(), [12, 12]);
+        s.poc_lsb = 2;
+        assert_eq!(p.compute(&sps, &s).unwrap(), [18, 18]);
+        s.reference = false;
+        s.poc_lsb = 14;
+        assert_eq!(p.compute(&sps, &s).unwrap(), [14, 14]);
+        s.reference = true;
+        s.poc_lsb = 4;
+        assert_eq!(p.compute(&sps, &s).unwrap(), [20, 20]);
+    }
+    #[test]
+    fn poc_one_and_two_handle_wrap_nonreferences_and_mmco_five() {
+        let mut sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        sps.poc_type = 1;
+        sps.offsets = vec![2, 3];
+        sps.offset_top_bottom = 1;
+        sps.offset_non_ref = -2;
+        sps.log2_frame_num = 4;
+        let mut slice = Slice {
+            first_mb: 0,
+            kind: 2,
+            pps_id: 0,
+            frame_num: 0,
+            field: false,
+            bottom: false,
+            idr: true,
+            idr_id: 0,
+            reference: true,
+            poc_lsb: 0,
+            delta_bottom: 0,
+            delta: [0; 2],
+            no_prior_output: false,
+            long_term: false,
+            adaptive: false,
+            mmco: Vec::new(),
+            modifications: [Vec::new(), Vec::new()],
+            active_refs: [1; 2],
+            direct_spatial: false,
+            init_idc: 0,
+            weights: None,
+            qp_delta: 0,
+            disable_deblock: 0,
+            alpha_offset: 0,
+            beta_offset: 0,
+            header_bits: 0,
+        };
+        let mut p = Poc::default();
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [0, 1]);
+        slice.idr = false;
+        slice.frame_num = 1;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [2, 3]);
+        slice.frame_num = 2;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [5, 6]);
+        slice.frame_num = 3;
+        slice.reference = false;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [3, 4]);
+        slice.reference = true;
+        slice.frame_num = 15;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [37, 38]);
+        slice.frame_num = 0;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [40, 41]);
+        sps.poc_type = 2;
+        p = Poc::default();
+        slice.frame_num = 1;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [2, 2]);
+        slice.reference = false;
+        slice.frame_num = 2;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [3, 3]);
+        slice.reference = true;
+        slice.mmco = vec![(5, 0, 0)];
+        slice.frame_num = 3;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [0, 0]);
+        slice.mmco.clear();
+        slice.frame_num = 1;
+        assert_eq!(p.compute(&sps, &slice).unwrap(), [2, 2]);
+    }
+    #[test]
+    fn reserved_weighted_biprediction_mode_is_rejected() {
+        let sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        assert!(parse_pps(&[0x68, 0xce, 0x0f, 0xc8], &sps).is_ok());
+        assert!(parse_pps(&[0x68, 0xce, 0xcf, 0xc8], &sps).is_err());
+    }
+    #[test]
+    fn a_well_formed_slice_header_still_requires_idr_reference_marking() {
+        let mut sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        sps.poc_type = 2;
+        sps.log2_frame_num = 4;
+        let pps = parse_pps(&[0x68, 0xce, 0x0f, 0xc8], &sps).unwrap();
+        // first_mb=0, I slice, PPS=0, frame_num=0, idr_pic_id=0, QP delta=0, deblock=1.
+        assert!(parse_slice(&[0x65, 0xb8, 0x4a, 0x80], &sps, &pps).is_ok());
+        assert!(parse_slice(&[0x05, 0xb8, 0x6a], &sps, &pps).is_err());
+        assert!(parse_slice(&[0x65, 0xb8, 0xca, 0x80], &sps, &pps).is_err());
+    }
+    #[test]
+    fn the_head_of_a_slice_reads_the_same_header_as_the_whole_slice() {
+        let mut sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        sps.poc_type = 2;
+        sps.log2_frame_num = 4;
+        let pps = parse_pps(&[0x68, 0xce, 0x0f, 0xc8], &sps).unwrap();
+        let mut nal = vec![0x65, 0xb8, 0x4a, 0x80];
+        nal.extend([0, 0, 3, 1, 0, 0, 3, 0, 0, 3].repeat(40));
+        let show = |r: Result<Slice>| format!("{r:?}");
+        for end in 1..nal.len() {
+            let nal = &nal[..end];
+            let whole = show(parse_payload(nal, &nal[1..], &sps, &pps));
+            for head in 0..24 {
+                assert_eq!(
+                    show(parse_head(nal, &sps, &pps, head)),
+                    whole,
+                    "{end} {head}"
+                );
+            }
+        }
+        assert_eq!(slice_pps_id(&nal).unwrap(), 0);
+        // Long Exp-Golomb codes keep their value: 31 leading zeros in the first code.
+        assert!(slice_pps_id(&[0x65, 0, 0, 3, 0, 0]).is_err());
+    }
+    #[test]
+    fn absent_pps_scaling_lists_use_defaults_without_an_sps_matrix() {
+        // Clause 7.4.2.2: pic_scaling_matrix_present_flag=1 with every
+        // list absent and no SPS matrix selects fall-back rule A (the
+        // default lists), as x264 --cqm jvt streams rely on.
+        let sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        assert!(!sps.scaling_present);
+        let pps = parse_pps(&[0x68, 0xce, 0x3c, 0xc0, 0x30], &sps).unwrap();
+        assert!(pps.scaling_present && pps.transform8);
+        assert_eq!(pps.scaling.ScalingList4x4[0], DEFAULT_4_INTRA);
+        assert_eq!(pps.scaling.ScalingList4x4[2], DEFAULT_4_INTRA);
+        assert_eq!(pps.scaling.ScalingList4x4[3], DEFAULT_4_INTER);
+        assert_eq!(pps.scaling.ScalingList8x8[0], DEFAULT_8_INTRA);
+        assert_eq!(pps.scaling.ScalingList8x8[1], DEFAULT_8_INTER);
+    }
+    #[test]
+    fn baseline_sps_crops_coded_height_and_reads_vui() {
+        let s = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        assert_eq!((s.width, s.height), (320, 180));
+        assert!(parse_sps(&[0x67, 0x42]).is_err());
     }
 }

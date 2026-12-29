@@ -168,8 +168,8 @@ pub(crate) fn deltas_and_filters(
     }
     h.restoration = crate::data::restoration();
     if !h.all_lossless && !intrabc && s.data.flags.enable_restoration() != 0 {
-        for i in 0..if mono { 1 } else { 3 } {
-            h.restoration.FrameRestorationType[i] = [0, 3, 1, 2][r.u(2)? as usize];
+        for slot in &mut h.restoration.FrameRestorationType[..if mono { 1 } else { 3 }] {
+            *slot = [0, 3, 1, 2][r.u(2)? as usize];
         }
         let uses = h.restoration.FrameRestorationType.iter().any(|&v| v != 0);
         let chroma = h.restoration.FrameRestorationType[1..]
@@ -287,18 +287,18 @@ pub(crate) fn grain(
     let y = 2 * g.ar_coeff_lag as usize * (g.ar_coeff_lag as usize + 1);
     let uv = y + usize::from(g.num_y_points != 0);
     if g.num_y_points != 0 {
-        for i in 0..y {
-            g.ar_coeffs_y_plus_128[i] = r.u(8)? as i8;
+        for slot in &mut g.ar_coeffs_y_plus_128[..y] {
+            *slot = r.u(8)? as i8;
         }
     }
     if from_luma || g.num_cb_points != 0 {
-        for i in 0..uv {
-            g.ar_coeffs_cb_plus_128[i] = r.u(8)? as i8;
+        for slot in &mut g.ar_coeffs_cb_plus_128[..uv] {
+            *slot = r.u(8)? as i8;
         }
     }
     if from_luma || g.num_cr_points != 0 {
-        for i in 0..uv {
-            g.ar_coeffs_cr_plus_128[i] = r.u(8)? as i8;
+        for slot in &mut g.ar_coeffs_cr_plus_128[..uv] {
+            *slot = r.u(8)? as i8;
         }
     }
     g.ar_coeff_shift_minus_6 = r.u(2)? as u8;

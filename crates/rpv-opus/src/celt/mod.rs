@@ -284,8 +284,7 @@ impl CeltDecoder {
         if self.loss_duration == 0 {
             self.skip_plc = false;
         }
-        for channel in 0..output_channels {
-            let memory = &mut self.decode_mem[channel];
+        for memory in self.decode_mem.iter_mut().take(output_channels) {
             // The reference moves the overlap tail as well; the TDAC pre-filter of a frame
             // that follows a concealment reads that region before the MDCT overwrites it.
             memory.copy_within(frame_size..frame_size + MEMORY - frame_size, 0);

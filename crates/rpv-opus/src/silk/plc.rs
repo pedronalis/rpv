@@ -479,9 +479,9 @@ pub(super) fn cng(state: &mut ChannelState, frame: &mut [i16], length: usize) {
         }
         let mut max_gain = 0i32;
         let mut subframe = 0usize;
-        for index in 0..state.nb_subfr {
-            if state.ctrl.gains_q16[index] > max_gain {
-                max_gain = state.ctrl.gains_q16[index];
+        for (index, &gain) in state.ctrl.gains_q16.iter().enumerate().take(state.nb_subfr) {
+            if gain > max_gain {
+                max_gain = gain;
                 subframe = index;
             }
         }

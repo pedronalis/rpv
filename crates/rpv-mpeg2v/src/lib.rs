@@ -813,10 +813,10 @@ impl Decoder {
                 pic.f_code[0][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
                 pic.f_code[1][0] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
                 pic.f_code[1][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
-                for d in 0..2 {
-                    for c in 0..2 {
-                        if pic.f_code[d][c] == 0 {
-                            pic.f_code[d][c] = 1;
+                for row in &mut pic.f_code {
+                    for v in row {
+                        if *v == 0 {
+                            *v = 1;
                         }
                     }
                 }
@@ -912,10 +912,10 @@ impl Decoder {
                         pic.f_code[0][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
                         pic.f_code[1][0] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
                         pic.f_code[1][1] = ext.read(4).ok_or(Flow::NeedMore)? as u8;
-                        for d in 0..2 {
-                            for c in 0..2 {
-                                if pic.f_code[d][c] == 0 {
-                                    pic.f_code[d][c] = 1;
+                        for row in &mut pic.f_code {
+                            for v in row {
+                                if *v == 0 {
+                                    *v = 1;
                                 }
                             }
                         }

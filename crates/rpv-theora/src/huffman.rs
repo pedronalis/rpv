@@ -48,9 +48,9 @@ impl Huffman {
 
     pub fn decode(&self, br: &mut BitReader) -> Result<i32> {
         let mut code = 0u32;
-        for len in 1..self.levels.len() {
+        for level in &self.levels[1..] {
             code = (code << 1) | br.read(1)?;
-            if let Some(symbol) = self.levels[len]
+            if let Some(symbol) = level
                 .iter()
                 .find(|&&(c, _)| c == code)
                 .map(|&(_, symbol)| symbol)

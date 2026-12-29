@@ -1205,7 +1205,8 @@ mod tests {
         let dir = folder("camera-defaults");
         let base = dir.join("base.conf");
         let user = dir.join("rpv.conf");
-        let packaged = include_str!("../../../packaging/rpv.conf");
+        let packaged_lf = include_str!("../../../packaging/rpv.conf").replace("\r\n", "\n");
+        let packaged = packaged_lf.as_str();
         // The files seeded by 1.0.0 (0.4.0 differs only in the subtitle style) and by 0.3.0.
         let old = packaged.replace(
             "cadence-dedup=auto\npacing=auto\n",

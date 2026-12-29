@@ -4628,8 +4628,7 @@ pub fn frame_to_yuv420_bytes(frame: &Frame) -> (Vec<u8>, u32, u32) {
                 | rpv_core::PixelFormat::Gbrp12 => (w, h),
                 _ => (cw, ch),
             };
-            for plane_idx in 1..=2 {
-                let p = &v.planes[plane_idx];
+            for p in &v.planes[1..=2] {
                 for y in 0..ch {
                     let sy = if ph == h { (y * 2).min(h - 1) } else { y };
                     for x in 0..cw {

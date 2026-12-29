@@ -3957,18 +3957,18 @@ pub(crate) mod tests {
             let frame = crop(&decoded, &s, 0);
             let bytes = if depth == 8 { 1 } else { 2 };
             assert_eq!((frame.width, frame.height), (28, 30));
-            for plane in 0..3 {
+            for (plane, frame_plane) in frame.planes.iter().enumerate() {
                 let width = if plane == 0 { 28 } else { 14 };
                 let (source, stride, x0) = if plane == 0 {
                     (&luma, 32, 2)
                 } else {
                     (&chroma, 16, 1)
                 };
-                assert_eq!(frame.planes[plane].data.len(), width * 30 * bytes);
+                assert_eq!(frame_plane.data.len(), width * 30 * bytes);
                 for y in 0..30 {
                     for x in 0..width {
                         let at = (y * width + x) * bytes;
-                        let data = &frame.planes[plane].data;
+                        let data = &frame_plane.data;
                         let actual = if bytes == 1 {
                             u16::from(data[at])
                         } else {
@@ -4078,12 +4078,12 @@ pub(crate) mod tests {
                 );
             }
         }
-        for plane in 1..3 {
+        for (plane, frame_plane) in frame.planes.iter().enumerate().skip(1).take(2) {
             for y in 0..14usize {
                 for x in 0..14usize {
                     let at = (y + 1) * 16 + x + 1;
                     assert_eq!(
-                        u16::from(frame.planes[plane].data[y * 14 + x]),
+                        u16::from(frame_plane.data[y * 14 + x]),
                         chroma[at],
                         "chroma {plane} ({x},{y})"
                     );

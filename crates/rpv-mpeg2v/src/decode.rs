@@ -829,8 +829,7 @@ impl<'a> Slice<'a> {
             }
             MV_DMV => {
                 if !field_pic {
-                    for field in 0..2 {
-                        let mv = state.mv[field];
+                    for (field, &mv) in state.mv.iter().take(2).enumerate() {
                         self.mc_field(
                             reference,
                             x,
