@@ -25,6 +25,39 @@ winit = { path = "vendor/winit-0.30.13" }
 # MMDeviceEnumerator creation (cpal#1402 + cpal#1302).
 cpal = { path = "vendor/cpal-0.18.2" }
 
+[profile.dev.package.rpv-av1sw]
+opt-level = 2
+
+[profile.dev.package.rpv-dnxhd]
+opt-level = 2
+
+[profile.dev.package.rpv-h264sw]
+opt-level = 2
+
+[profile.dev.package.rpv-hevcsw]
+opt-level = 2
+
+[profile.dev.package.rpv-mpeg2v]
+opt-level = 2
+
+[profile.dev.package.rpv-mpeg4v]
+opt-level = 2
+
+[profile.dev.package.rpv-prores]
+opt-level = 2
+
+[profile.dev.package.rpv-theora]
+opt-level = 2
+
+[profile.dev.package.rpv-vc1]
+opt-level = 2
+
+[profile.dev.package.rpv-vp8]
+opt-level = 2
+
+[profile.dev.package.rpv-vp9sw]
+opt-level = 2
+
 [profile.release]
 debug = "line-tables-only"
 
