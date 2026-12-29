@@ -38,10 +38,16 @@ pub fn verify_corpus(root: &Path, manifest: &str) -> Result<Vec<PathBuf>, String
             return Err("invalid corpus identity".into());
         }
         let path = root.join(name);
-        let out = Command::new("/usr/bin/sha256sum")
-            .arg(&path)
-            .output()
-            .map_err(|e| e.to_string())?;
+        // GNU coreutils escapes Windows backslashes by prefixing the checksum
+        // with a backslash. --zero keeps it literal.
+        let mut checksum = Command::new(if cfg!(windows) {
+            "sha256sum"
+        } else {
+            "/usr/bin/sha256sum"
+        });
+        #[cfg(windows)]
+        checksum.arg("--zero");
+        let out = checksum.arg(&path).output().map_err(|e| e.to_string())?;
         if !out.status.success()
             || String::from_utf8_lossy(&out.stdout)
                 .split_whitespace()

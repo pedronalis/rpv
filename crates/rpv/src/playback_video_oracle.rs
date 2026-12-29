@@ -1,5 +1,11 @@
 //! CPU-only proofs through the exact video facade used by the media worker.
 use super::*;
+// The Windows bridge cannot hash frames. Use the player's equivalent
+// checksum for native decoder comparisons on that platform.
+#[cfg(not(windows))]
+use rpv_bridge::md5 as frame_md5;
+#[cfg(windows)]
+use rpv_core::md5::md5_hex as frame_md5;
 
 pub(super) fn inputs(relative: &str) -> (StreamInfo, Vec<Packet>) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -99,7 +105,7 @@ pub(super) fn record(frame: VideoFrame) -> Record {
             frame.color.transfer,
             frame.color.full_range,
         ),
-        rpv_bridge::md5(&bytes),
+        frame_md5(&bytes),
     )
 }
 fn reference<D: VideoDecoder>(
@@ -403,7 +409,7 @@ fn approved_external_vectors_equal_direct_crates() {
         let fields: Vec<_> = row.split_whitespace().collect();
         let path = vp8.join(fields[0]);
         assert_eq!(
-            rpv_bridge::md5(&fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))),
+            frame_md5(&fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))),
             fields[1]
         );
         cases.push(path);
