@@ -1153,6 +1153,16 @@ pub(super) fn panel_dim(p: &mut Page) {
     });
 }
 
+/// Size in physical pixels of the top-right area that must remain on screen.
+#[cfg(windows)]
+pub fn window_controls_size(screen: (u32, u32), density: f64) -> (u32, u32) {
+    let page = Page::new(screen, density);
+    (
+        window_controls_right_extent(&page).ceil() as u32,
+        window_controls_bottom(&page).ceil() as u32,
+    )
+}
+
 /// Top-right minimize, maximize/restore and close window controls.
 pub(super) fn window_controls(p: &mut Page, state: &UiState, data: &UiData) {
     let (side, pad, step, (close, center)) = window_controls_metrics(p);

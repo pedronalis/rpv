@@ -2,6 +2,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod gpu;
+#[cfg(windows)]
+mod window_placement;
 
 use rpv::timing;
 use std::fs::File;
@@ -7883,15 +7885,38 @@ impl ApplicationHandler<AppEvent> for App {
             } else {
                 None
             };
+        #[cfg(not(windows))]
         let initial_size = saved_geom.map_or(winit::dpi::LogicalSize::new(1280.0, 720.0), |g| {
             winit::dpi::LogicalSize::new(f64::from(g.width), f64::from(g.height))
         });
+        #[cfg(windows)]
+        let placement = if !start_fullscreen && self.opts.ui_test.is_none() {
+            window_placement::initial(el, saved_geom)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let initial_size = placement.map_or_else(
+            || winit::dpi::Size::from(winit::dpi::LogicalSize::new(1280, 720)),
+            |p| p.size.into(),
+        );
+        #[cfg(windows)]
+        let minimum = window_placement::minimum_size(el);
+        #[cfg(not(windows))]
+        let minimum = winit::dpi::LogicalSize::new(640.0, 360.0);
         let attrs = Window::default_attributes()
             .with_title(initial_title)
             .with_decorations(false)
             .with_resizable(true)
             .with_inner_size(initial_size)
-            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 360.0));
+            .with_min_inner_size(minimum);
+        #[cfg(windows)]
+        let attrs = if let Some(p) = placement {
+            attrs.with_position(p.position).with_visible(false)
+        } else {
+            attrs
+        };
+        #[cfg(not(windows))]
         let attrs = if let Some(g) = saved_geom
             && let (Some(x), Some(y)) = (g.x, g.y)
         {
@@ -7934,6 +7959,11 @@ impl ApplicationHandler<AppEvent> for App {
             Ok(w) => w,
             Err(e) => return self.fail(el, e),
         };
+        #[cfg(windows)]
+        if let Some(p) = placement {
+            p.apply(&window);
+            window.set_visible(true);
+        }
         window.set_cursor_visible(false);
         #[cfg(windows)]
         let hwnd = winit::raw_window_handle::HasWindowHandle::window_handle(&window)
@@ -8437,6 +8467,10 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
+            // Win32 emits non-zero WM_SIZE and a move to (-32000, -32000)
+            // while iconic. Keep the active monitor and the last usable swapchain.
+            #[cfg(windows)]
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) if self.is_minimized() => {}
             WindowEvent::Moved(_) => {
                 self.schedule_geometry_save(Instant::now());
                 self.check_monitor_change();
@@ -8457,8 +8491,12 @@ impl ApplicationHandler<AppEvent> for App {
                 let log = self.opts.log_timing.is_some();
                 let resized = self.gpu.as_mut().map(|g| {
                     let before = g.present_id;
-                    g.resize(target.width, target.height, log)
-                        .map(|()| (before, g.present_id))
+                    g.resize(target.width, target.height, log).map(|()| {
+                        // The temporary scaled video lacks the window controls.
+                        #[cfg(windows)]
+                        g.expose();
+                        (before, g.present_id)
+                    })
                 });
                 match resized {
                     Some(Err(e)) => {
@@ -8672,6 +8710,20 @@ impl ApplicationHandler<AppEvent> for App {
             self.flush_volume_save();
         }
         if self.geometry_save_due.is_some_and(|due| now_wait >= due) {
+            #[cfg(windows)]
+            if window_placement::dragging() {
+                self.geometry_save_due = Some(now_wait + Duration::from_millis(500));
+            } else {
+                if let Some(w) = &self.window
+                    && !self.is_minimized()
+                    && !self.is_maximized()
+                    && w.fullscreen().is_none()
+                {
+                    window_placement::recover(w);
+                }
+                self.flush_geometry_save();
+            }
+            #[cfg(not(windows))]
             self.flush_geometry_save();
         }
         if let Some((with_subtitles, _)) = self.screenshot_due {
