@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/pt-BR/get-store-light.svg"><img alt="Baixar o rpv na Microsoft Store, para Windows 10 e 11" src="docs/readme/pt-BR/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/pt-BR/get-windows-light.svg"><img alt="Baixar o instalador do Windows, rpv-setup.exe" src="docs/readme/pt-BR/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Baixar o AppImage para Linux" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/pt-BR/get-windows-light.svg"><img alt="Baixar o instalador do Windows, rpv-setup.exe" src="docs/readme/pt-BR/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Baixar o AppImage para Linux" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">Versão 1.0.1</a>, 27 MB. Grátis e de código aberto, sem anúncio e sem telemetria.<br><br>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.2">Versão 1.0.2</a>, 27 MB. Grátis e de código aberto, sem anúncio e sem telemetria.<br><br>
 </p>
 
 <p align="center">
@@ -80,8 +80,8 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/pt-BR/get-store-light.svg"><img alt="Baixar o rpv na Microsoft Store, para Windows 10 e 11" src="docs/readme/pt-BR/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/pt-BR/get-windows-light.svg"><img alt="Baixar o instalador do Windows, rpv-setup.exe" src="docs/readme/pt-BR/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Baixar o AppImage para Linux" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/pt-BR/get-windows-light.svg"><img alt="Baixar o instalador do Windows, rpv-setup.exe" src="docs/readme/pt-BR/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Baixar o AppImage para Linux" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 Precisa de Windows 10 ou 11, ou de Linux com glibc 2.35 ou mais novo, e de uma placa de vídeo com Vulkan 1.3. O instalador do Windows ainda não é assinado, então o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**. A versão da Microsoft Store não mostra esse aviso.
@@ -133,7 +133,7 @@ chmod +x rpv-x86_64.AppImage
 | `Redesenhada 2x` (rede neural de 317 KB) | 0,63&nbsp;ms | 1,26&nbsp;ms | 4,30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grão mantido |
 | `Câmera` (`RIFE-Canvas` 4.26) | - | - | 2,12&nbsp;ms | GPU aquecida, pula quadros de personagem em 12 fps |
 | Abertura a quente | - | - | 0,6 a 1,0&nbsp;s | Cache de shaders aquecido, zero dependência de FFmpeg |
-| Binários (`v1.0.1`) | - | - | 26,1 / 27,0 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
+| Binários (`v1.0.2`) | - | - | 26,1 / 27,0 MiB | AppImage Linux / instalador Windows, assinado com Ed25519 |
 
 - **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA e outros.
 - **Decodificação em hardware via Vulkan Video:** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video (`ash`), com queda automática para os decodificadores próprios em Rust quando a placa não suporta.

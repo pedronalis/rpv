@@ -13,7 +13,7 @@ Janela: `04/01/2027` a `06/01/2027` · Prioridade: `P0` · Portal: `https://stor
 - [ ] **Política `11.16` (IA e pesos embarcados):** pesos neurais fixos e empacotados localmente, sem download oculto de modelo nem geração de conteúdo por nuvem.
 - [ ] **Capacidade `runFullTrust`:** justificada no Partner Center por ser app desktop Win32 em Rust + Vulkan 1.3 que lê arquivos de vídeo locais selecionados pelo usuário.
 - [ ] **Licença e créditos:** código e shaders `GPL-3.0-or-later`; `RIFE 4.26` `MIT`; pesos 2x (modelo `v3`, desde a `v1.0.1`) treinados offline com *Real-ESRGAN animevideov3* (`BSD-3`) e degradações sintéticas.
-- [ ] **Versão MSIX:** `1.0.1.0` (quatro octetos numéricos; a `v1.0.0` está na loja desde 28/12/2026).
+- [ ] **Versão MSIX:** `1.0.2.0` (quatro octetos numéricos; a `v1.0.0` está na loja desde 28/12/2026).
 - [ ] **Listagem geral:** filmes, séries, anime e música (43 extensões locais: 19 vídeo, 24 áudio), zero posicionamento anime-only.
 
 ## Justificativa `runFullTrust` (EN, pronta para colar)

@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/ja/get-store-light.svg"><img alt="Microsoft Store で rpv を入手（Windows 10 / 11）" src="docs/readme/ja/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/ja/get-windows-light.svg"><img alt="Windows インストーラー rpv-setup.exe をダウンロード" src="docs/readme/ja/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Linux 用 AppImage をダウンロード" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/ja/get-windows-light.svg"><img alt="Windows インストーラー rpv-setup.exe をダウンロード" src="docs/readme/ja/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Linux 用 AppImage をダウンロード" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">バージョン 1.0.1</a>、27 MB。無料のオープンソースで、広告もテレメトリもありません。<br><br>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.2">バージョン 1.0.2</a>、27 MB。無料のオープンソースで、広告もテレメトリもありません。<br><br>
 </p>
 
 <p align="center">
@@ -80,8 +80,8 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/ja/get-store-light.svg"><img alt="Microsoft Store で rpv を入手（Windows 10 / 11）" src="docs/readme/ja/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/ja/get-windows-light.svg"><img alt="Windows インストーラー rpv-setup.exe をダウンロード" src="docs/readme/ja/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Linux 用 AppImage をダウンロード" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/ja/get-windows-light.svg"><img alt="Windows インストーラー rpv-setup.exe をダウンロード" src="docs/readme/ja/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Linux 用 AppImage をダウンロード" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 Windows 10 / 11、または glibc 2.35 以降の Linux と、Vulkan 1.3 対応のグラフィックカードが必要です。Windows インストーラーはまだ署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。Microsoft Store 版ではこの警告は出ません。

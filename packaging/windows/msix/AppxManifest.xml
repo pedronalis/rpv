@@ -10,7 +10,7 @@
   <Identity
     Name="PedroNalis.rpv"
     Publisher="CN=D4A2DE2C-3F17-483A-9C70-E5E550F80B37"
-    Version="1.0.1.0"
+    Version="1.0.2.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-store-light.svg"><img alt="Get rpv from the Microsoft Store, for Windows 10 and 11" src="docs/readme/en/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-windows-light.svg"><img alt="Download the Windows installer, rpv-setup.exe" src="docs/readme/en/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Download the Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-windows-light.svg"><img alt="Download the Windows installer, rpv-setup.exe" src="docs/readme/en/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Download the Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">Version 1.0.1</a>, 27 MB. Free and open source, with no ads and no telemetry.<br><br>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.2">Version 1.0.2</a>, 27 MB. Free and open source, with no ads and no telemetry.<br><br>
 </p>
 
 <p align="center">
@@ -80,8 +80,8 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-store-light.svg"><img alt="Get rpv from the Microsoft Store, for Windows 10 and 11" src="docs/readme/en/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-windows-light.svg"><img alt="Download the Windows installer, rpv-setup.exe" src="docs/readme/en/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Download the Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/en/get-windows-light.svg"><img alt="Download the Windows installer, rpv-setup.exe" src="docs/readme/en/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="Download the Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 Needs Windows 10 or 11, or Linux with glibc 2.35 or newer, and a graphics card with Vulkan 1.3. The Windows installer isn't signed yet, so SmartScreen warns the first time: click **More info**, then **Run anyway**. The Microsoft Store version doesn't show that warning.
@@ -133,7 +133,7 @@ chmod +x rpv-x86_64.AppImage
 | `Redrawn 2x` (317 KB neural) | 0.63&nbsp;ms | 1.26&nbsp;ms | 4.30&nbsp;ms | RTX 3080 Ti, Vulkan `rgba16f`, grain kept |
 | `Camera` (`RIFE-Canvas` 4.26) | - | - | 2.12&nbsp;ms | Warm GPU, skips 12 fps character steps |
 | Cold-to-warm launch | - | - | 0.6 to 1.0&nbsp;s | Shader cache warm, zero FFmpeg deps |
-| Binaries (`v1.0.1`) | - | - | 26.1 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
+| Binaries (`v1.0.2`) | - | - | 26.1 / 27.0 MiB | Linux AppImage / Windows setup, Ed25519-signed |
 
 - **Pure-Rust demuxers and software decoders:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA, and more.
 - **Vulkan Video hardware decode:** H.264, HEVC, AV1, and VP9 decode through `ash` / Vulkan Video, falling back automatically to Rust software decoders when needed.
