@@ -658,6 +658,7 @@ impl Json {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn parse_json(input: &str) -> Result<Json, String> {
     let mut parser = JsonParser::new(input);
     let val = parser.parse_value(0)?;
