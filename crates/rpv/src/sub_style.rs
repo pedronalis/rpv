@@ -3,7 +3,7 @@
 //!
 //! "Default" keeps the plain path the player always drew. Every other look reaches plain
 //! text (SRT, a sidecar file) through a synthetic ASS script, and styled subtitles (ASS,
-//! WebVTT) only when the settings force it, on their main style alone.
+//! WebVTT) only when the settings force it, on their main dialogue family.
 
 use crate::settings::{SubPosition, SubSize};
 use std::path::{Path, PathBuf};
@@ -1130,9 +1130,38 @@ fn is_standalone_dialogue_variant_name(name: &str) -> bool {
         })
 }
 
+// A suffix like "-Main" is evidence for election, but doesn't make two unrelated
+// series' main styles members of the same dialogue family.
+fn is_named_dialogue_base(name: &str) -> bool {
+    !is_excluded_style_name(name)
+        && (style_tokens(name)
+            .last()
+            .is_some_and(|t| is_dialogue_base_token(t))
+            || is_pure_dialogue_base_name(name))
+}
+
+// "Series 2-Main" and "Series 2-Flashback-Italics" share the full stem, including
+// any numbers. A common stem alone is not enough to pull in a caption.
+fn is_sibling_variant(candidate: &[String], base: &[String]) -> bool {
+    let Some((role, stem)) = base.split_last() else {
+        return false;
+    };
+    !stem.is_empty()
+        && is_dialogue_base_token(role)
+        && candidate.strip_prefix(stem).is_some_and(|tail| {
+            tail.iter().any(|t| is_dialogue_modifier_token(t))
+                && tail
+                    .iter()
+                    .all(|t| is_dialogue_modifier_token(t) || is_dialogue_aux_token(t))
+        })
+}
+
 fn is_prefix_dialogue_variant(candidate: &str, base: &str) -> bool {
     let s_tokens = style_tokens(candidate);
     let b_tokens = style_tokens(base);
+    if is_sibling_variant(&s_tokens, &b_tokens) {
+        return true;
+    }
     if b_tokens.is_empty() || s_tokens.len() <= b_tokens.len() || !s_tokens.starts_with(&b_tokens) {
         return false;
     }
@@ -1220,7 +1249,9 @@ fn header_main_style_in(script: &rpv_ass::Script) -> Option<String> {
     }
     if let Some(s) = script.styles.iter().find(|s| {
         !s.italic
-            && is_pure_dialogue_base_name(&s.name)
+            && is_named_dialogue_base(&s.name)
+            && s.angle.abs() <= 1.0
+            && is_dialogue_alignment(script.format, s.alignment)
             && !is_dummy_default(s)
             && (play_res_y < 720.0 || s.font_size >= play_res_y * 0.035)
     }) {
@@ -1310,7 +1341,9 @@ pub fn dialogue_family(script: &rpv_ass::Script, main: &str) -> (String, Vec<Str
     }) {
         prefix_tokens.pop();
     }
-    let has_variant_suffix = !prefix_tokens.is_empty() && prefix_tokens.len() < anchor_tokens.len();
+    let has_variant_suffix = prefix_tokens.len() < anchor_tokens.len()
+        && (!prefix_tokens.is_empty()
+            || anchor_tokens.iter().any(|t| is_dialogue_modifier_token(t)));
     let base = if !is_excluded_style_name(anchor_name)
         && (is_standalone_dialogue_variant_name(anchor_name) || has_variant_suffix || anchor.italic)
     {
@@ -1321,6 +1354,14 @@ pub fn dialogue_family(script: &rpv_ass::Script, main: &str) -> (String, Vec<Str
                     && dialogue_typography_compatible(s, anchor, script.format)
             })
         });
+        let by_sibling = || {
+            script.styles.iter().rev().find(|s| {
+                !s.italic
+                    && !is_excluded_style_name(&s.name)
+                    && is_sibling_variant(&anchor_tokens, &style_tokens(&s.name))
+                    && dialogue_typography_compatible(s, anchor, script.format)
+            })
+        };
         let by_visual_base = || {
             script.styles.iter().rev().find(|s| {
                 !s.italic
@@ -1352,6 +1393,7 @@ pub fn dialogue_family(script: &rpv_ass::Script, main: &str) -> (String, Vec<Str
         };
         by_prefix
             .flatten()
+            .or_else(by_sibling)
             .or_else(by_visual_base)
             .or_else(by_default)
             .or_else(by_base_name)
@@ -1635,11 +1677,51 @@ fn count(counts: &mut Vec<(String, usize)>, event: &rpv_ass::Event) {
     }
 }
 
-/// The most used style; prefers non-excluded dialogue styles over excluded sign/song styles,
-/// with "Default" winning a tie, then the first name in alphabetical order.
+/// An unpositioned sign can be the first packet. Only prefer the header when it
+/// identifies a dialogue family and the lone cue differs in placement and look.
+fn dialogue_hint(header: &str, candidate: &str) -> Option<String> {
+    if header.is_empty()
+        || is_named_dialogue_base(candidate)
+        || is_standalone_dialogue_variant_name(candidate)
+    {
+        return None;
+    }
+    let script = parse_header_cached(header);
+    let observed = script
+        .styles
+        .iter()
+        .rev()
+        .find(|s| clean_style_name(&s.name).eq_ignore_ascii_case(candidate))?;
+    let name = header_main_style_in(&script)?;
+    let base = script
+        .styles
+        .iter()
+        .rev()
+        .find(|s| clean_style_name(&s.name) == name)?;
+    (is_named_dialogue_base(&name)
+        && !base.italic
+        && base.angle.abs() <= 1.0
+        && is_dialogue_alignment(script.format, base.alignment)
+        && observed.alignment != base.alignment
+        && !is_visual_dialogue_sibling(observed, base, script.format)
+        && !script.styles.iter().any(|s| {
+            is_named_dialogue_base(&s.name) && is_prefix_dialogue_variant(candidate, &s.name)
+        })
+        && script.styles.iter().any(|s| {
+            !is_excluded_style_name(&s.name)
+                && (is_prefix_dialogue_variant(&s.name, &name)
+                    || is_standalone_dialogue_variant_name(&s.name))
+                && dialogue_typography_compatible(s, base, script.format)
+        }))
+    .then_some(name)
+}
+
+/// Prefer eligible dialogue over excluded signs/songs. Break frequency ties by
+/// Default, a named dialogue base, then alphabetical order.
 fn most_used_with(
     counts: &[(String, usize)],
     non_dialogue: &std::collections::HashSet<String>,
+    header: &str,
 ) -> Option<String> {
     let pick = |iter: Box<dyn Iterator<Item = &(String, usize)> + '_>| {
         iter.max_by(|(a, n), (b, m)| {
@@ -1648,9 +1730,17 @@ fn most_used_with(
                     a.eq_ignore_ascii_case("Default")
                         .cmp(&b.eq_ignore_ascii_case("Default"))
                 })
+                .then_with(|| is_named_dialogue_base(a).cmp(&is_named_dialogue_base(b)))
                 .then_with(|| b.to_lowercase().cmp(&a.to_lowercase()))
         })
-        .map(|(name, _)| name.clone())
+        .map(|(name, n)| {
+            if *n == 1
+                && let Some(base) = dialogue_hint(header, name)
+            {
+                return base;
+            }
+            name.clone()
+        })
     };
     pick(Box::new(counts.iter().filter(|(name, _)| {
         !is_excluded_style_name(name) && !non_dialogue.contains(&name.to_ascii_lowercase())
@@ -1658,18 +1748,18 @@ fn most_used_with(
     .or_else(|| pick(Box::new(counts.iter())))
 }
 
-fn most_used(counts: &[(String, usize)]) -> Option<String> {
-    most_used_with(counts, &std::collections::HashSet::new())
-}
-
 /// The dialogue style of the loaded cues: the one most events use without being placed by
 /// hand, drawn or sung.
 pub fn main_style(cues: &[crate::subtitle::Cue]) -> Option<String> {
+    main_style_with_header(cues, "")
+}
+
+fn main_style_with_header(cues: &[crate::subtitle::Cue], header: &str) -> Option<String> {
     let mut counts = Vec::new();
     for cue in cues.iter().filter_map(|c| c.ass.as_ref()) {
         count(&mut counts, &cue.event);
     }
-    most_used(&counts)
+    most_used_with(&counts, &std::collections::HashSet::new(), header)
 }
 
 fn parse_header_cached(header: &str) -> std::sync::Arc<rpv_ass::Script> {
@@ -1747,17 +1837,156 @@ impl MainStyle {
                 count(&mut self.counts, &cue.event);
             }
         }
-        most_used_with(&self.counts, &self.non_dialogue)
+        most_used_with(&self.counts, &self.non_dialogue, header)
     }
 }
 
-/// `cues` with the look tags stripped from non-sign dialogue events matching any style in `styles`.
+fn centered_edge(alignment: rpv_ass::Alignment) -> bool {
+    matches!(
+        alignment,
+        rpv_ass::Alignment::Numpad(2 | 8) | rpv_ass::Alignment::Legacy(2 | 6)
+    )
+}
+
+/// Captions laid out like ordinary subtitles can share the typeface. Never
+/// change the metrics of text fitted to artwork or an animated sign.
+fn fixed_layout(event: &rpv_ass::Event) -> bool {
+    use rpv_ass::{Span, Tag};
+    !event.effect.trim().is_empty()
+        || event.margin_l != 0
+        || event.margin_r != 0
+        || event.margin_v != 0
+        || event.spans.iter().any(|s| {
+            matches!(s, Span::Tags(tags) if tags.iter().any(|t| match t {
+                Tag::Alignment(Some(a)) => !centered_edge(*a),
+                Tag::Position { .. } | Tag::Move { .. } | Tag::Origin { .. }
+                | Tag::Rotation { .. } | Tag::ShearX(_) | Tag::ShearY(_)
+                | Tag::Transform(_) | Tag::Clip { .. } | Tag::DrawingScale(_)
+                | Tag::BaselineOffset(_) | Tag::Karaoke { .. } | Tag::KaraokeTiming { .. } => true,
+                _ => false,
+            }))
+        })
+}
+
+fn centered_style(style: &rpv_ass::Style, format: rpv_ass::ScriptFormat) -> bool {
+    let edge = match format {
+        rpv_ass::ScriptFormat::Ass => matches!(style.alignment, 2 | 8),
+        rpv_ass::ScriptFormat::Ssa => matches!(style.alignment, 2 | 6),
+    };
+    edge && style.angle == 0.0
+        && style.margin_l == style.margin_r
+        && !style.font_name.starts_with('@')
+}
+
+fn simple_caption(name: &str, event: &rpv_ass::Event) -> bool {
+    use rpv_ass::{Span, Tag};
+    (!is_excluded_style_name(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "sign" | "signs" | "placa" | "placas"
+        ))
+        && !event.spans.iter().any(|s| {
+            matches!(s, Span::Tags(tags) if tags.iter().any(|t| matches!(
+                t, Tag::FontName(_) | Tag::Reset(_) | Tag::FontSpacing(_)
+                | Tag::ScaleX(_) | Tag::ScaleY(_) | Tag::ResetScale | Tag::FontEncoding(_)
+            )))
+        })
+}
+
+/// Apply a font override per event: one style can serve both a simple caption
+/// and a line placed precisely over the video. Keep all original colour tags.
+fn cue_look<'a>(
+    event: &rpv_ass::Event,
+    dialogue: bool,
+    captions: Option<(&'a rpv_ass::Script, &'a str)>,
+) -> Option<CueLook<'a>> {
+    let Some((script, font)) = captions else {
+        return (dialogue && !is_sign(event)).then_some(CueLook::Dialogue);
+    };
+    let name = clean_style_name(&event.style);
+    let Some(style) = script
+        .styles
+        .iter()
+        .rev()
+        .find(|s| clean_style_name(&s.name).eq_ignore_ascii_case(name))
+    else {
+        return (dialogue && !is_sign(event)).then_some(CueLook::Dialogue);
+    };
+    let placed = !centered_style(style, script.format) || fixed_layout(event);
+    if dialogue {
+        // The renderer restyles the shared dialogue style. Restore its original
+        // face for placed events, before any explicit inline font overrides.
+        return Some(if placed {
+            CueLook::Font(&style.font_name)
+        } else {
+            CueLook::Dialogue
+        });
+    }
+    (!placed && !font.is_empty() && simple_caption(name, event)).then_some(CueLook::Font(font))
+}
+
+enum CueLook<'a> {
+    Dialogue,
+    Font(&'a str),
+}
+
+/// A placed event can share a style that the renderer has restyled for
+/// dialogue. A reset restores that modified style, so repeat the original
+/// face unless a later explicit font in the same block takes precedence.
+fn preserve_placed_resets(event: &mut rpv_ass::Event, script: &rpv_ass::Script, base: &str) {
+    use rpv_ass::{Span, Tag};
+    fn scan<'a>(
+        tags: &[Tag],
+        script: &'a rpv_ass::Script,
+        base: &'a str,
+        active: &mut &'a str,
+        restore: &mut bool,
+    ) {
+        for tag in tags {
+            match tag {
+                Tag::Reset(name) => {
+                    // Like the renderer, take the last matching style and fall
+                    // back to the event's own style for a bare or unknown reset.
+                    *active = name
+                        .as_deref()
+                        .and_then(|name| {
+                            let name = name.strip_prefix('*').unwrap_or(name);
+                            script.styles.iter().rev().find(|s| {
+                                s.name
+                                    .strip_prefix('*')
+                                    .unwrap_or(&s.name)
+                                    .eq_ignore_ascii_case(name)
+                            })
+                        })
+                        .map_or(base, |s| s.font_name.as_str());
+                    *restore = true;
+                }
+                Tag::FontName(name) => *restore = name.is_none(),
+                Tag::Transform(t) => scan(&t.tags, script, base, active, restore),
+                _ => {}
+            }
+        }
+    }
+    let mut active = base;
+    for span in &mut event.spans {
+        if let Span::Tags(tags) = span {
+            let mut restore = false;
+            scan(tags, script, base, &mut active, &mut restore);
+            if restore {
+                tags.push(Tag::FontName(Some(active.to_owned())));
+            }
+        }
+    }
+}
+
+/// Style dialogue and optionally share only the font with simple captions.
 /// An event `previous` already holds stripped keeps that copy, so the renderer and the shown
 /// picture see no change.
 fn forced_cues_for(
     cues: &[crate::subtitle::Cue],
     styles: &[String],
     previous: &[crate::subtitle::Cue],
+    captions: Option<(&rpv_ass::Script, &str)>,
 ) -> Vec<crate::subtitle::Cue> {
     let mut head: std::collections::HashMap<(u64, u32), usize> =
         std::collections::HashMap::with_capacity(previous.len());
@@ -1771,20 +2000,29 @@ fn forced_cues_for(
     }
     cues.iter()
         .map(|cue| {
-            let Some(ass) = cue.ass.as_ref().filter(|a| {
-                !is_sign(&a.event)
-                    && styles
-                        .iter()
-                        .any(|s| clean_style_name(&a.event.style).eq_ignore_ascii_case(s))
-            }) else {
+            let Some(ass) = cue.ass.as_ref() else {
+                return cue.clone();
+            };
+            let dialogue = styles
+                .iter()
+                .any(|s| clean_style_name(&ass.event.style).eq_ignore_ascii_case(s));
+            let Some(look) = cue_look(&ass.event, dialogue, captions) else {
                 return cue.clone();
             };
             let mut stripped = cue.clone();
-            strip_in_family(
-                &mut std::sync::Arc::make_mut(stripped.ass.as_mut().unwrap()).event,
-                styles,
-            );
-            let event = &stripped.ass.as_ref().unwrap().event;
+            let event = &mut std::sync::Arc::make_mut(stripped.ass.as_mut().unwrap()).event;
+            match look {
+                CueLook::Dialogue => strip_in_family(event, styles),
+                CueLook::Font(font) => {
+                    if dialogue && let Some((script, _)) = captions {
+                        preserve_placed_resets(event, script, font);
+                    }
+                    event.spans.insert(
+                        0,
+                        rpv_ass::Span::Tags(vec![rpv_ass::Tag::FontName(Some(font.to_owned()))]),
+                    );
+                }
+            }
             // A previous scene that was not forced holds the event with its tags: never reuse it.
             let mut cur = head.get(&(cue.start.to_bits(), ass.read_order)).copied();
             while let Some(idx) = cur {
@@ -1806,7 +2044,7 @@ pub fn forced_cues(
     style: &str,
     previous: &[crate::subtitle::Cue],
 ) -> Vec<crate::subtitle::Cue> {
-    forced_cues_for(cues, &[clean_style_name(style).to_owned()], previous)
+    forced_cues_for(cues, &[clean_style_name(style).to_owned()], previous, None)
 }
 
 /// `cues` with the look tags stripped from non-sign events in the dialogue style family of `main`
@@ -1819,7 +2057,7 @@ pub fn forced_cues_in(
 ) -> Vec<crate::subtitle::Cue> {
     let script = parse_header_cached(header);
     let (_, family) = dialogue_family(&script, main);
-    forced_cues_for(cues, &family, previous)
+    forced_cues_for(cues, &family, previous, None)
 }
 
 /// Resolves the canonical base dialogue style (for `Forced.style`) and strips look tags across
@@ -1832,6 +2070,17 @@ pub fn resolve_forced(
     cues: &[crate::subtitle::Cue],
     previous: &[crate::subtitle::Cue],
 ) -> (String, Vec<crate::subtitle::Cue>) {
+    resolve_forced_with_font(header, detected, cues, previous, None)
+}
+
+/// ASS/SSA only. A font passed here is already part of the scene's revision.
+pub fn resolve_forced_with_font(
+    header: &str,
+    detected: Option<&str>,
+    cues: &[crate::subtitle::Cue],
+    previous: &[crate::subtitle::Cue],
+    caption_font: Option<&str>,
+) -> (String, Vec<crate::subtitle::Cue>) {
     let script = parse_header_cached(header);
     let elected = detected
         .filter(|s| !is_non_dialogue_style(&script, s))
@@ -1840,7 +2089,8 @@ pub fn resolve_forced(
         .or_else(|| detected.map(str::to_owned))
         .unwrap_or_else(|| "Default".into());
     let (base, family) = dialogue_family(&script, &elected);
-    (base, forced_cues_for(cues, &family, previous))
+    let captions = caption_font.map(|font| (script.as_ref(), font));
+    (base, forced_cues_for(cues, &family, previous, captions))
 }
 
 /// The nearest of `steps` to `value`.
@@ -1868,7 +2118,9 @@ pub fn copy_with_detected(
     name: &str,
 ) -> Option<SubStyle> {
     let script = parse_header_cached(header);
-    let detected = tracked.map(str::to_owned).or_else(|| main_style(cues));
+    let detected = tracked
+        .map(str::to_owned)
+        .or_else(|| main_style_with_header(cues, header));
     let elected = detected
         .as_deref()
         .filter(|s| !is_non_dialogue_style(&script, s))
@@ -2698,6 +2950,241 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             data: format!("{read_order},0,{style},{actor},0,0,0,,{text}").into_bytes(),
         };
         crate::subtitle::ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 }).unwrap()
+    }
+
+    // A coloured, unpositioned caption can arrive before the first spoken line in an MKV.
+    const PREFIXED: &str = "\
+[Script Info]
+PlayResX: 640
+PlayResY: 360
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, Italic, Angle, Alignment
+Style: Art-Main,Arial,22,&H00123456,&H00ABCDEF,0,0,5
+Style: Tilt-Main,Arial,22,&H00123456,&H00ABCDEF,0,15,2
+Style: Amber,Arial,22,&H00776655,&H00ABCDEF,0,0,7
+Style: Amber 2,Arial,22,&H00123456,&H00ABCDEF,0,0,8
+Style: Nova 2-Main,Arial,22,&H00FFFFFF,&H00000000,0,0,2
+Style: Nova 2-Flashback-Italics,Arial,22,&H00CCCCCC,&H00300000,-1,0,2
+Style: Nova 2_Top,Arial,22,&H00EEEEEE,&H00300000,0,0,8
+Style: Nova 2-Title,Arial,22,&H00FFFFFF,&H00000000,0,0,8
+Style: Nova 2-Sale,Arial,22,&H00123456,&H00ABCDEF,0,0,8
+Style: Nova 3-Main,Arial,22,&H00FFEEDD,&H00000000,0,0,2
+Style: Nova 3-Flashback-Top,Arial,22,&H00CCCCCC,&H00300000,0,0,8
+Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
+[Events]
+";
+
+    #[test]
+    fn unplaced_caption_cannot_steal_the_first_line_in_either_order() {
+        let caption = ass_packet_cue(1, 170, 1450, "Amber 2", "", r"Sale\N{\c&H123456&\bord1}50%");
+        let speech = ass_packet_cue(0, 0, 1450, "Nova 2-Main", "", "Hello");
+        for cues in [
+            [speech.clone(), caption.clone()],
+            [caption.clone(), speech.clone()],
+        ] {
+            let mut tracker = MainStyle::default();
+            for window in [&cues[..1], &cues[..]] {
+                let detected = tracker.update(Some(2), PREFIXED, window);
+                let (base, forced) = resolve_forced(PREFIXED, detected.as_deref(), window, &[]);
+                assert_eq!(base, "Nova 2-Main");
+                for cue in forced.iter().filter_map(|c| c.ass.as_ref()) {
+                    if cue.event.style == "Amber 2" {
+                        assert!(std::sync::Arc::ptr_eq(cue, caption.ass.as_ref().unwrap()));
+                    }
+                }
+            }
+            assert_eq!(main_style(&cues).as_deref(), Some("Nova 2-Main"));
+        }
+        // A repeatedly observed custom style is stronger evidence than a header hint.
+        let other = ass_packet_cue(2, 2000, 3000, "Amber 2", "", "Hi");
+        let mut tracker = MainStyle::default();
+        assert_eq!(
+            tracker
+                .update(Some(2), PREFIXED, &[caption, speech, other])
+                .as_deref(),
+            Some("Amber 2")
+        );
+    }
+
+    #[test]
+    fn prefixed_dialogue_siblings_share_a_base_even_when_their_colours_differ() {
+        let mut script = rpv_ass::parse_script(PREFIXED);
+        for anchor in ["Nova 2-Main", "Nova 2-Flashback-Italics", "Nova 2_Top"] {
+            let (base, mut family) = dialogue_family(&script, anchor);
+            assert_eq!(base, "Nova 2-Main");
+            family.sort();
+            assert_eq!(
+                family,
+                ["Nova 2-Flashback-Italics", "Nova 2-Main", "Nova 2_Top"]
+            );
+        }
+        let look = find(&[], SubSize::Medium, "yellow");
+        force(
+            &mut script,
+            &Forced {
+                style: "Nova 2-Main".into(),
+                look: look.clone(),
+            },
+        );
+        let style = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+        assert!(style("Nova 2-Flashback-Italics").italic);
+        assert_eq!(style("Nova 2_Top").alignment, 8);
+        assert_eq!(
+            Rgb::of(style("Nova 2-Flashback-Italics").primary_color),
+            look.color
+        );
+        assert_ne!(Rgb::of(style("Amber 2").primary_color), look.color);
+    }
+
+    #[test]
+    fn header_hint_respects_other_dialogue_styles_and_complete_prefixes() {
+        assert_eq!(header_main_style(PREFIXED).as_deref(), Some("Nova 2-Main"));
+        for (name, expected) in [
+            ("Orchid", "Orchid"),
+            ("Nova 3-Flashback-Top", "Nova 3-Main"),
+        ] {
+            let cues = [ass_packet_cue(0, 0, 1500, name, "", "Hi")];
+            let detected = MainStyle::default().update(Some(2), PREFIXED, &cues);
+            let (base, _) = resolve_forced(PREFIXED, detected.as_deref(), &cues, &[]);
+            assert_eq!(base, expected);
+        }
+        let script = rpv_ass::parse_script(&PREFIXED.replace("Nova 2", "OS"));
+        assert_eq!(dialogue_family(&script, "OS_Top").0, "OS-Main");
+    }
+
+    #[test]
+    fn centered_captions_take_only_the_typeface_and_reuse_the_styled_event() {
+        use rpv_ass::{Span, Tag};
+        let cues = [
+            ass_packet_cue(0, 0, 1500, "Nova 2-Main", "", "Hello"),
+            ass_packet_cue(
+                1,
+                0,
+                1500,
+                "Amber 2",
+                "",
+                r"Sale\N{\c&H123456&\bord1.5\3c&H654321&}50%",
+            ),
+            ass_packet_cue(2, 0, 1500, "Amber 2", "", r"{\pos(200,50)}Sale"),
+        ];
+        let render = |font, previous: &[crate::subtitle::Cue]| {
+            resolve_forced_with_font(PREFIXED, Some("Nova 2-Main"), &cues, previous, Some(font)).1
+        };
+        let first = render("Chosen Font", &[]);
+        let original = &cues[1].ass.as_ref().unwrap().event.spans;
+        let caption = first[1].ass.as_ref().unwrap();
+        assert_eq!(
+            caption.event.spans[0],
+            Span::Tags(vec![Tag::FontName(Some("Chosen Font".into()))])
+        );
+        assert_eq!(&caption.event.spans[1..], original);
+        assert!(std::sync::Arc::ptr_eq(
+            first[2].ass.as_ref().unwrap(),
+            cues[2].ass.as_ref().unwrap()
+        ));
+        let again = render("Chosen Font", &first);
+        assert!(std::sync::Arc::ptr_eq(
+            caption,
+            again[1].ass.as_ref().unwrap()
+        ));
+        let changed = render("Another Font", &first);
+        assert!(!std::sync::Arc::ptr_eq(
+            caption,
+            changed[1].ass.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn placed_text_keeps_the_original_face_across_resets_and_explicit_fonts() {
+        use rpv_ass::{Span, Tag};
+        let header = PREFIXED.replace("Amber,Arial", "Amber,Calibri");
+        let cues = [ass_packet_cue(
+            1,
+            0,
+            1500,
+            "Nova 2-Main",
+            "",
+            r"{\pos(20,20)}A{\r}B{\r*AMBER}C{\fnSymbol}D{\fn0}E{\r\fnVerdana}F{\fn}G{\rMissing}H{\t(0,500,\r)}I",
+        )];
+        let resolve = |previous: &[crate::subtitle::Cue]| {
+            resolve_forced_with_font(
+                &header,
+                Some("Nova 2-Main"),
+                &cues,
+                previous,
+                Some("Chosen"),
+            )
+            .1
+        };
+        let out = resolve(&[]);
+        let styled = out[0].ass.as_ref().unwrap();
+        let faces: Vec<_> = styled
+            .event
+            .spans
+            .iter()
+            .filter_map(|span| match span {
+                Span::Tags(tags) => match tags.last() {
+                    Some(Tag::FontName(Some(name))) => Some(name.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            faces,
+            [
+                "Arial", "Arial", "Calibri", "Symbol", "Calibri", "Verdana", "Arial", "Arial",
+                "Arial"
+            ]
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            styled,
+            resolve(&out)[0].ass.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn positioned_animated_and_typeset_text_keeps_its_font() {
+        use rpv_ass::{Span, Tag};
+        let header = PREFIXED.replace("Amber 2", "Signs").replace(
+            "[Events]",
+            "Style: Nova 2-Main-Left,Arial,22,&H00FFFFFF,&H00000000,0,0,1\n[Events]",
+        );
+        for (name, text) in [
+            ("Signs", r"{\an7}Left"),
+            ("Signs", r"{\move(0,0,10,10)}Moving"),
+            ("Signs", r"{\frz15}Rotated"),
+            ("Signs", r"{\clip(0,0,10,10)}Clipped"),
+            ("Signs", r"{\t(0,500,\fs30)}Animated"),
+            ("Signs", r"{\fnSymbol}A"),
+            ("Signs", r"{\k20}Song"),
+            ("Signs", r"{\p1}m 0 0 l 10 10"),
+            ("Amber", "Left style"),
+            ("Art-Main", "Middle"),
+            ("Tilt-Main", "Rotated style"),
+            ("Nova 2-Title", "Title"),
+        ] {
+            let cues = [ass_packet_cue(1, 0, 1500, name, "", text)];
+            let (_, out) =
+                resolve_forced_with_font(&header, Some("Nova 2-Main"), &cues, &[], Some("Chosen"));
+            assert!(
+                std::sync::Arc::ptr_eq(cues[0].ass.as_ref().unwrap(), out[0].ass.as_ref().unwrap()),
+                "{text}"
+            );
+        }
+        let mixed = [
+            ass_packet_cue(1, 0, 1500, "Nova 2-Main", "", r"{\pos(50,30)}Placed"),
+            ass_packet_cue(2, 0, 1500, "Signs", "", r"{\an2}Centered"),
+            ass_packet_cue(3, 0, 1500, "Nova 2-Main-Left", "", "Side"),
+        ];
+        let (_, out) =
+            resolve_forced_with_font(&header, Some("Nova 2-Main"), &mixed, &[], Some("Chosen"));
+        for (cue, font) in out.iter().zip(["Arial", "Chosen", "Arial"]) {
+            assert_eq!(
+                cue.ass.as_ref().unwrap().event.spans[0],
+                Span::Tags(vec![Tag::FontName(Some(font.into()))])
+            );
+        }
     }
 
     #[test]

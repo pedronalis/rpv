@@ -67,7 +67,7 @@ Settings changed in the UI are written back while preserving your comments and f
 | `audio-lang` | comma list (`jpn,pt,eng`) | OS / list default | Preferred audio language order. |
 | `sub-lang` | comma list (`por,pt,eng`) | OS / list default | Preferred subtitle language order. |
 | `sub-style` | style name | `default` (`Crunchyroll` in installers) | Active subtitle look for plain text subtitles. |
-| `sub-style-ass` | `on`, `off` | `off` | Force look over ASS/WebVTT main styles. |
+| `sub-style-ass` | `on`, `off` | `off` | Apply the look to ASS/WebVTT dialogue and the font to simple centered ASS captions. |
 | `autoplay-next` | `yes`, `no` | `yes` | Autoplay countdown at end of episode. |
 | `resume` | `yes`, `no` | `yes` | Resume playback from last saved position. |
 | `ui-lang` | `auto`, `pt`, `en`, `zh`, `ja` | `auto` | Interface language (`--ui-lang` overrides). |
