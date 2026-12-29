@@ -1437,8 +1437,14 @@ mod tests {
             let mut canvas = Canvas::new(1280, 720);
             let width = canvas.text(&mut fonts, &style, title, 10, 100).unwrap();
             // Every character but the spaces drew ink, in the Latin face or the CJK one.
+            // Some CJK faces (such as Windows Yu Gothic UI) decompose voiced kana like
+            // `ぼ` into base + dakuten glyphs, so shaped quads can outnumber characters.
             let inked = title.chars().filter(|c| !c.is_whitespace()).count();
-            assert_eq!(glyphs(&canvas), inked, "{title}");
+            assert!(
+                glyphs(&canvas) >= inked,
+                "{title}: drew {} glyphs for {inked} non-whitespace characters",
+                glyphs(&canvas)
+            );
             assert_eq!(width, fonts.width(&style, title).unwrap(), "{title}");
             // Check language preference among installed faces. Windows often
             // provides Meiryo or YaHei instead of Noto.
@@ -1458,6 +1464,13 @@ mod tests {
             // The digits stay in Newsreader with its tabular figures.
             assert!(fonts.faces.iter().any(|(k, _)| k.0.is_none()));
             canvas.pack(&fonts).unwrap();
+            for c in title.chars().filter(|c| !c.is_whitespace()) {
+                let mut one = Canvas::new(1280, 720);
+                let mut buf = [0u8; 4];
+                one.text(&mut fonts, &style, c.encode_utf8(&mut buf), 10, 100)
+                    .unwrap();
+                assert!(glyphs(&one) >= 1, "{title}: character '{c}' drew no ink");
+            }
             // Tracked text measures and draws the same advance across the runs.
             let measured = fonts.advance(&style, title, 3.0).unwrap();
             let drawn = Canvas::new(1280, 720)
