@@ -227,6 +227,8 @@ pub struct Stats {
     pub net_done_per_s: u32,
     pub net_late_per_s: u32,
     pub net_late: u64,
+    /// Fixed-rate VBlank clock lock (`DisplaySync`), active only in `Mode::Steady`.
+    pub display_sync: Option<crate::display_sync::CadenceLock>,
     window: Window,
 }
 
@@ -296,6 +298,7 @@ pub struct StateKey {
     net_off: Option<NetOff>,
     net_skipped: Option<(Net, NetOff)>,
     net_ms_tenths: Option<i64>,
+    display_sync_key: Option<(u32, i32)>,
 }
 
 impl Stats {
@@ -315,6 +318,12 @@ impl Stats {
             && self.net_off == key.net_off
             && self.net_skipped == key.net_skipped
             && self.net_ms.map(|ms| (ms * 10.0).round() as i64) == key.net_ms_tenths
+            && self.display_sync.map(|d| {
+                (
+                    (d.ratio * 100.0).round() as u32,
+                    ((d.speed - 1.0) * 100_000.0).round() as i32,
+                )
+            }) == key.display_sync_key
     }
 
     pub fn state_key(&self) -> StateKey {
@@ -334,6 +343,12 @@ impl Stats {
             net_off: self.net_off.clone(),
             net_skipped: self.net_skipped.clone(),
             net_ms_tenths: self.net_ms.map(|ms| (ms * 10.0).round() as i64),
+            display_sync_key: self.display_sync.map(|d| {
+                (
+                    (d.ratio * 100.0).round() as u32,
+                    ((d.speed - 1.0) * 100_000.0).round() as i32,
+                )
+            }),
         }
     }
 
@@ -409,15 +424,17 @@ mod tests {
     fn camera_can_run_on_original_without_bypassing_device_or_engine_failures() {
         use crate::interp::Target;
         let original = Some(&QualityOff::Setting);
-        assert_eq!(
-            Target::for_image(Mode::Camera, original, true),
-            Ok(Target::Video)
-        );
-        assert_eq!(
-            Target::for_image(Mode::Camera, original, false),
-            Err(&QualityOff::Setting)
-        );
-        for mode in [Mode::Off, Mode::Steady, Mode::All] {
+        for mode in [Mode::Camera, Mode::Steady] {
+            assert_eq!(
+                Target::for_image(mode, original, true),
+                Ok(Target::Video)
+            );
+            assert_eq!(
+                Target::for_image(mode, original, false),
+                Err(&QualityOff::Setting)
+            );
+        }
+        for mode in [Mode::Off, Mode::All] {
             assert_eq!(
                 Target::for_image(mode, original, true),
                 Err(&QualityOff::Setting)

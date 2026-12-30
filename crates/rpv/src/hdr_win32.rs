@@ -82,6 +82,30 @@ fn valid_hdr_peak(nits: f32) -> Option<f64> {
     (v.is_finite() && v > 203.0 && v <= 10_000.0).then_some(v)
 }
 
+/// Exact ABI layout of Windows SDK `DXGI_FRAME_STATISTICS` (`dxgi.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DxgiFrameStatistics {
+    pub present_count: u32,
+    pub present_refresh_count: u32,
+    pub sync_refresh_count: u32,
+    pub sync_qpc_time: i64,
+    pub sync_gpu_time: i64,
+}
+
+/// Converts per-output `DXGI_FRAME_STATISTICS` into monotonic nanoseconds matching `rpv_core::clock`.
+/// Returns `None` when the output has no valid sync timestamp yet or `qpc_freq` is invalid.
+pub fn dxgi_frame_stats_to_monotonic_ns(
+    stats: &DxgiFrameStatistics,
+    qpc_freq: i64,
+) -> Option<(u32, u64)> {
+    if stats.sync_refresh_count == 0 || stats.sync_qpc_time <= 0 || qpc_freq <= 0 {
+        return None;
+    }
+    let ns = rpv_core::clock::qpc_to_ns(stats.sync_qpc_time, qpc_freq);
+    (ns > 0).then_some((stats.sync_refresh_count, ns))
+}
+
 /// Converts a DXGI 1.6 `DXGI_OUTPUT_DESC1` into the renderer's `hdr_output::OutputDescription`.
 ///
 /// Returns `None` when the output is detached or lacks valid peak luminance while reporting HDR10.
@@ -191,6 +215,10 @@ mod win_dxgi {
     ) -> i32;
     type GetDesc1Fn =
         unsafe extern "system" fn(this: *mut c_void, p_desc: *mut DxgiOutputDesc1) -> i32;
+    type GetFrameStatisticsFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        p_stats: *mut super::DxgiFrameStatistics,
+    ) -> i32;
     type CheckFeatureSupportFn = unsafe extern "system" fn(
         this: *mut c_void,
         feature: u32,
@@ -393,10 +421,144 @@ mod win_dxgi {
             self.cached
         }
     }
+
+    /// Cached per-output `IDXGIOutput` handle matched by `HMONITOR` for `GetFrameStatistics`.
+    /// Never calls `DwmGetCompositionTimingInfo` (which only reports the primary monitor).
+    /// `_dxgi_lib` keeps `dxgi.dll` loaded for the lifetime of `output`.
+    pub struct OutputTiming {
+        hmonitor: isize,
+        output: Option<ComPtr>,
+        _dxgi_lib: Option<Lib>,
+        last_refresh_count: u32,
+        last_ns: u64,
+        seen_valid: bool,
+    }
+
+    impl Default for OutputTiming {
+        fn default() -> Self {
+            Self {
+                hmonitor: 0,
+                output: None,
+                _dxgi_lib: None,
+                last_refresh_count: 0,
+                last_ns: 0,
+                seen_valid: false,
+            }
+        }
+    }
+
+    fn find_output_by_hmonitor(hmonitor: isize) -> Option<(Lib, ComPtr)> {
+        if hmonitor == 0 {
+            return None;
+        }
+        let module = unsafe {
+            LoadLibraryExA(
+                c"dxgi.dll".as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return None;
+        }
+        let lib = Lib(module);
+        let sym = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        let create_factory: CreateDxgiFactory1Fn = unsafe { std::mem::transmute(sym) };
+        let mut factory_raw: *mut c_void = null_mut();
+        if unsafe { create_factory(&raw const IID_IDXGIFACTORY1, &raw mut factory_raw) } < 0
+            || factory_raw.is_null()
+        {
+            return None;
+        }
+        let factory = ComPtr(factory_raw);
+        let enum_adapters1: EnumAdapters1Fn =
+            unsafe { std::mem::transmute(factory.vtable_entry(12)) };
+        for adapter_idx in 0..16u32 {
+            let mut adapter_raw: *mut c_void = null_mut();
+            if unsafe { enum_adapters1(factory.0, adapter_idx, &raw mut adapter_raw) } < 0
+                || adapter_raw.is_null()
+            {
+                break;
+            }
+            let adapter = ComPtr(adapter_raw);
+            let enum_outputs: EnumOutputsFn =
+                unsafe { std::mem::transmute(adapter.vtable_entry(7)) };
+            for output_idx in 0..16u32 {
+                let mut output_raw: *mut c_void = null_mut();
+                if unsafe { enum_outputs(adapter.0, output_idx, &raw mut output_raw) } < 0
+                    || output_raw.is_null()
+                {
+                    break;
+                }
+                let output = ComPtr(output_raw);
+                let qi: QueryInterfaceFn = unsafe { std::mem::transmute(output.vtable_entry(0)) };
+                let mut output6_raw: *mut c_void = null_mut();
+                if unsafe { qi(output.0, &raw const IID_IDXGIOUTPUT6, &raw mut output6_raw) } < 0
+                    || output6_raw.is_null()
+                {
+                    continue;
+                }
+                let output6 = ComPtr(output6_raw);
+                let get_desc1: GetDesc1Fn =
+                    unsafe { std::mem::transmute(output6.vtable_entry(27)) };
+                let mut desc = DxgiOutputDesc1::default();
+                if unsafe { get_desc1(output6.0, &raw mut desc) } >= 0 && desc.monitor == hmonitor {
+                    return Some((lib, output));
+                }
+            }
+        }
+        None
+    }
+
+    impl OutputTiming {
+        pub fn set_hmonitor(&mut self, hmonitor: isize) {
+            if self.hmonitor != hmonitor {
+                self.hmonitor = hmonitor;
+                // Drop `output` before unloading any previous `dxgi.dll` handle.
+                self.output = None;
+                self._dxgi_lib = None;
+                if let Some((lib, output)) = find_output_by_hmonitor(hmonitor) {
+                    self._dxgi_lib = Some(lib);
+                    self.output = Some(output);
+                }
+                self.last_refresh_count = 0;
+                self.last_ns = 0;
+                self.seen_valid = false;
+            }
+        }
+
+        pub fn trusted(&self) -> bool {
+            self.output.is_some() && self.seen_valid
+        }
+
+        /// Returns a newly observed `(sync_refresh_count, monotonic_ns)` from `GetFrameStatistics`.
+        pub fn poll(&mut self) -> Option<(u32, u64)> {
+            let output = self.output.as_ref()?;
+            let get_stats: GetFrameStatisticsFn =
+                unsafe { std::mem::transmute(output.vtable_entry(18)) };
+            let mut stats = super::DxgiFrameStatistics::default();
+            if unsafe { get_stats(output.0, &raw mut stats) } < 0 {
+                return None;
+            }
+            let freq = rpv_core::clock::qpc_frequency()?;
+            let (refresh_count, ns) = super::dxgi_frame_stats_to_monotonic_ns(&stats, freq)?;
+            self.seen_valid = true;
+            if refresh_count != self.last_refresh_count && ns > self.last_ns {
+                self.last_refresh_count = refresh_count;
+                self.last_ns = ns;
+                Some((refresh_count, ns))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win_dxgi::Observer;
+pub use win_dxgi::{Observer, OutputTiming};
 
 #[cfg(test)]
 mod tests {
@@ -526,5 +688,24 @@ mod tests {
         assert!(!windows_vrr_expects(true, 1, true));
         assert!(!windows_vrr_expects(true, 2, true));
         assert!(!windows_vrr_expects(true, 0, false));
+    }
+
+    #[test]
+    fn dxgi_frame_statistics_converts_qpc_to_monotonic_ns_and_rejects_empty() {
+        assert_eq!(std::mem::size_of::<DxgiFrameStatistics>(), 32);
+        let empty = DxgiFrameStatistics::default();
+        assert_eq!(dxgi_frame_stats_to_monotonic_ns(&empty, 10_000_000), None);
+        let stats = DxgiFrameStatistics {
+            present_count: 10,
+            present_refresh_count: 50,
+            sync_refresh_count: 49,
+            sync_qpc_time: 12_345_678,
+            sync_gpu_time: 0,
+        };
+        assert_eq!(
+            dxgi_frame_stats_to_monotonic_ns(&stats, 10_000_000),
+            Some((49, 1_234_567_800))
+        );
+        assert_eq!(dxgi_frame_stats_to_monotonic_ns(&stats, 0), None);
     }
 }

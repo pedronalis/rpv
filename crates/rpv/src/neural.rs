@@ -692,7 +692,7 @@ pub fn interp_beside(
 ) -> crate::interp::Mode {
     use crate::interp::Mode;
     match decided {
-        Some(plan) if yielded.contains(&plan) => Mode::Off,
+        Some(plan) if mode.between() && yielded.contains(&plan) => Mode::Off,
         Some((Net::Restore2xAnime, [w, h]))
             if mode == Mode::All && u64::from(w) * u64::from(h) > 640 * 480 =>
         {
@@ -725,7 +725,7 @@ pub fn late_step(
     yielded: &[(Net, [u32; 2])],
     interp: crate::interp::Mode,
 ) -> LateStep {
-    if interp != crate::interp::Mode::Off && !yielded.contains(&plan) {
+    if interp.between() && !yielded.contains(&plan) {
         LateStep::Yield
     } else {
         LateStep::GiveUp
@@ -1000,10 +1000,14 @@ mod tests {
         let yielded = [two(1280, 720)];
         let after = |d, mode| interp_beside(Some(d), &yielded, mode);
         assert_eq!(after(two(1280, 720), Mode::All), Mode::Off);
-        assert_eq!(after(two(1280, 720), Mode::Steady), Mode::Off);
+        assert_eq!(after(two(1280, 720), Mode::Steady), Mode::Steady);
         assert_eq!(after(two(1024, 576), Mode::Camera), Mode::Camera);
         assert_eq!(after(one(1280, 720), Mode::Camera), Mode::Camera);
         assert_eq!(interp_beside(None, &yielded, Mode::All), Mode::All);
+        assert_eq!(
+            late_step(two(1280, 720), &[], Mode::Steady),
+            LateStep::GiveUp
+        );
     }
 
     #[test]

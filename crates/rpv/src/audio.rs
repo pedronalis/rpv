@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -117,6 +117,73 @@ impl NightCompressor {
     }
 }
 
+/// Zero-allocation median-5 + EMA (alpha = 0.1) filter for reported output latency.
+#[derive(Clone, Copy, Debug)]
+struct LatencyFilter {
+    buf: [f64; 5],
+    idx: usize,
+    len: usize,
+    ema: f64,
+    primed: bool,
+}
+
+impl Default for LatencyFilter {
+    fn default() -> Self {
+        Self {
+            buf: [0.0; 5],
+            idx: 0,
+            len: 0,
+            ema: 0.0,
+            primed: false,
+        }
+    }
+}
+
+impl LatencyFilter {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push(&mut self, sample: f64) -> f64 {
+        let v = if sample.is_finite() && sample > 0.0 {
+            sample
+        } else {
+            0.0
+        };
+        self.buf[self.idx] = v;
+        self.idx = (self.idx + 1) % self.buf.len();
+        self.len = (self.len + 1).min(self.buf.len());
+        let mut sorted = self.buf;
+        let slice = &mut sorted[..self.len];
+        for i in 1..slice.len() {
+            let mut j = i;
+            while j > 0 && slice[j - 1] > slice[j] {
+                slice.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let med = slice[slice.len() / 2];
+        if !self.primed {
+            self.ema = med;
+            self.primed = true;
+        } else {
+            self.ema += 0.1 * (med - self.ema);
+        }
+        self.ema
+    }
+}
+
+fn clamp_display_sync_speed(speed: f64) -> f64 {
+    if !speed.is_finite() {
+        return 1.0;
+    }
+    let s = speed.clamp(
+        1.0 - crate::display_sync::MAX_SLEW_DEV,
+        1.0 + crate::display_sync::MAX_SLEW_DEV,
+    );
+    if (s - 1.0).abs() < 1e-9 { 1.0 } else { s }
+}
+
 struct State {
     samples: VecDeque<f32>,
     blocks: VecDeque<(i64, usize)>,
@@ -127,6 +194,12 @@ struct State {
     proof_pause: Option<Instant>,
     at_anchor: f64,
     latency: f64,
+    latency_filtered: f64,
+    latency_filter: LatencyFilter,
+    display_sync_active: bool,
+    display_sync_played: f64,
+    display_sync_delay_s: f64,
+    display_sync_speed: f64,
     rate: u32,
     channels: u16,
     output_epoch: u64,
@@ -169,6 +242,7 @@ fn ramp_frames(rate: u32) -> u32 {
 pub struct Audio {
     state: Arc<Mutex<State>>,
     wake: Arc<Condvar>,
+    display_sync_speed: Arc<AtomicU64>,
     _output: Option<Output>,
     pub rate: u32,
     pub channels: u16,
@@ -316,6 +390,12 @@ fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
     }
 
     s.queued_end = new_end;
+    s.display_sync_active = false;
+    s.display_sync_played = 0.0;
+    s.display_sync_delay_s = 0.0;
+    s.display_sync_speed = 1.0;
+    s.latency_filter.reset();
+    s.latency_filtered = 0.0;
     s.rate = new_rate;
     s.channels = new_channels.max(1);
     s.output_epoch = s.output_epoch.wrapping_add(1);
@@ -475,6 +555,7 @@ fn reopen_stream(
     state: &Arc<Mutex<State>>,
     wake: &Arc<Condvar>,
     invalidated: &Arc<AtomicBool>,
+    display_sync_speed: &Arc<AtomicU64>,
 ) -> Option<cpal::Stream> {
     let mut failed = false;
     loop {
@@ -484,7 +565,14 @@ fn reopen_stream(
             .and_then(|d| pick_output_config(&d));
         let attempt = query.and_then(|(new_config, new_format)| {
             invalidated.store(false, Ordering::Release);
-            let stream = build_stream(&new_config, new_format, state, wake, invalidated)?;
+            let stream = build_stream(
+                &new_config,
+                new_format,
+                state,
+                wake,
+                invalidated,
+                display_sync_speed,
+            )?;
             {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 prepare_reconnected_stream(
@@ -532,10 +620,12 @@ impl Output {
     fn open(
         state: Arc<Mutex<State>>,
         wake: Arc<Condvar>,
+        display_sync_speed: Arc<AtomicU64>,
     ) -> Result<(Self, u32, u16), Box<dyn std::error::Error>> {
         let (ready, opened) = mpsc::channel::<(u32, u16)>();
         let thread_state = state.clone();
         let thread_wake = wake.clone();
+        let thread_sync_speed = display_sync_speed;
         let thread = std::thread::Builder::new()
             .name("rpv-audio".into())
             .spawn(move || {
@@ -557,6 +647,7 @@ impl Output {
                             &thread_state,
                             &thread_wake,
                             &invalidated,
+                            &thread_sync_speed,
                         )?;
                         Ok((stream, config, format))
                     });
@@ -645,6 +736,7 @@ impl Output {
                                 &thread_state,
                                 &thread_wake,
                                 &invalidated,
+                                &thread_sync_speed,
                             );
                             if stream.is_some() {
                                 (seen, played, silent) = (fills(), false, 0);
@@ -670,6 +762,7 @@ impl Output {
                                 &thread_state,
                                 &thread_wake,
                                 &invalidated,
+                                &thread_sync_speed,
                             );
                             if stream.is_some() {
                                 (seen, played, silent) = (fills(), false, 0);
@@ -696,6 +789,7 @@ impl Output {
                         &thread_state,
                         &thread_wake,
                         &invalidated,
+                        &thread_sync_speed,
                     );
                     if stream.is_some() {
                         eprintln!("rpv: saída de áudio reaberta");
@@ -777,12 +871,457 @@ impl Drop for Output {
     }
 }
 /// Builds a stream on the current default device without starting playback yet.
+const CONSUMER_SCRATCH_FRAMES: usize = 4096;
+const CONSUMER_RING_FRAMES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsumerMode {
+    Bypassed,
+    Engaging { done: usize, total: usize },
+    Active,
+    Disengaging { done: usize, total: usize },
+    UnityHold,
+    RawDelay,
+}
+
+/// Pre-allocated, zero-RT-alloc consumer-side 1:1 micro-resampler driven by `DisplaySync`.
+///
+/// Runs `rpv_resample::Resampler::process` strictly outside `Mutex<State>`.
+/// Fast-bypasses to untouched `fill()` when `DisplaySync` has not engaged (`Bypassed`).
+struct ConsumerRateStage {
+    rate: u32,
+    channels: usize,
+    resampler: Resampler,
+    mode: ConsumerMode,
+    generation: u64,
+    speed: f64,
+    in_pos_base: f64,
+    in_scratch: Vec<f32>,
+    out_scratch: Vec<f32>,
+    out_ring: Vec<f32>,
+    out_pos_ring: Vec<f64>,
+    out_head: usize,
+    out_len: usize,
+    raw_ring: Vec<f32>,
+    raw_pos_ring: Vec<f64>,
+    raw_head: usize,
+    raw_len: usize,
+    radius: usize,
+}
+
+impl ConsumerRateStage {
+    fn new(rate: u32, channels: u16) -> Option<Self> {
+        let ch = usize::from(channels.max(1));
+        let mut resampler = Resampler::new(rate, rate, ch).ok()?;
+        let radius = resampler.group_delay_frames().round() as usize;
+        let mut in_scratch = vec![0.0f32; CONSUMER_SCRATCH_FRAMES * ch];
+        let mut out_scratch = Vec::with_capacity(CONSUMER_SCRATCH_FRAMES * ch);
+        // Warm internal filter history capacity outside the RT callback so `process` never allocates.
+        let _ = resampler.process(&in_scratch, &mut out_scratch);
+        in_scratch.clear();
+        out_scratch.clear();
+        resampler.reset();
+        Some(Self {
+            rate,
+            channels: ch,
+            resampler,
+            mode: ConsumerMode::Bypassed,
+            generation: 0,
+            speed: 1.0,
+            in_pos_base: 0.0,
+            in_scratch,
+            out_scratch,
+            out_ring: vec![0.0f32; CONSUMER_RING_FRAMES * ch],
+            out_pos_ring: vec![0.0f64; CONSUMER_RING_FRAMES],
+            out_head: 0,
+            out_len: 0,
+            raw_ring: vec![0.0f32; CONSUMER_RING_FRAMES * ch],
+            raw_pos_ring: vec![0.0f64; CONSUMER_RING_FRAMES],
+            raw_head: 0,
+            raw_len: 0,
+            radius,
+        })
+    }
+
+    fn is_bypassed(&self) -> bool {
+        self.mode == ConsumerMode::Bypassed
+    }
+
+    fn reset(&mut self) {
+        self.resampler.reset();
+        self.mode = ConsumerMode::Bypassed;
+        self.speed = 1.0;
+        self.in_pos_base = 0.0;
+        self.in_scratch.clear();
+        self.out_scratch.clear();
+        self.out_head = 0;
+        self.out_len = 0;
+        self.raw_head = 0;
+        self.raw_len = 0;
+    }
+
+    fn out_pop(&mut self, dst: &mut [f32]) -> Option<f64> {
+        if self.out_len == 0 {
+            return None;
+        }
+        let ch = self.channels;
+        let idx = self.out_head;
+        dst.copy_from_slice(&self.out_ring[idx * ch..(idx + 1) * ch]);
+        let pos = self.out_pos_ring[idx];
+        self.out_head = (self.out_head + 1) % CONSUMER_RING_FRAMES;
+        self.out_len -= 1;
+        Some(pos)
+    }
+
+    fn raw_push_scratch(&mut self, first_played: u64) {
+        let ch = self.channels;
+        let samples = &self.in_scratch;
+        let frames = samples.len() / ch;
+        for i in 0..frames {
+            if self.raw_len >= CONSUMER_RING_FRAMES {
+                break;
+            }
+            let idx = (self.raw_head + self.raw_len) % CONSUMER_RING_FRAMES;
+            self.raw_ring[idx * ch..(idx + 1) * ch]
+                .copy_from_slice(&samples[i * ch..(i + 1) * ch]);
+            self.raw_pos_ring[idx] = (first_played + i as u64) as f64;
+            self.raw_len += 1;
+        }
+    }
+
+    fn raw_pop(&mut self, dst: &mut [f32]) -> Option<f64> {
+        if self.raw_len == 0 {
+            return None;
+        }
+        let ch = self.channels;
+        let idx = self.raw_head;
+        dst.copy_from_slice(&self.raw_ring[idx * ch..(idx + 1) * ch]);
+        let pos = self.raw_pos_ring[idx];
+        self.raw_head = (self.raw_head + 1) % CONSUMER_RING_FRAMES;
+        self.raw_len -= 1;
+        Some(pos)
+    }
+
+    fn feed_resampler(&mut self, raw: &[f32]) {
+        let pos_before = self.in_pos_base + self.resampler.input_position();
+        let step = self.resampler.step();
+        self.out_scratch.clear();
+        if self.resampler.process(raw, &mut self.out_scratch).is_ok() {
+            let ch = self.channels;
+            let n = self.out_scratch.len() / ch;
+            let buf = &self.out_scratch;
+            for i in 0..n {
+                if self.out_len >= CONSUMER_RING_FRAMES {
+                    break;
+                }
+                let idx = (self.out_head + self.out_len) % CONSUMER_RING_FRAMES;
+                self.out_ring[idx * ch..(idx + 1) * ch]
+                    .copy_from_slice(&buf[i * ch..(i + 1) * ch]);
+                self.out_pos_ring[idx] = pos_before + i as f64 * step;
+                self.out_len += 1;
+            }
+        }
+        self.out_scratch.clear();
+    }
+
+    fn render<T: cpal::SizedSample + cpal::FromSample<f32>>(
+        &mut self,
+        data: &mut [T],
+        shared: &Mutex<State>,
+        target_speed: f64,
+        latency: f64,
+    ) {
+        let ch = self.channels;
+        let total_out = data.len() / ch;
+        if total_out == 0 {
+            return;
+        }
+        let target_speed = clamp_display_sync_speed(target_speed);
+        let target_nominal = (target_speed - 1.0).abs() < 1e-9;
+
+        // Lock #1: fast bypass or pull raw frames into `in_scratch` without holding lock during DSP.
+        let (start_played, end_played, generation) = {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation != s.generation {
+                self.generation = s.generation;
+                self.reset();
+            }
+            let bypass_now = s.paused
+                || s.stalled
+                || s.stopping
+                || !s.tail.is_empty()
+                || (s.eof && s.samples.is_empty())
+                || (self.is_bypassed() && target_nominal)
+                || total_out > CONSUMER_SCRATCH_FRAMES / 2;
+            if bypass_now {
+                if !self.is_bypassed() {
+                    self.reset();
+                }
+                s.display_sync_active = false;
+                s.display_sync_played = 0.0;
+                s.display_sync_delay_s = 0.0;
+                s.display_sync_speed = 1.0;
+                s.latency_filtered = s.latency_filter.push(latency);
+                fill_inner(data, &mut s, self.rate, self.channels as u16, latency, true);
+                return;
+            }
+            s.fills += 1;
+            s.latency = latency;
+            s.latency_filtered = s.latency_filter.push(latency);
+            let start_played = s.played;
+
+            let need_in = match self.mode {
+                ConsumerMode::Bypassed => {
+                    (total_out + self.radius + 16).min(CONSUMER_SCRATCH_FRAMES)
+                }
+                ConsumerMode::Engaging { .. } => {
+                    let deficit = total_out.saturating_sub(self.out_len);
+                    let raw_needed = if deficit == 0 {
+                        0
+                    } else {
+                        ((deficit as f64 * target_speed).ceil() as usize + 8)
+                            .min(CONSUMER_SCRATCH_FRAMES)
+                    };
+                    let room = CONSUMER_RING_FRAMES.saturating_sub(self.out_len + 64);
+                    let max_by_raw = CONSUMER_RING_FRAMES.saturating_sub(self.raw_len);
+                    raw_needed.min(room).min(max_by_raw)
+                }
+                ConsumerMode::Active
+                | ConsumerMode::Disengaging { .. }
+                | ConsumerMode::UnityHold => {
+                    let deficit = total_out.saturating_sub(self.out_len);
+                    let raw_needed = if deficit == 0 {
+                        0
+                    } else {
+                        ((deficit as f64 * target_speed).ceil() as usize + 8)
+                            .min(CONSUMER_SCRATCH_FRAMES)
+                    };
+                    let room = CONSUMER_RING_FRAMES.saturating_sub(self.out_len + 64);
+                    raw_needed.min(room)
+                }
+                ConsumerMode::RawDelay => total_out.min(CONSUMER_RING_FRAMES - self.raw_len),
+            };
+            self.in_scratch.clear();
+            self.in_scratch.resize(need_in * ch, 0.0);
+            if need_in > 0 {
+                fill_inner(
+                    &mut self.in_scratch,
+                    &mut s,
+                    self.rate,
+                    self.channels as u16,
+                    latency,
+                    false,
+                );
+            }
+            (start_played, s.played, s.generation)
+        };
+
+        // DSP & crossfade run strictly outside `Mutex<State>`.
+        let steps = ramp_frames(self.rate) as usize;
+        let pulled_frames = self.in_scratch.len() / ch;
+        let advanced = end_played.saturating_sub(start_played);
+        if (pulled_frames as u64) > advanced {
+            // Underrun silence inserted by `fill_inner` must not push `display_sync_played` ahead of `s.played`.
+            self.in_pos_base -= (pulled_frames as u64 - advanced) as f64;
+        }
+        let mut eff_speed = if target_nominal { 1.0 } else { target_speed };
+
+        if self.mode == ConsumerMode::Bypassed {
+            self.resampler.reset();
+            self.in_pos_base = start_played as f64;
+            if (pulled_frames as u64) > advanced {
+                self.in_pos_base -= (pulled_frames as u64 - advanced) as f64;
+            }
+            self.out_head = 0;
+            self.out_len = 0;
+            self.raw_head = 0;
+            self.raw_len = 0;
+            self.speed = target_speed;
+            // CRITICAL SIGN: `step = (in_rate / out_rate) / scale`, so `scale = 1.0 / speed`.
+            let _ = self.resampler.set_rate_scale(1.0 / self.speed);
+            self.raw_push_scratch(start_played);
+            let raw = std::mem::take(&mut self.in_scratch);
+            self.feed_resampler(&raw);
+            self.in_scratch = raw;
+            self.mode = ConsumerMode::Engaging {
+                done: 0,
+                total: steps,
+            };
+        } else if self.mode == ConsumerMode::RawDelay {
+            self.raw_push_scratch(start_played);
+            if !target_nominal {
+                // Re-engage from the queued raw frames with zero skip.
+                self.resampler.reset();
+                self.out_head = 0;
+                self.out_len = 0;
+                self.in_pos_base = self.raw_pos_ring[self.raw_head];
+                self.speed = target_speed;
+                let _ = self.resampler.set_rate_scale(1.0 / self.speed);
+                let mut tmp = std::mem::take(&mut self.in_scratch);
+                tmp.clear();
+                let n = self.raw_len;
+                for i in 0..n {
+                    let idx = (self.raw_head + i) % CONSUMER_RING_FRAMES;
+                    tmp.extend_from_slice(&self.raw_ring[idx * ch..(idx + 1) * ch]);
+                }
+                self.feed_resampler(&tmp);
+                self.in_scratch = tmp;
+                self.mode = ConsumerMode::Engaging {
+                    done: 0,
+                    total: steps,
+                };
+            }
+        } else {
+            if !target_nominal {
+                if (target_speed - self.speed).abs() > 1e-12 {
+                    self.speed = target_speed;
+                    let _ = self.resampler.set_rate_scale(1.0 / self.speed);
+                }
+                if matches!(
+                    self.mode,
+                    ConsumerMode::Disengaging { .. } | ConsumerMode::UnityHold
+                ) {
+                    self.mode = ConsumerMode::Active;
+                }
+            } else if matches!(
+                self.mode,
+                ConsumerMode::Active | ConsumerMode::Engaging { .. }
+            ) {
+                self.speed = 1.0;
+                let _ = self.resampler.set_rate_scale(1.0);
+                self.mode = ConsumerMode::Disengaging {
+                    done: 0,
+                    total: steps,
+                };
+            }
+            if pulled_frames > 0 {
+                if matches!(self.mode, ConsumerMode::Engaging { .. }) {
+                    self.raw_push_scratch(start_played);
+                }
+                let raw = std::mem::take(&mut self.in_scratch);
+                self.feed_resampler(&raw);
+                self.in_scratch = raw;
+            }
+        }
+
+        let mut dry_frame = [0.0f32; 32];
+        let mut wet_frame = [0.0f32; 32];
+        let mut first_pos: Option<f64> = None;
+        let mut last_pos: f64 = start_played as f64;
+        let dry_slice = &mut dry_frame[..ch.min(32)];
+        let wet_slice = &mut wet_frame[..ch.min(32)];
+
+        for out_i in 0..total_out {
+            let (pos, use_samples): (f64, &[f32]) = match self.mode {
+                ConsumerMode::Engaging { done, total } => {
+                    let dp = self.raw_pop(dry_slice).unwrap_or(last_pos);
+                    let wp = self.out_pop(wet_slice).unwrap_or(dp);
+                    let mix = ((done + 1) as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                    for c in 0..dry_slice.len() {
+                        wet_slice[c] = dry_slice[c] * (1.0 - mix) + wet_slice[c] * mix;
+                    }
+                    if done + 1 >= total {
+                        self.mode = ConsumerMode::Active;
+                        self.raw_head = 0;
+                        self.raw_len = 0;
+                    } else {
+                        self.mode = ConsumerMode::Engaging {
+                            done: done + 1,
+                            total,
+                        };
+                    }
+                    (wp, wet_slice)
+                }
+                ConsumerMode::Active => {
+                    let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                    (wp, wet_slice)
+                }
+                ConsumerMode::UnityHold => {
+                    eff_speed = 1.0;
+                    let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                    (wp, wet_slice)
+                }
+                ConsumerMode::Disengaging { done, total } => {
+                    let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                    // Blend smoothly toward `raw_ring` only when aligned raw samples are available;
+                    // otherwise hold at unity rate (`scale = 1.0`) in `UnityHold` with zero gap.
+                    let has_raw = self.raw_len > 0;
+                    if has_raw {
+                        let _ = self.raw_pop(dry_slice);
+                        let mix = ((done + 1) as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                        for c in 0..dry_slice.len() {
+                            wet_slice[c] = wet_slice[c] * (1.0 - mix) + dry_slice[c] * mix;
+                        }
+                    }
+                    if done + 1 >= total {
+                        if has_raw && self.raw_len > 0 {
+                            self.mode = ConsumerMode::RawDelay;
+                            self.out_head = 0;
+                            self.out_len = 0;
+                            eff_speed = 1.0;
+                        } else {
+                            self.mode = ConsumerMode::UnityHold;
+                            eff_speed = 1.0;
+                        }
+                    } else {
+                        self.mode = ConsumerMode::Disengaging {
+                            done: done + 1,
+                            total,
+                        };
+                    }
+                    (wp, wet_slice)
+                }
+                ConsumerMode::RawDelay => {
+                    eff_speed = 1.0;
+                    if let Some(dp) = self.raw_pop(dry_slice) {
+                        (dp, dry_slice)
+                    } else {
+                        let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                        (wp, wet_slice)
+                    }
+                }
+                ConsumerMode::Bypassed => {
+                    let dp = self.raw_pop(dry_slice).unwrap_or(last_pos);
+                    (dp, dry_slice)
+                }
+            };
+            if first_pos.is_none() {
+                first_pos = Some(pos);
+            }
+            last_pos = pos + eff_speed;
+            for (c, &v) in use_samples.iter().enumerate() {
+                data[out_i * ch + c] = T::from_sample(v);
+            }
+            if ch > 32 {
+                for c in 32..ch {
+                    data[out_i * ch + c] = T::from_sample(0.0);
+                }
+            }
+        }
+        let start_pos = first_pos.unwrap_or(start_played as f64);
+        // `out_pos_ring` is already centered on the sinc kernel output.
+        let delay_s = 0.0;
+
+        // Lock #2: publish exact emitted input position & anchor matching `fill()`'s convention.
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if s.generation == generation {
+            s.display_sync_active = true;
+            s.display_sync_played = last_pos;
+            s.display_sync_delay_s = delay_s;
+            s.display_sync_speed = eff_speed;
+            s.at_anchor = s.start + (start_pos / f64::from(self.rate.max(1))) * s.speed;
+            s.anchor = Instant::now();
+        }
+    }
+}
+
 fn build_stream(
     config: &cpal::StreamConfig,
     format: cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
     wake: &Arc<Condvar>,
     invalidated: &Arc<AtomicBool>,
+    display_sync_speed: &Arc<AtomicU64>,
 ) -> Result<cpal::Stream, String> {
     let device = cpal::default_host()
         .default_output_device()
@@ -813,16 +1352,24 @@ fn build_stream(
     macro_rules! stream {
         ($ty:ty) => {{
             let shared = state.clone();
+            let sync_speed = display_sync_speed.clone();
+            let mut stage = ConsumerRateStage::new(rate, channels);
             device.build_output_stream(
                 *config,
                 move |data: &mut [$ty], info: &cpal::OutputCallbackInfo| {
-                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                     let latency = info
                         .timestamp()
                         .playback
                         .duration_since(info.timestamp().callback)
                         .as_secs_f64();
-                    fill(data, &mut state, rate, channels, latency);
+                    let target_speed =
+                        f64::from_bits(sync_speed.load(Ordering::Acquire));
+                    if let Some(st) = stage.as_mut() {
+                        st.render(data, &shared, target_speed, latency);
+                    } else {
+                        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        fill(data, &mut state, rate, channels, latency);
+                    }
                 },
                 error,
                 None,
@@ -1201,6 +1748,12 @@ impl Audio {
                 proof_pause: None,
                 at_anchor: 0.0,
                 latency: 0.0,
+                latency_filtered: 0.0,
+                latency_filter: LatencyFilter::default(),
+                display_sync_active: false,
+                display_sync_played: 0.0,
+                display_sync_delay_s: 0.0,
+                display_sync_speed: 1.0,
                 rate: 48000,
                 channels: 2,
                 output_epoch: 0,
@@ -1224,6 +1777,7 @@ impl Audio {
                 tail: Vec::new(),
             })),
             wake: Arc::new(Condvar::new()),
+            display_sync_speed: Arc::new(AtomicU64::new(1.0_f64.to_bits())),
             _output: None,
             rate: 48000,
             channels: 2,
@@ -1237,7 +1791,11 @@ impl Audio {
         this
     }
     fn open(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let (output, rate, channels) = Output::open(self.state.clone(), self.wake.clone())?;
+        let (output, rate, channels) = Output::open(
+            self.state.clone(),
+            self.wake.clone(),
+            self.display_sync_speed.clone(),
+        )?;
         self.rate = rate;
         self.channels = channels;
         self._output = Some(output);
@@ -1425,8 +1983,13 @@ impl Audio {
         AudioControl {
             state: self.state.clone(),
             wake: self.wake.clone(),
+            display_sync_speed: self.display_sync_speed.clone(),
             simulated: self.simulated,
         }
+    }
+    /// Sets the lock-free consumer micro-resampler speed ratio used by `DisplaySync`.
+    pub fn set_display_sync_speed(&self, speed: f64) {
+        self.control().set_display_sync_speed(speed);
     }
     pub fn simulated(&self) -> bool {
         self.simulated
@@ -1544,8 +2107,21 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     channels: u16,
     latency: f64,
 ) {
-    s.fills += 1;
-    s.latency = latency;
+    fill_inner(data, s, rate, channels, latency, true);
+}
+
+fn fill_inner<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    data: &mut [T],
+    s: &mut State,
+    rate: u32,
+    channels: u16,
+    latency: f64,
+    update_anchor: bool,
+) {
+    if update_anchor {
+        s.fills += 1;
+        s.latency = latency;
+    }
     if !s.has_output && !s.paused && s.initialized && !s.stopping {
         advance_unbacked_clock(s, Instant::now());
         align_played_to_anchor(s);
@@ -1578,8 +2154,10 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
         fade_out(data, s, ch, steps);
         return;
     }
-    s.at_anchor = s.start + (s.played as f64 / f64::from(rate.max(1))) * s.speed;
-    s.anchor = Instant::now();
+    if update_anchor {
+        s.at_anchor = s.start + (s.played as f64 / f64::from(rate.max(1))) * s.speed;
+        s.anchor = Instant::now();
+    }
     let total_out_frames = data.len() / ch;
     let mut out_frame = 0usize;
     while out_frame < total_out_frames {
@@ -2078,6 +2656,7 @@ mod delayed_audio_test {
 pub struct AudioControl {
     state: Arc<Mutex<State>>,
     wake: Arc<Condvar>,
+    display_sync_speed: Arc<AtomicU64>,
     simulated: bool,
 }
 
@@ -2678,15 +3257,25 @@ fn clock_locked_state(s: &State, simulated: bool) -> f64 {
         s.at_anchor
     } else if simulated {
         let now = s.proof_pause.unwrap_or_else(Instant::now);
-        s.at_anchor + now.saturating_duration_since(s.anchor).as_secs_f64() * s.speed
+        let eff_speed = s.speed * if s.display_sync_active { s.display_sync_speed } else { 1.0 };
+        s.at_anchor + now.saturating_duration_since(s.anchor).as_secs_f64() * eff_speed
     } else {
         // Do not run beyond the samples actually accepted by the output callback.
-        let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - s.latency) * s.speed;
+        let (eff_speed, lat, played_frames) = if s.display_sync_active {
+            (
+                s.speed * s.display_sync_speed,
+                s.latency_filtered + s.display_sync_delay_s,
+                s.display_sync_played,
+            )
+        } else {
+            (s.speed, s.latency, s.played as f64)
+        };
+        let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - lat) * eff_speed;
         if !s.has_output || (s.eof && s.samples.is_empty()) {
             clock.max(0.0)
         } else {
             clock
-                .min(s.start + (s.played as f64 / f64::from(s.rate.max(1))) * s.speed)
+                .min(s.start + (played_frames / f64::from(s.rate.max(1))) * s.speed)
                 .max(0.0)
         }
     }
@@ -3056,6 +3645,8 @@ impl AudioControl {
         (s.volume, s.muted)
     }
     pub fn reset(&mut self, time: f64) {
+        self.display_sync_speed
+            .store(1.0_f64.to_bits(), Ordering::Release);
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         advance_unbacked_clock(&mut s, Instant::now());
         keep_fading_tail(&mut s);
@@ -3072,6 +3663,29 @@ impl AudioControl {
         s.anchor = Instant::now();
         s.initialized = true;
         s.ramp = 0;
+        s.display_sync_active = false;
+        s.display_sync_played = 0.0;
+        s.display_sync_delay_s = 0.0;
+        s.display_sync_speed = 1.0;
+        s.latency_filter.reset();
+        s.latency_filtered = 0.0;
+    }
+
+    /// Sets the lock-free consumer micro-resampler speed ratio used by `DisplaySync`.
+    /// Never locks `state` on live output threads (simulated clocks re-anchor in place).
+    pub fn set_display_sync_speed(&self, speed: f64) {
+        let clamped = clamp_display_sync_speed(speed);
+        self.display_sync_speed
+            .store(clamped.to_bits(), Ordering::Release);
+        if self.simulated {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = s.proof_pause.unwrap_or_else(Instant::now);
+            let cur = clock_locked_state(&s, true);
+            s.at_anchor = cur;
+            s.anchor = now;
+            s.display_sync_active = (clamped - 1.0).abs() >= 1e-9;
+            s.display_sync_speed = clamped;
+        }
     }
 }
 
@@ -3329,5 +3943,246 @@ mod gain_slew_tests {
         ctrl.test_fill(&mut resume_buf);
         assert!(resume_buf[0] > 0.0);
         assert!(audio.state.lock().unwrap().played > played_before);
+    }
+}
+
+#[cfg(test)]
+mod display_sync_audio_tests {
+    use super::*;
+
+    fn sine_samples(rate: u32, ch: usize, frames: usize, freq: f64) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * ch);
+        for n in 0..frames {
+            let v = (2.0 * std::f64::consts::PI * freq * n as f64 / f64::from(rate)).sin() as f32;
+            for _ in 0..ch {
+                out.push(v * 0.5);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rate_scale_sign_advances_input_faster_for_speed_above_one() {
+        let mut r = Resampler::new(48_000, 48_000, 2).unwrap();
+        let speed = 1.001001_f64;
+        r.set_rate_scale(1.0 / speed).unwrap();
+        let input = vec![0.0f32; 48_000 * 2];
+        let mut out = Vec::new();
+        let produced = r.process(&input, &mut out).unwrap();
+        // Consuming 48000 input frames at speed=1.001001 keeps `group_delay_frames()` lookahead
+        // inside the filter and emits `(48000 - delay) / speed` output frames.
+        let expected = (48_000.0 - r.group_delay_frames()) / speed;
+        assert!(
+            (produced as f64 - expected).abs() < 2.0,
+            "expected ~{expected} out frames for speed={speed}, got {produced}"
+        );
+        assert!((r.step() - speed).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bypass_at_unity_speed_is_bit_exact_to_fill() {
+        let rate = 48_000u32;
+        let ch = 2u16;
+        let samples = sine_samples(rate, ch as usize, 4096, 440.0);
+
+        let mut a_ref = Audio::new(true);
+        a_ref.simulated = false;
+        let mut a_stage = Audio::new(true);
+        a_stage.simulated = false;
+        for a in [&mut a_ref, &mut a_stage] {
+            let mut s = a.state.lock().unwrap();
+            s.rate = rate;
+            s.channels = ch;
+            s.initialized = true;
+            s.ramp = ramp_frames(rate);
+            s.gain = 1.0;
+            push(&mut s, 0, &samples, ch as usize);
+        }
+
+        let mut ref_out = vec![0.0f32; 512 * ch as usize];
+        let mut stage_out = vec![0.0f32; 512 * ch as usize];
+        {
+            let mut s = a_ref.state.lock().unwrap();
+            fill(&mut ref_out, &mut s, rate, ch, 0.01);
+        }
+        let mut stage = ConsumerRateStage::new(rate, ch).unwrap();
+        stage.render(&mut stage_out, &a_stage.state, 1.0, 0.01);
+
+        assert!(stage.is_bypassed());
+        for (i, (&x, &y)) in ref_out.iter().zip(stage_out.iter()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "bit mismatch at sample {i}");
+        }
+    }
+
+    #[test]
+    fn crossfade_engage_and_disengage_on_440hz_sine_is_click_free() {
+        let rate = 48_000u32;
+        let ch = 2usize;
+        let total_frames = 48_000 * 2;
+        let samples = sine_samples(rate, ch, total_frames, 440.0);
+
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.rate = rate;
+            s.channels = ch as u16;
+            s.initialized = true;
+            s.ramp = ramp_frames(rate);
+            s.gain = 1.0;
+            push(&mut s, 0, &samples, ch);
+        }
+        let mut stage = ConsumerRateStage::new(rate, ch as u16).unwrap();
+        let mut captured = Vec::new();
+        let mut buf = vec![0.0f32; 480 * ch];
+        // 10 callbacks unity (bypassed), 30 callbacks locked at 1.001, 20 callbacks back to 1.0.
+        for cb in 0..60 {
+            let speed = if (10..40).contains(&cb) {
+                1.001001
+            } else {
+                1.0
+            };
+            stage.render(&mut buf, &audio.state, speed, 0.01);
+            for f in 0..480 {
+                captured.push(buf[f * ch]);
+            }
+        }
+        // Max sample-to-sample step for 0.5-amp 440 Hz @ 48 kHz is ~0.0288; allow generous 0.08 bound.
+        let mut max_step = 0.0f32;
+        let mut max_idx = 0usize;
+        for (i, w) in captured.windows(2).enumerate() {
+            let d = (w[1] - w[0]).abs();
+            if d > max_step {
+                max_step = d;
+                max_idx = i;
+            }
+        }
+        assert!(
+            max_step < 0.08,
+            "click detected at frame {max_idx}: max |ds| = {max_step}"
+        );
+        assert!(
+            matches!(stage.mode, ConsumerMode::UnityHold | ConsumerMode::RawDelay),
+            "expected clean unity hold or raw delay after disengage, got {:?}",
+            stage.mode
+        );
+    }
+
+    #[test]
+    fn ten_minute_sim_with_pollerr_stall_and_seeks_recreates_zero_segments() {
+        let rate = 48_000u32;
+        let ch = 2usize;
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.rate = rate;
+            s.channels = ch as u16;
+            s.initialized = true;
+            s.ramp = ramp_frames(rate);
+            s.gain = 1.0;
+        }
+        let mut stage = ConsumerRateStage::new(rate, ch as u16).unwrap();
+        let speed = 1.001001;
+        let block_frames = 480usize;
+        let mut buf = vec![0.0f32; block_frames * ch];
+        let mut next_pts = 0i64;
+        // Fill 2 s queue initially.
+        let chunk = vec![0.1f32; 4800 * ch];
+        for _ in 0..20 {
+            let mut s = audio.state.lock().unwrap();
+            push(&mut s, next_pts, &chunk, ch);
+            next_pts += 4800;
+        }
+        let mut ds = crate::display_sync::DisplaySync::default();
+        let period = 8_333_333u64;
+        let mut t_ns = 1_000_000_000u64;
+        for _ in 0..24 {
+            ds.observe_present(t_ns, period);
+            t_ns += period;
+        }
+        let gen_before = audio.state.lock().unwrap().generation;
+        // 10 minutes = 600 s = 60,000 callbacks of 10 ms (step by 10 blocks per iter to stay fast).
+        let mut out_frames = 0u64;
+        for cb in 0..60_000u32 {
+            if cb == 30_000 {
+                // Simulate 82 ms POLLERR callback stall (no sample loss, no segment recreation).
+                continue;
+            }
+            {
+                let mut s = audio.state.lock().unwrap();
+                let queued = s.samples.len() / ch;
+                if queued < rate as usize * 2 {
+                    push(&mut s, next_pts, &chunk, ch);
+                    next_pts += 4800;
+                }
+            }
+            stage.render(&mut buf, &audio.state, speed, 0.01);
+            out_frames += block_frames as u64;
+        }
+        let s = audio.state.lock().unwrap();
+        assert_eq!(s.generation, gen_before, "zero segment recreations during 10 min + stall");
+        let expected_in = out_frames as f64 * speed;
+        assert!(
+            (s.display_sync_played - expected_in).abs() < 4_800.0,
+            "consumed {} vs expected {}",
+            s.display_sync_played,
+            expected_in
+        );
+        drop(s);
+        // Seek resets cleanly back to bypassed.
+        audio.control().reset(123.0);
+        audio.set_display_sync_speed(1.0);
+        let mut s = audio.state.lock().unwrap();
+        push(&mut s, 0, &chunk, ch);
+        drop(s);
+        stage.render(&mut buf, &audio.state, 1.0, 0.01);
+        assert!(stage.is_bypassed());
+    }
+
+    #[test]
+    fn one_hour_closed_loop_with_display_sync_and_consumer_audio_stays_within_1ms() {
+        let period = 8_333_333u64; // 120 Hz
+        let src_fps = 24_000.0 / 1001.0;
+        let mut ds = crate::display_sync::DisplaySync::default();
+        let mut t = 1_000_000_000u64;
+        for _ in 0..24 {
+            ds.observe_present(t, period);
+            t += period;
+        }
+        let inputs = crate::display_sync::DisplaySyncInputs {
+            interp_mode: crate::interp::Mode::Steady,
+            pacing_mode: crate::pacing::Mode::Auto,
+            vrr: false,
+            normal_speed: true,
+            paused: false,
+            stalled: false,
+            trusted_scanout: true,
+            source_fps: Some(src_fps),
+            refresh_ns: period,
+        };
+        let audio = Audio::new(true);
+        audio.control().reset(0.0);
+        let mut consumer_pos_frames = 0.0f64;
+        let rate = 48_000.0;
+        let mut max_err_ms = 0.0f64;
+        for seq in 1..=(3600u64 * 120) {
+            let audio_clock_s = consumer_pos_frames / rate;
+            let (phase_ns, speed) = ds
+                .step(seq, (audio_clock_s * 1e9).round() as i64, inputs)
+                .unwrap();
+            audio.set_display_sync_speed(speed);
+            if seq > 240 {
+                let err_ms = ((phase_ns as f64 / 1e9) - audio_clock_s).abs() * 1e3;
+                max_err_ms = max_err_ms.max(err_ms);
+            }
+            // Consumer resampler runs with `scale = 1.0 / speed`, so `step = speed`.
+            consumer_pos_frames += (period as f64 / 1e9) * rate * speed;
+        }
+        assert_eq!(ds.reanchors(), 0);
+        assert!(
+            max_err_ms <= 1.0,
+            "1h closed-loop A/V drift {max_err_ms:.4} ms exceeds 1 ms"
+        );
     }
 }

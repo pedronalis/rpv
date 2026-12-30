@@ -12,6 +12,9 @@ pub struct Row {
     pub actual_ns: u64,
     pub refresh_ns: u64,
     pub audio_clock_ns: i64,
+    /// Set only in memory for live scanout timestamps (`VK_EXT_present_timing` monotonic,
+    /// Wayland `wp_presentation` `CLOCK_MONOTONIC`, or DXGI per-output `GetFrameStatistics`).
+    pub trusted_scanout: bool,
 }
 
 impl Row {
@@ -37,6 +40,7 @@ impl Row {
             actual_ns: f.next()?.parse().ok()?,
             refresh_ns: f.next()?.parse().ok()?,
             audio_clock_ns: f.next()?.parse().ok()?,
+            trusted_scanout: false,
         };
         f.next().is_none().then_some(row)
     }
@@ -471,6 +475,7 @@ mod tests {
                 actual_ns: 1_000_000_000 + k * R,
                 refresh_ns: R,
                 audio_clock_ns: (k * R) as i64 + 2_000_000,
+                trusted_scanout: false,
             })
             .collect();
         let kinds = [
@@ -512,6 +517,7 @@ mod tests {
                 actual_ns: t,
                 refresh_ns: refresh,
                 audio_clock_ns: -1,
+                trusted_scanout: false,
             })
             .collect()
     }
@@ -608,6 +614,7 @@ mod exact_tests {
                     actual_ns: (target as i64 + late(i)) as u64,
                     refresh_ns: 6_066_232,
                     audio_clock_ns: (i * spacing) as i64,
+                    trusted_scanout: false,
                 }
             })
             .collect()
@@ -676,6 +683,7 @@ mod media_tests {
                     refresh_ns: 1_000_000_000 / 165,
                     source_pts_us: (frame as f64 * 1001.0 / 24000.0 * 1e6).round() as i64,
                     audio_clock_ns: ns as i64,
+                    trusted_scanout: false,
                 }
             })
             .collect();
@@ -881,6 +889,7 @@ mod source_cadence_tests {
                     actual_ns: 1 + i * 6_000_000,
                     refresh_ns: 6_000_000,
                     audio_clock_ns: (i * 6_000_000) as i64,
+                    trusted_scanout: false,
                 }
             })
             .collect();
@@ -938,6 +947,7 @@ mod source_cadence_tests {
                     actual_ns: 10_000_000_000 + i * period,
                     refresh_ns: period,
                     audio_clock_ns: clock,
+                    trusted_scanout: false,
                 }
             })
             .collect();
@@ -986,6 +996,7 @@ mod vrr_tests {
                     actual_ns: (at as i64 + if i % 3 == 0 { late(k) } else { 0 }) as u64,
                     refresh_ns: REFRESH,
                     audio_clock_ns: (k * STEP + (i % 3) * (STEP / 3)) as i64,
+                    trusted_scanout: false,
                 }
             })
             .collect()
@@ -1002,6 +1013,7 @@ mod vrr_tests {
                 actual_ns: 1_000_000_000 + i * REFRESH + (i % 5) * 20_000,
                 refresh_ns: REFRESH,
                 audio_clock_ns: (i * REFRESH) as i64,
+                trusted_scanout: false,
             })
             .collect();
         assert!(!variable_refresh(&fixed, REFRESH));

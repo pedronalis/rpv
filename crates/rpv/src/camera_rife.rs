@@ -905,18 +905,6 @@ fn create_synth_yuv_slot(
 /// Active unified `RIFE-Canvas` operating mode.
 pub use rpv::interp::RifeRunMode;
 
-/// Completed `Detect`-only report forwarded to `Interp::ingest_rife_detections` for `LockOnly` / `Steady`.
-#[derive(Clone, Copy, Debug)]
-pub struct DetectReport {
-    pub a_id: u64,
-    pub b_id: u64,
-    pub a_ns: i64,
-    pub b_ns: i64,
-    pub global_xy: [f32; 2],
-    pub is_cut: bool,
-    pub is_dup: bool,
-}
-
 /// Summary of the most recent completed pan detection pair, handed back to `Interp`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PanReport {
@@ -1047,7 +1035,6 @@ pub(super) struct CameraRife {
     pub(super) var_b_grain: bool,
     pub(super) run_mode: RifeRunMode,
     pub(super) content: rpv::neural::Content,
-    pub(super) completed_detections: VecDeque<DetectReport>,
     pub(super) detect_fed_ns: Option<i64>,
     pub(super) primed_id: Option<u64>,
     pub(super) pair_a: Option<PairEp>,
@@ -1107,7 +1094,6 @@ impl Default for CameraRife {
             var_b_grain,
             run_mode: RifeRunMode::Off,
             content: rpv::neural::Content::Unknown,
-            completed_detections: VecDeque::new(),
             detect_fed_ns: None,
             primed_id: None,
             pair_a: None,
@@ -1200,7 +1186,6 @@ impl CameraRife {
         self.pair_b = None;
         self.pair_a_ns = None;
         self.pair_b_ns = None;
-        self.completed_detections.clear();
         self.detect_fed_ns = None;
         self.co_late_streak = 0;
         self.generation = 0;
@@ -1378,22 +1363,6 @@ impl CameraRife {
                         sigma_bg: est.sigma_bg,
                         h_cam: est.h_cam,
                     });
-                    if matches!(self.run_mode, RifeRunMode::LockOnly | RifeRunMode::Steady)
-                        && let (Some(a_ns), Some(b_ns)) = (self.pair_a_ns, self.pair_b_ns)
-                    {
-                        self.completed_detections.push_back(DetectReport {
-                            a_id: pair.0,
-                            b_id: pair.1,
-                            a_ns,
-                            b_ns,
-                            global_xy: est.global_xy,
-                            is_cut: est.is_cut,
-                            is_dup: est.is_dup,
-                        });
-                        while self.completed_detections.len() > 16 {
-                            self.completed_detections.pop_front();
-                        }
-                    }
                     let hold_enabled = self.run_mode != RifeRunMode::Off && rpv_nn::rife_hold();
                     let lock_enabled = match self.run_mode {
                         RifeRunMode::All => self.content != rpv::neural::Content::Film,

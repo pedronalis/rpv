@@ -37,8 +37,6 @@ impl NextAhead<'_> {
 pub enum RifeRunMode {
     #[default]
     Off,
-    LockOnly,
-    Steady,
     Camera,
     All,
 }
@@ -203,7 +201,9 @@ impl Target {
     ) -> Result<Self, &crate::stats::QualityOff> {
         match off {
             None => Ok(Self::Canvas),
-            Some(crate::stats::QualityOff::Setting) if setting == Mode::Camera && supported => {
+            Some(crate::stats::QualityOff::Setting)
+                if matches!(setting, Mode::Camera | Mode::Steady) && supported =>
+            {
                 Ok(Self::Video)
             }
             Some(reason) => Err(reason),
@@ -341,6 +341,10 @@ pub struct Interp {
     /// The camera lock's offset of the frame of the file drawn this refresh (source pixels), when
     /// the frame is drawn as decoded with the lock on; the scaler moves it.
     pub lock_shift: Option<[f32; 2]>,
+    /// Last `(frame_id, quantized_shift)` counted as `Kind::Interp` in `Mode::Steady`, so
+    /// repeated refreshes of the same shifted frame report `Kind::Source` instead of inflating
+    /// `stats.invented_per_s` to monitor refresh rate.
+    last_steady_counted: Option<(u64, [i32; 2])>,
 }
 
 impl Interp {
@@ -402,6 +406,7 @@ impl Interp {
         self.stride.note_reset();
         self.encoded_dump_tag = None;
         self.lock_shift = None;
+        self.last_steady_counted = None;
     }
     /// Clears cached interpolation state on file close or device teardown.
     pub fn release(&mut self) {
@@ -449,9 +454,9 @@ impl Interp {
         };
     }
 
-    /// Pre-draw phase for `Mode::Steady` on unified `RIFE-Canvas`: shifts frame `A` onto the
-    /// even camera path with `shift: Some(...)` and reuses the cached `cs.id` while `A` stays
-    /// on screen with the same shift.
+    /// Pre-draw phase for `Mode::Steady`: shifts frame `A` onto the even camera path via the
+    /// single scaler (`self.lock_shift`) without `SharedRife` or a post-scale resample.
+    /// Reports `Kind::Interp` only on the first refresh of a newly shifted source frame.
     pub fn poll_and_pick_steady(
         &mut self,
         media: &Playback,
@@ -469,23 +474,14 @@ impl Interp {
         let Some(frame_a) = media.current.as_ref() else {
             return (None, Kind::HoldGap);
         };
-        let to_ns = |f: &Frame| (seconds(f.pts(), media.time_base) * 1e9).round() as i64;
-        let a_ns = to_ns(frame_a);
-        let b_ns = media
-            .upcoming()
-            .next()
-            .map(to_ns)
-            .filter(|&b| b > a_ns)
-            .unwrap_or(a_ns);
-        self.poll_and_pick_steady_frame(frame_a.identity(), frame_a.pts(), a_ns, b_ns, false)
+        let a_ns = (seconds(frame_a.pts(), media.time_base) * 1e9).round() as i64;
+        self.poll_and_pick_steady_frame(frame_a.identity(), a_ns, false)
     }
 
     fn poll_and_pick_steady_frame(
         &mut self,
         a_id: u64,
-        a_pts: i64,
         a_ns: i64,
-        b_ns: i64,
         held: bool,
     ) -> (Option<CameraRifeSynth>, Kind) {
         self.proof_pause = std::time::Duration::ZERO;
@@ -497,42 +493,34 @@ impl Interp {
         }
         self.path.settle(a_ns);
         let lock_on = crate::motion_path::lock_on();
-        let shift = if b_ns > a_ns {
-            self.path.shift(a_ns, b_ns, a_ns, true)
-        } else if lock_on {
-            self.path.hold_offset(a_ns)
-        } else {
-            [0.0, 0.0]
-        };
+        let shift = self.path.steady_shift(a_ns, true);
         self.last_instant_ns = Some(a_ns);
         if shift[0].hypot(shift[1]) < SETTLED {
             self.last_step = (0.0, [0.0, 0.0]);
             if lock_on {
-                self.lock_shift = Some(self.path.hold_offset(a_ns));
+                let held_off = self.path.hold_offset(a_ns);
+                if held_off[0].hypot(held_off[1]) >= SETTLED {
+                    self.lock_shift = Some(held_off);
+                }
             }
             return (None, Kind::Source);
         }
-        if let Some((last_cs, last_pair, step)) = self.last_camera_rife.as_ref()
-            && *last_pair == a_id
-            && last_cs.shift == Some(shift)
-        {
-            self.last_step = *step;
-            return (Some(last_cs.clone()), Kind::Interp);
-        }
-        let cs = CameraRifeSynth {
-            id: rpv_core::next_picture_id(),
-            pts: a_pts,
-            pair: (a_id, a_id),
-            t: 0.0,
-            stride: 1,
-            is_pan: false,
-            run: 0,
-            shift: Some(shift),
+        self.lock_shift = Some(shift);
+        self.last_step = (0.0, shift);
+        let key = (
+            a_id,
+            [
+                (shift[0] * 1024.0).round() as i32,
+                (shift[1] * 1024.0).round() as i32,
+            ],
+        );
+        let kind = if self.last_steady_counted == Some(key) {
+            Kind::Source
+        } else {
+            self.last_steady_counted = Some(key);
+            Kind::Interp
         };
-        let step = (0.0, shift);
-        self.last_camera_rife = Some((cs.clone(), a_id, step));
-        self.last_step = step;
-        (Some(cs), Kind::Interp)
+        (None, kind)
     }
 
     pub fn set_camera_rife_half1_ns(&mut self, half1_ns: u64) {
@@ -1003,13 +991,9 @@ impl Stride {
     }
 }
 
-/// Whether a refresh shows the last built picture again: steady keeps one per source picture;
-/// the others build every `stride` refreshes, across a change of pair too, never after a refresh
-/// that showed something else.
-fn reuses(mode: Mode, same_pair: bool, built_ago: Option<u64>, stride: u64) -> bool {
-    if mode == Mode::Steady {
-        return same_pair;
-    }
+/// Whether a refresh shows the last built picture again: build every `stride` refreshes, across
+/// a change of pair too, never after a refresh that showed something else.
+fn reuses(_mode: Mode, _same_pair: bool, built_ago: Option<u64>, stride: u64) -> bool {
     built_ago.is_some_and(|n| n < stride)
 }
 
@@ -1198,6 +1182,14 @@ mod tests {
         assert_eq!(
             Target::for_image(Mode::Camera, Some(&QualityOff::Setting), true),
             Ok(Target::Video)
+        );
+        assert_eq!(
+            Target::for_image(Mode::Steady, Some(&QualityOff::Setting), true),
+            Ok(Target::Video)
+        );
+        assert_eq!(
+            Target::for_image(Mode::Steady, Some(&QualityOff::Setting), false),
+            Err(&QualityOff::Setting)
         );
         assert_eq!(
             Target::for_image(Mode::All, Some(&QualityOff::Setting), true),
@@ -1574,14 +1566,22 @@ mod tests {
             },
         ];
         interp.ingest_rife_detections(&reports);
-        let (cs1, k1) = interp.poll_and_pick_steady_frame(77, 42, STEP, 2 * STEP, false);
-        let (cs2, k2) = interp.poll_and_pick_steady_frame(77, 42, STEP, 2 * STEP, false);
-        assert_eq!(k1, Kind::Interp);
-        assert_eq!(k2, Kind::Interp);
-        let (cs1, cs2) = (cs1.unwrap(), cs2.unwrap());
-        assert_eq!(cs1.id, cs2.id, "same frame A and shift must reuse cs.id");
-        assert!(cs1.shift.is_some());
-        assert!(interp.lock_shift.is_none());
+        let (cs1, k1) = interp.poll_and_pick_steady_frame(77, STEP, false);
+        let shift1 = interp.lock_shift;
+        let (cs2, k2) = interp.poll_and_pick_steady_frame(77, STEP, false);
+        assert!(cs1.is_none() && cs2.is_none(), "steady must not synthesize via RIFE");
+        assert!(shift1.is_some(), "expected single-scaler lock_shift");
+        assert_eq!(interp.lock_shift, shift1);
+        assert_eq!(k1, Kind::Interp, "first refresh of shifted frame counts as Interp");
+        assert_eq!(k2, Kind::Source, "repeated refresh must not inflate invented_per_s");
+        // Duplicate frame on 2s keeps non-zero shift without snapping to zero.
+        let (cs_dup, _k_dup) = interp.poll_and_pick_steady_frame(78, 3 * STEP, false);
+        assert!(cs_dup.is_none());
+        assert!(
+            interp.lock_shift.is_some_and(|s| s[0].abs() > 0.05),
+            "2s repeat must keep shifted position, got {:?}",
+            interp.lock_shift
+        );
     }
 
     #[test]

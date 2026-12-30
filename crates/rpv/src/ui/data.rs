@@ -1300,6 +1300,15 @@ pub fn pipeline(
                         Msg::InventedPerSecond.fill(lang, stats.invented_per_s)
                     }
                 }),
+                (stats.interp == Mode::Steady)
+                    .then_some(stats.display_sync)
+                    .flatten()
+                    .map(|lock| {
+                        let pct = (lock.speed - 1.0) * 100.0;
+                        let sign = if pct >= 0.0 { "+" } else { "" };
+                        let tag = format!("{sign}{}%", lang.decimal(pct, 3));
+                        Msg::DisplaySyncLocked.fill(lang, tag)
+                    }),
                 Some(Msg::LatePairs.fill(lang, lang.grouped(stats.late))),
             ]),
             cost: None,

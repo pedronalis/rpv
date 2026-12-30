@@ -452,6 +452,8 @@ struct App {
     current_monitor: Option<MonitorKey>,
     last_caps_vrr: bool,
     selection_clock: rpv::selection::SelectionClock,
+    display_sync: rpv::display_sync::DisplaySync,
+    display_sync_logged: Option<(bool, u64)>,
     /// Target times of the presents when pacing exactly.
     pace: rpv::pacing::PaceClock,
     /// The last frame paced exactly; a change of mode starts both clocks again.
@@ -3598,6 +3600,7 @@ impl App {
         self.playback = Some(playback);
         self.interp.unavailable = None;
         self.selection_clock.reset();
+        self.display_sync.reset();
         self.pace.reset();
         self.interp.reset();
         self.reset_deinterlace();
@@ -3815,6 +3818,7 @@ impl App {
         self.playback = Some(p);
         self.interp.unavailable = None;
         self.selection_clock.reset();
+        self.display_sync.reset();
         self.pace.reset();
         self.interp.reset();
         self.reset_deinterlace();
@@ -4930,6 +4934,10 @@ impl App {
             self.vrr_seen.reset();
             self.pace.reset();
             self.selection_clock.reset();
+            self.display_sync.reset();
+            if let Some(media) = self.playback.as_ref() {
+                media.audio.set_display_sync_speed(1.0);
+            }
             self.interp.reset();
             self.pace_caps = None;
             if let Some(gpu) = self.gpu.as_mut() {
@@ -5011,8 +5019,10 @@ impl App {
         }
         #[cfg(windows)]
         if let Some(window) = &self.window {
-            let refresh = window
-                .current_monitor()
+            use winit::platform::windows::MonitorHandleExtWindows;
+            let mon = window.current_monitor();
+            gpu.set_win32_hmonitor(mon.as_ref().map_or(0, |m| m.hmonitor()));
+            let refresh = mon
                 .and_then(|m| m.refresh_rate_millihertz())
                 .filter(|&mhz| mhz > 0);
             mode_refresh_ns = refresh.map(|mhz| 1_000_000_000_000 / u64::from(mhz));
@@ -5110,6 +5120,10 @@ impl App {
             self.pace.reset();
             self.interp.reset();
             self.selection_clock.reset();
+            self.display_sync.reset();
+            if let Some(media) = self.playback.as_ref() {
+                media.audio.set_display_sync_speed(1.0);
+            }
             if self.opts.log_timing.is_some() {
                 eprintln!("rpv: pacing exact={} caps={caps:?}", self.pace_exact);
             }
@@ -5181,25 +5195,61 @@ impl App {
                     };
                 // Frames start on the even grid, their timestamps up to a time-base quantum away:
                 // half a present's spacing keeps each present on its own frame.
+                media.audio.set_display_sync_speed(1.0);
                 let select = position + slot.step_ns as f64 / 2e9;
                 (slot.target_ns, position, audio_at, select, position)
             } else {
                 let target = gpu.presentation_target_ns();
+                let lead_speed = if self.display_sync.is_locked() {
+                    self.display_sync.current_speed()
+                } else {
+                    self.session.speed
+                };
                 let position = clock
                     + if held {
                         0.0
                     } else {
                         target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
-                            * self.session.speed
+                            * lead_speed
                     };
-                let selection_position = if held || !normal_speed {
+                let ds_inputs = rpv::display_sync::DisplaySyncInputs {
+                    interp_mode: self.interp.mode,
+                    pacing_mode: self.settings.pacing,
+                    vrr: caps.vrr,
+                    normal_speed,
+                    paused: self.paused,
+                    stalled: media.stalled(),
+                    trusted_scanout: gpu.scanout_timestamps_trusted(),
+                    source_fps: self.frame_step_ns.filter(|&s| s > 0).map(|s| 1e9 / s as f64),
+                    refresh_ns: gpu.refresh_period_ns(),
+                };
+                let prev_ds = (self.display_sync.is_locked(), self.display_sync.reanchors());
+                let selection_position = if held || !normal_speed || self.deint_was_bob {
                     self.selection_clock.reset();
+                    self.display_sync.step(
+                        gpu.present_id + 1,
+                        (position * 1e9).round() as i64,
+                        rpv::display_sync::DisplaySyncInputs {
+                            paused: true,
+                            ..ds_inputs
+                        },
+                    );
+                    media.audio.set_display_sync_speed(1.0);
                     position
+                } else if let Some((phase_ns, ds_speed)) = self.display_sync.step(
+                    gpu.present_id + 1,
+                    (position * 1e9).round() as i64,
+                    ds_inputs,
+                ) {
+                    self.selection_clock.reset();
+                    media.audio.set_display_sync_speed(ds_speed);
+                    phase_ns as f64 / 1e9
                 } else {
+                    media.audio.set_display_sync_speed(1.0);
                     let before = self.selection_clock.reanchors();
                     let phase = self.selection_clock.at(
                         gpu.present_id + 1,
-                        (position * 1e9) as i64,
+                        (position * 1e9).round() as i64,
                         gpu.refresh_period_ns(),
                     );
                     if self.opts.log_timing.is_some() && self.selection_clock.reanchors() != before
@@ -5212,11 +5262,25 @@ impl App {
                     }
                     phase as f64 / 1e9
                 };
+                let cur_ds = (self.display_sync.is_locked(), self.display_sync.reanchors());
+                if self.opts.log_timing.is_some()
+                    && (cur_ds != prev_ds || self.display_sync_logged != Some(cur_ds))
+                {
+                    self.display_sync_logged = Some(cur_ds);
+                    let (ratio, speed, refresh_hz) =
+                        self.display_sync.status().map_or((0.0, 1.0, 0.0), |l| {
+                            (l.ratio, l.speed, l.refresh_hz)
+                        });
+                    eprintln!(
+                        "rpv: display_sync locked={} ratio={ratio:.2} speed={speed:.6} refresh_hz={refresh_hz:.3} reanchors={}",
+                        cur_ds.0, cur_ds.1
+                    );
+                }
                 let select_at = selection_position
                     + if held || self.interp.camera_rife {
                         0.0
                     } else {
-                        gpu.refresh_period_ns() as f64 / 2e9 * self.session.speed
+                        gpu.refresh_period_ns() as f64 / 2e9 * lead_speed
                     };
                 (target, position, position, select_at, selection_position)
             };
@@ -5244,6 +5308,8 @@ impl App {
                 .and_then(|seek| seek.observe(media.command_generation(), jump));
             if let Some(jump) = jump {
                 self.selection_clock.reset();
+                self.display_sync.reset();
+                media.audio.set_display_sync_speed(1.0);
                 self.pace.reset();
                 self.interp.reset();
                 self.comb_tracker.reset();
@@ -5394,10 +5460,16 @@ impl App {
                 let interp_start = Instant::now();
                 let interp_period = gpu.refresh_period_ns();
                 let active = interp_target.filter(|_| normal_speed && deint_request_data.is_none());
+                let mut post_steady_est = false;
                 let (cr_synth, kind, post_run_mode) = if let (Some(source), Some(output)) =
                     (source, active)
                 {
                     let _ = output;
+                    let interp_avail = if self.settings.interp == rpv::interp::Mode::Steady {
+                        gpu.steady_est_failure().is_none()
+                    } else {
+                        gpu.camera_rife_failure().is_none()
+                    };
                     // Rotated pictures bypass the image graph even when filters are enabled.
                     let (mode, rife2x) = if rpv::neural::RIFE2X_RUNNER {
                         let metadata = source
@@ -5406,12 +5478,7 @@ impl App {
                             .metadata;
                         // PQ or HLG.
                         let hdr = matches!(metadata.color.value.transfer, 16 | 18);
-                        gpu.paired_mode(
-                            self.settings.interp,
-                            hdr,
-                            source,
-                            self.interp.unavailable.is_none(),
-                        )
+                        gpu.paired_mode(self.settings.interp, hdr, source, interp_avail)
                     } else {
                         (self.settings.interp, false)
                     };
@@ -5422,7 +5489,14 @@ impl App {
                         rpv::motion_path::lock_on(),
                         source,
                     );
-                    self.interp.unavailable = gpu.camera_rife_failure();
+                    let use_steady_est = mode == rpv::interp::Mode::Steady
+                        || (mode == rpv::interp::Mode::Off && rpv::motion_path::lock_on());
+                    gpu.steady_est_pre_draw(use_steady_est);
+                    self.interp.unavailable = if self.settings.interp == rpv::interp::Mode::Steady {
+                        gpu.steady_est_failure()
+                    } else {
+                        gpu.camera_rife_failure()
+                    };
                     let camera_rife = matches!(
                         run_mode,
                         rpv::interp::RifeRunMode::Camera | rpv::interp::RifeRunMode::All
@@ -5445,29 +5519,31 @@ impl App {
                     self.interp.set_picture_cost(picture, synth, slice);
                     match run_mode {
                         rpv::interp::RifeRunMode::Off => {
-                            self.interp.lock_shift = None;
-                            (None, rpv::interp::Kind::HoldOff, run_mode)
-                        }
-                        rpv::interp::RifeRunMode::LockOnly => {
-                            let reports = gpu.take_camera_rife_detections();
-                            if !reports.is_empty() {
-                                self.interp.ingest_rife_detections(&reports);
+                            if mode == rpv::interp::Mode::Steady {
+                                post_steady_est = true;
+                                let reports = gpu.take_steady_est_detections();
+                                if !reports.is_empty() {
+                                    self.interp.ingest_rife_detections(&reports);
+                                }
+                                let (cs, kind) = self.interp.poll_and_pick_steady(
+                                    media,
+                                    shown_at,
+                                    interp_period,
+                                    held,
+                                );
+                                (cs, kind, run_mode)
+                            } else if rpv::motion_path::lock_on() {
+                                post_steady_est = true;
+                                let reports = gpu.take_steady_est_detections();
+                                if !reports.is_empty() {
+                                    self.interp.ingest_rife_detections(&reports);
+                                }
+                                self.interp.hold_lock_only(media);
+                                (None, rpv::interp::Kind::HoldOff, run_mode)
+                            } else {
+                                self.interp.lock_shift = None;
+                                (None, rpv::interp::Kind::HoldOff, run_mode)
                             }
-                            self.interp.hold_lock_only(media);
-                            (None, rpv::interp::Kind::HoldOff, run_mode)
-                        }
-                        rpv::interp::RifeRunMode::Steady => {
-                            let reports = gpu.take_camera_rife_detections();
-                            if !reports.is_empty() {
-                                self.interp.ingest_rife_detections(&reports);
-                            }
-                            let (cs, kind) = self.interp.poll_and_pick_steady(
-                                media,
-                                shown_at,
-                                interp_period,
-                                held,
-                            );
-                            (cs, kind, run_mode)
                         }
                         rpv::interp::RifeRunMode::Camera | rpv::interp::RifeRunMode::All => {
                             let all_motion = run_mode == rpv::interp::RifeRunMode::All;
@@ -5621,8 +5697,13 @@ impl App {
                         }
                     }
                 } else {
-                    if has_current {
-                        let reports = gpu.take_camera_rife_detections();
+                    let want_lock = has_current
+                        && rpv::motion_path::lock_on()
+                        && deint_request_data.is_none();
+                    gpu.steady_est_pre_draw(want_lock);
+                    if want_lock {
+                        post_steady_est = true;
+                        let reports = gpu.take_steady_est_detections();
                         if !reports.is_empty() {
                             self.interp.ingest_rife_detections(&reports);
                         }
@@ -5647,6 +5728,7 @@ impl App {
                         self.stats.count(kind, Instant::now(), gpu.neural_counts());
                     }
                     let interp = (&self.interp, self.settings.interp);
+                    self.stats.display_sync = self.display_sync.status();
                     fill_stats(&mut self.stats, &mut self.stats_said, interp, gpu);
                     if let Some(profile) = &mut self.interp_profile
                         && self.interp.mode != rpv::interp::Mode::Off
@@ -6775,18 +6857,12 @@ impl App {
                                 gpu.camera_rife_pump_restore();
                             }
                         }
-                        rpv::interp::RifeRunMode::LockOnly | rpv::interp::RifeRunMode::Steady => {
-                            if let Some(cur) = media.current.as_ref() {
-                                gpu.camera_rife_submit_detect_only(
-                                    cur,
-                                    media.upcoming(),
-                                    media.time_base,
-                                );
-                            } else {
-                                gpu.camera_rife_pump_restore();
-                            }
-                        }
                         rpv::interp::RifeRunMode::Off => {
+                            if post_steady_est
+                                && let Some(cur) = media.current.as_ref()
+                            {
+                                gpu.steady_est_submit(cur, media.upcoming(), media.time_base);
+                            }
                             gpu.camera_rife_pump_restore();
                         }
                     }
@@ -7038,6 +7114,10 @@ impl App {
                 }
                 for r in &rows {
                     self.vrr_seen.observe(r.seq, r.actual_ns, r.refresh_ns);
+                    if r.trusted_scanout && !self.pace_exact {
+                        self.display_sync
+                            .observe_present(r.actual_ns, gpu.refresh_period_ns());
+                    }
                 }
                 let media_ready = self.playback.as_ref().is_some_and(|m| {
                     m.seeking().is_none() && (m.current.is_some() || m.video_index == u32::MAX)
@@ -9354,6 +9434,8 @@ fn main() -> ExitCode {
         settle_until: None,
         vrr_seen: Default::default(),
         selection_clock: Default::default(),
+        display_sync: Default::default(),
+        display_sync_logged: None,
         pace: Default::default(),
         pace_exact: false,
         pace_screen: None,
