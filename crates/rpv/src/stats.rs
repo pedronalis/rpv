@@ -425,10 +425,7 @@ mod tests {
         use crate::interp::Target;
         let original = Some(&QualityOff::Setting);
         for mode in [Mode::Camera, Mode::Steady] {
-            assert_eq!(
-                Target::for_image(mode, original, true),
-                Ok(Target::Video)
-            );
+            assert_eq!(Target::for_image(mode, original, true), Ok(Target::Video));
             assert_eq!(
                 Target::for_image(mode, original, false),
                 Err(&QualityOff::Setting)

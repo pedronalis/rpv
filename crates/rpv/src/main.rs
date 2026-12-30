@@ -5220,7 +5220,10 @@ impl App {
                     paused: self.paused,
                     stalled: media.stalled(),
                     trusted_scanout: gpu.scanout_timestamps_trusted(),
-                    source_fps: self.frame_step_ns.filter(|&s| s > 0).map(|s| 1e9 / s as f64),
+                    source_fps: self
+                        .frame_step_ns
+                        .filter(|&s| s > 0)
+                        .map(|s| 1e9 / s as f64),
                     refresh_ns: gpu.refresh_period_ns(),
                 };
                 let prev_ds = (self.display_sync.is_locked(), self.display_sync.reanchors());
@@ -5267,10 +5270,10 @@ impl App {
                     && (cur_ds != prev_ds || self.display_sync_logged != Some(cur_ds))
                 {
                     self.display_sync_logged = Some(cur_ds);
-                    let (ratio, speed, refresh_hz) =
-                        self.display_sync.status().map_or((0.0, 1.0, 0.0), |l| {
-                            (l.ratio, l.speed, l.refresh_hz)
-                        });
+                    let (ratio, speed, refresh_hz) = self
+                        .display_sync
+                        .status()
+                        .map_or((0.0, 1.0, 0.0), |l| (l.ratio, l.speed, l.refresh_hz));
                     eprintln!(
                         "rpv: display_sync locked={} ratio={ratio:.2} speed={speed:.6} refresh_hz={refresh_hz:.3} reanchors={}",
                         cur_ds.0, cur_ds.1
@@ -5697,9 +5700,8 @@ impl App {
                         }
                     }
                 } else {
-                    let want_lock = has_current
-                        && rpv::motion_path::lock_on()
-                        && deint_request_data.is_none();
+                    let want_lock =
+                        has_current && rpv::motion_path::lock_on() && deint_request_data.is_none();
                     gpu.steady_est_pre_draw(want_lock);
                     if want_lock {
                         post_steady_est = true;
@@ -6858,9 +6860,7 @@ impl App {
                             }
                         }
                         rpv::interp::RifeRunMode::Off => {
-                            if post_steady_est
-                                && let Some(cur) = media.current.as_ref()
-                            {
+                            if post_steady_est && let Some(cur) = media.current.as_ref() {
                                 gpu.steady_est_submit(cur, media.upcoming(), media.time_base);
                             }
                             gpu.camera_rife_pump_restore();

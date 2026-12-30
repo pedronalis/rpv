@@ -378,7 +378,12 @@ impl CameraEst {
                         .set_layouts(&[set_layout; 3]),
                 )
                 .map_err(vk_error)?;
-            (set_layout, pipeline_layout, desc_pool, [alloc[0], alloc[1], alloc[2]])
+            (
+                set_layout,
+                pipeline_layout,
+                desc_pool,
+                [alloc[0], alloc[1], alloc[2]],
+            )
         };
 
         let pipelines = Pipelines {
@@ -434,7 +439,10 @@ impl CameraEst {
                 compile_entry(
                     ctx,
                     pipeline_layout,
-                    include_bytes!(concat!(env!("OUT_DIR"), "/camera_est-est_settle_finish.spv.z")),
+                    include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/camera_est-est_settle_finish.spv.z"
+                    )),
                     c"est_settle_finish",
                 )?
             },
@@ -475,7 +483,11 @@ impl CameraEst {
     /// Total GPU device memory allocated by this estimator in bytes.
     pub fn vram_bytes(&self) -> u64 {
         let staging = self.cpu_staging.as_ref().map_or(0, |b| b.size);
-        self.pyramids[0].size + self.pyramids[1].size + self.out_buf.size + self.readback_buf.size + staging
+        self.pyramids[0].size
+            + self.pyramids[1].size
+            + self.out_buf.size
+            + self.readback_buf.size
+            + staging
     }
 
     pub fn is_busy(&self) -> bool {
@@ -617,7 +629,12 @@ impl CameraEst {
         let (a_slot, b_slot, need_a, need_b) =
             self.pick_slots(a.identity(), b.identity(), (vis_w, vis_h));
         let main_set = self.sets[a_slot];
-        self.write_set(main_set, if need_a { a.luma } else { self.dummy_view }, a_slot, b_slot);
+        self.write_set(
+            main_set,
+            if need_a { a.luma } else { self.dummy_view },
+            a_slot,
+            b_slot,
+        );
         let extract_b_set = self.sets[2];
         if need_b {
             self.write_set(extract_b_set, b.luma, a_slot, b_slot);
@@ -702,9 +719,12 @@ impl CameraEst {
         if need_a {
             let _ = downsample_cpu_luma(a, &mut self.cpu_luma_scratch)?;
             let bytes = f32_slice_as_bytes(&self.cpu_luma_scratch[..l0_bytes / 4]);
-            let dst = self.cpu_staging.as_mut().unwrap().as_mut_slice().ok_or_else(|| {
-                Error::Invalid("camera_est staging not mapped".into())
-            })?;
+            let dst = self
+                .cpu_staging
+                .as_mut()
+                .unwrap()
+                .as_mut_slice()
+                .ok_or_else(|| Error::Invalid("camera_est staging not mapped".into()))?;
             dst[..l0_bytes].copy_from_slice(bytes);
             copies.push((
                 staging_handle,
@@ -716,9 +736,12 @@ impl CameraEst {
         if need_b {
             let _ = downsample_cpu_luma(b, &mut self.cpu_luma_scratch)?;
             let bytes = f32_slice_as_bytes(&self.cpu_luma_scratch[..l0_bytes / 4]);
-            let dst = self.cpu_staging.as_mut().unwrap().as_mut_slice().ok_or_else(|| {
-                Error::Invalid("camera_est staging not mapped".into())
-            })?;
+            let dst = self
+                .cpu_staging
+                .as_mut()
+                .unwrap()
+                .as_mut_slice()
+                .ok_or_else(|| Error::Invalid("camera_est staging not mapped".into()))?;
             dst[max_staging..max_staging + l0_bytes].copy_from_slice(bytes);
             copies.push((
                 staging_handle,
@@ -829,9 +852,7 @@ impl CameraEst {
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                );
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
             dev.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&[init_barrier]),
@@ -966,11 +987,7 @@ impl CameraEst {
                 let rows = (lh / 2 / step).max(1);
                 let flags = if coarse { 2u32 } else { 0u32 };
 
-                dev.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pipelines.global,
-                );
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines.global);
                 push(
                     cmd,
                     &PushParams {
@@ -1065,8 +1082,12 @@ impl CameraEst {
 
         let queue = self.ctx.analysis_queue;
         let lock = self.ctx.lock_queue(queue);
-        let res = unsafe { self.ctx.device.queue_submit2(queue, &[submit], vk::Fence::null()) }
-            .map_err(vk_error);
+        let res = unsafe {
+            self.ctx
+                .device
+                .queue_submit2(queue, &[submit], vk::Fence::null())
+        }
+        .map_err(vk_error);
         drop(lock);
         if let Err(e) = res {
             self.uncertain = true;
@@ -1103,7 +1124,12 @@ impl CameraEst {
         let layout = PyramidLayout::for_extent(vis.0, vis.1);
         let (a_slot, b_slot, need_a, need_b) = self.pick_slots(a_id, b_id, vis);
         let main_set = self.sets[a_slot];
-        self.write_set(main_set, if need_a { a.view } else { self.dummy_view }, a_slot, b_slot);
+        self.write_set(
+            main_set,
+            if need_a { a.view } else { self.dummy_view },
+            a_slot,
+            b_slot,
+        );
         let extract_b_set = self.sets[2];
         if need_b {
             self.write_set(extract_b_set, b.view, a_slot, b_slot);
@@ -1240,7 +1266,13 @@ mod tests {
     use super::*;
     use rpv_core::{ColorInfo, Plane, VideoFrameParts};
 
-    fn make_luma_frame(w: u32, h: u32, stride_extra: usize, shift_x: f32, shift_y: f32) -> VideoFrame {
+    fn make_luma_frame(
+        w: u32,
+        h: u32,
+        stride_extra: usize,
+        shift_x: f32,
+        shift_y: f32,
+    ) -> VideoFrame {
         let stride = w as usize + stride_extra;
         let mut y = vec![0u8; stride * h as usize];
         for py in 0..h as usize {
@@ -1331,7 +1363,16 @@ mod tests {
 
     #[test]
     fn decode_readback_handles_normal_dup_and_cut() {
-        let words = [(-1.5f32).to_bits(), (1.0f32).to_bits(), (4096 * 40) / 10, 40, 0, 0, 0, 0];
+        let words = [
+            (-1.5f32).to_bits(),
+            (1.0f32).to_bits(),
+            (4096 * 40) / 10,
+            40,
+            0,
+            0,
+            0,
+            0,
+        ];
         let r = decode_readback(&words, 2, 1, 2, 0, 41_666_667);
         assert!(!r.is_dup && !r.is_cut);
         assert_eq!(r.global_xy, [-3.0, 2.0]);
@@ -1392,7 +1433,10 @@ mod tests {
                 box_b.planes[0].data[y * 960 + x + 8] = 240;
             }
         }
-        assert!(est.submit_cpu_pair(&box_a, 10, 0, &box_b, 11, 41_666_667).unwrap());
+        assert!(
+            est.submit_cpu_pair(&box_a, 10, 0, &box_b, 11, 41_666_667)
+                .unwrap()
+        );
         let r_box = est.wait_current().unwrap().expect("box report");
         assert!(
             r_box.global_xy[0].abs() <= 0.25 && r_box.global_xy[1].abs() <= 0.25,
@@ -1403,7 +1447,10 @@ mod tests {
         // 5. Odd width 710x480 with shift (+2, -1).
         let o_a = make_luma_frame(710, 480, 18, 0.0, 0.0);
         let o_b = make_luma_frame(710, 480, 18, 2.0, -1.0);
-        assert!(est.submit_cpu_pair(&o_a, 20, 0, &o_b, 21, 41_666_667).unwrap());
+        assert!(
+            est.submit_cpu_pair(&o_a, 20, 0, &o_b, 21, 41_666_667)
+                .unwrap()
+        );
         let r_odd = est.wait_current().unwrap().expect("odd report");
         assert!(
             (r_odd.global_xy[0] - 2.0).abs() <= 0.25 && (r_odd.global_xy[1] + 1.0).abs() <= 0.25,
@@ -1414,9 +1461,15 @@ mod tests {
         // 6. GPU extract_luma path: 1920x1088 coded image with visible 1920x1080 (bottom 8 rows poisoned to 255).
         let gpu_a = upload_r8_test_image(&ctx, 1920, 1088, 1920, 1080, 0.0, 0.0);
         let gpu_b = upload_r8_test_image(&ctx, 1920, 1088, 1920, 1080, -3.0, 2.0);
-        assert!(est.submit_test_r8_pair(&gpu_a, 1, &gpu_b, 2, (1920, 1080), [0, 0]).unwrap());
+        assert!(
+            est.submit_test_r8_pair(&gpu_a, 1, &gpu_b, 2, (1920, 1080), [0, 0])
+                .unwrap()
+        );
         let r_gpu = est.wait_current().unwrap().expect("gpu report");
-        assert!(!r_gpu.is_cut && !r_gpu.is_dup, "unexpected gpu flags: {r_gpu:?}");
+        assert!(
+            !r_gpu.is_cut && !r_gpu.is_dup,
+            "unexpected gpu flags: {r_gpu:?}"
+        );
         assert!(
             (r_gpu.global_xy[0] - (-3.0)).abs() <= 0.25 && (r_gpu.global_xy[1] - 2.0).abs() <= 0.25,
             "gpu extract_luma expected (-3, +2) ±0.25, got {:?}",
@@ -1426,7 +1479,11 @@ mod tests {
         // 7. Warm pure-GPU timing budget (< 0.5 ms/pair after warm-up, alternating A/B IDs so no CPU downsample).
         let mut samples_us = Vec::with_capacity(20);
         for i in 0..25u64 {
-            let (fa, fb) = if i % 2 == 0 { (&gpu_a, &gpu_b) } else { (&gpu_b, &gpu_a) };
+            let (fa, fb) = if i % 2 == 0 {
+                (&gpu_a, &gpu_b)
+            } else {
+                (&gpu_b, &gpu_a)
+            };
             let t0 = std::time::Instant::now();
             assert!(
                 est.submit_test_r8_pair(fa, 100 + i * 2, fb, 101 + i * 2, (1920, 1080), [0, 0])

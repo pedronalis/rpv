@@ -1569,11 +1569,22 @@ mod tests {
         let (cs1, k1) = interp.poll_and_pick_steady_frame(77, STEP, false);
         let shift1 = interp.lock_shift;
         let (cs2, k2) = interp.poll_and_pick_steady_frame(77, STEP, false);
-        assert!(cs1.is_none() && cs2.is_none(), "steady must not synthesize via RIFE");
+        assert!(
+            cs1.is_none() && cs2.is_none(),
+            "steady must not synthesize via RIFE"
+        );
         assert!(shift1.is_some(), "expected single-scaler lock_shift");
         assert_eq!(interp.lock_shift, shift1);
-        assert_eq!(k1, Kind::Interp, "first refresh of shifted frame counts as Interp");
-        assert_eq!(k2, Kind::Source, "repeated refresh must not inflate invented_per_s");
+        assert_eq!(
+            k1,
+            Kind::Interp,
+            "first refresh of shifted frame counts as Interp"
+        );
+        assert_eq!(
+            k2,
+            Kind::Source,
+            "repeated refresh must not inflate invented_per_s"
+        );
         // Duplicate frame on 2s keeps non-zero shift without snapping to zero.
         let (cs_dup, _k_dup) = interp.poll_and_pick_steady_frame(78, 3 * STEP, false);
         assert!(cs_dup.is_none());

@@ -530,7 +530,12 @@ impl CameraPath {
         self.steady_shift_with(pts_ns, keep_shake, lock_on())
     }
 
-    pub(crate) fn steady_shift_with(&self, pts_ns: i64, keep_shake: bool, lock_on: bool) -> [f32; 2] {
+    pub(crate) fn steady_shift_with(
+        &self,
+        pts_ns: i64,
+        keep_shake: bool,
+        lock_on: bool,
+    ) -> [f32; 2] {
         if let Some(ia) = self.points.iter().position(|&(p, ..)| p == pts_ns) {
             let shot = self.points[ia].2;
             if let Some(&(b_pts, _, b_shot)) = self.points.get(ia + 1)

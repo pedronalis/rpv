@@ -32,7 +32,8 @@ pub fn wp_presented_to_monotonic_ns(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32
         return None;
     }
     let sec = ((tv_sec_hi as u64) << 32) | (tv_sec_lo as u64);
-    sec.checked_mul(1_000_000_000)?.checked_add(u64::from(tv_nsec))
+    sec.checked_mul(1_000_000_000)?
+        .checked_add(u64::from(tv_nsec))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -982,8 +982,7 @@ impl ConsumerRateStage {
                 break;
             }
             let idx = (self.raw_head + self.raw_len) % CONSUMER_RING_FRAMES;
-            self.raw_ring[idx * ch..(idx + 1) * ch]
-                .copy_from_slice(&samples[i * ch..(i + 1) * ch]);
+            self.raw_ring[idx * ch..(idx + 1) * ch].copy_from_slice(&samples[i * ch..(i + 1) * ch]);
             self.raw_pos_ring[idx] = (first_played + i as u64) as f64;
             self.raw_len += 1;
         }
@@ -1015,8 +1014,7 @@ impl ConsumerRateStage {
                     break;
                 }
                 let idx = (self.out_head + self.out_len) % CONSUMER_RING_FRAMES;
-                self.out_ring[idx * ch..(idx + 1) * ch]
-                    .copy_from_slice(&buf[i * ch..(i + 1) * ch]);
+                self.out_ring[idx * ch..(idx + 1) * ch].copy_from_slice(&buf[i * ch..(i + 1) * ch]);
                 self.out_pos_ring[idx] = pos_before + i as f64 * step;
                 self.out_len += 1;
             }
@@ -1362,8 +1360,7 @@ fn build_stream(
                         .playback
                         .duration_since(info.timestamp().callback)
                         .as_secs_f64();
-                    let target_speed =
-                        f64::from_bits(sync_speed.load(Ordering::Acquire));
+                    let target_speed = f64::from_bits(sync_speed.load(Ordering::Acquire));
                     if let Some(st) = stage.as_mut() {
                         st.render(data, &shared, target_speed, latency);
                     } else {
@@ -3257,7 +3254,12 @@ fn clock_locked_state(s: &State, simulated: bool) -> f64 {
         s.at_anchor
     } else if simulated {
         let now = s.proof_pause.unwrap_or_else(Instant::now);
-        let eff_speed = s.speed * if s.display_sync_active { s.display_sync_speed } else { 1.0 };
+        let eff_speed = s.speed
+            * if s.display_sync_active {
+                s.display_sync_speed
+            } else {
+                1.0
+            };
         s.at_anchor + now.saturating_duration_since(s.anchor).as_secs_f64() * eff_speed
     } else {
         // Do not run beyond the samples actually accepted by the output callback.
@@ -4121,7 +4123,10 @@ mod display_sync_audio_tests {
             out_frames += block_frames as u64;
         }
         let s = audio.state.lock().unwrap();
-        assert_eq!(s.generation, gen_before, "zero segment recreations during 10 min + stall");
+        assert_eq!(
+            s.generation, gen_before,
+            "zero segment recreations during 10 min + stall"
+        );
         let expected_in = out_frames as f64 * speed;
         assert!(
             (s.display_sync_played - expected_in).abs() < 4_800.0,

@@ -57,10 +57,7 @@ pub struct CadenceLock {
 /// Finds the closest integer (`1..=12`) or half-integer (`p/2`, odd `p` in `3..=23`) refresh
 /// ratio whose implied playback speed lies within `±0.15%` of `1.0`.
 pub fn choose_target_ratio(source_fps: f64, refresh_hz: f64) -> Option<(f64, f64)> {
-    if !source_fps.is_finite()
-        || !refresh_hz.is_finite()
-        || source_fps <= 1.0
-        || refresh_hz <= 1.0
+    if !source_fps.is_finite() || !refresh_hz.is_finite() || source_fps <= 1.0 || refresh_hz <= 1.0
     {
         return None;
     }
@@ -70,7 +67,9 @@ pub fn choose_target_ratio(source_fps: f64, refresh_hz: f64) -> Option<(f64, f64
         let speed = (refresh_hz / ratio) / source_fps;
         let err = (speed - 1.0).abs();
         if err <= MAX_SNAP_DEV {
-            let better = best.is_none_or(|(be, _, _, bi)| err < be - 1e-12 || (!bi && (err - be).abs() <= 1e-12));
+            let better = best.is_none_or(|(be, _, _, bi)| {
+                err < be - 1e-12 || (!bi && (err - be).abs() <= 1e-12)
+            });
             if better {
                 best = Some((err, ratio, speed, true));
             }
@@ -81,13 +80,11 @@ pub fn choose_target_ratio(source_fps: f64, refresh_hz: f64) -> Option<(f64, f64
         let speed = (refresh_hz / ratio) / source_fps;
         let err = (speed - 1.0).abs();
         if err <= MAX_SNAP_DEV {
-            let better = best.is_none_or(|(be, _, _, bi)| {
-                if bi {
-                    err < be - 1e-12
-                } else {
-                    err < be
-                }
-            });
+            let better = best.is_none_or(
+                |(be, _, _, bi)| {
+                    if bi { err < be - 1e-12 } else { err < be }
+                },
+            );
             if better {
                 best = Some((err, ratio, speed, false));
             }
@@ -435,15 +432,36 @@ mod tests {
         let ok = base_inputs(24_000.0 / 1001.0, period);
         assert!(ds.step(1, 0, ok).is_some());
         for bad in [
-            DisplaySyncInputs { interp_mode: interp::Mode::Off, ..ok },
-            DisplaySyncInputs { interp_mode: interp::Mode::Camera, ..ok },
-            DisplaySyncInputs { interp_mode: interp::Mode::All, ..ok },
-            DisplaySyncInputs { pacing_mode: pacing::Mode::Nearest, ..ok },
+            DisplaySyncInputs {
+                interp_mode: interp::Mode::Off,
+                ..ok
+            },
+            DisplaySyncInputs {
+                interp_mode: interp::Mode::Camera,
+                ..ok
+            },
+            DisplaySyncInputs {
+                interp_mode: interp::Mode::All,
+                ..ok
+            },
+            DisplaySyncInputs {
+                pacing_mode: pacing::Mode::Nearest,
+                ..ok
+            },
             DisplaySyncInputs { vrr: true, ..ok },
-            DisplaySyncInputs { normal_speed: false, ..ok },
+            DisplaySyncInputs {
+                normal_speed: false,
+                ..ok
+            },
             DisplaySyncInputs { paused: true, ..ok },
-            DisplaySyncInputs { stalled: true, ..ok },
-            DisplaySyncInputs { trusted_scanout: false, ..ok },
+            DisplaySyncInputs {
+                stalled: true,
+                ..ok
+            },
+            DisplaySyncInputs {
+                trusted_scanout: false,
+                ..ok
+            },
         ] {
             assert!(ds.step(2, 0, bad).is_none(), "must stay off for {bad:?}");
             assert_eq!(ds.current_speed(), 1.0);
