@@ -64,7 +64,7 @@
 <li><a href="../#questions">Questions</a></li></ul><a class="pill" href="../#get">Get rpv</a></nav>
 <main>
     <article class="doc">
-      <div class="meta">2026-12-14 · Updated 2026-12-29 · Pedro Guina Saltareli · rpv v2026.12.12 → v1.0.1 (GPL-3.0-or-later)</div>
+      <div class="meta">2026-12-14 · Updated 2026-12-29 · Pedro Guina Saltareli · rpv v2026.12.12 → v1.0.2 (GPL-3.0-or-later)</div>
       <h1>Why PSNR Lied on 2x Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</h1>
       <p class="lead">Building rpv, a local desktop video player for movies, series, and anime in Rust and Vulkan 1.3 with no FFmpeg, turned up four bugs that automated metrics and warm microbenchmarks completely missed.</p>
 
@@ -111,11 +111,11 @@
       <p>The root cause was a batched <code>get_query_pool_results</code> call reading queries <code>0..=5</code> without <code>VK_QUERY_RESULT_WAIT_BIT</code>. When the optional stage profiler was off, the draw only wrote timestamps <code>0</code> and <code>3..=5</code>. Queries <code>1..=2</code> stayed unwritten and returned <code>VK_NOT_READY</code>, which <code>ash</code> turned into <code>Err</code> and caused the whole timing read to abort quietly every frame. Restricting the read range to only the timestamps written in the active mode fixed both adaptive pacing and first-video card fitting.</p>
 
       <div class="box">
-        <h2>Current status (v1.0.1) and disclosure</h2>
-        <p>The post-mortem above describes the fixes that shipped in <code>v2026.12.12</code>. Since then, <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">rpv v1.0.1</a> has moved from CamFlow v1 to the unified <code>RIFE-Canvas</code> Camera mode on RIFE 4.26, packs RIFE blocks in FP16, adds dual subtitles, GPU BWDIF deinterlacing, AMD VCN fixes, and ships under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
+        <h2>Current status (v1.0.2) and disclosure</h2>
+        <p>The post-mortem above describes the fixes that shipped in <code>v2026.12.12</code>. Since then, <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.2">rpv v1.0.2</a> has moved from CamFlow v1 to the unified <code>RIFE-Canvas</code> Camera mode on RIFE 4.26, packs RIFE blocks in FP16, adds dual subtitles, GPU BWDIF deinterlacing, AMD VCN fixes, and ships under <code>GPL-3.0-or-later</code> (with Ed25519-signed <code>SHA256SUMS.txt</code>):</p>
         <div class="table-wrap"><table>
           <thead>
-            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>Current (v1.0.1 / RIFE-Canvas)</th></tr>
+            <tr><th>Metric (RTX 3080 Ti, Linux Wayland)</th><th>v2026.12.12 (article)</th><th>Current (v1.0.2 / RIFE-Canvas)</th></tr>
           </thead>
           <tbody>
             <tr><td>2x neural restore (1080p warm)</td><td>7.25 ms (pre-INT8)</td><td>4.30 ms (INT8 cooperative matrix)</td></tr>

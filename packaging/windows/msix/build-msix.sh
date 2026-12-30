@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Stage and package an MSIX bundle for Microsoft Store submission.
 # Usage:
-#   MSIX_PUBLISHER="CN=..." MSIX_VERSION="1.0.1.0" ./build-msix.sh /path/to/rpv.exe [out.msix]
+#   MSIX_PUBLISHER="CN=..." MSIX_VERSION="1.0.2.0" ./build-msix.sh /path/to/rpv.exe [out.msix]
 #
 # In Microsoft Store packages, auto-update is forced to "no" because Store
 # owns app updates (Microsoft Store Policy 10.2.2).
@@ -16,7 +16,7 @@ OUT_MSIX="${2:-$SCRIPT_DIR/rpv.msix}"
 MSIX_PUBLISHER="${MSIX_PUBLISHER:-CN=D4A2DE2C-3F17-483A-9C70-E5E550F80B37}"
 MSIX_NAME="${MSIX_NAME:-PedroNalis.rpv}"
 MSIX_PUBLISHER_DISPLAY_NAME="${MSIX_PUBLISHER_DISPLAY_NAME:-Pedro Nalis}"
-MSIX_VERSION="${MSIX_VERSION:-1.0.1.0}"
+MSIX_VERSION="${MSIX_VERSION:-1.0.2.0}"
 
 if [ -z "$RPV_EXE" ] || [ ! -f "$RPV_EXE" ]; then
   echo "Usage: $0 /path/to/rpv.exe [output.msix]" >&2

@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/zh-CN/get-store-light.svg"><img alt="从 Microsoft Store 获取 rpv，适用于 Windows 10 和 11" src="docs/readme/zh-CN/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/zh-CN/get-windows-light.svg"><img alt="下载 Windows 安装程序 rpv-setup.exe" src="docs/readme/zh-CN/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="下载 Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/zh-CN/get-windows-light.svg"><img alt="下载 Windows 安装程序 rpv-setup.exe" src="docs/readme/zh-CN/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="下载 Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">版本 1.0.1</a>，27 MB。免费开源，无广告，无遥测。<br><br>
+  <a href="https://github.com/pedronalis/rpv/releases/tag/v1.0.2">版本 1.0.2</a>，27 MB。免费开源，无广告，无遥测。<br><br>
 </p>
 
 <p align="center">
@@ -80,13 +80,13 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NGRKFDMGC6B"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/zh-CN/get-store-light.svg"><img alt="从 Microsoft Store 获取 rpv，适用于 Windows 10 和 11" src="docs/readme/zh-CN/get-store.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/zh-CN/get-windows-light.svg"><img alt="下载 Windows 安装程序 rpv-setup.exe" src="docs/readme/zh-CN/get-windows.svg" width="268"></picture></a>&nbsp;
-  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.1/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="下载 Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-setup.exe"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/zh-CN/get-windows-light.svg"><img alt="下载 Windows 安装程序 rpv-setup.exe" src="docs/readme/zh-CN/get-windows.svg" width="268"></picture></a>&nbsp;
+  <a href="https://github.com/pedronalis/rpv/releases/download/v1.0.2/rpv-x86_64.AppImage"><picture><source media="(prefers-color-scheme: light)" srcset="docs/readme/get-linux-light.svg"><img alt="下载 Linux AppImage" src="docs/readme/get-linux.svg" width="268"></picture></a>&nbsp;
 </p>
 
 需要 Windows 10 或 11，或 glibc 2.35 及以上的 Linux，以及支持 Vulkan 1.3 的显卡。Windows 安装程序尚未签名，首次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。Microsoft Store 版没有这个提示。
 
-**国内下载提示：** 如果直接访问 GitHub Releases 较慢，可先在第三方代理/镜像服务中粘贴 `v1.0.1` 发布文件地址下载，下载后务必用下方 Ed25519 公钥与 `SHA256SUMS.txt` 校验文件完整性。
+**国内下载提示：** 如果直接访问 GitHub Releases 较慢，可先在第三方代理/镜像服务中粘贴 `v1.0.2` 发布文件地址下载，下载后务必用下方 Ed25519 公钥与 `SHA256SUMS.txt` 校验文件完整性。
 
 使用 [Scoop](https://scoop.sh)：
 

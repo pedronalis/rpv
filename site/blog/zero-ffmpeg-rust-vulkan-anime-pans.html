@@ -64,7 +64,7 @@
 <li><a href="../#questions">Questions</a></li></ul><a class="pill" href="../#get">Get rpv</a></nav>
 <main>
       <article class="doc">
-        <div class="meta">2026-12-24 · Updated 2026-12-29 · Pedro Guina Saltareli · rpv v1.0.1 (GPL-3.0-or-later)</div>
+        <div class="meta">2026-12-24 · Updated 2026-12-29 · Pedro Guina Saltareli · rpv v1.0.2 (GPL-3.0-or-later)</div>
         <h1>Zero FFmpeg, Rust + Vulkan, and Fixing 12 fps Anime Hands in 24 fps Pans</h1>
         <p class="lead">Hand-drawn anime breaks the basic assumption behind every video interpolator: backgrounds pan at 24 fps while characters move at 12 fps or hold still. Here is how rpv avoids ghost fingers and why I dropped FFmpeg to keep the entire GPU pipeline under one roof.</p>
 
@@ -105,7 +105,7 @@
           <h2>Limits and transparency</h2>
           <p>rpv targets Windows 10/11 and Linux x86_64 with Vulkan 1.3 (no macOS build, local playback only with no export or streaming). 1,249 of 2,077 commits (60.1%) were written with AI coding agents under human review, checked against <code>VK_LAYER_KHRONOS_validation</code>, automated CPU/GPU test suites, and blind 1440p reviews. Shipped code and WGSL shaders are GPL-3.0-or-later; <code>RIFE 4.26</code> weights are MIT, and <code>rpv-restore2x-anime-v3</code> was trained offline on synthetic degradations with Real-ESRGAN (BSD-3-Clause) as the sole teacher, without shipping its code or weights (see <a href="https://github.com/pedronalis/rpv/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>).</p>
           <div class="cta-row">
-            <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v1.0.1">Download v1.0.1</a>
+            <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/tag/v1.0.2">Download v1.0.2</a>
             <a class="btn" href="../">Interactive 1440p slider</a>
             <a class="btn" href="psnr-and-gpu-clocks.html">Read PSNR &amp; Clocks</a>
             <a class="btn" href="https://github.com/pedronalis/rpv">Source on GitHub</a>

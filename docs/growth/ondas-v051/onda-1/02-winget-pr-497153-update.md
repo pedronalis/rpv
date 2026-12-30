@@ -1,6 +1,6 @@
-# Onda 1 (02): Atualização do PR `microsoft/winget-pkgs#497153` para `v1.0.1`
+# Onda 1 (02): Atualização do PR `microsoft/winget-pkgs#497153` para `v1.0.2`
 
-Janela: `04/01/2027` a `06/01/2027` · Prioridade: `P0` · Só atualizar após a release pública `v1.0.1` e a sessão Windows 11 real (`Discussion #42`).
+Janela: `04/01/2027` a `06/01/2027` · Prioridade: `P0` · Só atualizar após a release pública `v1.0.2` e a sessão Windows 11 real (`Discussion #42`).
 
 ## Contexto atual (medido em `25/12/2026`)
 
@@ -11,15 +11,15 @@ Janela: `04/01/2027` a `06/01/2027` · Prioridade: `P0` · Só atualizar após a
 
 ## Checklist local antes do push no fork
 
-- [ ] Atualizar os manifestos do PR para `1.0.1` com o SHA-256 real de `rpv-setup.exe` (ou `rpv-inno.exe`, manter consistente com o manifesto).
+- [ ] Atualizar os manifestos do PR para `1.0.2` com o SHA-256 real de `rpv-setup.exe` (ou `rpv-inno.exe`, manter consistente com o manifesto).
 - [ ] Confirmar que `pedronalis.rpv.locale.en-US.yaml` mantém `SubStation Alpha` e descrição de player local geral (43 extensões, zero anime-only).
-- [ ] Confirmar que a URL do instalador aponta para `releases/download/v1.0.1/...` e que o arquivo já está público.
+- [ ] Confirmar que a URL do instalador aponta para `releases/download/v1.0.2/...` e que o arquivo já está público.
 - [ ] Testar localmente no Windows 11 real (ou Sandbox) com `winget validate --manifest ...` e `rpv.exe --version` retornando `0`.
 
 ## Comentário pronto para o PR `#497153` (EN, `[Aguarda OK]`)
 
 ```text
-Updated the manifest to v1.0.1 and refreshed the installer SHA-256.
+Updated the manifest to v1.0.2 and refreshed the installer SHA-256.
 
 Regarding the `Validation-Executable-Error` label on the headless VM: rpv is a Vulkan 1.3 desktop video player (43 local video and audio formats, GPL-3.0-or-later), and the automated validation VM has no Vulkan driver. Starting in v1.0.0, two changes address headless and missing-driver environments:
 1. `rpv.exe --version` and `rpv.exe --help` exit 0 before initializing Vulkan.
