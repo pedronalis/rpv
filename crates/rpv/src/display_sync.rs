@@ -45,13 +45,158 @@ pub struct DisplaySyncInputs {
     pub refresh_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LockKind {
+    #[default]
+    Snap,
+    Fractional,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CadenceLock {
+    pub kind: LockKind,
     pub ratio: f64,
     pub base_speed: f64,
     pub speed: f64,
     pub refresh_hz: f64,
+    pub period_ns: f64,
     pub reanchors: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepResult {
+    pub phase_ns: i64,
+    pub media_step_ns: f64,
+    pub speed: f64,
+    pub lock: CadenceLock,
+}
+
+/// Exact temporal box-area overlap weight for frame `B` starting at `boundary_ns` inside the
+/// VBlank exposure window `[t0_ns, t1_ns)`.
+pub fn oversample_weight(t0_ns: f64, t1_ns: f64, boundary_ns: f64) -> f32 {
+    if !t0_ns.is_finite()
+        || !t1_ns.is_finite()
+        || !boundary_ns.is_finite()
+        || t1_ns <= t0_ns
+        || boundary_ns >= t1_ns
+    {
+        return 0.0;
+    }
+    if boundary_ns <= t0_ns {
+        return 1.0;
+    }
+    let w = ((t1_ns - boundary_ns) / (t1_ns - t0_ns)) as f32;
+    if w <= 1e-3 {
+        0.0
+    } else if w >= 0.999 {
+        1.0
+    } else {
+        w
+    }
+}
+
+/// De-quantizes 1 ms Matroska PTS timestamps onto a smooth frame grid (matching `PaceClock::even`).
+#[derive(Clone, Debug, Default)]
+pub struct EvenPtsTracker {
+    anchor_ns: Option<f64>,
+    step_ns: f64,
+    last_even_ns: Option<f64>,
+}
+
+impl EvenPtsTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Maps a raw source timestamp `pts_ns` onto the smooth `step_ns` grid if within 2 ms;
+    /// otherwise re-anchors (seek, gap, cut, or VFR cadence change).
+    pub fn map(&mut self, pts_ns: i64, step_ns: f64) -> f64 {
+        let raw = pts_ns as f64;
+        if !step_ns.is_finite() || step_ns <= 1e6 {
+            self.anchor_ns = Some(raw);
+            self.step_ns = 0.0;
+            self.last_even_ns = Some(raw);
+            return raw;
+        }
+        let (Some(anchor), true) = (self.anchor_ns, (self.step_ns - step_ns).abs() <= 50_000.0)
+        else {
+            self.anchor_ns = Some(raw);
+            self.step_ns = step_ns;
+            self.last_even_ns = Some(raw);
+            return raw;
+        };
+        let n = ((raw - anchor) / step_ns).round();
+        let grid = anchor + n * step_ns;
+        if (raw - grid).abs() <= 2_000_000.0 && n >= 0.0 {
+            self.last_even_ns = Some(grid);
+            grid
+        } else {
+            self.anchor_ns = Some(raw);
+            self.step_ns = step_ns;
+            self.last_even_ns = Some(raw);
+            raw
+        }
+    }
+
+    /// Non-mutating lookup for an upcoming frame timestamp (`pending.front()`).
+    pub fn peek(&self, pts_ns: i64, step_ns: f64) -> f64 {
+        let raw = pts_ns as f64;
+        let Some(anchor) = self.anchor_ns else {
+            return raw;
+        };
+        if !step_ns.is_finite() || step_ns <= 1e6 || (self.step_ns - step_ns).abs() > 50_000.0 {
+            return raw;
+        }
+        let n = ((raw - anchor) / step_ns).round();
+        let grid = anchor + n * step_ns;
+        if (raw - grid).abs() <= 2_000_000.0 && n >= 0.0 {
+            grid
+        } else {
+            raw
+        }
+    }
+}
+
+/// Rolling post-dedup frame step estimator for live VFR and `cadence-dedup=auto` playback.
+#[derive(Clone, Debug, Default)]
+pub struct LiveStepTracker {
+    last_pts_ns: Option<i64>,
+    deltas: VecDeque<u64>,
+}
+
+impl LiveStepTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Records the timestamp of a newly displayed source frame.
+    pub fn observe(&mut self, pts_ns: i64) {
+        if let Some(prev) = self.last_pts_ns.replace(pts_ns) {
+            let dt = pts_ns.saturating_sub(prev);
+            if (1_000_000..=200_000_000).contains(&dt) {
+                if self.deltas.len() >= 16 {
+                    self.deltas.pop_front();
+                }
+                self.deltas.push_back(dt as u64);
+            }
+        }
+    }
+
+    /// Returns the median frame step in nanoseconds once at least 8 deltas agree (`IQR < 2 ms`).
+    pub fn median_step_ns(&self) -> Option<u64> {
+        if self.deltas.len() < 8 {
+            return None;
+        }
+        let mut sorted: Vec<u64> = self.deltas.iter().copied().collect();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let q1 = sorted[n / 4];
+        let q3 = sorted[(n * 3) / 4];
+        if q3.saturating_sub(q1) >= 2_000_000 {
+            return None;
+        }
+        Some(sorted[n / 2])
+    }
 }
 
 /// Finds the closest integer (`1..=12`) or half-integer (`p/2`, odd `p` in `3..=23`) refresh
@@ -227,7 +372,11 @@ impl DisplaySync {
             self.stamps.push_back((0, actual_ns));
             return;
         }
-        if delta.abs_diff(expected_period_ns) > MAX_IQR_NS {
+        let kstep = ((delta + expected_period_ns / 2) / expected_period_ns).clamp(1, 4);
+        let expected_span = kstep.saturating_mul(expected_period_ns);
+        let residual = delta.abs_diff(expected_span);
+        let norm_delta = (delta + kstep / 2) / kstep;
+        if residual > MAX_IQR_NS {
             self.off_grid_streak = self.off_grid_streak.saturating_add(1);
             self.stable_streak = 0;
             if self.off_grid_streak >= VRR_TRIP_COUNT {
@@ -244,8 +393,7 @@ impl DisplaySync {
             }
         }
         if !self.vrr_tripped {
-            let kstep = ((delta + expected_period_ns / 2) / expected_period_ns).clamp(1, 4);
-            if delta.abs_diff(kstep.saturating_mul(expected_period_ns)) <= MAX_IQR_NS {
+            if residual <= MAX_IQR_NS {
                 if self.stamps.is_empty() {
                     self.tick = 0;
                     self.stamps.push_back((0, prev));
@@ -264,7 +412,13 @@ impl DisplaySync {
         if self.deltas.len() >= WINDOW_CAP {
             self.deltas.pop_front();
         }
-        self.deltas.push_back(delta);
+        // Push the period-normalized delta when on-grid so a single missed VBlank (`2*T`)
+        // never blows up `sigma` and unlocks `DisplaySync` for 32 presents.
+        self.deltas.push_back(if residual <= MAX_IQR_NS {
+            norm_delta
+        } else {
+            delta
+        });
         if let Some((_, iqr, _)) = stats_of(&self.deltas)
             && iqr > MAX_IQR_NS
         {
@@ -282,6 +436,20 @@ impl DisplaySync {
         clock_ns: i64,
         inputs: DisplaySyncInputs,
     ) -> Option<(i64, f64)> {
+        self.step_window(seq, clock_ns, inputs, None, false)
+            .map(|r| (r.phase_ns, r.speed))
+    }
+
+    /// Updates lock state across both `Snap` (integer/half-integer within `±0.15%`) and universal
+    /// `Fractional` (`1.000×` VBlank PLL anywhere else), returning the full exposure window.
+    pub fn step_window(
+        &mut self,
+        seq: u64,
+        clock_ns: i64,
+        inputs: DisplaySyncInputs,
+        anchor_frame_ns: Option<i64>,
+        oversample_on: bool,
+    ) -> Option<StepResult> {
         let eligible = inputs.interp_mode == interp::Mode::Steady
             && inputs.pacing_mode == pacing::Mode::Auto
             && !inputs.vrr
@@ -309,29 +477,62 @@ impl DisplaySync {
         }
         let period_ns = self.telescoped_period_ns().unwrap_or(median_ns);
         let refresh_hz = 1e9 / period_ns.max(1.0);
-        let (ratio, base_speed) = if let Some(prev) = self.locked {
-            let kept_speed = (refresh_hz / prev.ratio) / src_fps;
-            if kept_speed.is_finite() && (kept_speed - 1.0).abs() <= MAX_SLEW_DEV {
-                (prev.ratio, kept_speed)
-            } else {
-                let Some(pair) = choose_target_ratio(src_fps, refresh_hz) else {
-                    self.unlock();
-                    return None;
-                };
-                self.phase_ns = None;
-                self.last_seq = None;
-                self.err_integral = 0.0;
-                pair
+        let frac_ratio = refresh_hz / src_fps;
+        let mut reanchor_phase = false;
+        let (kind, ratio, base_speed) = match self.locked {
+            Some(prev) if prev.kind == LockKind::Snap => {
+                let kept_speed = (refresh_hz / prev.ratio) / src_fps;
+                if kept_speed.is_finite() && (kept_speed - 1.0).abs() <= MAX_SLEW_DEV {
+                    (LockKind::Snap, prev.ratio, kept_speed)
+                } else if let Some((r, s)) = choose_target_ratio(src_fps, refresh_hz) {
+                    reanchor_phase = true;
+                    (LockKind::Snap, r, s)
+                } else {
+                    reanchor_phase = true;
+                    (LockKind::Fractional, frac_ratio, 1.0)
+                }
             }
-        } else {
-            let Some(pair) = choose_target_ratio(src_fps, refresh_hz) else {
-                self.unlock();
-                return None;
-            };
-            pair
+            Some(_) => {
+                if let Some((r, s)) = choose_target_ratio(src_fps, refresh_hz) {
+                    reanchor_phase = true;
+                    (LockKind::Snap, r, s)
+                } else {
+                    (LockKind::Fractional, frac_ratio, 1.0)
+                }
+            }
+            None => {
+                if let Some((r, s)) = choose_target_ratio(src_fps, refresh_hz) {
+                    (LockKind::Snap, r, s)
+                } else {
+                    (LockKind::Fractional, frac_ratio, 1.0)
+                }
+            }
         };
+        if reanchor_phase {
+            self.phase_ns = None;
+            self.last_seq = None;
+            self.err_integral = 0.0;
+        }
         let media_step_ns = period_ns * base_speed;
         let clock_f = clock_ns as f64;
+        let initial_anchor = |clock_f: f64| -> f64 {
+            if kind == LockKind::Snap
+                && let Some(even_a) = anchor_frame_ns
+            {
+                let a_f = even_a as f64;
+                let frac_r = (ratio - ratio.round()).abs();
+                let target = if frac_r > 0.25 && !oversample_on {
+                    // Offset slightly past the boundary so half-integer 3:2 never sits on a tie.
+                    a_f + 0.1 * media_step_ns
+                } else {
+                    a_f
+                };
+                if (target - clock_f).abs() <= REANCHOR_JUMP_NS as f64 {
+                    return target;
+                }
+            }
+            clock_f
+        };
         let phase = match (self.phase_ns, self.last_seq) {
             (Some(prev_phase), Some(prev_seq)) if seq == prev_seq.saturating_add(1) => {
                 let predicted = prev_phase + media_step_ns;
@@ -339,7 +540,7 @@ impl DisplaySync {
                     self.reanchors = self.reanchors.saturating_add(1);
                     self.err_integral = 0.0;
                     self.current_speed = base_speed;
-                    clock_f
+                    initial_anchor(clock_f)
                 } else {
                     predicted
                 }
@@ -347,7 +548,7 @@ impl DisplaySync {
             _ => {
                 self.err_integral = 0.0;
                 self.current_speed = base_speed;
-                clock_f
+                initial_anchor(clock_f)
             }
         };
         let err_s = (phase - clock_f) / 1e9;
@@ -360,14 +561,22 @@ impl DisplaySync {
             (self.current_speed + delta_speed).clamp(1.0 - MAX_SLEW_DEV, 1.0 + MAX_SLEW_DEV);
         self.phase_ns = Some(phase);
         self.last_seq = Some(seq);
-        self.locked = Some(CadenceLock {
+        let lock = CadenceLock {
+            kind,
             ratio,
             base_speed,
             speed: self.current_speed,
             refresh_hz,
+            period_ns,
             reanchors: self.reanchors,
-        });
-        Some((phase.round() as i64, self.current_speed))
+        };
+        self.locked = Some(lock);
+        Some(StepResult {
+            phase_ns: phase.round() as i64,
+            media_step_ns,
+            speed: self.current_speed,
+            lock,
+        })
     }
 }
 
@@ -593,5 +802,124 @@ mod tests {
             max_err_ns <= 1_500_000,
             "max |phase - clock| {max_err_ns} ns exceeds 1.5 ms"
         );
+    }
+
+    #[test]
+    fn fractional_lock_engages_at_164_847hz_and_25fps_with_zero_reanchors() {
+        let period = (1e9 / 164.847_f64).round() as u64;
+        let src_fps = 24_000.0 / 1001.0;
+        let mut ds = DisplaySync::default();
+        feed_stable(&mut ds, period, 24);
+        let inputs = base_inputs(src_fps, period);
+        let mut media_ns = 0.0f64;
+        let mut max_err_ns = 0u64;
+        let mut seen_blends = 0u32;
+        let mut last_kind = LockKind::Snap;
+        let frame_ns = 1e9 / src_fps;
+        for seq in 1u64..=1000 {
+            let res = ds
+                .step_window(seq, media_ns.round() as i64, inputs, None, true)
+                .expect("fractional lock must engage at 164.847 Hz");
+            last_kind = res.lock.kind;
+            assert!((res.lock.base_speed - 1.0).abs() < 1e-12);
+            let t0 = res.phase_ns as f64;
+            let t1 = t0 + res.media_step_ns;
+            let next_boundary = ((t0 / frame_ns).floor() + 1.0) * frame_ns;
+            let w = oversample_weight(t0, t1, next_boundary);
+            if w > 0.0 && w < 1.0 {
+                seen_blends += 1;
+            }
+            if seq > 240 {
+                max_err_ns = max_err_ns.max((res.phase_ns - media_ns.round() as i64).unsigned_abs());
+            }
+            media_ns += period as f64 * res.speed;
+        }
+        assert_eq!(last_kind, LockKind::Fractional);
+        assert_eq!(ds.reanchors(), 0);
+        assert!(max_err_ns <= 1_000_000, "drift {max_err_ns} ns > 1 ms");
+        assert!(
+            (110..=180).contains(&seen_blends),
+            "expected ~145 boundary blends in 1000 VBlanks, got {seen_blends}"
+        );
+
+        // 25 fps @ 60 Hz also locks fractionally at 1.000x.
+        let mut ds25 = DisplaySync::default();
+        feed_stable(&mut ds25, 16_666_667, 24);
+        let r25 = ds25
+            .step_window(1, 0, base_inputs(25.0, 16_666_667), None, true)
+            .expect("25 fps @ 60 Hz must lock fractionally");
+        assert_eq!(r25.lock.kind, LockKind::Fractional);
+        assert!((r25.lock.base_speed - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn single_missed_vblank_keeps_lock_and_does_not_trip_vrr() {
+        let period = 6_066_231u64; // 164.847 Hz
+        let mut ds = DisplaySync::default();
+        let mut t = feed_stable(&mut ds, period, 24);
+        let inputs = base_inputs(24_000.0 / 1001.0, period);
+        assert!(ds.step(1, 0, inputs).is_some());
+        // Simulate a single compositor drop (2*T).
+        t += period * 2;
+        ds.observe_present(t, period);
+        assert!(!ds.vrr_tripped());
+        assert!(ds.step(2, period as i64 * 2, inputs).is_some());
+        // Simulate 3 consecutive missed VBlanks (still on-grid at 2*T).
+        for i in 0..3u64 {
+            t += period * 2;
+            ds.observe_present(t, period);
+            assert!(!ds.vrr_tripped());
+            assert!(
+                ds.step(3 + i, (period as i64) * (4 + 2 * i as i64), inputs)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn even_pts_tracker_and_live_step_stabilize_mkv_1ms_jitter() {
+        let mut even = EvenPtsTracker::default();
+        let step_ns = 1e9 / (24_000.0 / 1001.0);
+        let mut live = LiveStepTracker::default();
+        for i in 0..20i64 {
+            let raw_ms = (i as f64 * step_ns / 1e6).round() as i64;
+            let raw_ns = raw_ms * 1_000_000;
+            let mapped = even.map(raw_ns, step_ns);
+            assert!((mapped - i as f64 * step_ns).abs() < 1.0);
+            live.observe(raw_ns);
+        }
+        let med = live.median_step_ns().expect("median ready");
+        assert!((med as f64 - step_ns).abs() <= 1_000_000.0);
+        // Oversample boundaries
+        assert_eq!(oversample_weight(0.0, 10.0, 10.0), 0.0);
+        assert_eq!(oversample_weight(0.0, 10.0, 0.0), 1.0);
+        assert!((oversample_weight(0.0, 10.0, 5.0) - 0.5).abs() < 1e-6);
+        assert_eq!(oversample_weight(0.0, 10.0, 9.995), 0.0);
+        assert_eq!(oversample_weight(0.0, 10.0, 0.005), 1.0);
+    }
+
+    #[test]
+    fn snap_half_integer_anchors_cleanly_with_and_without_oversample() {
+        let period = 16_666_667u64; // 60 Hz
+        let fps = 24_000.0 / 1001.0;
+        let step_ns = 1e9 / fps;
+        let mut ds_on = DisplaySync::default();
+        feed_stable(&mut ds_on, period, 24);
+        let r_on = ds_on
+            .step_window(1, 5_000_000, base_inputs(fps, period), Some(0), true)
+            .unwrap();
+        assert_eq!(r_on.lock.kind, LockKind::Snap);
+        assert_eq!(r_on.phase_ns, 0);
+        // At 60 Hz (2.5x), 3rd VBlank crosses frame 1 at exactly 0.5 weight.
+        let t0 = r_on.phase_ns as f64 + 2.0 * r_on.media_step_ns;
+        let t1 = t0 + r_on.media_step_ns;
+        assert!((oversample_weight(t0, t1, step_ns) - 0.5).abs() < 0.005);
+
+        let mut ds_off = DisplaySync::default();
+        feed_stable(&mut ds_off, period, 24);
+        let r_off = ds_off
+            .step_window(1, 5_000_000, base_inputs(fps, period), Some(0), false)
+            .unwrap();
+        assert!(r_off.phase_ns > 1_000_000, "offset avoids boundary tie");
     }
 }

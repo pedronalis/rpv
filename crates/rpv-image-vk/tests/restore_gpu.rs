@@ -2560,3 +2560,454 @@ fn h10_anti_pumping_hdr_fp16_and_soft_gamut() {
         "super-white must not turn black/NaN: {sw:?}"
     );
 }
+
+#[test]
+#[ignore]
+fn steady_mix_gpu_parity_and_timing() {
+    let Some(ctx) = guarded_device("steady_mix_gpu_parity_and_timing") else {
+        return;
+    };
+    let w = 2560u32;
+    let h = 1440u32;
+    let make_linear_canvas = |ctx: &Arc<Device>| unsafe {
+        let img = ctx
+            .device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R32G32B32A32_SFLOAT)
+                    .extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .unwrap();
+        let req = ctx.device.get_image_memory_requirements(img);
+        let mt = ctx.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let mem = ctx
+            .device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mt),
+                None,
+            )
+            .unwrap();
+        ctx.device.bind_image_memory(img, mem, 0).unwrap();
+        let view = ctx
+            .device
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R32G32B32A32_SFLOAT)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        level_count: 1,
+                        layer_count: 1,
+                        ..Default::default()
+                    }),
+                None,
+            )
+            .unwrap();
+        (img, mem, view)
+    };
+    // Build synthetic linear RGB canvases A and B in linear nits (RGBA32F, Target::sdr(203.0)):
+    // - Background: vertical gradient + sharp vertical stripe panning by vx=+4 from A to B
+    // - Region y in [40..80], x in [40..120]: stationary bright white credit box
+    const PEAK: f32 = 203.0;
+    let n_px = (w * h) as usize;
+    let mut a_f = vec![0f32; n_px * 4];
+    let mut b_f = vec![0f32; n_px * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize * 4;
+            let bg = |px: i32| -> [f32; 3] {
+                let s = ((px.rem_euclid(64)) as f32) / 63.0;
+                let stripe = if (px.rem_euclid(32)) < 4 { 0.35 } else { 0.05 };
+                [0.02 + 0.08 * s, 0.03 + stripe, 0.05 + 0.05 * s]
+            };
+            let mut ca = bg(x as i32);
+            let mut cb = bg(x as i32 - 4);
+            // Stationary bright white credit rectangle
+            if (40..80).contains(&y) && (40..120).contains(&x) {
+                ca = [0.95, 0.95, 0.95];
+                cb = [0.95, 0.95, 0.95];
+            }
+            a_f[idx..idx + 4].copy_from_slice(&[ca[0] * PEAK, ca[1] * PEAK, ca[2] * PEAK, 1.0]);
+            b_f[idx..idx + 4].copy_from_slice(&[cb[0] * PEAK, cb[1] * PEAK, cb[2] * PEAK, 1.0]);
+        }
+    }
+
+    let (img_a, mem_a, view_a) = make_linear_canvas(&ctx);
+    let (img_b, mem_b, view_b) = make_linear_canvas(&ctx);
+    let bytes_len = (n_px * 16) as u64;
+    let stage = |data: &[f32]| unsafe {
+        let buf = ctx
+            .device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(bytes_len)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .unwrap();
+        let req = ctx.device.get_buffer_memory_requirements(buf);
+        let mt = ctx.memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        let mem = ctx
+            .device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mt),
+                None,
+            )
+            .unwrap();
+        ctx.device.bind_buffer_memory(buf, mem, 0).unwrap();
+        let ptr = ctx
+            .device
+            .map_memory(mem, 0, bytes_len, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u8>();
+        std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), ptr, bytes_len as usize);
+        ctx.device.unmap_memory(mem);
+        (buf, mem)
+    };
+    let (stg_a, stg_ma) = stage(&a_f);
+    let (stg_b, stg_mb) = stage(&b_f);
+
+    let mut settings = settings([w, h], 8, false);
+    settings.filter = Filter::CatmullRom;
+    let upload = (w * h * 3 / 2) as u64;
+    let plan = Plan::new(settings, upload).unwrap();
+    let mut pipeline = Pipeline::new(ctx.clone(), plan, upload).unwrap();
+
+    let read_buf_size = (w * h * 4) as u64;
+    let (rb, rb_mem) = unsafe {
+        let buf = ctx
+            .device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(read_buf_size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .unwrap();
+        let req = ctx.device.get_buffer_memory_requirements(buf);
+        let mt = ctx.memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        let mem = ctx
+            .device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mt),
+                None,
+            )
+            .unwrap();
+        ctx.device.bind_buffer_memory(buf, mem, 0).unwrap();
+        (buf, mem)
+    };
+
+    let pool = unsafe {
+        ctx.device
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(ctx.family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap()
+    };
+    let cb = unsafe {
+        ctx.device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0]
+    };
+    let q = unsafe { ctx.device.get_device_queue(ctx.family, 0) };
+    const TIMED_SAMPLES: usize = 11;
+    let qpool = unsafe {
+        ctx.device
+            .create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count((TIMED_SAMPLES * 2) as u32),
+                None,
+            )
+            .unwrap()
+    };
+    let ts_period = ctx.limits().timestamp_period;
+
+    let run_case = |pipeline: &mut Pipeline,
+                    mix: rpv_image_vk::production::SteadyMix,
+                    use_linear_then_encode: bool| {
+        unsafe {
+            ctx.device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            ctx.device
+                .begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .unwrap();
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                level_count: 1,
+                layer_count: 1,
+                ..Default::default()
+            };
+            let to_dst = [img_a, img_b].map(|image| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(image)
+                    .subresource_range(range)
+            });
+            ctx.device
+                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_dst));
+            let copy_reg = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                })];
+            ctx.device
+                .cmd_copy_buffer_to_image(cb, stg_a, img_a, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy_reg);
+            ctx.device
+                .cmd_copy_buffer_to_image(cb, stg_b, img_b, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy_reg);
+            let to_gen = [img_a, img_b].map(|image| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(image)
+                    .subresource_range(range)
+            });
+            ctx.device
+                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_gen));
+            // Warmup dispatches before timing (triggers lazy shader creation and ramps clocks).
+            let compute_sep = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::SHADER_READ)];
+            for _ in 0..4 {
+                if use_linear_then_encode {
+                    pipeline.record_linear_mix(cb, view_a, view_b, mix).unwrap();
+                    pipeline.record_encode(cb).unwrap();
+                } else {
+                    pipeline.record_encode_mix(cb, view_a, view_b, mix).unwrap();
+                }
+                ctx.device
+                    .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&compute_sep));
+            }
+            ctx.device
+                .cmd_reset_query_pool(cb, qpool, 0, (TIMED_SAMPLES * 2) as u32);
+            for s in 0..TIMED_SAMPLES {
+                let qi = (s * 2) as u32;
+                ctx.device
+                    .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qpool, qi);
+                if use_linear_then_encode {
+                    pipeline.record_linear_mix(cb, view_a, view_b, mix).unwrap();
+                    pipeline.record_encode(cb).unwrap();
+                } else {
+                    pipeline.record_encode_mix(cb, view_a, view_b, mix).unwrap();
+                }
+                ctx.device
+                    .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qpool, qi + 1);
+                if s + 1 < TIMED_SAMPLES {
+                    ctx.device
+                        .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&compute_sep));
+                }
+            }
+            let (enc_img, _, _) = pipeline.encoded();
+            let enc_to_src = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(enc_img)
+                .subresource_range(range)];
+            ctx.device
+                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&enc_to_src));
+            ctx.device
+                .cmd_copy_image_to_buffer(cb, enc_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, rb, &copy_reg);
+            ctx.device.end_command_buffer(cb).unwrap();
+            let cbs = [cb];
+            ctx.device
+                .queue_submit(q, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null())
+                .unwrap();
+            ctx.device.queue_wait_idle(q).unwrap();
+            let mut ts = [0u64; TIMED_SAMPLES * 2];
+            ctx.device
+                .get_query_pool_results(qpool, 0, &mut ts, vk::QueryResultFlags::TYPE_64)
+                .unwrap();
+            let mut deltas: Vec<f64> = (0..TIMED_SAMPLES)
+                .map(|s| {
+                    ts[s * 2 + 1].saturating_sub(ts[s * 2]) as f64 * ts_period as f64 / 1e6
+                })
+                .collect();
+            deltas.sort_by(|a, b| a.total_cmp(b));
+            let ms = deltas[TIMED_SAMPLES / 2];
+            let ptr = ctx
+                .device
+                .map_memory(rb_mem, 0, read_buf_size, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<u8>();
+            let out = std::slice::from_raw_parts(ptr, read_buf_size as usize).to_vec();
+            ctx.device.unmap_memory(rb_mem);
+            (out, ms)
+        }
+    };
+
+    let lin_to_bt1886_u8 = |v_nits: f32| -> i32 {
+        let norm = (v_nits / PEAK).clamp(0.0, 1.0);
+        (norm.powf(1.0 / 2.4) * 255.0).round().clamp(0.0, 255.0) as i32
+    };
+
+    // Case (a): unaligned linear mix w_b = 0.5
+    let (out_u, ms_u) = run_case(
+        &mut pipeline,
+        rpv_image_vk::production::SteadyMix {
+            weight_b: 0.5,
+            v_eff_px: [0.0, 0.0],
+            pan_align: false,
+        },
+        false,
+    );
+    let mut max_err = 0i32;
+    for y in [200u32, 700] {
+        for x in 200u32..400 {
+            let fi = (y * w + x) as usize * 4;
+            for c in 0..3 {
+                let expected = lin_to_bt1886_u8(0.5 * a_f[fi + c] + 0.5 * b_f[fi + c]);
+                let got = out_u[fi + c] as i32;
+                max_err = max_err.max((got - expected).abs());
+            }
+        }
+    }
+    eprintln!("STEADY_MIX unaligned: max_err={max_err} time={ms_u:.4}ms");
+
+    // Case (b) + (c) + (d): pan_align = true, v_eff = [4.0, 0.0], w_b = 0.5
+    let (out_p, ms_p) = run_case(
+        &mut pipeline,
+        rpv_image_vk::production::SteadyMix {
+            weight_b: 0.5,
+            v_eff_px: [4.0, 0.0],
+            pan_align: true,
+        },
+        false,
+    );
+    // (b) Pure pan interior pixel matches B shifted by +2 (exact single sharp stripe, no double image).
+    let mut pan_err = 0i32;
+    for x in 300u32..400 {
+        let fi = (700 * w + x) as usize * 4;
+        let expected_idx = (700 * w + (x - 2)) as usize * 4;
+        for c in 0..3 {
+            let expected = lin_to_bt1886_u8(a_f[expected_idx + c]);
+            let got = out_p[fi + c] as i32;
+            pan_err = pan_err.max((got - expected).abs());
+        }
+    }
+    // (c) Incoming left border (x = 1 < 0.5 * 4.0 = 2.0): samples B(1 + 2 = 3, y).
+    let bi = (700 * w + 1) as usize * 4;
+    let bs = (700 * w + 3) as usize * 4;
+    let mut border_err = 0i32;
+    for c in 0..3 {
+        border_err = border_err.max((out_p[bi + c] as i32 - lin_to_bt1886_u8(b_f[bs + c])).abs());
+    }
+    // (d) Stationary white credit center (x = 80, y = 60): stays sharp white.
+    let ci = (60 * w + 80) as usize * 4;
+    let mut credit_err = 0i32;
+    for c in 0..3 {
+        credit_err =
+            credit_err.max((out_p[ci + c] as i32 - lin_to_bt1886_u8(0.95 * PEAK)).abs());
+    }
+    // Also check mode 28u (linear mix -> encode) parity.
+    let (out_lin, ms_lin) = run_case(
+        &mut pipeline,
+        rpv_image_vk::production::SteadyMix {
+            weight_b: 0.5,
+            v_eff_px: [4.0, 0.0],
+            pan_align: true,
+        },
+        true,
+    );
+    let mut mode28_err = 0i32;
+    for i in (0..out_p.len()).step_by(64) {
+        if i % 4 != 3 {
+            mode28_err = mode28_err.max((out_p[i] as i32 - out_lin[i] as i32).abs());
+        }
+    }
+    eprintln!(
+        "STEADY_MIX pan_align: pan_err={pan_err} border_err={border_err} credit_err={credit_err} mode28_err={mode28_err} time_29={ms_p:.4}ms time_28={ms_lin:.4}ms"
+    );
+
+    // Tear down Vulkan handles before assertions so failures never trigger vkDestroyDevice leaks.
+    unsafe {
+        drop(pipeline);
+        ctx.device.destroy_query_pool(qpool, None);
+        ctx.device.destroy_command_pool(pool, None);
+        ctx.device.destroy_buffer(rb, None);
+        ctx.device.free_memory(rb_mem, None);
+        ctx.device.destroy_buffer(stg_a, None);
+        ctx.device.free_memory(stg_ma, None);
+        ctx.device.destroy_buffer(stg_b, None);
+        ctx.device.free_memory(stg_mb, None);
+        ctx.device.destroy_image_view(view_a, None);
+        ctx.device.destroy_image(img_a, None);
+        ctx.device.free_memory(mem_a, None);
+        ctx.device.destroy_image_view(view_b, None);
+        ctx.device.destroy_image(img_b, None);
+        ctx.device.free_memory(mem_b, None);
+    }
+
+    assert!(max_err <= 1, "unaligned max_err={max_err} > 1");
+    assert!(pan_err <= 1, "pan_err={pan_err} > 1");
+    assert!(border_err <= 1, "border_err={border_err} > 1");
+    assert!(credit_err <= 1, "credit_err={credit_err} > 1");
+    assert!(mode28_err <= 1, "mode28_err={mode28_err} > 1");
+    assert!(ms_p <= 0.35, "encode mix too slow: {ms_p:.4}ms");
+    assert_eq!(ctx.errors.load(Ordering::Relaxed), 0, "validation errors");
+}

@@ -11,7 +11,7 @@ Open Settings from the gear icon and check the center **Motion** column (shown i
 | Mode | `rpv.conf` key | How it works |
 |---|---|---|
 | **Off** | `interp=off` | Presents decoded source frames at their original cadence, aligned cleanly to the monitor refresh rate. |
-| **Light** | `interp=steady` | Equalizes camera pans directly in the single scaler without blending frames, and automatically locks playback clock to fixed-rate monitors within ±0.15% when trusted scanout timestamps are available. |
+| **Light** | `interp=steady` | Equalizes camera pans directly in the single scaler, locks playback onto fixed-rate monitors via `DisplaySync` (`Snap` within ±0.15%, or `Fractional 1.000×` VBlank PLL anywhere else), and applies linear-light temporal oversample at non-integer refresh ratios (`steady-oversample=auto`, pan-aligned with stationary-credit and occlusion guards). |
 | **Camera** | `interp=camera` | Tracks global camera pans and moves only what follows the camera across intermediate frames, while drawings keep their own timing. |
 | **Full** | `interp=all` | Runs neural optical-flow interpolation using RIFE 4.26 weights on `rpv`'s own Vulkan compute engine (`rife2x`). |
 
@@ -27,6 +27,7 @@ Windows and Linux packages start with **Camera**, **Frame pacing** and **Drop re
 
 - **Frame pacing (`Auto` / `Nearest`):** `Auto` picks the smoothest cadence alignment (using VRR presentation timing when available). `Nearest` picks the closest refresh slot directly.
 - **Drop repeated frames (`cadence-dedup`):** when set to `Auto`, `rpv` detects 24 fps anime stored inside ~29.97 fps containers, drops the duplicated frame, and re-times the stream cleanly.
+- **Light oversample (`steady-oversample`):** `Auto` by default (`auto|off`). In **Light** mode on non-integer refresh ratios (for example 24 fps on 60 Hz or 165 Hz), blends boundary VBlanks in linear light with pan alignment while keeping stationary credits and occlusions sharp.
 - **Steady still camera (`still-lock`):** off by default (`Off`). Turn `On` when watching titles where an otherwise locked shot jitters by a few pixels.
 
 ---
@@ -40,7 +41,7 @@ Abra as Configurações pelo ícone de engrenagem para ajustar a coluna central 
 | Modo | Chave no `rpv.conf` | Como funciona |
 |---|---|---|
 | **Desligada** | `interp=off` | Exibe apenas os quadros originais do vídeo, alinhados à taxa do monitor. |
-| **Leve** | `interp=steady` | Iguala panorâmicas de câmera direto no escalador único sem misturar quadros, e trava o relógio automaticamente em monitores de taxa fixa (±0,15%) quando há timestamps confiáveis por saída. |
+| **Leve** | `interp=steady` | Iguala panorâmicas de câmera direto no escalador único, trava o relógio em monitores de taxa fixa via `DisplaySync` (`Snap` em ±0,15%, ou `Fractional 1.000×` no PLL de VBlank nos demais casos) e aplica oversample temporal em luz linear nas razões não inteiras (`steady-oversample=auto`, alinhado ao pan com proteção para créditos parados e oclusões). |
 | **Câmera** | `interp=camera` | Mede o deslocamento global de câmera e move nos quadros intermediários apenas o que acompanha a câmera, deixando o desenho trocar no tempo original. |
 | **Completa** | `interp=all` | Roda interpolação neural usando os pesos do RIFE 4.26 no motor Vulkan próprio do `rpv` (`rife2x`). |
 
@@ -56,4 +57,5 @@ No Windows e no Linux, o rpv vem com **Câmera**, ritmo e remoção de quadros r
 
 - **Ritmo (`Automático` / `Mais próximo`):** `Automático` escolhe o melhor alinhamento temporal (usando VRR quando disponível). `Mais próximo` escolhe direto o instante de atualização mais perto.
 - **Remover quadros repetidos (`cadence-dedup`):** em `Automático`, remove o quadro duplicado típico de animes em 24 fps gravados em ~29,97 fps e corrige o tempo da faixa.
+- **Oversample do modo Leve (`steady-oversample`):** ligado por padrão (`auto|off`). No modo **Leve** em taxas não inteiras (como 24 fps em 60 Hz ou 165 Hz), mistura apenas o VBlank de transição em luz linear com alinhamento de pan, mantendo créditos parados e oclusões nítidos.
 - **Estabilizar câmera parada (`still-lock`):** desligada por padrão. Ligue apenas em séries onde cenas totalmente estáticas tremem alguns pixels.

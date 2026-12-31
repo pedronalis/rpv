@@ -534,7 +534,7 @@ pub fn without_dead_branches(module: &mut naga::Module) {
 }
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 18 || matches!(mode, 19 | 20 | 21 | 22 | 24 | 25 | 26));
+    assert!(mode < 18 || matches!(mode, 19 | 20 | 21 | 22 | 24 | 25 | 26 | 28 | 29));
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))

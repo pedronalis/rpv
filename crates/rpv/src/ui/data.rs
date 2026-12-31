@@ -1273,22 +1273,46 @@ pub fn pipeline(
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let out_hz = hz.map(|h| {
-            if stats.interp_stride > 1 {
-                h / f64::from(stats.interp_stride)
-            } else {
-                h
-            }
-        });
-        Stage {
-            label: Msg::Motion.text(lang).into(),
-            node: if why.is_some() {
-                Node::Stepped
-            } else {
-                Node::On
-            },
-            value: mode_name(stats.interp),
-            detail: join(vec![
+        let out_hz = if stats.interp == Mode::Steady {
+            None
+        } else {
+            hz.map(|h| {
+                if stats.interp_stride > 1 {
+                    h / f64::from(stats.interp_stride)
+                } else {
+                    h
+                }
+            })
+        };
+        let detail = if stats.interp == Mode::Steady {
+            let sync_pill = match stats.display_sync {
+                Some(lock) => {
+                    let ratio_str = if (lock.ratio - lock.ratio.round()).abs() < 0.01 {
+                        format!("{}×", lock.ratio.round() as u32)
+                    } else if lock.kind == crate::display_sync::LockKind::Snap {
+                        format!("{}×", lang.decimal(lock.ratio, 1))
+                    } else {
+                        format!("{}×", lang.decimal(lock.speed, 3))
+                    };
+                    let pct = (lock.speed - 1.0) * 100.0;
+                    let sign = if pct >= 0.0 { "+" } else { "" };
+                    let mut tag = if lock.kind == crate::display_sync::LockKind::Snap {
+                        format!("{ratio_str} ({sign}{}%)", lang.decimal(pct, 3))
+                    } else {
+                        ratio_str
+                    };
+                    if stats.steady_oversample_active {
+                        tag.push_str(" · ");
+                        tag.push_str(Msg::DisplaySyncOversample.text(lang));
+                    }
+                    Msg::DisplaySyncLocked.fill(lang, tag)
+                }
+                None if screen.is_some_and(|s| s.pace.is_some_and(|p| p.vrr)) => "VRR".to_owned(),
+                None => Msg::DisplaySyncUnlocked.text(lang).to_owned(),
+            };
+            join(vec![Some(sync_pill)])
+        } else {
+            join(vec![
                 (!paused).then(|| {
                     // The camera mode invents only while the camera moves; a late pair is motion.
                     if stats.interp == Mode::Camera
@@ -1300,17 +1324,18 @@ pub fn pipeline(
                         Msg::InventedPerSecond.fill(lang, stats.invented_per_s)
                     }
                 }),
-                (stats.interp == Mode::Steady)
-                    .then_some(stats.display_sync)
-                    .flatten()
-                    .map(|lock| {
-                        let pct = (lock.speed - 1.0) * 100.0;
-                        let sign = if pct >= 0.0 { "+" } else { "" };
-                        let tag = format!("{sign}{}%", lang.decimal(pct, 3));
-                        Msg::DisplaySyncLocked.fill(lang, tag)
-                    }),
                 Some(Msg::LatePairs.fill(lang, lang.grouped(stats.late))),
-            ]),
+            ])
+        };
+        Stage {
+            label: Msg::Motion.text(lang).into(),
+            node: if why.is_some() {
+                Node::Stepped
+            } else {
+                Node::On
+            },
+            value: mode_name(stats.interp),
+            detail,
             cost: None,
             why,
             out: Some(Connector {

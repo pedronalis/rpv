@@ -303,6 +303,8 @@ messages! {
     InterpStep => ["passo 1/{}", "1/{} rate", "1/{} 帧率", "1/{} レート"],
     OnlyInPans => ["só em panorâmica", "only in pans", "仅在镜头平移时", "パン時のみ"],
     DisplaySyncLocked => ["trava V-Sync {}", "V-Sync lock {}", "垂直同步锁定 {}", "V-Sync 同期 {}"],
+    DisplaySyncUnlocked => ["V-Sync livre", "V-Sync unlocked", "垂直同步未锁定", "V-Sync 未同期"],
+    DisplaySyncOversample => ["oversample", "oversample", "过采样", "オーバーサンプリング"],
     LatePairs => ["{} atrasados", "{} late", "延迟 {}", "遅延 {}"],
     MissedRefreshes => ["{} perdidas", "{} missed", "丢失 {}", "欠落 {}"],
     YieldsToNetwork => ["a placa não aguentou as duas", "the card couldn’t run both", "显卡无法同时运行两者", "GPU が両方を処理できず"],

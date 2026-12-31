@@ -6,7 +6,7 @@ use crate::{
     motion_path::CameraPath,
     playback::{Frame, Playback, seconds},
 };
-use std::{path::PathBuf, sync::OnceLock};
+use std::{collections::VecDeque, path::PathBuf, sync::OnceLock};
 
 /// Whether pre-OSD screen-sized caching (`SavedCanvas`) and post-chain synthesis run.
 /// Set `RPV_CHAIN_AHEAD=0` in the environment to revert to synchronous drawing for A/B proofs.
@@ -41,7 +41,7 @@ pub enum RifeRunMode {
     All,
 }
 
-/// Parameters for unified `RIFE-Canvas` synthesis (`Camera`, `All`, and `Steady`).
+/// Parameters for unified `RIFE-Canvas` synthesis (`Camera` and `All`).
 #[derive(Clone, Debug)]
 pub struct CameraRifeSynth {
     pub id: u64,
@@ -51,8 +51,6 @@ pub struct CameraRifeSynth {
     pub stride: u8,
     pub is_pan: bool,
     pub run: u32,
-    /// When `Some`, synthesizes `Steady` shift on frame `A` only (no frame `B`).
-    pub shift: Option<[f32; 2]>,
 }
 
 /// Readback snapshot handed from `Gpu` (`CameraRife`) to `Interp` each refresh.
@@ -88,6 +86,20 @@ pub struct RifeDetection {
     pub global_xy: [f32; 2],
     pub is_cut: bool,
     pub is_dup: bool,
+    pub follow: u32,
+    pub still: u32,
+}
+
+impl RifeDetection {
+    /// Camera-motion agreement ratio among background samples (`0.0..=1.0`).
+    pub fn confidence(self) -> f32 {
+        let total = self.follow.saturating_add(self.still);
+        if total == 0 {
+            0.0
+        } else {
+            self.follow as f32 / total as f32
+        }
+    }
 }
 
 /// Downsamples a CPU `VideoFrame` luma plane into a normalized `32x32` 8-bit-scaled thumbnail.
@@ -345,6 +357,12 @@ pub struct Interp {
     /// repeated refreshes of the same shifted frame report `Kind::Source` instead of inflating
     /// `stats.invented_per_s` to monitor refresh rate.
     last_steady_counted: Option<(u64, [i32; 2])>,
+    /// Frozen per-frame `Mode::Steady` shifts keyed by `(frame_id, pts_ns)` storing
+    /// `(effective_shift, is_pan_shift)` so `store_ahead` and `try_submit_restore_finalize`
+    /// match `poll_and_pick_steady_frame` bit-for-bit.
+    frozen_steady_shifts: VecDeque<(u64, i64, [f32; 2], bool)>,
+    /// Recent `CameraEst` pair reports for Etapa 2 pan-aligned oversample gating.
+    recent_steady_pairs: VecDeque<RifeDetection>,
 }
 
 impl Interp {
@@ -407,6 +425,8 @@ impl Interp {
         self.encoded_dump_tag = None;
         self.lock_shift = None;
         self.last_steady_counted = None;
+        self.frozen_steady_shifts.clear();
+        self.recent_steady_pairs.clear();
     }
     /// Clears cached interpolation state on file close or device teardown.
     pub fn release(&mut self) {
@@ -426,7 +446,57 @@ impl Interp {
             } else {
                 self.path.push(r.b_ns, Some(r.global_xy));
             }
+            self.recent_steady_pairs.push_back(*r);
+            while self.recent_steady_pairs.len() > 32 {
+                self.recent_steady_pairs.pop_front();
+            }
         }
+    }
+
+    /// Returns the cached `CameraEst` detection for the exact frame pair `(a_id, b_id)`, if any.
+    pub fn steady_pair_info(&self, a_id: u64, b_id: u64) -> Option<RifeDetection> {
+        self.recent_steady_pairs
+            .iter()
+            .rev()
+            .find(|r| r.a_id == a_id && r.b_id == b_id)
+            .copied()
+    }
+
+    /// Freezes and returns the effective `Mode::Steady` shift for frame `(a_id, a_ns)` so
+    /// prefetch and display always agree bit-for-bit.
+    pub fn steady_shift_for_frame(&mut self, a_id: u64, a_ns: i64) -> [f32; 2] {
+        self.steady_shift_entry(a_id, a_ns).0
+    }
+
+    fn steady_shift_entry(&mut self, a_id: u64, a_ns: i64) -> ([f32; 2], bool) {
+        if let Some((_, _, shift, is_pan)) = self
+            .frozen_steady_shifts
+            .iter()
+            .rev()
+            .find(|&&(id, ns, _, _)| id == a_id && ns == a_ns)
+        {
+            return (*shift, *is_pan);
+        }
+        self.path.settle(a_ns);
+        let raw = self.path.steady_shift(a_ns, true);
+        let (shift, is_pan) = if raw[0].hypot(raw[1]) >= SETTLED {
+            (raw, true)
+        } else if crate::motion_path::lock_on() {
+            let held_off = self.path.hold_offset(a_ns);
+            if held_off[0].hypot(held_off[1]) >= SETTLED {
+                (held_off, false)
+            } else {
+                ([0.0, 0.0], false)
+            }
+        } else {
+            ([0.0, 0.0], false)
+        };
+        self.frozen_steady_shifts
+            .push_back((a_id, a_ns, shift, is_pan));
+        while self.frozen_steady_shifts.len() > 32 {
+            self.frozen_steady_shifts.pop_front();
+        }
+        (shift, is_pan)
     }
 
     /// Updates [`Self::lock_shift`] from [`CameraPath`] without synthesizing a new frame.
@@ -491,21 +561,13 @@ impl Interp {
         if held {
             return (None, Kind::HoldOff);
         }
-        self.path.settle(a_ns);
-        let lock_on = crate::motion_path::lock_on();
-        let shift = self.path.steady_shift(a_ns, true);
+        let (shift, is_pan_shift) = self.steady_shift_entry(a_id, a_ns);
         self.last_instant_ns = Some(a_ns);
-        if shift[0].hypot(shift[1]) < SETTLED {
+        self.lock_shift = (shift != [0.0, 0.0]).then_some(shift);
+        if !is_pan_shift {
             self.last_step = (0.0, [0.0, 0.0]);
-            if lock_on {
-                let held_off = self.path.hold_offset(a_ns);
-                if held_off[0].hypot(held_off[1]) >= SETTLED {
-                    self.lock_shift = Some(held_off);
-                }
-            }
             return (None, Kind::Source);
         }
-        self.lock_shift = Some(shift);
         self.last_step = (0.0, shift);
         let key = (
             a_id,
@@ -706,7 +768,6 @@ impl Interp {
             && !input.is_dup
             && !input.pair_ready
             && let Some((cs, _, step)) = self.last_camera_rife.as_ref()
-            && cs.shift.is_none()
             && cs.pair.1 == pair_ids.1
             && built_ago.is_some_and(|n| n <= cur_stride + 1)
         {
@@ -746,7 +807,6 @@ impl Interp {
             stride: cur_stride.min(255) as u8,
             is_pan: input.is_pan,
             run: input.run,
-            shift: None,
         };
         let step = (t_frac, [0.0, 0.0]);
         self.stride.note_heavy_gpu(std::time::Instant::now());
@@ -874,9 +934,6 @@ fn camera_rife_try_reuse(
         return None;
     }
     let (last_cs, last_pair, step) = last?;
-    if last_cs.shift.is_some() {
-        return None;
-    }
     let same_pair = *last_pair == pair_a;
     if same_pair && reuses(Mode::Camera, true, built_ago, cur_stride) {
         return Some((last_cs.clone(), *step));
@@ -1136,7 +1193,6 @@ mod tests {
             stride: 2,
             is_pan: true,
             run: 3,
-            shift: None,
         };
         let last = Some((cs, 1, (0.5, [0.0, 0.0])));
         assert!(
@@ -1220,7 +1276,6 @@ mod tests {
             stride: 2,
             is_pan: true,
             run: 3,
-            shift: None,
         };
         interp.last_camera_rife = Some((cs, 10, (0.5, [0.0, 0.0])));
         interp.built_ago = Some(0);
@@ -1463,7 +1518,7 @@ mod tests {
         );
         assert_eq!(kind, Kind::Interp);
         let cs = cs.unwrap();
-        assert!(!cs.is_pan && cs.shift.is_none());
+        assert!(!cs.is_pan);
 
         input.is_cut = true;
         let (cs, kind) = interp.poll_and_pick_camera_rife_pair(
@@ -1509,6 +1564,8 @@ mod tests {
                 global_xy: [4.0, 0.0],
                 is_cut: false,
                 is_dup: false,
+                follow: 0,
+                still: 0,
             },
             RifeDetection {
                 a_id: 2,
@@ -1518,6 +1575,8 @@ mod tests {
                 global_xy: [12.0, 0.0],
                 is_cut: false,
                 is_dup: false,
+                follow: 0,
+                still: 0,
             },
             RifeDetection {
                 a_id: 3,
@@ -1527,6 +1586,8 @@ mod tests {
                 global_xy: [4.0, 0.0],
                 is_cut: false,
                 is_dup: true,
+                follow: 0,
+                still: 0,
             },
             RifeDetection {
                 a_id: 4,
@@ -1536,6 +1597,8 @@ mod tests {
                 global_xy: [4.0, 0.0],
                 is_cut: false,
                 is_dup: false,
+                follow: 0,
+                still: 0,
             },
             RifeDetection {
                 a_id: 5,
@@ -1545,6 +1608,8 @@ mod tests {
                 global_xy: [4.0, 0.0],
                 is_cut: false,
                 is_dup: false,
+                follow: 0,
+                still: 0,
             },
             RifeDetection {
                 a_id: 6,
@@ -1554,6 +1619,8 @@ mod tests {
                 global_xy: [4.0, 0.0],
                 is_cut: false,
                 is_dup: false,
+                follow: 0,
+                still: 0,
             },
             RifeDetection {
                 a_id: 7,
@@ -1563,6 +1630,8 @@ mod tests {
                 global_xy: [4.0, 0.0],
                 is_cut: false,
                 is_dup: false,
+                follow: 0,
+                still: 0,
             },
         ];
         interp.ingest_rife_detections(&reports);
@@ -1608,6 +1677,8 @@ mod tests {
             global_xy: [2.0, 0.0],
             is_cut: false,
             is_dup: false,
+            follow: 0,
+            still: 0,
         }]);
         interp.hold_lock_only_ns_with(0, true);
         assert!(interp.lock_shift.is_some());

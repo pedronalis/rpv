@@ -5,6 +5,7 @@ var<immediate> p: Params;
 @group(0) @binding(2) var v_plane: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read_write> pixels: array<u32>;
 @group(0) @binding(4) var<storage, read_write> scaled_pixels: array<u32>;
+@group(0) @binding(5) var<storage, read> prev_pixels: array<u32>;
 fn pq_eotf(v: vec3<f32>) -> vec3<f32> {
     let m1 = 0.1593017578125;
     let m2 = 78.84375;
@@ -179,7 +180,15 @@ fn scaled(@builtin(global_invocation_id) id: vec3<u32>) {
     let rw = rot_width();
     let rh = rot_height();
     let size = vec2(f32(rw), f32(rh));
-    let at = (vec2<f32>(id.xy) + 0.5) * size / vec2(f32(p.out_w), f32(p.out_h)) - 0.5 + vec2(p.shift_x, p.shift_y);
+    var rot_shift = vec2(p.shift_x, p.shift_y);
+    if p.rotation == 90u {
+        rot_shift = vec2(-p.shift_y, p.shift_x);
+    } else if p.rotation == 180u {
+        rot_shift = vec2(-p.shift_x, -p.shift_y);
+    } else if p.rotation == 270u {
+        rot_shift = vec2(p.shift_y, -p.shift_x);
+    }
+    let at = (vec2<f32>(id.xy) + 0.5) * size / vec2(f32(p.out_w), f32(p.out_h)) - 0.5 + rot_shift;
     let base = floor(at);
     let f = at - base;
     let last = vec2<i32>(i32(rw) - 1, i32(rh) - 1);
@@ -188,4 +197,51 @@ fn scaled(@builtin(global_invocation_id) id: vec3<u32>) {
     let top = mix(texel(a), texel(vec2(b.x, a.y)), f.x);
     let bottom = mix(texel(vec2(a.x, b.y)), texel(b), f.x);
     scaled_pixels[id.y * p.out_w + id.x] = pack4x8unorm(mix(top, bottom, f.y));
+}
+fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3(0.0), vec3(1.0));
+    return select(pow((x + 0.055) / 1.055, vec3(2.4)), x / 12.92, x <= vec3(0.04045));
+}
+fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3(0.0), vec3(1.0));
+    return select(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3(0.0031308));
+}
+fn texel_prev(at: vec2<i32>) -> vec4<f32> { return unpack4x8unorm(prev_pixels[u32(at.y) * rot_width() + u32(at.x)]); }
+fn sample_at(at: vec2<f32>, last: vec2<i32>, prev: bool) -> vec3<f32> {
+    let base = floor(at);
+    let f = at - base;
+    let a = clamp(vec2<i32>(base), vec2(0), last);
+    let b = clamp(vec2<i32>(base) + 1, vec2(0), last);
+    if prev {
+        let top = mix(texel_prev(a), texel_prev(vec2(b.x, a.y)), f.x);
+        let bottom = mix(texel_prev(vec2(a.x, b.y)), texel_prev(b), f.x);
+        return mix(top, bottom, f.y).rgb;
+    }
+    let top = mix(texel(a), texel(vec2(b.x, a.y)), f.x);
+    let bottom = mix(texel(vec2(a.x, b.y)), texel(b), f.x);
+    return mix(top, bottom, f.y).rgb;
+}
+// Linear-light temporal oversample blend between `prev_pixels` (A) and `pixels` (B) with
+// rotated display shift (`p.shift_x/y`) and blend weight `bitcast<f32>(p._pad)`.
+@compute @workgroup_size(8, 8)
+fn steady_blend(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= p.out_w || id.y >= p.out_h { return; }
+    let rw = rot_width();
+    let rh = rot_height();
+    let size = vec2(f32(rw), f32(rh));
+    var rot_shift = vec2(p.shift_x, p.shift_y);
+    if p.rotation == 90u {
+        rot_shift = vec2(-p.shift_y, p.shift_x);
+    } else if p.rotation == 180u {
+        rot_shift = vec2(-p.shift_x, -p.shift_y);
+    } else if p.rotation == 270u {
+        rot_shift = vec2(p.shift_y, -p.shift_x);
+    }
+    let at = (vec2<f32>(id.xy) + 0.5) * size / vec2(f32(p.out_w), f32(p.out_h)) - 0.5 + rot_shift;
+    let last = vec2<i32>(i32(rw) - 1, i32(rh) - 1);
+    let w_b = clamp(bitcast<f32>(p._pad), 0.0, 1.0);
+    let lin_a = srgb_to_linear3(sample_at(at, last, true));
+    let lin_b = srgb_to_linear3(sample_at(at, last, false));
+    let rgb = linear_to_srgb3(mix(lin_a, lin_b, w_b));
+    scaled_pixels[id.y * p.out_w + id.x] = pack4x8unorm(vec4(rgb, 1.0));
 }

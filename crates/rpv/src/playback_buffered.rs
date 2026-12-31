@@ -747,11 +747,12 @@ impl Playback {
             }
         }
     }
-    fn select_current(&mut self, time: f64) {
-        while self.pending.front().is_some_and(|f| {
-            (self.current.is_none() && !self.leading_audio)
-                || seconds(f.pts(), self.time_base) <= time
-        }) {
+    fn select_current_with(&mut self, mut allow_next: impl FnMut(&Frame) -> bool) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|f| (self.current.is_none() && !self.leading_audio) || allow_next(f))
+        {
             let next = self.pending.pop_front();
             if let Some(prev) = self.current.replace(next.unwrap()) {
                 self.previous = Some(prev);
@@ -783,8 +784,30 @@ impl Playback {
         self.leading_audio
     }
     pub fn advance(&mut self, time: f64) -> Result<()> {
+        let tb = self.time_base;
+        self.advance_with(time, |f| seconds(f.pts(), tb) <= time)
+    }
+    /// Advances using de-quantized Matroska timestamps so 1 ms PTS jitter never flips frame ties
+    /// when `DisplaySync` locks onto a fixed VBlank grid.
+    pub fn advance_dequantized(
+        &mut self,
+        limit_ns: f64,
+        step_ns: f64,
+        even: &mut crate::display_sync::EvenPtsTracker,
+    ) -> Result<()> {
+        let tb = self.time_base;
+        self.advance_with(limit_ns / 1e9, |f| {
+            let pts_ns = (seconds(f.pts(), tb) * 1e9).round() as i64;
+            even.peek(pts_ns, step_ns) <= limit_ns
+        })
+    }
+    fn advance_with(
+        &mut self,
+        time: f64,
+        mut allow_next: impl FnMut(&Frame) -> bool,
+    ) -> Result<()> {
         if self.fit_return_clock.is_some() {
-            self.select_current(time);
+            self.select_current_with(&mut allow_next);
             return Ok(());
         }
         if let Some(media) = &mut self.direct {
@@ -801,7 +824,7 @@ impl Playback {
         let mut hold_seek = self.seeking.is_some() || self.jump == Some(Jump::Landed);
         for _ in 0..READY {
             if !hold_seek {
-                self.select_current(time);
+                self.select_current_with(&mut allow_next);
             }
             if self.pending.len() >= READY {
                 return Ok(());
@@ -827,7 +850,7 @@ impl Playback {
             hold_seek |= self.seeking.is_some() || self.jump == Some(Jump::Landed);
         }
         if !hold_seek {
-            self.select_current(time);
+            self.select_current_with(&mut allow_next);
         }
         self.update_stall_state();
         Ok(())
@@ -894,6 +917,10 @@ impl Playback {
     }
     pub fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+    /// The timestamp (nanoseconds) of the frame after the one on screen, when decoded.
+    pub fn next_pts_ns(&self) -> Option<i64> {
+        self.next_pts().map(|s| (s * 1e9).round() as i64)
     }
     /// The timestamp (seconds) of the frame after the one on screen, when decoded.
     pub fn next_pts(&self) -> Option<f64> {

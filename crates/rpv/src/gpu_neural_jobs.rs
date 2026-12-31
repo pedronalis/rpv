@@ -358,6 +358,7 @@ impl NeuralState {
         self.camera_rife.destroy(device);
         self.shared_rife = None;
         self.camera_est = None;
+        self.camera_est_failed = false;
         self.camera_est_reports.clear();
         self.camera_est_dups.clear();
         self.camera_est_fed_ns = None;
@@ -2515,6 +2516,8 @@ impl Gpu {
                             global_xy: r.global_xy,
                             is_cut: r.is_cut,
                             is_dup: r.is_dup,
+                            follow: r.follow,
+                            still: r.still,
                         });
                     while self.quality_neural.camera_est_reports.len() > 32 {
                         self.quality_neural.camera_est_reports.pop_front();
@@ -2606,6 +2609,24 @@ impl Gpu {
                 self.quality_neural.camera_est = None;
                 self.quality_neural.camera_est_failed = true;
             }
+        }
+    }
+
+    /// Asynchronously pre-restores the upcoming frame `next` into a saved canvas while `cur` is
+    /// on screen in `Mode::Steady` so boundary oversample blends hit cache (including neural 1x/2x).
+    pub fn steady_post_finalize(&mut self, cur: &Frame, next: Option<(&Frame, i64)>) {
+        if !self.steady_mode_active {
+            return;
+        }
+        if let Some((fb, b_ns)) = next
+            && fb.identity() != cur.identity()
+        {
+            self.try_submit_restore_finalize(
+                fb,
+                Some(b_ns),
+                [cur.identity(), fb.identity()],
+                false,
+            );
         }
     }
 
@@ -3294,42 +3315,16 @@ impl Gpu {
             return Ok((views, ten, camera_rife::frame_spec(frame_a)));
         }
         let pair = (frame_a.identity(), frame_b.identity());
-        let has_b = cs.shift.is_none();
-        let (ep_a, ep_b) = if has_b {
-            if !cr.matches_active_pair(pair) {
-                return Err("camera-rife pair mismatch".into());
-            }
-            let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
-            let ep_b = cr.pair_b.as_ref().ok_or("missing pair_b")?.clone();
-            (ep_a, Some(ep_b))
-        } else {
-            let ep_a = unsafe {
-                camera_rife::resolve_pair_ep(
-                    &device,
-                    cb,
-                    &mut cr.planar,
-                    [Some(frame_a.identity()), None],
-                    frame_a,
-                    mem_type,
-                )?
-            };
-            if let Some(g) = &ep_a.gpu {
-                cr.in_flight_video[self.frame].push(g.clone());
-            }
-            (ep_a, None)
-        };
+        if !cr.matches_active_pair(pair) {
+            return Err("camera-rife pair mismatch".into());
+        }
+        let ep_a = cr.pair_a.as_ref().ok_or("missing pair_a")?.clone();
+        let ep_b = Some(cr.pair_b.as_ref().ok_or("missing pair_b")?.clone());
         let dst_ten = ep_a.spec.bit_depth >= 10;
         let spec = ep_a.spec;
         let run_gen = cr.generation;
         unsafe {
-            if let Some(shift) = cs.shift {
-                let s = shared.rife.internal_scale().max(1) as f32;
-                let mut params = shared.rife.pan_params();
-                params.h_cam = [0.0, 0.0, shift[0] / s, 0.0, 0.0, shift[1] / s];
-                params.hold_enabled = false;
-                params.lock_enabled = false;
-                shared.rife.set_pan_params(params);
-            } else if let Some((p, t_pred)) = cr.half1_done.take()
+            if let Some((p, t_pred)) = cr.half1_done.take()
                 && cr.matches_active_pair(p)
                 && (t_pred - cs.t).abs() <= 0.03
             {

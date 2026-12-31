@@ -390,7 +390,10 @@ impl Gpu {
     ) -> bool {
         if self.pending_2x.is_some()
             || self.quality_neural.pending_restore_finalize.is_some()
-            || self.lock_shift.is_some()
+            || (self.lock_shift.is_some()
+                && !self
+                    .steady_next
+                    .is_some_and(|(id, _)| id == cand.identity()))
         {
             return false;
         }
@@ -1024,7 +1027,13 @@ impl Gpu {
         )?;
         key.set_upscaled_master(self.quality_upscaled_master);
         key.restrict_gentle_cleanup(allow_gentle_cleanup);
-        key.shift = self.lock_shift.unwrap_or_default();
+        key.shift = if let Some((id, shift)) = self.steady_next
+            && id == frame.identity()
+        {
+            shift
+        } else {
+            self.lock_shift.unwrap_or_default()
+        };
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
@@ -1126,7 +1135,13 @@ impl Gpu {
         )?;
         key.set_upscaled_master(self.quality_upscaled_master);
         key.restrict_gentle_cleanup(allow_gentle_cleanup);
-        key.shift = self.lock_shift.unwrap_or_default();
+        key.shift = if let Some((id, shift)) = self.steady_next
+            && id == frame.identity()
+        {
+            shift
+        } else {
+            self.lock_shift.unwrap_or_default()
+        };
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
@@ -1825,16 +1840,34 @@ impl Gpu {
         source_ns: Option<i64>,
         allow_gentle_cleanup: bool,
     ) -> ImageResult<Option<Restore>> {
-        // With the camera lock each picture has a place of its own, known at its turn.
-        if self.lock_shift.is_some() {
+        // With the camera lock each picture has a place of its own, known at its turn (or frozen
+        // in `steady_next` when `Mode::Steady` prefetches the upcoming frame).
+        if self.lock_shift.is_some() && self.steady_next.is_none() {
             return Ok(None);
         }
         let offered = self.quality_neural.next_seen;
-        let allow_third = self.camera_rife_engaged();
+        let allow_third = self.camera_rife_engaged() || self.steady_mode_active;
+        let steady_b_raw = self.steady_mix.map(|(b, _)| b);
         let Some((next, raw, other)) = self.quality.as_ref().and_then(|q| {
             let (g, raw) = q.begun.as_ref()?;
-            let other = q.pick_saved_slot(*raw, &[slot], allow_third);
+            let mut exclude = [slot, slot];
+            let exclude_slice = if let Some(b_raw) = steady_b_raw
+                && let Some(bs) = q
+                    .saved
+                    .iter()
+                    .position(|s| s.kept().is_some_and(|k| k.raw == b_raw))
+                && bs != slot
+            {
+                exclude[1] = bs;
+                &exclude[..2]
+            } else {
+                &exclude[..1]
+            };
+            let other = q.pick_saved_slot(*raw, exclude_slice, allow_third);
+            let shift_ready = self.lock_shift.is_none()
+                || self.steady_next.is_some_and(|(id, _)| id == *raw);
             let due = *raw != on_screen
+                && shift_ready
                 && offered == Some(g.identity())
                 && q.slicer.as_ref()?.finished(g.identity())
                 && neural_slices::stores_ahead(q.saved[other].kept(), *raw);
@@ -1948,6 +1981,7 @@ impl Gpu {
             overlay,
             allow_gentle_cleanup,
             hold,
+            None,
         )
     }
 
@@ -1961,9 +1995,11 @@ impl Gpu {
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
         hold: bool,
+        steady_next_frame: Option<&Frame>,
     ) -> Res<Vec<Row>> {
         rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameQualityDraw);
         self.quality_rotated = false;
+        self.steady_mix_used = false;
         let f = self.frame;
         self.wait_slot_fence(f)?;
         self.collect_deint_slot(f);
@@ -2080,14 +2116,79 @@ impl Gpu {
                 }
             }
             // No memory for the next picture drops every canvas kept: this one is restored again.
+            let mut active_mix: Option<(usize, rpv_image_vk::production::SteadyMix)> = None;
+            if let Some(slot_idx) = saved_hit
+                && !self.quality.as_ref().unwrap().saved_disabled
+                && let Some((b_raw, mix)) = self.steady_mix
+                && b_raw != raw
+                && !ab_active
+            {
+                if self
+                    .quality_neural
+                    .pending_restore_finalize
+                    .as_ref()
+                    .is_some_and(|(r, _)| r.raw == b_raw)
+                {
+                    self.wait_pending_restore_finalize();
+                }
+                let want_shift = self
+                    .steady_next
+                    .filter(|&(id, _)| id == b_raw)
+                    .map(|(_, s)| s);
+                let mut b_slot = if store.as_ref().is_some_and(|r| r.raw == b_raw) {
+                    store.as_ref().map(|r| r.slot)
+                } else {
+                    let q = self.quality.as_ref().unwrap();
+                    q.saved.iter().position(|s| {
+                        s.kept().is_some_and(|k| k.raw == b_raw)
+                            && s.key.as_ref().is_some_and(|k| {
+                                k.settings == base_key.settings
+                                    && want_shift.is_none_or(|sh| k.shift == sh)
+                            })
+                    })
+                };
+                if b_slot.is_none()
+                    && store.is_none()
+                    && self
+                        .quality
+                        .as_ref()
+                        .is_some_and(|q| q.slicer.as_ref().is_none_or(|s| s.finished(b_raw)))
+                    && let Some(fb) = steady_next_frame.filter(|f| f.identity() == b_raw)
+                {
+                    let other = self
+                        .quality
+                        .as_ref()
+                        .unwrap()
+                        .pick_saved_slot(b_raw, &[slot_idx], true);
+                    match self.prepare_store(fb, b_raw, other, source_ns, allow_gentle_cleanup) {
+                        Ok(Some(r)) => {
+                            b_slot = Some(r.slot);
+                            store = Some(r);
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("rpv: steady oversample store_b: {e}"),
+                    }
+                }
+                if let Some(bs) = b_slot.filter(|&bs| bs != slot_idx) {
+                    active_mix = Some((bs, mix));
+                }
+            }
             let saved_hit = saved_hit.filter(|_| !self.quality.as_ref().unwrap().saved_disabled);
             if let Some(slot_idx) = saved_hit {
+                let active_mix = active_mix.filter(|&(bs, _)| bs != slot_idx);
                 let need_encode = {
                     let q = self.quality.as_mut().unwrap();
                     q.last_synth_id = None;
                     q.show_saved(slot_idx);
-                    q.saved_overlay != Some(overlay_token) || q.encoded_id != Some(base_key.picture)
+                    if let Some((bs, _)) = active_mix {
+                        q.show_saved(bs);
+                        true
+                    } else {
+                        q.saved_overlay != Some(overlay_token)
+                            || q.encoded_id != Some(base_key.picture)
+                    }
                 };
+                self.steady_mix_used = active_mix.is_some();
                 self.quality_neural.new_picture = store.is_some();
                 self.neural_pump(&base_key);
                 self.start_ahead();
@@ -2144,7 +2245,39 @@ impl Gpu {
                             p.mark(&self.device, cb, f, 2);
                         }
                         if need_encode {
-                            if !self.has_linear_overlay(overlay) {
+                            if let Some((b_slot, mix)) = active_mix {
+                                if !self.has_linear_overlay(overlay) {
+                                    if let Some(p) = &self.profile {
+                                        p.mark(&self.device, cb, f, 3);
+                                        p.mark(&self.device, cb, f, 4);
+                                    }
+                                    let q = self.quality.as_mut().unwrap();
+                                    let view_a = q.saved[slot_idx].canvas.as_ref().unwrap().view;
+                                    let view_b = q.saved[b_slot].canvas.as_ref().unwrap().view;
+                                    q.pipeline.record_dither_id(cb, base_key.picture)?;
+                                    q.pipeline.record_encode_mix(cb, view_a, view_b, mix)?;
+                                } else {
+                                    let (linear, view, view_a, view_b) = {
+                                        let q = self.quality.as_ref().unwrap();
+                                        let (l, v, _) = q.pipeline.linear();
+                                        (
+                                            l,
+                                            v,
+                                            q.saved[slot_idx].canvas.as_ref().unwrap().view,
+                                            q.saved[b_slot].canvas.as_ref().unwrap().view,
+                                        )
+                                    };
+                                    if let Some(p) = &self.profile {
+                                        p.mark(&self.device, cb, f, 3);
+                                        p.mark(&self.device, cb, f, 4);
+                                    }
+                                    let q = self.quality.as_mut().unwrap();
+                                    q.pipeline.record_dither_id(cb, base_key.picture)?;
+                                    q.pipeline.record_linear_mix(cb, view_a, view_b, mix)?;
+                                    self.draw_osd(cb, linear, view, overlay.is_some())?;
+                                    self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                                }
+                            } else if !self.has_linear_overlay(overlay) {
                                 if let Some(p) = &self.profile {
                                     p.mark(&self.device, cb, f, 3);
                                     p.mark(&self.device, cb, f, 4);
@@ -2231,7 +2364,11 @@ impl Gpu {
                 if need_encode {
                     let q = self.quality.as_mut().unwrap();
                     q.saved_overlay = Some(overlay_token);
-                    q.encoded_id = Some(base_key.picture);
+                    q.encoded_id = if active_mix.is_some() {
+                        None
+                    } else {
+                        Some(base_key.picture)
+                    };
                 }
                 self.video_pts = Some(frame.pts());
                 self.frame = (f + 1) % FRAMES_IN_FLIGHT;
@@ -2475,12 +2612,14 @@ impl Gpu {
                     && !self.camera_rife_engaged()
                     && !linear_overlay
                     && self.lock_shift.is_none()
+                    && self.steady_mix.is_none()
+                    && !self.steady_mode_active
                     && self
                         .quality
                         .as_ref()
                         .is_some_and(|q| q.pipeline.can_direct_encode());
                 if ahead && !direct_eligible {
-                    let allow_third = self.camera_rife_engaged();
+                    let allow_third = self.camera_rife_engaged() || self.steady_mode_active;
                     let q = self.quality.as_mut().unwrap();
                     q.drop_unshown();
                     let pick = q.pick_saved_slot(raw, &[], allow_third);
@@ -2637,6 +2776,8 @@ impl Gpu {
                         && clean_copies == 0
                         && !linear_overlay
                         && self.lock_shift.is_none()
+                        && self.steady_mix.is_none()
+                        && !self.steady_mode_active
                         && self
                             .quality
                             .as_ref()
@@ -2858,8 +2999,7 @@ impl Gpu {
         }
         // Once the pair's features are gone its last picture cannot be composed again: a new subtitle or
         // interface waits one refresh, since drawing A instead would jump the pan back.
-        let taken = cs.shift.is_none()
-            && !self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()));
+        let taken = !self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()));
         let can_reuse_blit = !reset_peak
             && self.pending_2x.is_none()
             && self.quality_neural.camera_rife.last_drawn_synth_id == Some(cs.id)
@@ -2942,11 +3082,8 @@ impl Gpu {
             self.frame = (f + 1) % FRAMES_IN_FLIGHT;
             return self.present(index);
         }
-        if cs.shift.is_some() && self.quality_neural.shared_rife.is_none() {
-            return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
-        }
         let pair = (frame_a.identity(), frame_b.identity());
-        if cs.shift.is_none() && !self.camera_rife_can_synth(pair) {
+        if !self.camera_rife_can_synth(pair) {
             return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
         }
         let (raw_a, raw_b) = (frame_a.identity(), frame_b.identity());
@@ -3064,8 +3201,7 @@ impl Gpu {
                     }),
             )
         };
-        let is_steady_shift = cs.shift.is_some();
-        let need_b = !held && !is_steady_shift;
+        let need_b = !held;
         if slot_a.is_none() || (slot_b.is_none() && (need_b || stores)) {
             self.wait_pending_restore_finalize();
         }
@@ -3224,7 +3360,7 @@ impl Gpu {
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];
         let sa = slot_a.unwrap();
-        let sb = if held || is_steady_shift {
+        let sb = if held {
             sa
         } else {
             slot_b.unwrap_or(sa)
@@ -3305,14 +3441,7 @@ impl Gpu {
                         .ok_or("missing shared rife")?;
                     let cr = &mut self.quality_neural.camera_rife;
                     let run_gen = cr.generation;
-                    if let Some(shift) = cs.shift {
-                        let s = shared.rife.internal_scale().max(1) as f32;
-                        let mut params = shared.rife.pan_params();
-                        params.h_cam = [0.0, 0.0, shift[0] / s, 0.0, 0.0, shift[1] / s];
-                        params.hold_enabled = false;
-                        params.lock_enabled = false;
-                        shared.rife.set_pan_params(params);
-                    } else if !held {
+                    if !held {
                         if let Some((p, t_pred)) = cr.half1_done.take()
                             && cr.matches_active_pair(p)
                             && (t_pred - cs.t).abs() <= 0.03
@@ -3606,6 +3735,7 @@ pub(super) fn quality_sync_open_forced() -> bool {
         || std::env::var_os("RPV_INTERP_DUMP_PTS").is_some()
         || std::env::var_os("RPV_INTERP_DUMP_EVERY").is_some()
         || std::env::var_os("RPV_RIFE2X_DUMP").is_some()
+        || std::env::var_os("RPV_STEADY_DUMP").is_some()
 }
 
 /// Whether an already-live `Quality` graph can safely draw `wanted` frames while `wanted`'s

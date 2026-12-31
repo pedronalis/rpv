@@ -229,6 +229,8 @@ pub struct Stats {
     pub net_late: u64,
     /// Fixed-rate VBlank clock lock (`DisplaySync`), active only in `Mode::Steady`.
     pub display_sync: Option<crate::display_sync::CadenceLock>,
+    /// True when linear-light temporal oversample blended two frames on the active refresh.
+    pub steady_oversample_active: bool,
     window: Window,
 }
 
@@ -298,7 +300,7 @@ pub struct StateKey {
     net_off: Option<NetOff>,
     net_skipped: Option<(Net, NetOff)>,
     net_ms_tenths: Option<i64>,
-    display_sync_key: Option<(u32, i32)>,
+    display_sync_key: Option<(crate::display_sync::LockKind, u32, bool)>,
 }
 
 impl Stats {
@@ -320,8 +322,9 @@ impl Stats {
             && self.net_ms.map(|ms| (ms * 10.0).round() as i64) == key.net_ms_tenths
             && self.display_sync.map(|d| {
                 (
+                    d.kind,
                     (d.ratio * 100.0).round() as u32,
-                    ((d.speed - 1.0) * 100_000.0).round() as i32,
+                    self.steady_oversample_active,
                 )
             }) == key.display_sync_key
     }
@@ -345,8 +348,9 @@ impl Stats {
             net_ms_tenths: self.net_ms.map(|ms| (ms * 10.0).round() as i64),
             display_sync_key: self.display_sync.map(|d| {
                 (
+                    d.kind,
                     (d.ratio * 100.0).round() as u32,
-                    ((d.speed - 1.0) * 100_000.0).round() as i32,
+                    self.steady_oversample_active,
                 )
             }),
         }
@@ -354,8 +358,15 @@ impl Stats {
 
     /// The snapshot without its counters, on one line: the log says it when it changes.
     pub fn state(&self) -> String {
+        let sync = match self.display_sync {
+            Some(d) => format!(
+                "{:?} {:.2}x speed={:.6} oversample={}",
+                d.kind, d.ratio, d.speed, self.steady_oversample_active
+            ),
+            None => "none".into(),
+        };
         format!(
-            "interp {}->{}{} stride={} off={:?} preparing={} | image mode={} active={} restore={} rotated={} off={:?} | net {:?} off={:?} skipped={:?} ms={:?}",
+            "interp {}->{}{} stride={} off={:?} preparing={} sync=({sync}) | image mode={} active={} restore={} rotated={} off={:?} | net {:?} off={:?} skipped={:?} ms={:?}",
             self.interp_setting.name(),
             self.interp.name(),
             if self.rife2x { " (rife2x)" } else { "" },

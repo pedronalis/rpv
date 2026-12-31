@@ -196,6 +196,16 @@ pub struct Gpu {
     /// While the camera lock is on: the picture moved by this many source pixels, inside the
     /// scaler (subtitles and the OSD stay put).
     pub lock_shift: Option<[f32; 2]>,
+    /// True while `Mode::Steady` oversample is eligible (keeps `direct_encode` off so `slot_a`
+    /// stays cached for blending with the next frame).
+    pub steady_mode_active: bool,
+    /// Optional upcoming frame `(raw_id, shift)` so `Mode::Steady` prefetches it cleanly into a
+    /// saved canvas without disabling `store_ahead` or `try_submit_restore_finalize`.
+    pub steady_next: Option<(u64, [f32; 2])>,
+    /// Optional linear-light oversample blend `(b_raw_id, params)` for the current `Mode::Steady` draw.
+    pub steady_mix: Option<(u64, rpv_image_vk::production::SteadyMix)>,
+    /// Set by the most recent draw when an oversample blend actually ran on screen.
+    pub steady_mix_used: bool,
     ab_mode: AbMode,
     osd_layers: osd::OsdLayers,
     aspect_override: rpv::display_shape::AspectOverride,
@@ -857,6 +867,10 @@ impl Gpu {
             overlay_dirty: true,
             hold_still: false,
             lock_shift: None,
+            steady_mode_active: false,
+            steady_next: None,
+            steady_mix: None,
+            steady_mix_used: false,
             ab_mode: AbMode::Off,
             osd_layers: osd::OsdLayers::default(),
             aspect_override: rpv::display_shape::AspectOverride::Auto,
@@ -1956,6 +1970,8 @@ impl Gpu {
         self.aim_bias_ns = 0;
         self.aims.clear();
         self.last_actual_ns = 0;
+        self.refresh_ns = 0;
+        self.refresh_interval_ns = 0;
         self.observed_refresh.reset();
         if let Clock::PresentTiming {
             since_calibration, ..
@@ -1963,6 +1979,42 @@ impl Gpu {
         {
             *since_calibration = 256;
         }
+    }
+    /// True when `VK_EXT_present_timing` lost monotonic calibration and no `wp_presentation`
+    /// fallback is attached yet.
+    pub fn needs_wayland_present_fallback(&self) -> bool {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            !matches!(
+                self.clock,
+                Clock::PresentTiming {
+                    monotonic: true,
+                    ..
+                }
+            ) && self.wayland_present.is_none()
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        {
+            false
+        }
+    }
+    /// Attaches the `wp_presentation` fallback lazily when `PresentTiming` loses calibration.
+    pub fn ensure_wayland_present(&mut self, window: &Window) {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if self.needs_wayland_present_fallback()
+            && let (Ok(d), Ok(w)) = (window.display_handle(), window.window_handle())
+            && let (RawDisplayHandle::Wayland(wd), RawWindowHandle::Wayland(ws)) =
+                (d.as_raw(), w.as_raw())
+        {
+            self.wayland_present = unsafe {
+                rpv::wayland_present::WaylandPresent::attach(
+                    wd.display.as_ptr(),
+                    ws.surface.as_ptr(),
+                )
+            };
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        let _ = window;
     }
     /// The refresh period the presentation timing or the monitor mode reports, never measured.
     pub fn reported_refresh_ns(&self) -> Option<u64> {
@@ -2202,14 +2254,29 @@ impl Gpu {
                 }
             }
             if row.actual_ns > 0 && row.seq > self.last_actual_seq {
-                // Aimed presents follow their targets, not the screen's refresh.
-                if aimed.is_none() && row.seq == self.last_actual_seq + 1 && self.last_actual_ns > 0
-                {
-                    let delta = row.actual_ns.saturating_sub(self.last_actual_ns);
-                    self.observed_refresh.observe(delta);
+                let skip_untrusted = !row.trusted_scanout
+                    && {
+                        #[cfg(all(unix, not(target_vendor = "apple")))]
+                        {
+                            self.wayland_present.is_some()
+                        }
+                        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                        {
+                            false
+                        }
+                    };
+                if !skip_untrusted {
+                    // Aimed presents follow their targets, not the screen's refresh.
+                    if aimed.is_none()
+                        && row.seq == self.last_actual_seq + 1
+                        && self.last_actual_ns > 0
+                    {
+                        let delta = row.actual_ns.saturating_sub(self.last_actual_ns);
+                        self.observed_refresh.observe(delta);
+                    }
+                    self.last_actual_seq = row.seq;
+                    self.last_actual_ns = row.actual_ns;
                 }
-                self.last_actual_seq = row.seq;
-                self.last_actual_ns = row.actual_ns;
             }
             let stamped = self.metadata.remove(&row.seq);
             if !matches!(self.clock, Clock::Cpu) {
@@ -2355,6 +2422,9 @@ impl Gpu {
                         .as_ref()
                         .and_then(|c| calibrate(c, self.sc.handle, *stage, (*domain, *domain_id)))
                     {
+                        if offset.abs_diff(*offset_ns) > 500_000 {
+                            self.last_actual_ns = 0;
+                        }
                         *offset_ns = offset;
                         *monotonic = true;
                     }

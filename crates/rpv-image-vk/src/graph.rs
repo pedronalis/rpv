@@ -339,7 +339,7 @@ impl Plan {
                     (0, 1)
                 }
             }
-            3 | 5 | 6 | 7 => (self.linear_index, self.linear_index),
+            3 | 5 | 6 | 7 | 28 => (self.linear_index, self.linear_index),
             19 | 22..=24 => (0, self.float_extents.len()),
             25 => (
                 usize::from(horizontal && !fuse_2x_h),

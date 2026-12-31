@@ -1892,6 +1892,61 @@ fn output_rgb(at:vec2<u32>)->vec3<f32> {
  let rgb=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
  return clamp(color_encode_rgb_precomputed(rgb,bitcast<f32>(params[313u]),bitcast<f32>(params[314u])),vec3<f32>(0.0),vec3<f32>(1.0));
 }
+fn steady_bilerp(is_b:bool,p:vec2<f32>,max_p:vec2<f32>)->vec3<f32> {
+ let clamped=clamp(p,vec2<f32>(0.0),max_p);
+ let base=floor(clamped);
+ let f=clamped-base;
+ let i0=vec2<i32>(base);
+ let i1=min(i0+vec2<i32>(1,1),vec2<i32>(max_p));
+ if is_b {
+  let c00=textureLoad(plane_y,i0,0).rgb;
+  let c10=textureLoad(plane_y,vec2<i32>(i1.x,i0.y),0).rgb;
+  let c01=textureLoad(plane_y,vec2<i32>(i0.x,i1.y),0).rgb;
+  let c11=textureLoad(plane_y,i1,0).rgb;
+  return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
+ }
+ let c00=textureLoad(rgb_input,i0,0).rgb;
+ let c10=textureLoad(rgb_input,vec2<i32>(i1.x,i0.y),0).rgb;
+ let c01=textureLoad(rgb_input,vec2<i32>(i0.x,i1.y),0).rgb;
+ let c11=textureLoad(rgb_input,i1,0).rgb;
+ return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
+}
+fn steady_luma(c:vec3<f32>)->f32 {
+ let peak=max(bitcast<f32>(params[279u]),1.0);
+ return sqrt(max(dot(c,vec3<f32>(0.2126,0.7152,0.0722))/peak,0.0));
+}
+fn steady_mix_rgb(at:vec2<u32>)->vec3<f32> {
+ let w_b=bitcast<f32>(params[292u]);
+ let a0=textureLoad(rgb_input,vec2<i32>(at),0).rgb;
+ let b0=textureLoad(plane_y,vec2<i32>(at),0).rgb;
+ let unaligned=mix(a0,b0,w_b);
+ if (params[295u]&1u)==0u {return unaligned;}
+ let v_eff=vec2<f32>(bitcast<f32>(params[293u]),bitcast<f32>(params[294u]));
+ let max_p=vec2<f32>(f32(max(dispatch.width,1u)-1u),f32(max(dispatch.height,1u)-1u));
+ let p_a=vec2<f32>(at)-w_b*v_eff;
+ let p_b=vec2<f32>(at)+(1.0-w_b)*v_eff;
+ let in_a=all(p_a>=vec2<f32>(0.0))&&all(p_a<=max_p);
+ let in_b=all(p_b>=vec2<f32>(0.0))&&all(p_b<=max_p);
+ if !in_a&&in_b {return steady_bilerp(true,p_b,max_p);}
+ if in_a&&!in_b {return steady_bilerp(false,p_a,max_p);}
+ if !in_a&&!in_b {return unaligned;}
+ let l_a0=steady_luma(a0);
+ let l_b0=steady_luma(b0);
+ let err_still=abs(l_a0-l_b0);
+ if err_still<=0.01 {return unaligned;}
+ let a_p=steady_bilerp(false,p_a,max_p);
+ let b_p=steady_bilerp(true,p_b,max_p);
+ let l_ap=steady_luma(a_p);
+ let l_bp=steady_luma(b_p);
+ let err_pan=abs(l_ap-l_bp);
+ let max_local_diff=abs(l_ap-l_a0);
+ // Guard stationary credits/HUD and disoccluded strokes (behind_stroke).
+ let still_win=smoothstep(0.0,0.04,err_still-err_pan*0.75-0.01);
+ let pan_ok=1.0-smoothstep(0.08,0.16,err_pan);
+ let occl_ok=select(1.0,1.0-smoothstep(0.06,0.14,err_pan),max_local_diff>0.12);
+ let k_pan=still_win*pan_ok*occl_ok;
+ return mix(unaligned,mix(a_p,b_p,w_b),k_pan);
+}
 fn encode_linear_pixel(rgb:vec3<f32>,canvas_at:vec2<u32>)->vec4<f32> {
  parameter_base=256u;
  var out=clamp(color_encode_rgb_precomputed(rgb,bitcast<f32>(params[313u]),bitcast<f32>(params[314u])),vec3<f32>(0.0),vec3<f32>(1.0));
@@ -2055,6 +2110,12 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
     let overlay=vec3<f32>(bitcast<f32>(params[35u]),bitcast<f32>(params[36u]),bitcast<f32>(params[37u]));
     let result=mix(textureLoad(rgb_input,vec2<i32>(at),0).rgb,overlay,bitcast<f32>(params[38u]));
     textureStore(destination,vec2<i32>(destination_at),vec4<f32>(result,1.0));
+   }
+   case 28u:{
+    textureStore(destination,vec2<i32>(at),vec4<f32>(steady_mix_rgb(at),1.0));
+   }
+   case 29u:{
+    textureStore(destination,vec2<i32>(at),encode_linear_pixel(steady_mix_rgb(at),at));
    }
    default:{}
   }
