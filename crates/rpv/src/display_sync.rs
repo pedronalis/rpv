@@ -830,7 +830,8 @@ mod tests {
                 seen_blends += 1;
             }
             if seq > 240 {
-                max_err_ns = max_err_ns.max((res.phase_ns - media_ns.round() as i64).unsigned_abs());
+                max_err_ns =
+                    max_err_ns.max((res.phase_ns - media_ns.round() as i64).unsigned_abs());
             }
             media_ns += period as f64 * res.speed;
         }
