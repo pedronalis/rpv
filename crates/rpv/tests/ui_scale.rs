@@ -556,7 +556,7 @@ fn a_field_of_the_looks_page_is_one_line_in_every_language() {
                 assert_eq!(hit.rect.y, top, "{lang:?} {size:?}: {field:?} {i} breaks");
             }
         }
-        assert_eq!(fields.len(), 8, "{lang:?} {size:?}");
+        assert_eq!(fields.len(), 9, "{lang:?} {size:?}");
     }
 }
 

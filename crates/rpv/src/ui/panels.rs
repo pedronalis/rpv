@@ -1165,13 +1165,16 @@ fn stepper_row(
         _ => String::new(),
     };
     let s = cfg.s();
-    let pad = 16.0 * s;
+    let min_hit = FLOOR_TARGET * p.density();
     let minus_w = measure(&cfg.choice, "\u{2212}", 0.0);
     let val_w = measure(&cfg.choice, &value_text, 0.0).max(measure(&cfg.choice, "100%", 0.0));
     let plus_w = measure(&cfg.choice, "+", 0.0);
-    let gap = 26.0 * s;
+    let minus_slot = (minus_w + 16.0 * s).max(min_hit);
+    let val_slot = (val_w + 24.0 * s).max(min_hit);
+    let plus_slot = (plus_w + 16.0 * s).max(min_hit);
+    let gap = 8.0 * s;
     let mut cx = x + cfg.opts;
-    let minus_rect = p.rect(cx - pad * 0.5, top, cx + minus_w + pad, bottom);
+    let minus_rect = p.rect(cx, top, cx + minus_slot, bottom);
     let minus_style = TextStyle {
         color: white(if rows.hovered(state, minus_rect) {
             1.0
@@ -1180,27 +1183,39 @@ fn stepper_row(
         }),
         ..cfg.choice
     };
-    p.text(minus_style, "\u{2212}", cx, base, 0.0);
+    p.text(
+        minus_style,
+        "\u{2212}",
+        cx + (minus_slot - minus_w) / 2.0,
+        base,
+        0.0,
+    );
     p.hits.push(HitRect {
         rect: minus_rect,
         action: Action::Step(key, -1),
     });
-    cx += minus_w + gap;
+    cx += minus_slot + gap;
 
-    let val_rect = p.rect(cx - pad * 0.5, top, cx + val_w + pad * 0.5, bottom);
+    let val_rect = p.rect(cx, top, cx + val_slot, bottom);
     let val_style = TextStyle {
         color: white(1.0),
         ..cfg.choice
     };
     let actual_w = measure(&val_style, &value_text, 0.0);
-    p.text(val_style, &value_text, cx + (val_w - actual_w) / 2.0, base, 0.0);
+    p.text(
+        val_style,
+        &value_text,
+        cx + (val_slot - actual_w) / 2.0,
+        base,
+        0.0,
+    );
     p.hits.push(HitRect {
         rect: val_rect,
         action: Action::Step(key, 0),
     });
-    cx += val_w + gap;
+    cx += val_slot + gap;
 
-    let plus_rect = p.rect(cx - pad, top, cx + plus_w + pad * 0.5, bottom);
+    let plus_rect = p.rect(cx, top, cx + plus_slot, bottom);
     let plus_style = TextStyle {
         color: white(if rows.hovered(state, plus_rect) {
             1.0
@@ -1209,7 +1224,13 @@ fn stepper_row(
         }),
         ..cfg.choice
     };
-    p.text(plus_style, "+", cx, base, 0.0);
+    p.text(
+        plus_style,
+        "+",
+        cx + (plus_slot - plus_w) / 2.0,
+        base,
+        0.0,
+    );
     p.hits.push(HitRect {
         rect: plus_rect,
         action: Action::Step(key, 1),
