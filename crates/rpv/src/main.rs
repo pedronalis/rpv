@@ -6917,36 +6917,34 @@ impl App {
                         (gpu.refresh_period_ns() / 1_000_000).max(1) as i64,
                     );
                     self.subtitle_ready = ready.is_some();
-                    // Over a shown bar, plain text at the bottom moves up to clear it — except
-                    // while the looks editor is open, where the preview sits in its bottom strip.
-                    let bar_top = (!looks_open)
-                        .then(|| {
-                            self.hits
-                                .iter()
-                                .filter(|h| {
-                                    use rpv::ui::Action::*;
-                                    matches!(
-                                        h.action,
-                                        Seek | Prev
-                                            | PlayPause
-                                            | Next
-                                            | Mute
-                                            | Volume
-                                            | Tracks
-                                            | Info
-                                            | Settings
-                                            | Fullscreen
-                                    )
-                                })
-                                .map(|h| h.rect.y)
-                                .min()
+                    // Over a shown bar, bottom subtitles (including LooksPage live previews) lift
+                    // above it.
+                    let bar_top = self
+                        .hits
+                        .iter()
+                        .filter(|h| {
+                            use rpv::ui::Action::*;
+                            matches!(
+                                h.action,
+                                Seek | Prev
+                                    | PlayPause
+                                    | Next
+                                    | Mute
+                                    | Volume
+                                    | Tracks
+                                    | Info
+                                    | Settings
+                                    | Fullscreen
+                            )
                         })
-                        .flatten()
+                        .map(|h| h.rect.y)
+                        .min()
                         .filter(|_| {
                             visible
                                 && (self.settings.sub_position
                                     == rpv::settings::SubPosition::Bottom
-                                    || secondary_active)
+                                    || secondary_active
+                                    || preview_text.is_some())
                         });
                     let ready = match bar_top {
                         Some(top) => ready.map(|frame| {
