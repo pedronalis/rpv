@@ -1864,8 +1864,8 @@ impl Gpu {
                 &exclude[..1]
             };
             let other = q.pick_saved_slot(*raw, exclude_slice, allow_third);
-            let shift_ready = self.lock_shift.is_none()
-                || self.steady_next.is_some_and(|(id, _)| id == *raw);
+            let shift_ready =
+                self.lock_shift.is_none() || self.steady_next.is_some_and(|(id, _)| id == *raw);
             let due = *raw != on_screen
                 && shift_ready
                 && offered == Some(g.identity())
@@ -2155,11 +2155,11 @@ impl Gpu {
                         .is_some_and(|q| q.slicer.as_ref().is_none_or(|s| s.finished(b_raw)))
                     && let Some(fb) = steady_next_frame.filter(|f| f.identity() == b_raw)
                 {
-                    let other = self
-                        .quality
-                        .as_ref()
-                        .unwrap()
-                        .pick_saved_slot(b_raw, &[slot_idx], true);
+                    let other =
+                        self.quality
+                            .as_ref()
+                            .unwrap()
+                            .pick_saved_slot(b_raw, &[slot_idx], true);
                     match self.prepare_store(fb, b_raw, other, source_ns, allow_gentle_cleanup) {
                         Ok(Some(r)) => {
                             b_slot = Some(r.slot);
@@ -3360,11 +3360,7 @@ impl Gpu {
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];
         let sa = slot_a.unwrap();
-        let sb = if held {
-            sa
-        } else {
-            slot_b.unwrap_or(sa)
-        };
+        let sb = if held { sa } else { slot_b.unwrap_or(sa) };
         let mut dual_restored: Option<(Restore, Restore)> = None;
         let submit_res: Res<()> = (|| {
             unsafe {

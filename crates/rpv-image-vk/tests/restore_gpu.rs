@@ -2793,8 +2793,10 @@ fn steady_mix_gpu_parity_and_timing() {
                     .image(image)
                     .subresource_range(range)
             });
-            ctx.device
-                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_dst));
+            ctx.device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+            );
             let copy_reg = [vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -2807,10 +2809,20 @@ fn steady_mix_gpu_parity_and_timing() {
                     height: h,
                     depth: 1,
                 })];
-            ctx.device
-                .cmd_copy_buffer_to_image(cb, stg_a, img_a, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy_reg);
-            ctx.device
-                .cmd_copy_buffer_to_image(cb, stg_b, img_b, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy_reg);
+            ctx.device.cmd_copy_buffer_to_image(
+                cb,
+                stg_a,
+                img_a,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy_reg,
+            );
+            ctx.device.cmd_copy_buffer_to_image(
+                cb,
+                stg_b,
+                img_b,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy_reg,
+            );
             let to_gen = [img_a, img_b].map(|image| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -2822,8 +2834,10 @@ fn steady_mix_gpu_parity_and_timing() {
                     .image(image)
                     .subresource_range(range)
             });
-            ctx.device
-                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&to_gen));
+            ctx.device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_gen),
+            );
             // Warmup dispatches before timing (triggers lazy shader creation and ramps clocks).
             let compute_sep = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -2837,26 +2851,38 @@ fn steady_mix_gpu_parity_and_timing() {
                 } else {
                     pipeline.record_encode_mix(cb, view_a, view_b, mix).unwrap();
                 }
-                ctx.device
-                    .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&compute_sep));
+                ctx.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&compute_sep),
+                );
             }
             ctx.device
                 .cmd_reset_query_pool(cb, qpool, 0, (TIMED_SAMPLES * 2) as u32);
             for s in 0..TIMED_SAMPLES {
                 let qi = (s * 2) as u32;
-                ctx.device
-                    .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qpool, qi);
+                ctx.device.cmd_write_timestamp2(
+                    cb,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    qpool,
+                    qi,
+                );
                 if use_linear_then_encode {
                     pipeline.record_linear_mix(cb, view_a, view_b, mix).unwrap();
                     pipeline.record_encode(cb).unwrap();
                 } else {
                     pipeline.record_encode_mix(cb, view_a, view_b, mix).unwrap();
                 }
-                ctx.device
-                    .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qpool, qi + 1);
+                ctx.device.cmd_write_timestamp2(
+                    cb,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    qpool,
+                    qi + 1,
+                );
                 if s + 1 < TIMED_SAMPLES {
-                    ctx.device
-                        .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&compute_sep));
+                    ctx.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&compute_sep),
+                    );
                 }
             }
             let (enc_img, _, _) = pipeline.encoded();
@@ -2869,14 +2895,25 @@ fn steady_mix_gpu_parity_and_timing() {
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .image(enc_img)
                 .subresource_range(range)];
-            ctx.device
-                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&enc_to_src));
-            ctx.device
-                .cmd_copy_image_to_buffer(cb, enc_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, rb, &copy_reg);
+            ctx.device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&enc_to_src),
+            );
+            ctx.device.cmd_copy_image_to_buffer(
+                cb,
+                enc_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                rb,
+                &copy_reg,
+            );
             ctx.device.end_command_buffer(cb).unwrap();
             let cbs = [cb];
             ctx.device
-                .queue_submit(q, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null())
+                .queue_submit(
+                    q,
+                    &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                    vk::Fence::null(),
+                )
                 .unwrap();
             ctx.device.queue_wait_idle(q).unwrap();
             let mut ts = [0u64; TIMED_SAMPLES * 2];
@@ -2884,9 +2921,7 @@ fn steady_mix_gpu_parity_and_timing() {
                 .get_query_pool_results(qpool, 0, &mut ts, vk::QueryResultFlags::TYPE_64)
                 .unwrap();
             let mut deltas: Vec<f64> = (0..TIMED_SAMPLES)
-                .map(|s| {
-                    ts[s * 2 + 1].saturating_sub(ts[s * 2]) as f64 * ts_period as f64 / 1e6
-                })
+                .map(|s| ts[s * 2 + 1].saturating_sub(ts[s * 2]) as f64 * ts_period as f64 / 1e6)
                 .collect();
             deltas.sort_by(|a, b| a.total_cmp(b));
             let ms = deltas[TIMED_SAMPLES / 2];
@@ -2961,8 +2996,7 @@ fn steady_mix_gpu_parity_and_timing() {
     let ci = (60 * w + 80) as usize * 4;
     let mut credit_err = 0i32;
     for c in 0..3 {
-        credit_err =
-            credit_err.max((out_p[ci + c] as i32 - lin_to_bt1886_u8(0.95 * PEAK)).abs());
+        credit_err = credit_err.max((out_p[ci + c] as i32 - lin_to_bt1886_u8(0.95 * PEAK)).abs());
     }
     // Also check mode 28u (linear mix -> encode) parity.
     let (out_lin, ms_lin) = run_case(

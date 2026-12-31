@@ -2256,17 +2256,16 @@ impl Gpu {
                 }
             }
             if row.actual_ns > 0 && row.seq > self.last_actual_seq {
-                let skip_untrusted = !row.trusted_scanout
-                    && {
-                        #[cfg(all(unix, not(target_vendor = "apple")))]
-                        {
-                            self.wayland_present.is_some()
-                        }
-                        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
-                        {
-                            false
-                        }
-                    };
+                let skip_untrusted = !row.trusted_scanout && {
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    {
+                        self.wayland_present.is_some()
+                    }
+                    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                    {
+                        false
+                    }
+                };
                 if !skip_untrusted {
                     // Aimed presents follow their targets, not the screen's refresh.
                     if aimed.is_none()
