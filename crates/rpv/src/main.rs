@@ -6246,42 +6246,44 @@ impl App {
                         secondary_style_name,
                     )
                 });
-                let live_styled_cue = rich
-                    && media.subtitles_visible
-                    && forced_look.is_some()
-                    && media
-                        .subtitle_cues()
-                        .iter()
-                        .any(|c| c.start <= sub_position && sub_position < c.end);
                 let preview_text = (looks_open
-                    && !live_styled_cue
                     && self.fit_screen.is_none()
                     && self.opts.text_test.is_none())
                 .then(|| {
                     let cues = media.subtitle_cues();
-                    let nearest = cues
-                        .iter()
-                        .filter(|c| c.bitmap.is_none())
-                        .filter(|c| {
-                            c.ass
+                    let dialogue = |c: &&rpv::subtitle::Cue| {
+                        c.bitmap.is_none()
+                            && c.ass
                                 .as_ref()
                                 .is_none_or(|a| !rpv::sub_style::is_sign(&a.event))
-                        })
-                        .min_by(|a, b| {
-                            (a.start - sub_position)
-                                .abs()
-                                .total_cmp(&(b.start - sub_position).abs())
-                        })
-                        .map(|c| c.plain_text())
-                        .filter(|t| !t.trim().is_empty())
-                        .map(|t| {
-                            if self.settings.sub_strip_sdh {
-                                rpv::subtitle::strip_sdh_text(&t)
-                            } else {
-                                t.into_owned()
-                            }
-                        })
-                        .filter(|t| !t.trim().is_empty());
+                    };
+                    let extract = |c: &rpv::subtitle::Cue| -> Option<String> {
+                        let raw = c.plain_text();
+                        if raw.trim().is_empty() {
+                            return None;
+                        }
+                        let cleaned = if self.settings.sub_strip_sdh {
+                            rpv::subtitle::strip_sdh_text(&raw)
+                        } else {
+                            raw.into_owned()
+                        };
+                        (!cleaned.trim().is_empty()).then_some(cleaned)
+                    };
+                    let active = cues
+                        .iter()
+                        .filter(dialogue)
+                        .filter(|c| c.start <= sub_position && sub_position < c.end)
+                        .find_map(extract);
+                    let nearest = active.or_else(|| {
+                        cues.iter()
+                            .filter(dialogue)
+                            .min_by(|a, b| {
+                                (a.start - sub_position)
+                                    .abs()
+                                    .total_cmp(&(b.start - sub_position).abs())
+                            })
+                            .and_then(extract)
+                    });
                     nearest.unwrap_or_else(|| {
                         rpv::ui::Msg::SubPreviewSample.text(self.ui_lang).to_owned()
                     })
