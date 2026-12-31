@@ -713,11 +713,16 @@ pub fn apply(style: &mut rpv_ass::Style, look: &SubStyle, play_res_y: f64) {
         .iter()
         .find(|(s, _)| *s == look.shadow)
         .map_or(0.0, |(_, w)| *w);
-    style.blur = BLURS
-        .iter()
-        .find(|(b, _)| *b == look.blur)
-        .map_or(0.0, |(_, v)| *v)
-        * unit;
+    let has_text_outline = look.backdrop == Backdrop::None && look.outline != Outline::None;
+    style.blur = if has_text_outline {
+        BLURS
+            .iter()
+            .find(|(b, _)| *b == look.blur)
+            .map_or(0.0, |(_, v)| *v)
+            * unit
+    } else {
+        0.0
+    };
     match look.backdrop {
         Backdrop::None => {
             style.border_style = 1;
@@ -1668,7 +1673,10 @@ fn remap_alignment(format: rpv_ass::ScriptFormat, alignment: i32, target: SubPos
 pub fn reposition_script(script: &mut rpv_ass::Script, target: SubPosition) {
     let format = script.format;
     for style in &mut script.styles {
-        if style.angle.abs() > 1.0 || style.name.starts_with(ORIG_STYLE_PREFIX) {
+        if style.angle.abs() > 1.0
+            || style.name.starts_with(ORIG_STYLE_PREFIX)
+            || (!style.name.starts_with(THEME_STYLE_PREFIX) && is_excluded_style_name(&style.name))
+        {
             continue;
         }
         style.alignment = remap_alignment(format, style.alignment, target);
@@ -5034,5 +5042,39 @@ Style: Rotated,Noto Sans,50,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,
         assert!((style("Sign").font_size - 40.0).abs() < 1e-6);
         assert!((style(&orig_name).font_size - 60.0).abs() < 1e-6);
         assert!((style("Rotated").font_size - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blur_applies_only_with_outline_and_no_backdrop_and_reposition_skips_signs() {
+        let base_ass = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n\n\
+[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,Noto Sans,60,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,40,1\n\
+Style: Sign,Noto Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,40,1\n\
+Style: OP,Noto Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,40,1\n";
+        let mut script = rpv_ass::parse_script(base_ass);
+        let style = &mut script.styles[0];
+        let mut look = SubStyle {
+            blur: Blur::Strong,
+            backdrop: Backdrop::None,
+            outline: Outline::Thin,
+            ..mine()
+        };
+        apply(style, &look, 1080.0);
+        assert!(style.blur > 0.0);
+        for (backdrop, outline) in [
+            (Backdrop::Half, Outline::Thin),
+            (Backdrop::Full, Outline::Thick),
+            (Backdrop::None, Outline::None),
+        ] {
+            look.backdrop = backdrop;
+            look.outline = outline;
+            apply(style, &look, 1080.0);
+            assert_eq!(style.blur, 0.0, "blur must be 0 for {backdrop:?}/{outline:?}");
+        }
+        reposition_script(&mut script, SubPosition::Top);
+        assert_eq!(script.styles.iter().find(|s| s.name == "Default").unwrap().alignment, 8);
+        assert_eq!(script.styles.iter().find(|s| s.name == "Sign").unwrap().alignment, 2);
+        assert_eq!(script.styles.iter().find(|s| s.name == "OP").unwrap().alignment, 2);
     }
 }

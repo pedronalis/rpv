@@ -72,6 +72,7 @@ fn bitmap_worker_scales_source_canvas_into_letterboxed_video() {
         forced: None,
         adjust: rpv::sub_style::SubAdjust::default(),
         use_margins: false,
+        reposition: None,
         attachments: Arc::default(),
         cues: vec![cue],
         screen: [3840, 2400],
@@ -432,6 +433,7 @@ fn vtt_visibility_colors(style: &str, text: &str, time: i64) -> Vec<u32> {
         video: [1920, 1080],
         shape: None,
         video_matrix: None,
+        reposition: None,
         secondary: None,
     });
     let mut worker = rpv::rich_subtitle::SubtitleWorker::new();

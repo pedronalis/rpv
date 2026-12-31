@@ -74,7 +74,7 @@ fn denied_priority_keeps_subtitles_rendering_with_warning() {
         adjust: rpv::sub_style::SubAdjust::default(),
         use_margins: false,
         attachments: Arc::default(), cues: vec![rpv::subtitle::ass_packet(&packet, rpv_core::Rational {num:1, den:1000}).unwrap()],
-        screen: [768,576], video: [384,288], shape: None, video_matrix: None, secondary: None,
+        screen: [768,576], video: [384,288], shape: None, video_matrix: None, reposition: None, secondary: None,
     });
     let mut worker = SubtitleWorker::new();
     let deadline = Instant::now() + Duration::from_secs(10);

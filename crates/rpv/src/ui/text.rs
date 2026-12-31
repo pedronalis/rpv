@@ -227,7 +227,7 @@ messages! {
     Nits100 => ["100 nits", "100 nits", "100 尼特", "100 nit"],
     Nits150 => ["150 nits", "150 nits", "150 尼特", "150 nit"],
     Nits203 => ["203 nits", "203 nits", "203 尼特", "203 nit"],
-    HalfBox => ["Meia", "Half", "半透明", "半透明"],
+    HalfBox => ["Meio", "Half", "半透明", "半透明"],
     Italic => ["Itálico", "Italic", "斜体", "斜体"],
     Color => ["Cor", "Color", "颜色", "色"],
     OutlineRow => ["Contorno", "Outline", "描边", "縁取り"],

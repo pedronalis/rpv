@@ -11,13 +11,11 @@ use super::layout::{
     Action, Class, DIM, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, LookOp, Measure, Page,
     SOFT, choice_names, fit,
 };
-use super::panels::{Cfg, Names, Offer, Rows, dot, hovered, moved, op, op_offer, rule};
+use super::panels::{Cfg, Names, Offer, Rows, dot, hovered, op, op_offer, rule};
 use super::text::{Msg, UiLang, look_name};
 use crate::settings::Key;
 use crate::sub_style::{Backdrop, Field, Outline, Rgb, SWATCHES, Shadow, SubStyle};
 
-/// What the columns behind the open font list keep of their ink (`.back`).
-const BACK: f32 = 0.42;
 /// The dot of a look under the mouse: what a click would choose.
 const OFFERED: f32 = 0.42;
 
@@ -146,13 +144,6 @@ fn look_width(look: &SubStyle, text: &str, size: f32, measure: &mut Measure) -> 
     measure(&look_style(look, size), text, 0.0) + pad
 }
 
-/// Every item drawn since `from` times `alpha`.
-fn dim(p: &mut Page, from: usize, alpha: f32) {
-    for item in &mut p.items[from..] {
-        *item = moved(item.clone(), 0, alpha);
-    }
-}
-
 /// A column's heading over its first row at `first`; a click on it gives `action`.
 fn head(
     p: &mut Page,
@@ -164,7 +155,7 @@ fn head(
     measure: &mut Measure,
 ) {
     let baseline = first - cfg.rise();
-    let label = if action == Some(Action::LooksBack) {
+    let label = if matches!(action, Some(Action::LooksBack | Action::Fonts)) {
         format!("‹ {}", title.text(p.lang))
     } else {
         title.text(p.lang).to_owned()
@@ -447,18 +438,41 @@ fn opener(
     measure: &mut Measure,
 ) -> f32 {
     let (right, bottom, s) = (x + width, top + cfg.row, cfg.s());
+    if open {
+        let pad_x = (10.0 * s).round();
+        let pad_y = (2.0 * s).round();
+        let bg = p.rect(
+            (x - pad_x).max(0.0),
+            top + pad_y,
+            (right + pad_x).min(p.width),
+            (bottom - pad_y).max(top + pad_y + 1.0),
+        );
+        p.shape(Shape::solid(bg, 4.0 * p.density(), white(0.08)));
+    }
     rule(p, x, right, top);
     let (name_base, base) = cfg.baselines(top);
     let shown = fit(name, &cfg.name, cfg.opts, measure);
-    p.text(cfg.name, &shown, x, name_base, 0.0);
+    let mut name_style = cfg.name;
+    if open {
+        name_style.color = white(1.0);
+    }
+    p.text(name_style, &shown, x, name_base, 0.0);
     let left = x + cfg.opts;
     draw(p, left, base, measure);
     let rect = p.rect(x, top, right, bottom);
     let mut chevron = cfg.choice;
-    if open || rows.hovered(state, rect) {
+    if open {
+        chevron.color = white(1.0);
+    } else if rows.hovered(state, rect) {
         chevron.color = white(DIM);
     }
-    p.text(chevron, "›", left + value + 16.0 * s, base - s, 0.0);
+    p.text(
+        chevron,
+        if open { "‹" } else { "›" },
+        left + value + 16.0 * s,
+        base - s,
+        0.0,
+    );
     p.hits.push(HitRect { rect, action });
     rows.end(p, top, base.max(name_base), bottom);
     bottom
@@ -609,7 +623,7 @@ fn field_rows(lang: UiLang) -> [(Field, Msg, Vec<&'static str>); 9] {
         (
             Field::Blur,
             Msg::BlurRow,
-            words(&[Msg::NoneMasc, Msg::Soft, Msg::Strong]),
+            words(&[Msg::NoneFem, Msg::Soft, Msg::Strong]),
         ),
     ]
 }
@@ -632,11 +646,7 @@ fn fields(
     };
     let open = state.looks == LooksPage::Fonts;
     if draw_head {
-        let start = p.items.len();
         head(p, rows, state, cfg, (Msg::Style, None), (x, top), measure);
-        if open {
-            dim(p, start, BACK);
-        }
     }
     let family = TextStyle {
         color: white(1.0),
@@ -657,7 +667,6 @@ fn fields(
         &mut |p, vx, baseline, _| p.text(family, &shown, vx, baseline, 0.0),
         measure,
     );
-    let start = p.items.len();
     for (field, name, words) in &field_rows(p.lang) {
         let place = (x, width, y);
         y = if words.is_empty() {
@@ -666,9 +675,6 @@ fn fields(
             let row = (*field, *name, words.as_slice());
             field_row(p, rows, state, cfg, row, look, place, measure)
         };
-    }
-    if open {
-        dim(p, start, BACK);
     }
     y
 }
@@ -820,14 +826,8 @@ pub(super) fn page(
     } else {
         0.0
     };
-    let min_col2 = 12.0 * min_row + folder_h;
-    let total_avail = (bottom - first).max(0.0);
-    let preview_h = if total_avail >= min_col2 + 120.0 * u {
-        (total_avail - min_col2).min(168.0 * u)
-    } else {
-        0.0
-    };
-    let content_bottom = bottom - preview_h;
+    let (content_bottom, has_preview) =
+        super::layout::looks_preview_bottom(p, first, bottom, view.folder_sub_ass.is_some());
     let page_right = if wide || fonts {
         three.0 + three.1
     } else {
@@ -837,7 +837,7 @@ pub(super) fn page(
         rect: p.rect(one.0, top, page_right, content_bottom),
         action: Action::Inside,
     });
-    if preview_h > 0.0 {
+    if has_preview {
         rule(p, one.0, page_right, content_bottom);
     }
     // Only the lists scroll; the heading and the actions under the look list stay.
@@ -846,7 +846,6 @@ pub(super) fn page(
     let mut anchor = content_bottom;
     if !fonts || wide {
         if view.look().is_some() {
-            let start = p.items.len();
             head(
                 p,
                 &mut fixed,
@@ -856,9 +855,6 @@ pub(super) fn page(
                 (two.0, first),
                 measure,
             );
-            if fonts {
-                dim(p, start, BACK);
-            }
         }
         let mut col2_cfg = cfg.clone();
         let avail = (content_bottom - first).max(0.0);
@@ -867,12 +863,8 @@ pub(super) fn page(
         }
         let place = (two.0, two.1, first);
         let y = fields(p, &mut fixed, state, view, &col2_cfg, place, false, measure);
-        let from = p.items.len();
         let place = (two.0, two.1, y);
         let end = placement(p, &mut fixed, state, view, &col2_cfg, place, measure);
-        if fonts {
-            dim(p, from, BACK);
-        }
         anchor = end.min(content_bottom);
     }
     if wide && !fonts {
@@ -897,7 +889,6 @@ pub(super) fn page(
             measure,
         );
     }
-    let start = p.items.len();
     let title = (Msg::Subtitles, Some(Action::LooksBack));
     let place = (one.0, first);
     head(p, &mut fixed, state, &cfg, title, place, measure);
@@ -928,9 +919,6 @@ pub(super) fn page(
     rows.show(p, scroll, one.0, one.0 + one.1);
     let place = (reach.0, reach.1, list_bottom);
     actions(p, &mut fixed, state, view, &sizes.acts, place, measure);
-    if fonts {
-        dim(p, start, BACK);
-    }
     // The fixed rows are left as drawn.
     drop(fixed);
     if fonts {

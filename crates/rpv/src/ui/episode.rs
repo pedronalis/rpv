@@ -22,7 +22,10 @@ pub fn parse(name: &str) -> Episode {
         numero: None,
         titulo: Some(stem.clone()),
     };
-    let core = strip_tags(&stem);
+    let raw_core = strip_tags(&stem);
+    let normalized =
+        (!raw_core.contains(' ') && raw_core.contains('_')).then(|| raw_core.replace('_', " "));
+    let core = normalized.as_deref().map_or(raw_core, str::trim);
     if let Some(episode) = season_episode(core) {
         return episode;
     }
@@ -56,8 +59,43 @@ pub fn parse(name: &str) -> Episode {
                 titulo: title(&parts[at + 1..]),
             };
         }
+        // "Mushoku Tensei - Isekai Ittara Honki Dasu 06" (non-year trailing episode number).
+        if let Some((head, last)) = parts.last().unwrap().rsplit_once(' ')
+            && let Some(numero) = number(last)
+            && !(1900..=2099).contains(&numero)
+            && !head.trim().is_empty()
+        {
+            let mut serie_parts: Vec<&str> = parts[..parts.len() - 1].to_vec();
+            serie_parts.push(head.trim());
+            return Episode {
+                serie: Some(serie_parts.join(" - ")),
+                numero: Some(numero),
+                titulo: None,
+            };
+        }
     }
-    dotted_film(core).unwrap_or(raw)
+    if let Some(film) = dotted_film(core) {
+        return film;
+    }
+    if stem.trim_start().starts_with('[') && !core.is_empty() {
+        if let Some((head, last)) = core.rsplit_once(' ')
+            && let Some(numero) = number(last)
+            && !(1900..=2099).contains(&numero)
+            && !head.trim().is_empty()
+        {
+            return Episode {
+                serie: Some(head.trim().to_owned()),
+                numero: Some(numero),
+                titulo: None,
+            };
+        }
+        return Episode {
+            serie: None,
+            numero: None,
+            titulo: Some(core.to_owned()),
+        };
+    }
+    raw
 }
 
 /// "From.Beyond.1986.Uncut.1080p" is "From Beyond (1986)": a dotted name, its year, release
@@ -552,5 +590,21 @@ mod tests {
         .collect();
         assert_eq!(total("Bokurano", &files), Some(3));
         assert_eq!(total("Nada", &files), None);
+    }
+
+    #[test]
+    fn tagged_underscore_anime_names_strip_group_and_underscores() {
+        assert_eq!(
+            parse("[EA]Mushoku_Tensei_-_Isekai_Ittara_Honki_Dasu_06_[1920x1080][BDRIP][HEVC][10Bits][DUAL-AUDIO][AC3-FLAC][SUBS-PTBR-ENG].mkv"),
+            ep("Mushoku Tensei - Isekai Ittara Honki Dasu", 6, None)
+        );
+        assert_eq!(
+            parse("[Group] Some_OVA_[BD].mkv"),
+            Episode {
+                serie: None,
+                numero: None,
+                titulo: Some("Some OVA".into()),
+            }
+        );
     }
 }

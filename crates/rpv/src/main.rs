@@ -1943,6 +1943,13 @@ fn should_sleep_idle(
     !woken && gpu_still && !focused && (paused || on_home) && !pending_work
 }
 
+fn sub_style_ass_choice(choice: Option<u8>, current: bool) -> bool {
+    match choice {
+        Some(i) => i == 0,
+        None => !current,
+    }
+}
+
 fn sub_adjusts_for(
     settings: &rpv::settings::Settings,
 ) -> (rpv::sub_style::SubAdjust, rpv::sub_style::SubAdjust) {
@@ -2571,7 +2578,12 @@ impl App {
             Action::Looks => self.ui.open_looks(LooksPage::Open),
             Action::LooksBack => self.ui.open_looks(LooksPage::Closed),
             Action::Fonts if self.ui.looks == LooksPage::Fonts => {
-                self.ui.open_looks(LooksPage::Open)
+                let next = if self.is_one_column() {
+                    LooksPage::Closed
+                } else {
+                    LooksPage::Open
+                };
+                self.ui.open_looks(next);
             }
             Action::Fonts => {
                 if self.font_families.is_none() && self.font_scan.is_none() {
@@ -2912,6 +2924,23 @@ impl App {
         self.log_tracks();
         Ok(())
     }
+    fn is_one_column(&self) -> bool {
+        let Some(gpu) = &self.gpu else {
+            return false;
+        };
+        let ext = gpu.extent();
+        let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+        rpv::ui::layout::is_one_column((ext.width, ext.height), scale)
+    }
+    fn subtitle_editor_open(&self) -> bool {
+        let Some(gpu) = &self.gpu else {
+            return self.ui.panel == rpv::ui::Panel::Settings
+                && self.ui.looks != rpv::ui::LooksPage::Closed;
+        };
+        let ext = gpu.extent();
+        let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+        rpv::ui::layout::subtitle_editor_open(&self.ui, (ext.width, ext.height), scale)
+    }
     /// The tracks now playing, for logs and proofs.
     fn log_tracks(&self) {
         if let Some(p) = &self.playback {
@@ -2961,7 +2990,7 @@ impl App {
         use rpv::ui::Notice;
         let notice = match action {
             KeyAction::ClosePanel => {
-                if !self.ui.back() {
+                if !self.ui.back_in(self.is_one_column()) {
                     self.ui.close();
                 }
                 None
@@ -3121,12 +3150,21 @@ impl App {
             }
             KeyAction::SubSeek(dir) => {
                 if let Some(p) = &self.playback {
-                    let sub_pos = (p.presentation_position()
-                        - f64::from(self.session.sub_delay_ms) / 1000.0)
+                    let base_pos = p.seeking().unwrap_or_else(|| p.presentation_position());
+                    let sub_pos = (base_pos - f64::from(self.session.sub_delay_ms) / 1000.0)
                         .max(0.0);
-                    if let Some(cue_start) =
-                        rpv::subtitle::adjacent_cue_start(p.subtitle_cues(), sub_pos, dir)
-                    {
+                    let cue_start =
+                        rpv::subtitle::adjacent_cue_start(p.subtitle_cues(), sub_pos, dir).or_else(
+                            || {
+                                if p.sidecar_shown || !p.subtitles_visible {
+                                    return None;
+                                }
+                                let idx = p.subtitle_index?;
+                                let path = self.opts.file.as_deref()?;
+                                rpv::subtitle_decode::find_adjacent_cue(path, idx, sub_pos, dir)
+                            },
+                        );
+                    if let Some(cue_start) = cue_start {
                         let target =
                             (cue_start + f64::from(self.session.sub_delay_ms) / 1000.0).max(0.0);
                         self.seek_to(el, target);
@@ -4425,7 +4463,9 @@ impl App {
         }
     }
     fn flush_sub_save(&mut self) {
-        self.sub_save_due = None;
+        if self.sub_save_due.take().is_none() {
+            return;
+        }
         if self.opts.automated() {
             return;
         }
@@ -4476,10 +4516,7 @@ impl App {
                 self.settings.prefer(key, &language.code);
             }
             Key::SubStyleAss => {
-                let desired = match choice {
-                    Some(i) => i != 0,
-                    None => !self.effective_sub_style_ass(),
-                };
+                let desired = sub_style_ass_choice(choice, self.effective_sub_style_ass());
                 self.settings.sub_style_ass = desired;
                 let had_override = self.series_sub_style_ass.is_some();
                 let synced_folder = self.sync_folder_sub_ass_if_exact(desired);
@@ -5058,7 +5095,7 @@ impl App {
         }
         match event.logical_key.as_ref() {
             Key::Named(NamedKey::Escape) => {
-                self.ui.back();
+                self.ui.back_in(self.is_one_column());
             }
             Key::Named(NamedKey::Backspace) => {
                 if self.ui.font_query.pop().is_some() {
@@ -5121,8 +5158,7 @@ impl App {
     }
     /// Text input is on while a name is typed or the font list is open for live search.
     fn sync_ime(&mut self) {
-        let typing = self.ui.panel == rpv::ui::Panel::Settings
-            && self.ui.looks != rpv::ui::LooksPage::Closed;
+        let typing = self.subtitle_editor_open();
         if !typing {
             self.ui.name_edit = None;
         }
@@ -6210,8 +6246,12 @@ impl App {
                     .series_sub_style_ass
                     .unwrap_or(self.settings.sub_style_ass);
                 let (primary_adjust, sec_adjust) = sub_adjusts_for(&self.settings);
-                let looks_open = self.ui.panel == rpv::ui::Panel::Settings
-                    && self.ui.looks != rpv::ui::LooksPage::Closed;
+                let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                let looks_open = rpv::ui::layout::subtitle_editor_open(
+                    &self.ui,
+                    (gpu.extent().width, gpu.extent().height),
+                    scale_factor,
+                );
                 let secondary_style_name = self
                     .settings
                     .sub_secondary_style
@@ -6250,6 +6290,9 @@ impl App {
                     && self.fit_screen.is_none()
                     && self.opts.text_test.is_none())
                 .then(|| {
+                    if self.home.is_some() {
+                        return rpv::ui::Msg::SubPreviewSample.text(self.ui_lang).to_owned();
+                    }
                     let cues = media.subtitle_cues();
                     let dialogue = |c: &&rpv::subtitle::Cue| {
                         c.bitmap.is_none()
@@ -6658,47 +6701,144 @@ impl App {
                         if let Some(sample) = &revision.preview_text {
                             self.subtitle_scene_id = self.subtitle_scene_id.wrapping_add(1).max(1);
                             let id = self.subtitle_scene_id;
-                            let cue = rpv::subtitle::Cue {
-                                start: 0.0,
-                                end: 10.0,
-                                text: sample.clone(),
-                                styled_text: None,
-                                ass: None,
-                                webvtt: None,
-                                bitmap: None,
-                            };
-                            let aspect =
-                                f64::from(revision.screen[0].max(1))
-                                    / f64::from(revision.screen[1].max(1));
-                            let header =
-                                rpv::sub_style::header(rpv::settings::SubPosition::Bottom, aspect);
-                            let cues = rpv::sub_style::plain_as_ass(&[cue], &[]);
-                            let look = revision.forced_look.clone().unwrap_or_else(|| {
-                                rpv::sub_style::find(
-                                    &self.sub_styles,
-                                    self.settings.sub_size,
-                                    &self.settings.sub_style,
+                            let own_ass = self.home.is_none()
+                                && !revision.effective_sub_style_ass
+                                && matches!(
+                                    media.subtitle_codec(),
+                                    Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
                                 )
-                            });
-                            self.subtitle_scene =
-                                Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
-                                    id,
-                                    generation: self.subtitle_source_gen.wrapping_add(1).max(1),
-                                    header,
-                                    forced: Some(rpv::sub_style::Forced {
-                                        style: "Default".to_owned(),
-                                        look,
-                                    }),
-                                    adjust: revision.primary_adjust,
-                                    use_margins: false,
-                                    attachments: self.subtitle_attachments.clone(),
-                                    cues,
-                                    screen: revision.screen,
-                                    video: revision.screen,
-                                    shape: None,
-                                    video_matrix: None,
-                                    secondary: None,
-                                }));
+                                && !media.subtitle_header().is_empty();
+                            if own_ass {
+                                let header = media.subtitle_header();
+                                let cues = media.subtitle_cues();
+                                let dialogue = |c: &&rpv::subtitle::Cue| {
+                                    c.bitmap.is_none()
+                                        && c.ass
+                                            .as_ref()
+                                            .is_none_or(|a| !rpv::sub_style::is_sign(&a.event))
+                                };
+                                let picked_cue = cues
+                                    .iter()
+                                    .filter(dialogue)
+                                    .filter(|c| c.start <= sub_position && sub_position < c.end)
+                                    .find(|c| c.ass.is_some())
+                                    .or_else(|| {
+                                        cues.iter()
+                                            .filter(dialogue)
+                                            .filter(|c| c.ass.is_some())
+                                            .min_by(|a, b| {
+                                                (a.start - sub_position)
+                                                    .abs()
+                                                    .total_cmp(&(b.start - sub_position).abs())
+                                            })
+                                    });
+                                let preview_cues = if let Some(cue) = picked_cue {
+                                    let mut cloned = cue.clone();
+                                    cloned.start = 0.0;
+                                    cloned.end = 10.0;
+                                    if let Some(rich) = cloned.ass.as_mut() {
+                                        let event = &mut std::sync::Arc::make_mut(rich).event;
+                                        event.start_cs = 0;
+                                        event.end_cs = 1000;
+                                    }
+                                    let list = vec![cloned];
+                                    if revision.strip_sdh {
+                                        let stripped = rpv::subtitle::strip_sdh_cues(&list);
+                                        if stripped.is_empty() { list } else { stripped }
+                                    } else {
+                                        list
+                                    }
+                                } else {
+                                    let style_track = if media.sidecar_shown {
+                                        Some(u32::MAX)
+                                    } else {
+                                        media.subtitle_index
+                                    };
+                                    let detected = self
+                                        .main_style
+                                        .update(style_track, &header, cues)
+                                        .unwrap_or_else(|| "Default".to_owned());
+                                    let cue = rpv::subtitle::Cue {
+                                        start: 0.0,
+                                        end: 10.0,
+                                        text: sample.clone(),
+                                        styled_text: None,
+                                        ass: None,
+                                        webvtt: None,
+                                        bitmap: None,
+                                    };
+                                    let mut list = rpv::sub_style::plain_as_ass(&[cue], &[]);
+                                    for c in &mut list {
+                                        if let Some(rich) = c.ass.as_mut() {
+                                            std::sync::Arc::make_mut(rich).event.style =
+                                                detected.clone();
+                                        }
+                                    }
+                                    list
+                                };
+                                self.subtitle_scene =
+                                    Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
+                                        id,
+                                        generation: self.subtitle_source_gen.wrapping_add(1).max(1),
+                                        header,
+                                        forced: None,
+                                        adjust: revision.primary_adjust,
+                                        use_margins: false,
+                                        attachments: self.subtitle_attachments.clone(),
+                                        cues: preview_cues,
+                                        screen: revision.screen,
+                                        video: revision.screen,
+                                        shape: None,
+                                        video_matrix: revision.video_matrix,
+                                        reposition: Some(rpv::settings::SubPosition::Bottom),
+                                        secondary: None,
+                                    }));
+                            } else {
+                                let cue = rpv::subtitle::Cue {
+                                    start: 0.0,
+                                    end: 10.0,
+                                    text: sample.clone(),
+                                    styled_text: None,
+                                    ass: None,
+                                    webvtt: None,
+                                    bitmap: None,
+                                };
+                                let aspect =
+                                    f64::from(revision.screen[0].max(1))
+                                        / f64::from(revision.screen[1].max(1));
+                                let header = rpv::sub_style::header(
+                                    rpv::settings::SubPosition::Bottom,
+                                    aspect,
+                                );
+                                let cues = rpv::sub_style::plain_as_ass(&[cue], &[]);
+                                let look = revision.forced_look.clone().unwrap_or_else(|| {
+                                    rpv::sub_style::find(
+                                        &self.sub_styles,
+                                        self.settings.sub_size,
+                                        &self.settings.sub_style,
+                                    )
+                                });
+                                self.subtitle_scene =
+                                    Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
+                                        id,
+                                        generation: self.subtitle_source_gen.wrapping_add(1).max(1),
+                                        header,
+                                        forced: Some(rpv::sub_style::Forced {
+                                            style: "Default".to_owned(),
+                                            look,
+                                        }),
+                                        adjust: revision.primary_adjust,
+                                        use_margins: false,
+                                        attachments: self.subtitle_attachments.clone(),
+                                        cues,
+                                        screen: revision.screen,
+                                        video: revision.screen,
+                                        shape: None,
+                                        video_matrix: None,
+                                        reposition: None,
+                                        secondary: None,
+                                    }));
+                            }
                             self.subtitle_revision = Some(revision);
                         } else {
                             let source_key = (
@@ -6889,6 +7029,35 @@ impl App {
                             } else {
                                 None
                             };
+                            let primary_reposition = if revision.sub_position
+                                == rpv::settings::SubPosition::Top
+                                && (forced.is_some()
+                                    || matches!(
+                                        media.subtitle_codec(),
+                                        Some(
+                                            rpv_core::Codec::Pgs
+                                                | rpv_core::Codec::VobSub
+                                                | rpv_core::Codec::DvbSub
+                                        )
+                                    )) {
+                                Some(rpv::settings::SubPosition::Top)
+                            } else {
+                                None
+                            };
+                            let cues = if primary_reposition.is_some()
+                                && forced.is_some()
+                                && matches!(
+                                    media.subtitle_codec(),
+                                    Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
+                                ) {
+                                rpv::sub_style::reposition_cues(
+                                    &cues,
+                                    rpv::settings::SubPosition::Top,
+                                    previous,
+                                )
+                            } else {
+                                cues
+                            };
                             self.subtitle_scene =
                                 Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                                     id,
@@ -6903,6 +7072,7 @@ impl App {
                                     video: revision.video,
                                     shape: revision.shape,
                                     video_matrix: revision.video_matrix,
+                                    reposition: primary_reposition,
                                     secondary,
                                 }));
                             self.subtitle_revision = Some(revision);
@@ -6942,21 +7112,40 @@ impl App {
                         .map(|h| h.rect.y)
                         .min()
                         .filter(|_| {
-                            visible
+                            self.home.is_none()
+                                && visible
                                 && (self.settings.sub_position
                                     == rpv::settings::SubPosition::Bottom
                                     || secondary_active
                                     || preview_text.is_some())
                         });
-                    let ready = match bar_top {
-                        Some(top) => ready.map(|frame| {
-                            rpv::rich_subtitle::lift_above(
-                                frame,
-                                top - (16.0 * scale_factor).round() as i32,
-                                screen.height as i32,
-                            )
-                        }),
-                        None => ready,
+                    let ready = if preview_text.is_some() {
+                        let strip_bottom = bar_top
+                            .unwrap_or(screen.height as i32)
+                            - (16.0 * scale_factor).round() as i32;
+                        let has_folder_row = self.home.is_none() && self.opts.file.is_some();
+                        let strip_top = rpv::ui::layout::subtitle_preview_top(
+                            &self.ui,
+                            (screen.width, screen.height),
+                            scale_factor,
+                            bar_top,
+                            has_folder_row,
+                        )
+                        .unwrap_or(0);
+                        ready.map(|frame| {
+                            rpv::rich_subtitle::clamp_to_band(frame, strip_top, strip_bottom)
+                        })
+                    } else {
+                        match bar_top {
+                            Some(top) => ready.map(|frame| {
+                                rpv::rich_subtitle::lift_above(
+                                    frame,
+                                    top - (16.0 * scale_factor).round() as i32,
+                                    screen.height as i32,
+                                )
+                            }),
+                            None => ready,
+                        }
                     };
                     let ready = ready.unwrap_or_default();
                     let has_images = !ready.images.is_empty();
@@ -7671,8 +7860,11 @@ impl App {
                     gpu.overlay_changed();
                 }
             }
-            let looks_open = self.ui.panel == rpv::ui::Panel::Settings
-                && self.ui.looks != rpv::ui::LooksPage::Closed;
+            let looks_open = rpv::ui::layout::subtitle_editor_open(
+                &self.ui,
+                (screen.width, screen.height),
+                scale_factor,
+            );
             if looks_open {
                 let look = rpv::sub_style::find(
                     &self.sub_styles,
@@ -7720,6 +7912,7 @@ impl App {
                         video: [screen.width, screen.height],
                         shape: None,
                         video_matrix: None,
+                        reposition: None,
                         secondary: None,
                     }));
                     self.subtitle_revision = None;
@@ -7731,6 +7924,17 @@ impl App {
                     (gpu.refresh_period_ns() / 1_000_000).max(1) as i64,
                 );
                 self.subtitle_ready = ready.is_some();
+                let strip_bottom = screen.height as i32 - (16.0 * scale_factor).round() as i32;
+                let strip_top = rpv::ui::layout::subtitle_preview_top(
+                    &self.ui,
+                    (screen.width, screen.height),
+                    scale_factor,
+                    None,
+                    false,
+                )
+                .unwrap_or(0);
+                let ready = ready
+                    .map(|frame| rpv::rich_subtitle::clamp_to_band(frame, strip_top, strip_bottom));
                 gpu.set_subtitles(ready.unwrap_or_default());
             } else if self.home_preview_rev.take().is_some() {
                 self.subtitle_ready = true;
@@ -11951,5 +12155,13 @@ mod subtitle_clock_tests {
             key_action_with(Key::Character("r"), ctrl, panel, false),
             Some(KeyAction::ResetOverrides)
         );
+    }
+
+    #[test]
+    fn sub_style_ass_choice_maps_zero_to_on_and_one_to_off() {
+        assert!(sub_style_ass_choice(Some(0), false));
+        assert!(!sub_style_ass_choice(Some(1), true));
+        assert!(!sub_style_ass_choice(None, true));
+        assert!(sub_style_ass_choice(None, false));
     }
 }

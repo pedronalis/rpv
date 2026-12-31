@@ -22,6 +22,7 @@ fn scene(id: u64) -> Arc<Scene> {
         forced: None,
         adjust: rpv::sub_style::SubAdjust::default(),
         use_margins: false,
+        reposition: None,
         attachments: Arc::default(),
         cues: vec![
             rpv::subtitle::ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 }).unwrap(),
@@ -440,6 +441,7 @@ fn ruby_scene(text: &str, css: &str) -> Arc<Scene> {
         forced: None,
         adjust: rpv::sub_style::SubAdjust::default(),
         use_margins: false,
+        reposition: None,
         attachments: Arc::default(),
         cues: vec![cue],
         screen: [1920, 1080],

@@ -1511,11 +1511,17 @@ impl Playback {
         now.max(0.0)
             .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()))
     }
+    fn has_primary_subtitle(&self) -> bool {
+        self.subtitle_index.is_some() || self.sidecar_shown
+    }
     /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it; without
     /// waiting, as `select_audio`.
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
         self.check_subtitle(index)?;
         self.sidecar_shown = false;
+        if index.is_none() && self.has_secondary_subtitle() {
+            self.clear_secondary_subtitle()?;
+        }
         if index.is_some() && self.secondary_subtitle_index == index {
             self.secondary_subtitle_index = None;
             self.secondary_subtitle_generation = self.secondary_subtitle_generation.wrapping_add(1);
@@ -1540,6 +1546,9 @@ impl Playback {
     /// Selects embedded stream `index` as the secondary subtitle, or clears it with `None`.
     pub fn select_secondary_subtitle(&mut self, index: Option<u32>) -> Result<()> {
         self.check_subtitle(index)?;
+        if index.is_some() && !self.has_primary_subtitle() {
+            return self.clear_secondary_subtitle();
+        }
         self.clear_secondary_sidecar();
         let target = index.filter(|&i| self.sidecar_shown || Some(i) != self.subtitle_index);
         self.change_secondary_subtitle(target)
@@ -1550,6 +1559,9 @@ impl Playback {
             return Err(Error::Invalid(
                 "external subtitle index out of range".into(),
             ));
+        }
+        if !self.has_primary_subtitle() {
+            return self.clear_secondary_subtitle();
         }
         if self.sidecar_shown && self.sidecar_index == index {
             return self.clear_secondary_subtitle();
@@ -1576,6 +1588,9 @@ impl Playback {
     /// wrapping back to `None`.
     pub fn cycle_secondary_subtitle(&mut self) -> Result<()> {
         self.fresh_tracks()?;
+        if !self.has_primary_subtitle() {
+            return self.clear_secondary_subtitle();
+        }
         let primary_embedded = if self.sidecar_shown {
             None
         } else {
@@ -2759,5 +2774,20 @@ mod scan_over_tests {
         assert!(playback.secondary_subtitle_cues().is_empty());
         assert!(!playback.secondary_rich_subtitles());
         assert!(!playback.secondary_plain_subtitles());
+
+        // Bug 10: secondary cannot activate without a primary subtitle, and clearing primary clears secondary.
+        playback.subtitles_visible = true;
+        playback.subtitle_index = None;
+        playback.sidecar_shown = false;
+        playback.secondary_subtitle_index = None;
+        playback.cycle_secondary_subtitle().unwrap();
+        assert_eq!(playback.secondary_subtitle_index, None);
+        playback.select_secondary_subtitle(Some(a)).unwrap();
+        assert_eq!(playback.secondary_subtitle_index, None);
+        playback.subtitle_index = Some(a);
+        playback.secondary_subtitle_index = Some(b);
+        playback.select_subtitle(None).unwrap();
+        assert_eq!(playback.subtitle_index, None);
+        assert_eq!(playback.secondary_subtitle_index, None);
     }
 }

@@ -47,6 +47,7 @@ fn raster_worker_and_lazy_pool_yield_without_lowering_the_caller() {
         forced: None,
         adjust: rpv::sub_style::SubAdjust::default(),
         use_margins: false,
+        reposition: None,
         attachments: Arc::default(), cues, screen: [768,576], video: [384,288], shape: None, video_matrix: None, secondary: None,
     });
     let mut worker = SubtitleWorker::new();

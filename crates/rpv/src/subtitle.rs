@@ -1227,7 +1227,7 @@ fn is_all_caps_label(prefix: &str) -> bool {
     letters >= 2
 }
 
-fn is_sdh_paren(content: &str, whole_line: bool, at_line_start: bool) -> bool {
+fn is_sdh_paren(content: &str, whole_line: bool, at_edge: bool) -> bool {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return true;
@@ -1242,7 +1242,7 @@ fn is_sdh_paren(content: &str, whole_line: bool, at_line_start: bool) -> bool {
     if !letters.is_empty() && letters.iter().all(|c| c.is_uppercase()) && letters.len() >= 2 {
         return true;
     }
-    if at_line_start {
+    if at_edge {
         let lower = trimmed.to_lowercase();
         const CUE_WORDS: &[&str] = &[
             "music", "música", "musica", "sigh", "suspir", "laugh", "ris", "cough", "toss",
@@ -1259,6 +1259,16 @@ fn is_sdh_paren(content: &str, whole_line: bool, at_line_start: bool) -> bool {
         }
     }
     false
+}
+
+fn is_edge_punctuation(s: &str) -> bool {
+    s.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!' | '?' | ',' | ';' | ':' | '…' | '"' | '\'' | '”' | '’'
+            )
+    })
 }
 
 /// Returns byte ranges of paired `♪...♪` / `♫...♫` music spans to drop, or `None` when an
@@ -1310,33 +1320,9 @@ fn strip_sdh_line(raw: &str) -> String {
             _ => {}
         }
     }
-    // Remove conservative (...) blocks.
-    let t = no_brackets.trim();
-    let whole_paren = t.starts_with('(')
-        && t.ends_with(')')
-        && t.chars().filter(|&c| c == '(').count() == 1
-        && t.chars().filter(|&c| c == ')').count() == 1;
-    let mut out = String::with_capacity(no_brackets.len());
-    let mut idx = 0usize;
-    let bytes = no_brackets.as_bytes();
-    while idx < bytes.len() {
-        if bytes[idx] == b'('
-            && let Some(rel_end) = no_brackets[idx + 1..].find(')')
-        {
-            let inner = &no_brackets[idx + 1..idx + 1 + rel_end];
-            let before = out.trim();
-            let at_start = before.is_empty() || before == "-" || before == "—";
-            if is_sdh_paren(inner, whole_paren, at_start) {
-                idx += rel_end + 2;
-                continue;
-            }
-        }
-        let ch = no_brackets[idx..].chars().next().unwrap();
-        out.push(ch);
-        idx += ch.len_utf8();
-    }
-    // Strip leading ALL-CAPS speaker label like `JOHN:` or `- MARCO:`.
-    let mut result = out.trim().to_owned();
+    // Strip leading ALL-CAPS speaker label like `JOHN:` or `- MARCO:` before evaluating
+    // edge `(...)` cues so leading `(sighs)` after a speaker label is detected at the start.
+    let mut result = no_brackets.trim().to_owned();
     let had_dash = result.starts_with("- ") || result.starts_with("— ");
     let body = if had_dash {
         result.chars().skip(2).collect::<String>()
@@ -1356,6 +1342,46 @@ fn strip_sdh_line(raw: &str) -> String {
             } else {
                 cleaned.to_owned()
             };
+        }
+    }
+    // Remove conservative (...) blocks at line start or end in a bounded fixpoint loop so
+    // chained edge cues like `(coughing) (sighs)` are both stripped cleanly.
+    loop {
+        let trimmed_body = result
+            .trim()
+            .strip_prefix("- ")
+            .or_else(|| result.trim().strip_prefix("— "))
+            .unwrap_or_else(|| result.trim());
+        let whole_paren = trimmed_body.starts_with('(')
+            && trimmed_body.ends_with(')')
+            && trimmed_body.chars().filter(|&c| c == '(').count() == 1
+            && trimmed_body.chars().filter(|&c| c == ')').count() == 1;
+        let mut out = String::with_capacity(result.len());
+        let mut idx = 0usize;
+        let mut removed = false;
+        let bytes = result.as_bytes();
+        while idx < bytes.len() {
+            if bytes[idx] == b'('
+                && let Some(rel_end) = result[idx + 1..].find(')')
+            {
+                let inner = &result[idx + 1..idx + 1 + rel_end];
+                let before = out.trim();
+                let after = &result[idx + 1 + rel_end + 1..];
+                let at_start = before.is_empty() || before == "-" || before == "—";
+                let at_end = is_edge_punctuation(after);
+                if is_sdh_paren(inner, whole_paren, at_start || at_end) {
+                    idx += rel_end + 2;
+                    removed = true;
+                    continue;
+                }
+            }
+            let ch = result[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+        result = out.trim().to_owned();
+        if !removed || result.is_empty() {
+            break;
         }
     }
     // Collapse repeated spaces left behind by removals.
@@ -1471,18 +1497,16 @@ pub fn strip_sdh_ass_text(text: &str) -> String {
             continue;
         }
 
-        // First strip [...], paired ♪...♪ / ♫...♫, and conservative (...) in place across visible
-        // segments while keeping every {...} block in its exact original position.
+        // First find [...], paired ♪...♪ / ♫...♫, and leading ALL-CAPS speaker label ranges on
+        // visible text, then strip conservative edge (...) spans in a bounded fixpoint loop while
+        // keeping every {...} block in its exact original position.
         let mut cleaned_segs: Vec<(bool, String)> = Vec::with_capacity(segments.len());
         let mut bracket_depth = 0usize;
-        // Flatten visible text to find indices of [...] and SDH (...) spans accurately even across tags.
         let mut bracket_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut sdh_paren_ranges: Vec<(usize, usize)> = Vec::new();
         {
             let mut idx = 0usize;
             let mut bstart: Option<usize> = None;
             let mut bdepth = 0usize;
-            let mut before_vis = String::new();
             let vbytes = visible.as_bytes();
             while idx < vbytes.len() {
                 let ch = visible[idx..].chars().next().unwrap();
@@ -1509,24 +1533,6 @@ pub fn strip_sdh_ass_text(text: &str) -> String {
                     idx = end;
                     continue;
                 }
-                if bdepth > 0 {
-                    idx += ch.len_utf8();
-                    continue;
-                }
-                if ch == '('
-                    && let Some(rel_end) = visible[idx + 1..].find(')')
-                {
-                    let inner = &visible[idx + 1..idx + 1 + rel_end];
-                    let before = before_vis.trim();
-                    let at_start = before.is_empty() || before == "-" || before == "—";
-                    if is_sdh_paren(inner, false, at_start) {
-                        let end = idx + 1 + rel_end + 1;
-                        sdh_paren_ranges.push((idx, end));
-                        idx = end;
-                        continue;
-                    }
-                }
-                before_vis.push(ch);
                 idx += ch.len_utf8();
             }
             if let Some(start) = bstart {
@@ -1534,13 +1540,12 @@ pub fn strip_sdh_ass_text(text: &str) -> String {
             }
         }
         // Compute optional leading ALL-CAPS speaker label removal range starting from the first
-        // byte in `visible` that is neither whitespace nor already inside a dropped SDH span.
+        // byte in `visible` that is neither whitespace nor already inside a dropped music/bracket span.
         let speaker_drop: Option<(usize, usize, usize)> = {
             let mut first_active = visible.len();
             for (i, ch) in visible.char_indices() {
                 if in_ranges(&music_ranges, i)
                     || in_ranges(&bracket_ranges, i)
-                    || in_ranges(&sdh_paren_ranges, i)
                     || ch.is_whitespace()
                 {
                     continue;
@@ -1578,6 +1583,68 @@ pub fn strip_sdh_ass_text(text: &str) -> String {
                 }
             })
         };
+        let is_speaker_dropped = |pos: usize| -> bool {
+            speaker_drop.is_some_and(|(lead, dash_len, sp_end)| {
+                pos >= lead && pos < sp_end && !(dash_len > 0 && pos < lead + dash_len)
+            })
+        };
+        let mut sdh_paren_ranges: Vec<(usize, usize)> = Vec::new();
+        loop {
+            let mut added = false;
+            let mut idx = 0usize;
+            while idx < visible.len() {
+                let ch = visible[idx..].chars().next().unwrap();
+                if in_ranges(&music_ranges, idx)
+                    || in_ranges(&bracket_ranges, idx)
+                    || in_ranges(&sdh_paren_ranges, idx)
+                    || is_speaker_dropped(idx)
+                {
+                    idx += ch.len_utf8();
+                    continue;
+                }
+                if ch == '('
+                    && let Some(rel_end) = visible[idx + 1..].find(')')
+                {
+                    let end = idx + 1 + rel_end + 1;
+                    let inner = &visible[idx + 1..idx + 1 + rel_end];
+                    let before_rem: String = visible[..idx]
+                        .char_indices()
+                        .filter(|&(i, _)| {
+                            !in_ranges(&music_ranges, i)
+                                && !in_ranges(&bracket_ranges, i)
+                                && !in_ranges(&sdh_paren_ranges, i)
+                                && !is_speaker_dropped(i)
+                        })
+                        .map(|(_, c)| c)
+                        .collect();
+                    let after_rem: String = visible[end..]
+                        .char_indices()
+                        .filter(|&(i, _)| {
+                            let pos = end + i;
+                            !in_ranges(&music_ranges, pos)
+                                && !in_ranges(&bracket_ranges, pos)
+                                && !in_ranges(&sdh_paren_ranges, pos)
+                                && !is_speaker_dropped(pos)
+                        })
+                        .map(|(_, c)| c)
+                        .collect();
+                    let bt = before_rem.trim();
+                    let at_start = bt.is_empty() || bt == "-" || bt == "—";
+                    let at_end = is_edge_punctuation(&after_rem);
+                    let whole_line = at_start && after_rem.trim().is_empty();
+                    if is_sdh_paren(inner, whole_line, at_start || at_end) {
+                        sdh_paren_ranges.push((idx, end));
+                        added = true;
+                        idx = end;
+                        continue;
+                    }
+                }
+                idx += ch.len_utf8();
+            }
+            if !added {
+                break;
+            }
+        }
 
         let mut vis_offset = 0usize;
         let mut prev_space = false;
@@ -1937,5 +2004,23 @@ mod bitmap_budget_tests {
         );
         assert_eq!(strip_sdh_ass_text(r"{\i1}♪ soft jazz ♪{\i0} Hello"), r"{\i1}{\i0}Hello");
         assert_eq!(strip_sdh_ass_text(r"{\k50}La [music]"), r"{\k50}La [music]");
+        // Bug 8: trailing and speaker-adjacent SDH cues in plain text and ASS.
+        assert_eq!(
+            strip_sdh_text("[dramatic music] JOHN: Hello world (sighs)"),
+            "Hello world"
+        );
+        assert_eq!(
+            strip_sdh_text("[dramatic music] JOHN: ♪ Hello world ♪ (sighs)"),
+            ""
+        );
+        assert_eq!(strip_sdh_text("JOHN: (sighs) Let's go"), "Let's go");
+        assert_eq!(strip_sdh_text("- MARCO: Wait (coughing) (sighs)"), "- Wait");
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}[music] JOHN: Hello world (sighs){\i0}"),
+            r"{\i1}Hello world{\i0}"
+        );
+        assert_eq!(strip_sdh_text("He (probably) left"), "He (probably) left");
+        assert_eq!(strip_sdh_text("Meet me at 10:30"), "Meet me at 10:30");
+        assert_eq!(strip_sdh_text("Hello (to John)"), "Hello (to John)");
     }
 }

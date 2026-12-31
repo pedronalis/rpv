@@ -584,6 +584,221 @@ impl SubtitleReader {
     }
 }
 
+/// On-demand bounded scan for the previous (`dir < 0`) or next (`dir > 0`) cue start when the
+/// currently buffered playback cues don't contain one (for example while paused or across a long
+/// unbuffered gap). Uses an independent read-only demuxer handle and a 250 ms budget so playback
+/// and seek state are never disturbed.
+pub fn find_adjacent_cue(
+    path: &std::path::Path,
+    stream_index: u32,
+    current_s: f64,
+    dir: i8,
+) -> Option<f64> {
+    if dir == 0 || !current_s.is_finite() {
+        return None;
+    }
+    let current_s = current_s.max(0.0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let is_dialogue = |c: &Cue| {
+        c.start.is_finite()
+            && c.end > c.start
+            && c.ass
+                .as_ref()
+                .is_none_or(|a| !crate::sub_style::is_sign(&a.event))
+    };
+
+    if crate::cadence::is_mkv(path)
+        && let Ok(mut source) = rpv_mkv::MkvDemuxer::open_subtitle_only(path)
+    {
+        let info = source
+            .streams()
+            .iter()
+            .find(|s| s.index == stream_index && s.kind == StreamKind::Subtitle)?
+            .clone();
+        let webm = source
+            .codec_id(stream_index)
+            .is_some_and(|id| id.starts_with("D_WEBVTT"));
+        let start = source.start_time().unwrap_or_default();
+        let offset = crate::playback_source::start_ticks(start, info.time_base);
+        let windows = [30.0, 120.0, 600.0, 3600.0];
+        if dir > 0 {
+            let from_s = (current_s - 0.5).max(0.0);
+            let from = secs_to_dur(from_s).saturating_add(start);
+            let mut decoder = SubtitleDecoder::new(&info);
+            let mut cues = Vec::new();
+            for (i, win) in windows.iter().enumerate() {
+                let through = secs_to_dur(current_s + win).saturating_add(start);
+                if i == 0 {
+                    if source
+                        .subtitle_only_from(stream_index, from, through)
+                        .is_err()
+                    {
+                        return None;
+                    }
+                } else {
+                    source.subtitle_until(through);
+                }
+                let mut eof = true;
+                while std::time::Instant::now() < deadline {
+                    let Ok(Some(mut packet)) = source.read_packet() else {
+                        break;
+                    };
+                    packet.pts = packet.pts.map(|t| t.saturating_sub(offset));
+                    packet.dts = packet.dts.map(|t| t.saturating_sub(offset));
+                    let addition = source
+                        .block_additions()
+                        .iter()
+                        .find(|a| a.id == 1)
+                        .map(|a| a.data.clone());
+                    if let Some(cue) =
+                        decoder.decode_with_side(&info, &packet, addition.as_deref(), webm)
+                    {
+                        let hit_dialogue = is_dialogue(&cue) && cue.start > current_s + 0.05;
+                        cues.push(cue);
+                        if hit_dialogue {
+                            return crate::subtitle::adjacent_cue_start(&cues, current_s, 1);
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        eof = false;
+                        break;
+                    }
+                }
+                if !eof {
+                    break;
+                }
+            }
+            return crate::subtitle::adjacent_cue_start(&cues, current_s, 1);
+        } else {
+            let through_s = (current_s - 0.05).max(0.0);
+            if through_s <= 0.0 {
+                return None;
+            }
+            let through = secs_to_dur(through_s).saturating_add(start);
+            let mut fallback = None;
+            for win in windows {
+                let from_s = (current_s - win).max(0.0);
+                let from = secs_to_dur(from_s).saturating_add(start);
+                if source
+                    .subtitle_only_from(stream_index, from, through)
+                    .is_err()
+                {
+                    break;
+                }
+                let mut decoder = SubtitleDecoder::new(&info);
+                let mut cues = Vec::new();
+                while std::time::Instant::now() < deadline {
+                    let Ok(Some(mut packet)) = source.read_packet() else {
+                        break;
+                    };
+                    packet.pts = packet.pts.map(|t| t.saturating_sub(offset));
+                    packet.dts = packet.dts.map(|t| t.saturating_sub(offset));
+                    let addition = source
+                        .block_additions()
+                        .iter()
+                        .find(|a| a.id == 1)
+                        .map(|a| a.data.clone());
+                    if let Some(cue) =
+                        decoder.decode_with_side(&info, &packet, addition.as_deref(), webm)
+                    {
+                        if cue.start > current_s {
+                            break;
+                        }
+                        cues.push(cue);
+                    }
+                }
+                if cues.iter().any(|c| is_dialogue(c) && c.start < current_s - 0.15) {
+                    return crate::subtitle::adjacent_cue_start(&cues, current_s, -1);
+                }
+                if fallback.is_none() {
+                    fallback = crate::subtitle::adjacent_cue_start(&cues, current_s, -1);
+                }
+                if from_s == 0.0 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            return fallback;
+        }
+    }
+
+    // General container fallback (MP4/MOV/TS/AVI/etc.).
+    let source = crate::playback_source::open(path).ok()?;
+    let mut demux = crate::playback_source::rebase(source.demux);
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.index == stream_index && s.kind == StreamKind::Subtitle)?
+        .clone();
+    if dir > 0 {
+        let from_s = (current_s - 0.5).max(0.0);
+        let _ = demux.seek(secs_to_dur(from_s), SeekMode::Keyframe);
+        let mut decoder = SubtitleDecoder::new(&info);
+        let mut cues = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let Ok(Some(packet)) = demux.read_packet() else {
+                break;
+            };
+            if packet.stream != stream_index {
+                continue;
+            }
+            if packet
+                .pts
+                .is_some_and(|pts| crate::playback::seconds(pts, info.time_base) > current_s + 300.0)
+            {
+                break;
+            }
+            if let Some(cue) = decoder.decode(&info, &packet) {
+                let hit_dialogue = is_dialogue(&cue) && cue.start > current_s + 0.05;
+                cues.push(cue);
+                if hit_dialogue {
+                    return crate::subtitle::adjacent_cue_start(&cues, current_s, 1);
+                }
+            }
+        }
+        crate::subtitle::adjacent_cue_start(&cues, current_s, 1)
+    } else {
+        if current_s <= 0.15 {
+            return None;
+        }
+        let mut fallback = None;
+        for win in [30.0, 120.0, 300.0] {
+            let from_s = (current_s - win).max(0.0);
+            if demux.seek(secs_to_dur(from_s), SeekMode::Keyframe).is_err() {
+                break;
+            }
+            let mut decoder = SubtitleDecoder::new(&info);
+            let mut cues = Vec::new();
+            while std::time::Instant::now() < deadline {
+                let Ok(Some(packet)) = demux.read_packet() else {
+                    break;
+                };
+                if packet.stream != stream_index {
+                    continue;
+                }
+                if packet
+                    .pts
+                    .is_some_and(|pts| crate::playback::seconds(pts, info.time_base) > current_s)
+                {
+                    break;
+                }
+                if let Some(cue) = decoder.decode(&info, &packet) {
+                    cues.push(cue);
+                }
+            }
+            if cues.iter().any(|c| is_dialogue(c) && c.start < current_s - 0.15) {
+                return crate::subtitle::adjacent_cue_start(&cues, current_s, -1);
+            }
+            if fallback.is_none() {
+                fallback = crate::subtitle::adjacent_cue_start(&cues, current_s, -1);
+            }
+            if from_s == 0.0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+        fallback
+    }
+}
+
 #[cfg(test)]
 mod replay_budget_tests {
     use super::*;
@@ -962,6 +1177,12 @@ mod replay_budget_tests {
         assert!(recovered.iter().any(|c| c.text == "active-at-85s"));
         assert!(recovered.iter().all(|c| c.text != "later-at-120s"));
         assert!(rec.future.is_empty());
+        // Bug 4: find_adjacent_cue locates forward and backward cues across 60 s gaps.
+        assert_eq!(find_adjacent_cue(&path, 1, 10.0, 1), Some(65.0));
+        assert_eq!(find_adjacent_cue(&path, 1, 115.0, -1), Some(65.0));
+        assert_eq!(find_adjacent_cue(&path, 1, 65.0, 1), Some(120.0));
+        assert_eq!(find_adjacent_cue(&path, 1, 120.0, -1), Some(65.0));
+        assert_eq!(find_adjacent_cue(&path, 1, 65.0, -1), Some(1.0));
         let _ = std::fs::remove_file(path);
     }
 }

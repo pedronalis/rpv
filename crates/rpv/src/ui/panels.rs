@@ -505,7 +505,7 @@ const SUBTITLE_EXTRAS: &[Block] = &[
 ];
 
 /// The subtitle section.
-const SUBTITLES: usize = 3;
+pub(super) const SUBTITLES: usize = 3;
 /// The playback section, whose choices are longer.
 const PLAYBACK: usize = 4;
 /// "Completa", the last step of motion: struck through while the engine refuses it.
@@ -537,7 +537,7 @@ pub(super) struct Cfg {
 }
 
 impl Cfg {
-    fn new(p: &Page, one: bool) -> Self {
+    pub(super) fn new(p: &Page, one: bool) -> Self {
         let target = FLOOR_TARGET * p.density();
         let choice = p.style_min(
             if one { 29.0 } else { 27.0 },
@@ -769,17 +769,30 @@ pub(super) fn settings(
     let (w, u) = (p.width, p.v(1.0));
     let (start, bottom) = (p.panel_top(), panel_bottom(p, state));
     let edge = p.v(EDGE);
-    let (columns, first, top): (Vec<Column>, f32, f32) = if one {
+    let (columns, first, top, content_bottom): (Vec<Column>, f32, f32, f32) = if one {
         let width = w - 2.0 * edge;
         let open = usize::from(state.section).min(SECTIONS.len() - 1);
         let titles = SECTIONS.map(|(name, _)| name.text(p.lang));
         let top = tabs(p, state, &cfg, &titles, open, start, measure);
+        let (content_bottom, has_preview) = if open == SUBTITLES {
+            super::layout::one_column_preview_bottom(p, top, bottom)
+        } else {
+            (bottom, false)
+        };
+        if has_preview {
+            rule(p, edge, edge + width, content_bottom);
+        }
         if open == SUBTITLES && state.looks == LooksPage::Fonts {
             let first = top + cfg.head.size + cfg.rise();
-            let place = (edge, width, first, bottom);
+            let place = (edge, width, first, content_bottom);
             return super::looks::font_list(p, state, view, &cfg, place, measure);
         }
-        (vec![(edge, width, width / 2.0, vec![open])], top, top)
+        (
+            vec![(edge, width, width / 2.0, vec![open])],
+            top,
+            top,
+            content_bottom,
+        )
     } else {
         let first = (291.0 * u).max(start + cfg.head.size + cfg.rise());
         if state.looks != LooksPage::Closed {
@@ -800,13 +813,13 @@ pub(super) fn settings(
                 (edge + column + gap, column, 384.0 * u, vec![1, 3, 4]),
             ]
         };
-        (columns, first, first - cfg.rise() - cfg.head.size)
+        (columns, first, first - cfg.rise() - cfg.head.size, bottom)
     };
     let row = cfg.row;
     // The next line of the grid at or under `y`.
     let line = |y: f32| first + ((y - first) / row - 0.01).ceil().max(0.0) * row;
     let include_sub_extras = one || p.class != Class::Wide;
-    let mut rows = Rows::new_scrolled(p, top, bottom, state.scroll);
+    let mut rows = Rows::new_scrolled(p, top, content_bottom, state.scroll);
     let (mut left, mut right) = (w, 0.0f32);
     for (c, (x, width, opts, sections)) in columns.iter().enumerate() {
         let room = columns
@@ -1093,6 +1106,7 @@ pub(super) fn folder_sub_ass_row(
     let s = cfg.s();
     let row_h = cfg.kinds.line;
     let below = top + row_h;
+    rule(p, x, x + width, top);
     let area = p.rect(x, top, x + width, below);
     let (label, mark, alpha) = match folder {
         FolderSubAssUi::CanRemember => (
