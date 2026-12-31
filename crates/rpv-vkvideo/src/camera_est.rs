@@ -14,7 +14,7 @@ use rpv_core::{Error, PixelFormat, Result, VideoFrame};
 use std::sync::Arc;
 
 pub const DUP_MAD_255: f32 = 0.35;
-pub const CUT_MAD_255: f32 = 38.0;
+pub const CUT_MAD_255: f32 = 24.0;
 const OUT_WORDS: usize = 528;
 const OUT_BYTES: u64 = (OUT_WORDS * 4) as u64;
 const READBACK_WORDS: usize = 8;
@@ -44,6 +44,20 @@ pub struct CameraEstReport {
     pub global_xy: [f32; 2],
     pub is_cut: bool,
     pub is_dup: bool,
+    pub follow: u32,
+    pub still: u32,
+}
+
+impl CameraEstReport {
+    /// Camera-motion agreement ratio among background samples (`0.0..=1.0`).
+    pub fn confidence(self) -> f32 {
+        let total = self.follow.saturating_add(self.still);
+        if total == 0 {
+            0.0
+        } else {
+            self.follow as f32 / total as f32
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +153,8 @@ pub fn decode_readback(
         global_xy,
         is_cut,
         is_dup,
+        follow: words[4],
+        still: words[5],
     }
 }
 
@@ -267,6 +283,8 @@ pub struct CameraEst {
     in_flight: Option<InFlight>,
     last_report: Option<CameraEstReport>,
     uncertain: bool,
+    #[cfg(test)]
+    test_qpool: Option<vk::QueryPool>,
 }
 
 // SAFETY: Vulkan handles are exclusively owned by `CameraEst` and synchronized via `timeline`
@@ -473,6 +491,21 @@ impl CameraEst {
             in_flight: None,
             last_report: None,
             uncertain: false,
+            #[cfg(test)]
+            test_qpool: if ctx.queue_timestamp_valid_bits(ctx.compute_family) > 0 {
+                unsafe {
+                    ctx.device
+                        .create_query_pool(
+                            &vk::QueryPoolCreateInfo::default()
+                                .query_type(vk::QueryType::TIMESTAMP)
+                                .query_count(2),
+                            None,
+                        )
+                        .ok()
+                }
+            } else {
+                None
+            },
         };
         s.write_set(s.sets[0], dummy_view, 0, 1);
         s.write_set(s.sets[1], dummy_view, 1, 0);
@@ -810,6 +843,11 @@ impl CameraEst {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(vk_error)?;
+            #[cfg(test)]
+            if let Some(qp) = self.test_qpool {
+                dev.cmd_reset_query_pool(cmd, qp, 0, 2);
+                dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::TOP_OF_PIPE, qp, 0);
+            }
 
             dev.cmd_fill_buffer(cmd, self.out_buf.handle, 0, OUT_BYTES, 0);
             if !self.dummy_initialized {
@@ -983,8 +1021,8 @@ impl CameraEst {
                 let side = 2 * r + 1;
                 let num_cands = side * side;
                 let cands_per_wg = 32u32;
-                let cols = (lw / 2 / step).max(1);
-                let rows = (lh / 2 / step).max(1);
+                let cols = ((lw * 8 / 10) / step).max(1);
+                let rows = ((lh * 8 / 10) / step).max(1);
                 let flags = if coarse { 2u32 } else { 0u32 };
 
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines.global);
@@ -1065,6 +1103,10 @@ impl CameraEst {
                 cmd,
                 &vk::DependencyInfo::default().buffer_memory_barriers(&[host_barrier]),
             );
+            #[cfg(test)]
+            if let Some(qp) = self.test_qpool {
+                dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, qp, 1);
+            }
             dev.end_command_buffer(cmd).map_err(vk_error)?;
         }
 
@@ -1106,6 +1148,18 @@ impl CameraEst {
             _kept_b: kept_b,
         });
         Ok(())
+    }
+    #[cfg(test)]
+    fn last_gpu_ms(&self) -> Option<f64> {
+        let qp = self.test_qpool?;
+        let mut ts = [0u64; 2];
+        unsafe {
+            self.ctx
+                .device
+                .get_query_pool_results(qp, 0, &mut ts, vk::QueryResultFlags::TYPE_64)
+                .ok()?;
+        }
+        Some((ts[1].saturating_sub(ts[0]) as f64) * f64::from(self.ctx.timestamp_period()) / 1e6)
     }
     #[cfg(test)]
     fn submit_test_r8_pair(
@@ -1256,6 +1310,10 @@ impl Drop for CameraEst {
             dev.destroy_descriptor_pool(self.desc_pool, None);
             dev.destroy_pipeline_layout(self.pipeline_layout, None);
             dev.destroy_descriptor_set_layout(self.set_layout, None);
+            #[cfg(test)]
+            if let Some(qp) = self.test_qpool {
+                dev.destroy_query_pool(qp, None);
+            }
         }
         let _ = &self.commands;
     }
@@ -1366,22 +1424,24 @@ mod tests {
         let words = [
             (-1.5f32).to_bits(),
             (1.0f32).to_bits(),
-            (4096 * 40) / 10,
+            (4096 * 40) / 20, // ~12.75/255 MAD: well inside normal (0.35..24.0)
             40,
-            0,
-            0,
+            24,
+            6,
             0,
             0,
         ];
         let r = decode_readback(&words, 2, 1, 2, 0, 41_666_667);
         assert!(!r.is_dup && !r.is_cut);
         assert_eq!(r.global_xy, [-3.0, 2.0]);
+        assert_eq!((r.follow, r.still), (24, 6));
+        assert!((r.confidence() - 0.8).abs() < 1e-6);
 
         let dup = [1.0f32.to_bits(), 0, 0, 100, 0, 0, 0, 0];
         let rd = decode_readback(&dup, 2, 1, 2, 0, 1);
         assert!(rd.is_dup && rd.global_xy == [0.0, 0.0]);
 
-        let cut = [3.0f32.to_bits(), 0, 4096 * 50, 100, 0, 0, 0, 0];
+        let cut = [3.0f32.to_bits(), 0, 4096 * 30, 100, 0, 0, 0, 0];
         let rc = decode_readback(&cut, 2, 1, 2, 0, 1);
         assert!(rc.is_cut && rc.global_xy == [0.0, 0.0]);
     }
@@ -1477,7 +1537,8 @@ mod tests {
         );
 
         // 7. Warm pure-GPU timing budget (< 0.5 ms/pair after warm-up, alternating A/B IDs so no CPU downsample).
-        let mut samples_us = Vec::with_capacity(20);
+        let mut wall_us = Vec::with_capacity(20);
+        let mut gpu_ms_samples = Vec::with_capacity(20);
         for i in 0..25u64 {
             let (fa, fb) = if i % 2 == 0 {
                 (&gpu_a, &gpu_b)
@@ -1491,19 +1552,31 @@ mod tests {
             );
             let _ = est.wait_current().unwrap();
             if i >= 5 {
-                samples_us.push(t0.elapsed().as_micros());
+                wall_us.push(t0.elapsed().as_micros());
+                if let Some(gm) = est.last_gpu_ms() {
+                    gpu_ms_samples.push(gm);
+                }
             }
         }
-        samples_us.sort_unstable();
-        let median_ms = samples_us[samples_us.len() / 2] as f64 / 1000.0;
+        wall_us.sort_unstable();
+        gpu_ms_samples.sort_by(|a, b| a.total_cmp(b));
+        let wall_median_ms = wall_us[wall_us.len() / 2] as f64 / 1000.0;
+        let gpu_median_ms = gpu_ms_samples[gpu_ms_samples.len() / 2];
         eprintln!(
-            "camera_est warm pure-GPU submit+wait median: {median_ms:.3} ms, vram={} B",
+            "camera_est warm pure-GPU: gpu_median={gpu_median_ms:.3} ms, wall_median={wall_median_ms:.3} ms, validation={}, vram={} B",
+            ctx.validation_enabled(),
             est.vram_bytes()
         );
         assert!(
-            median_ms < 0.5,
-            "warm pure-GPU median {median_ms:.3} ms exceeds 0.5 ms budget"
+            gpu_median_ms < 0.5,
+            "warm GPU timestamp median {gpu_median_ms:.3} ms exceeds 0.5 ms budget"
         );
+        if !ctx.validation_enabled() {
+            assert!(
+                wall_median_ms < 0.5,
+                "warm wall-clock median {wall_median_ms:.3} ms exceeds 0.5 ms budget"
+            );
+        }
         // 8. Cold post-idle pure-GPU timing (2 s sleep to allow GPU clock drop).
         std::thread::sleep(std::time::Duration::from_secs(2));
         let t_cold = std::time::Instant::now();
@@ -1512,11 +1585,14 @@ mod tests {
                 .unwrap()
         );
         let _ = est.wait_current().unwrap();
-        let cold_ms = t_cold.elapsed().as_micros() as f64 / 1000.0;
-        eprintln!("camera_est cold (after 2s idle): {cold_ms:.3} ms");
+        let wall_cold_ms = t_cold.elapsed().as_micros() as f64 / 1000.0;
+        let gpu_cold_ms = est.last_gpu_ms().expect("gpu timestamp query pool");
+        eprintln!(
+            "camera_est cold (after 2s idle): gpu_cold={gpu_cold_ms:.3} ms, wall_cold={wall_cold_ms:.3} ms"
+        );
         assert!(
-            cold_ms < 5.0,
-            "cold post-idle pure-GPU pair {cold_ms:.3} ms exceeds 5.0 ms sanity bound"
+            gpu_cold_ms < 5.0,
+            "cold post-idle GPU pair {gpu_cold_ms:.3} ms exceeds 5.0 ms sanity bound"
         );
         assert!(est.vram_bytes() <= max_vram);
         drop((gpu_a, gpu_b));

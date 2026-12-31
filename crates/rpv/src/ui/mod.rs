@@ -351,6 +351,7 @@ impl Screen {
                     pacing: Default::default(),
                     // The engine refuses "Completa" and runs the camera mode.
                     interp: crate::interp::Mode::All,
+                    steady_oversample: true,
                     cadence_dedup: true,
                     deinterlace: true,
                     ui_lang: Some(lang),

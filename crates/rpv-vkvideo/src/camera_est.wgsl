@@ -178,10 +178,10 @@ fn est_global(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     let off = pc.b.x;
     let level = pc.b.y;
     let coarse = (pc.b.z & 2u) != 0u;
-    let lo = size / 4;
-    let cols = max(size.x / 2 / step, 1);
-    let rows = max(size.y / 2 / step, 1);
-    let clip = select(1.0, EST_CLIP, level == 0u);
+    let lo = size / 10;
+    let cols = max((size.x * 8 / 10) / step, 1);
+    let rows = max((size.y * 8 / 10) / step, 1);
+    let clip = EST_CLIP;
     let centre = est_centre(level, coarse);
 
     let lx = li % 16u;
@@ -289,7 +289,7 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
     let total = u32(side * side);
     let level = pc.b.y;
     let coarse = (pc.b.z & 2u) != 0u;
-    let n = f32(max(size.x / 2 / step, 1) * max(size.y / 2 / step, 1));
+    let n = f32(max((size.x * 8 / 10) / step, 1) * max((size.y * 8 / 10) / step, 1));
 
     var my_val = 0xffffffffu;
     var my_idx = 0u;

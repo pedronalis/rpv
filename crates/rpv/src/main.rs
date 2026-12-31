@@ -67,6 +67,8 @@ struct Opts {
     interp: Option<rpv::interp::Mode>,
     /// `--cadence-dedup auto|off`, over `rpv.conf`'s `cadence-dedup=`.
     cadence_dedup: Option<bool>,
+    /// `--steady-oversample auto|off`, over `rpv.conf`'s `steady-oversample=`.
+    steady_oversample: Option<bool>,
     /// `--deinterlace auto|off`, over `rpv.conf`'s `deinterlace=`.
     deinterlace: Option<bool>,
     /// `--fullscreen`: open in fullscreen rather than windowed.
@@ -88,6 +90,7 @@ impl Opts {
             || self.text_test.is_some()
             || self.test_pattern
             || std::env::var_os("RPV_PROOF_DUMP").is_some()
+            || std::env::var_os("RPV_STEADY_DUMP").is_some()
     }
     /// Whether the first video may fit the settings to the card (see [`rpv::fit`]): not in a
     /// scripted run, nor when the command line sets the picture or the interpolation.
@@ -131,6 +134,9 @@ fn run_settings(file: rpv::settings::Settings, opts: &Opts) -> rpv::settings::Se
     }
     if let Some(on) = opts.cadence_dedup {
         settings.cadence_dedup = on;
+    }
+    if let Some(on) = opts.steady_oversample {
+        settings.steady_oversample = on;
     }
     if let Some(on) = opts.deinterlace {
         settings.deinterlace = on;
@@ -198,6 +204,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         pacing: None,
         interp: None,
         cadence_dedup: None,
+        steady_oversample: None,
         deinterlace: None,
         fullscreen: false,
         help: false,
@@ -314,6 +321,14 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
                         .ok_or("--cadence-dedup requires auto or off")?,
                 )
             }
+            "--steady-oversample" => {
+                opts.steady_oversample = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(rpv::settings::auto)
+                        .ok_or("--steady-oversample requires auto or off")?,
+                )
+            }
             "--deinterlace" => {
                 opts.deinterlace = Some(
                     args.next()
@@ -420,6 +435,50 @@ impl ProofDump {
     }
 }
 
+struct SteadyDump {
+    dir: std::path::PathBuf,
+    wb_override: Option<f32>,
+    pts_ms: Vec<i64>,
+    dumped_ids: std::collections::HashSet<u64>,
+}
+
+impl SteadyDump {
+    fn from_env() -> Option<Self> {
+        let dir = std::path::PathBuf::from(std::env::var_os("RPV_STEADY_DUMP")?);
+        let _ = std::fs::create_dir_all(&dir);
+        let wb_override = std::env::var("RPV_STEADY_DUMP_WB")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.05, 0.95));
+        let pts_ms = std::env::var("RPV_STEADY_DUMP_PTS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|t| t.trim().parse::<i64>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            dir,
+            wb_override,
+            pts_ms,
+            dumped_ids: std::collections::HashSet::new(),
+        })
+    }
+
+    fn matches_target(&self, a_id: u64, a_ms: i64, raw_w_b: f32) -> bool {
+        if self.dumped_ids.contains(&a_id) {
+            return false;
+        }
+        if self.pts_ms.is_empty() {
+            self.dumped_ids.len() < 8 && (0.20..=0.80).contains(&raw_w_b)
+        } else {
+            self.pts_ms.iter().any(|&t| (a_ms - t).abs() <= 25)
+        }
+    }
+}
+
 struct App {
     opts: Opts,
     #[cfg(unix)]
@@ -454,6 +513,10 @@ struct App {
     selection_clock: rpv::selection::SelectionClock,
     display_sync: rpv::display_sync::DisplaySync,
     display_sync_logged: Option<(bool, u64)>,
+    even_pts: rpv::display_sync::EvenPtsTracker,
+    live_step: rpv::display_sync::LiveStepTracker,
+    last_live_step_id: Option<u64>,
+    steady_oversample_seen: bool,
     /// Target times of the presents when pacing exactly.
     pace: rpv::pacing::PaceClock,
     /// The last frame paced exactly; a change of mode starts both clocks again.
@@ -624,6 +687,8 @@ struct App {
     asked_redraw: bool,
     /// `RPV_PROOF_DUMP`: automated OSD-change + byte-exact parity dump on a held picture.
     proof_dump: Option<ProofDump>,
+    /// `RPV_STEADY_DUMP`: exact paired `Mode::Steady` engine dumps for blind A/B votes.
+    steady_dump: Option<SteadyDump>,
     /// Background GitHub Releases update checker and downloader.
     updater: rpv::update::Updater,
     /// Newly replaced AppImage to spawn only after position, HDR and Vulkan teardown complete.
@@ -3601,6 +3666,10 @@ impl App {
         self.interp.unavailable = None;
         self.selection_clock.reset();
         self.display_sync.reset();
+        self.even_pts.reset();
+        self.live_step.reset();
+        self.last_live_step_id = None;
+        self.steady_oversample_seen = false;
         self.pace.reset();
         self.interp.reset();
         self.reset_deinterlace();
@@ -3819,6 +3888,10 @@ impl App {
         self.interp.unavailable = None;
         self.selection_clock.reset();
         self.display_sync.reset();
+        self.even_pts.reset();
+        self.live_step.reset();
+        self.last_live_step_id = None;
+        self.steady_oversample_seen = false;
         self.pace.reset();
         self.interp.reset();
         self.reset_deinterlace();
@@ -4935,6 +5008,10 @@ impl App {
             self.pace.reset();
             self.selection_clock.reset();
             self.display_sync.reset();
+            self.even_pts.reset();
+            self.live_step.reset();
+            self.last_live_step_id = None;
+            self.steady_oversample_seen = false;
             if let Some(media) = self.playback.as_ref() {
                 media.audio.set_display_sync_speed(1.0);
             }
@@ -5121,12 +5198,21 @@ impl App {
             self.interp.reset();
             self.selection_clock.reset();
             self.display_sync.reset();
+            self.even_pts.reset();
+            self.live_step.reset();
+            self.last_live_step_id = None;
+            self.steady_oversample_seen = false;
             if let Some(media) = self.playback.as_ref() {
                 media.audio.set_display_sync_speed(1.0);
             }
             if self.opts.log_timing.is_some() {
                 eprintln!("rpv: pacing exact={} caps={caps:?}", self.pace_exact);
             }
+        }
+        if let Some(w) = self.window.as_ref()
+            && gpu.needs_wayland_present_fallback()
+        {
+            gpu.ensure_wayland_present(w);
         }
         self.pace_screen = None;
         gpu.still = false;
@@ -5143,150 +5229,200 @@ impl App {
             let held_exact = held || clock <= 0.0;
             // The present's target, the media instant it shows, the audio clock then, the
             // instant whose frame it shows, and the steady instant an in-between picture shows.
-            let (target, position, audio_at, select_at, shown_at) = if let Some(min) = exact {
-                let now = rpv_core::clock::monotonic_ns();
-                let to_ns = |seconds: f64| (seconds * 1e9).round() as i64;
-                let frame = media.current.as_ref().map(|f| {
-                    let pts_ns = to_ns(rpv::playback::seconds(f.pts(), media.time_base));
-                    let next_ns = media.next_pts().map(to_ns);
-                    if self.deint_was_bob
-                        && let Some(nx) = next_ns
-                        && (25_000_000..=100_000_000).contains(&(nx - pts_ns))
-                    {
-                        let mid = pts_ns + (nx - pts_ns) / 2;
-                        if self.deint_second_field {
-                            rpv::pacing::Span {
-                                pts_ns: mid,
-                                next_ns: Some(nx),
+            let (target, position, audio_at, select_at, shown_at, ds_step, steady_window) =
+                if let Some(min) = exact {
+                    let now = rpv_core::clock::monotonic_ns();
+                    let to_ns = |seconds: f64| (seconds * 1e9).round() as i64;
+                    let frame = media.current.as_ref().map(|f| {
+                        let pts_ns = to_ns(rpv::playback::seconds(f.pts(), media.time_base));
+                        let next_ns = media.next_pts().map(to_ns);
+                        if self.deint_was_bob
+                            && let Some(nx) = next_ns
+                            && (25_000_000..=100_000_000).contains(&(nx - pts_ns))
+                        {
+                            let mid = pts_ns + (nx - pts_ns) / 2;
+                            if self.deint_second_field {
+                                rpv::pacing::Span {
+                                    pts_ns: mid,
+                                    next_ns: Some(nx),
+                                }
+                            } else {
+                                rpv::pacing::Span {
+                                    pts_ns,
+                                    next_ns: Some(mid),
+                                }
                             }
                         } else {
-                            rpv::pacing::Span {
-                                pts_ns,
-                                next_ns: Some(mid),
-                            }
+                            rpv::pacing::Span { pts_ns, next_ns }
                         }
+                    });
+                    // Under VRR the screen has no grid: a present misses only when its time has
+                    // passed, not when the one before it landed a little late.
+                    let earliest = if caps.vrr {
+                        now + VRR_LEAD_NS
                     } else {
-                        rpv::pacing::Span { pts_ns, next_ns }
-                    }
-                });
-                // Under VRR the screen has no grid: a present misses only when its time has
-                // passed, not when the one before it landed a little late.
-                let earliest = if caps.vrr {
-                    now + VRR_LEAD_NS
-                } else {
-                    gpu.presentation_target_ns()
-                };
-                self.pace.vrr = caps.vrr;
-                let slot = self
-                    .pace
-                    .next(now, to_ns(clock), earliest, frame, min, held_exact);
-                gpu.aim(slot.target_ns);
-                self.pace_screen = Some(rpv::ui::data::ScreenPace {
-                    hz: 1e9 / slot.step_ns.max(1) as f64,
-                    per_frame: slot.slots,
-                    vrr: caps.vrr,
-                });
-                let position = slot.media_ns as f64 / 1e9;
-                let audio_at = clock
-                    + if held_exact {
-                        0.0
-                    } else {
-                        (slot.target_ns as f64 - now as f64) / 1e9
+                        gpu.presentation_target_ns()
                     };
-                // Frames start on the even grid, their timestamps up to a time-base quantum away:
-                // half a present's spacing keeps each present on its own frame.
-                media.audio.set_display_sync_speed(1.0);
-                let select = position + slot.step_ns as f64 / 2e9;
-                (slot.target_ns, position, audio_at, select, position)
-            } else {
-                let target = gpu.presentation_target_ns();
-                let lead_speed = if self.display_sync.is_locked() {
-                    self.display_sync.current_speed()
+                    self.pace.vrr = caps.vrr;
+                    let slot = self
+                        .pace
+                        .next(now, to_ns(clock), earliest, frame, min, held_exact);
+                    gpu.aim(slot.target_ns);
+                    self.pace_screen = Some(rpv::ui::data::ScreenPace {
+                        hz: 1e9 / slot.step_ns.max(1) as f64,
+                        per_frame: slot.slots,
+                        vrr: caps.vrr,
+                    });
+                    let position = slot.media_ns as f64 / 1e9;
+                    let audio_at = clock
+                        + if held_exact {
+                            0.0
+                        } else {
+                            (slot.target_ns as f64 - now as f64) / 1e9
+                        };
+                    // Frames start on the even grid, their timestamps up to a time-base quantum away:
+                    // half a present's spacing keeps each present on its own frame.
+                    media.audio.set_display_sync_speed(1.0);
+                    let select = position + slot.step_ns as f64 / 2e9;
+                    (
+                        slot.target_ns,
+                        position,
+                        audio_at,
+                        select,
+                        position,
+                        None,
+                        None,
+                    )
                 } else {
-                    self.session.speed
-                };
-                let position = clock
-                    + if held {
-                        0.0
+                    let target = gpu.presentation_target_ns();
+                    let lead_speed = if self.display_sync.is_locked() {
+                        self.display_sync.current_speed()
                     } else {
-                        target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
-                            * lead_speed
+                        self.session.speed
                     };
-                let ds_inputs = rpv::display_sync::DisplaySyncInputs {
-                    interp_mode: self.interp.mode,
-                    pacing_mode: self.settings.pacing,
-                    vrr: caps.vrr,
-                    normal_speed,
-                    paused: self.paused,
-                    stalled: media.stalled(),
-                    trusted_scanout: gpu.scanout_timestamps_trusted(),
-                    source_fps: self
-                        .frame_step_ns
-                        .filter(|&s| s > 0)
-                        .map(|s| 1e9 / s as f64),
-                    refresh_ns: gpu.refresh_period_ns(),
-                };
-                let prev_ds = (self.display_sync.is_locked(), self.display_sync.reanchors());
-                let selection_position = if held || !normal_speed || self.deint_was_bob {
-                    self.selection_clock.reset();
-                    self.display_sync.step(
-                        gpu.present_id + 1,
-                        (position * 1e9).round() as i64,
-                        rpv::display_sync::DisplaySyncInputs {
-                            paused: true,
-                            ..ds_inputs
-                        },
-                    );
-                    media.audio.set_display_sync_speed(1.0);
-                    position
-                } else if let Some((phase_ns, ds_speed)) = self.display_sync.step(
-                    gpu.present_id + 1,
-                    (position * 1e9).round() as i64,
-                    ds_inputs,
-                ) {
-                    self.selection_clock.reset();
-                    media.audio.set_display_sync_speed(ds_speed);
-                    phase_ns as f64 / 1e9
-                } else {
-                    media.audio.set_display_sync_speed(1.0);
-                    let before = self.selection_clock.reanchors();
-                    let phase = self.selection_clock.at(
-                        gpu.present_id + 1,
-                        (position * 1e9).round() as i64,
-                        gpu.refresh_period_ns(),
-                    );
-                    if self.opts.log_timing.is_some() && self.selection_clock.reanchors() != before
-                    {
-                        eprintln!(
-                            "rpv: selection_reanchor seq={} count={}",
+                    let position = clock
+                        + if held {
+                            0.0
+                        } else {
+                            target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
+                                * lead_speed
+                        };
+                    let effective_step_ns = self.live_step.median_step_ns().or(self.frame_step_ns);
+                    let want_oversample = self.settings.interp == rpv::interp::Mode::Steady
+                        && self.settings.steady_oversample;
+                    let anchor_frame_ns = media.current.as_ref().map(|f| {
+                        (rpv::playback::seconds(f.pts(), media.time_base) * 1e9).round() as i64
+                    });
+                    let ds_inputs = rpv::display_sync::DisplaySyncInputs {
+                        interp_mode: self.interp.mode,
+                        pacing_mode: self.settings.pacing,
+                        vrr: caps.vrr,
+                        normal_speed,
+                        paused: self.paused,
+                        stalled: media.stalled(),
+                        trusted_scanout: gpu.scanout_timestamps_trusted(),
+                        source_fps: effective_step_ns.filter(|&s| s > 0).map(|s| 1e9 / s as f64),
+                        refresh_ns: gpu.refresh_period_ns(),
+                    };
+                    let prev_ds = (self.display_sync.is_locked(), self.display_sync.reanchors());
+                    let (selection_position, ds_step, steady_window) =
+                        if held || !normal_speed || self.deint_was_bob {
+                            self.selection_clock.reset();
+                            self.display_sync.step_window(
+                                gpu.present_id + 1,
+                                (position * 1e9).round() as i64,
+                                rpv::display_sync::DisplaySyncInputs {
+                                    paused: true,
+                                    ..ds_inputs
+                                },
+                                anchor_frame_ns,
+                                want_oversample,
+                            );
+                            self.steady_oversample_seen = false;
+                            media.audio.set_display_sync_speed(1.0);
+                            (position, None, None)
+                        } else if let Some(step_res) = self.display_sync.step_window(
                             gpu.present_id + 1,
-                            self.selection_clock.reanchors(),
+                            (position * 1e9).round() as i64,
+                            ds_inputs,
+                            anchor_frame_ns,
+                            want_oversample,
+                        ) {
+                            self.selection_clock.reset();
+                            media.audio.set_display_sync_speed(step_res.speed);
+                            let oversample_cadence = want_oversample
+                                && (step_res.lock.kind == rpv::display_sync::LockKind::Fractional
+                                    || (step_res.lock.ratio - step_res.lock.ratio.round()).abs()
+                                        > 1e-3);
+                            if !oversample_cadence {
+                                self.steady_oversample_seen = false;
+                            }
+                            let step_ns = effective_step_ns.unwrap_or(41_708_333) as f64;
+                            let audio_delay_ns = f64::from(self.session.audio_delay_ms) * 1e6;
+                            let window = oversample_cadence.then_some((
+                                step_res.phase_ns as f64 + audio_delay_ns,
+                                step_res.phase_ns as f64 + audio_delay_ns + step_res.media_step_ns,
+                                step_ns,
+                            ));
+                            (
+                                step_res.phase_ns as f64 / 1e9,
+                                Some((step_res, oversample_cadence, step_ns, audio_delay_ns)),
+                                window,
+                            )
+                        } else {
+                            self.steady_oversample_seen = false;
+                            media.audio.set_display_sync_speed(1.0);
+                            let before = self.selection_clock.reanchors();
+                            let phase = self.selection_clock.at(
+                                gpu.present_id + 1,
+                                (position * 1e9).round() as i64,
+                                gpu.refresh_period_ns(),
+                            );
+                            if self.opts.log_timing.is_some()
+                                && self.selection_clock.reanchors() != before
+                            {
+                                eprintln!(
+                                    "rpv: selection_reanchor seq={} count={}",
+                                    gpu.present_id + 1,
+                                    self.selection_clock.reanchors(),
+                                );
+                            }
+                            (phase as f64 / 1e9, None, None)
+                        };
+                    let cur_ds = (self.display_sync.is_locked(), self.display_sync.reanchors());
+                    if self.opts.log_timing.is_some()
+                        && (cur_ds != prev_ds || self.display_sync_logged != Some(cur_ds))
+                    {
+                        self.display_sync_logged = Some(cur_ds);
+                        let (kind, ratio, speed, refresh_hz) = self
+                            .display_sync
+                            .status()
+                            .map_or((None, 0.0, 1.0, 0.0), |l| {
+                                (Some(l.kind), l.ratio, l.speed, l.refresh_hz)
+                            });
+                        eprintln!(
+                            "rpv: display_sync locked={} kind={kind:?} ratio={ratio:.4} speed={speed:.6} refresh_hz={refresh_hz:.3} reanchors={} oversample={}",
+                            cur_ds.0,
+                            cur_ds.1,
+                            steady_window.is_some()
                         );
                     }
-                    phase as f64 / 1e9
+                    let select_at = selection_position
+                        + if held || self.interp.camera_rife {
+                            0.0
+                        } else {
+                            gpu.refresh_period_ns() as f64 / 2e9 * lead_speed
+                        };
+                    (
+                        target,
+                        position,
+                        position,
+                        select_at,
+                        selection_position,
+                        ds_step,
+                        steady_window,
+                    )
                 };
-                let cur_ds = (self.display_sync.is_locked(), self.display_sync.reanchors());
-                if self.opts.log_timing.is_some()
-                    && (cur_ds != prev_ds || self.display_sync_logged != Some(cur_ds))
-                {
-                    self.display_sync_logged = Some(cur_ds);
-                    let (ratio, speed, refresh_hz) = self
-                        .display_sync
-                        .status()
-                        .map_or((0.0, 1.0, 0.0), |l| (l.ratio, l.speed, l.refresh_hz));
-                    eprintln!(
-                        "rpv: display_sync locked={} ratio={ratio:.2} speed={speed:.6} refresh_hz={refresh_hz:.3} reanchors={}",
-                        cur_ds.0, cur_ds.1
-                    );
-                }
-                let select_at = selection_position
-                    + if held || self.interp.camera_rife {
-                        0.0
-                    } else {
-                        gpu.refresh_period_ns() as f64 / 2e9 * lead_speed
-                    };
-                (target, position, position, select_at, selection_position)
-            };
             let audio_delay_s = f64::from(self.session.audio_delay_ms) / 1000.0;
             let select_at = (select_at + audio_delay_s).max(0.0);
             let shown_at = if self.interp.camera_rife {
@@ -5295,8 +5431,34 @@ impl App {
                 shown_at
             };
             let had_current = media.current.is_some();
-            if let Err(e) = media.advance(select_at) {
+            if let Some((step_res, oversample_cadence, step_ns, audio_delay_ns)) = ds_step {
+                let limit_ns = (step_res.phase_ns as f64
+                    + audio_delay_ns
+                    + if oversample_cadence {
+                        0.001 * step_res.media_step_ns
+                    } else {
+                        0.5 * step_res.media_step_ns
+                    })
+                .max(0.0);
+                if let Err(e) = media.advance_dequantized(limit_ns, step_ns, &mut self.even_pts) {
+                    return self.fail(el, e);
+                }
+            } else if let Err(e) = media.advance(select_at) {
                 return self.fail(el, e);
+            }
+            if let Some(cur) = media.current.as_ref()
+                && self.last_live_step_id != Some(cur.identity())
+            {
+                let cur_pts_ns =
+                    (rpv::playback::seconds(cur.pts(), media.time_base) * 1e9).round() as i64;
+                self.last_live_step_id = Some(cur.identity());
+                self.live_step.observe(cur_pts_ns);
+                let step_ns = self
+                    .live_step
+                    .median_step_ns()
+                    .or(self.frame_step_ns)
+                    .unwrap_or(41_708_333) as f64;
+                self.even_pts.map(cur_pts_ns, step_ns);
             }
             if !had_current && media.current.is_some() && self.preroll {
                 self.preroll_start_id = gpu.present_id + 1;
@@ -5312,6 +5474,10 @@ impl App {
             if let Some(jump) = jump {
                 self.selection_clock.reset();
                 self.display_sync.reset();
+                self.even_pts.reset();
+                self.live_step.reset();
+                self.last_live_step_id = None;
+                self.steady_oversample_seen = false;
                 media.audio.set_display_sync_speed(1.0);
                 self.pace.reset();
                 self.interp.reset();
@@ -5360,7 +5526,7 @@ impl App {
                 rpv::neural_slices::frame_draws(self.frame_step_ns, pace, refresh),
                 rpv::neural_slices::present_interval_ns(self.frame_step_ns, pace, refresh),
             );
-            Some((target, position, audio_at, shown_at, held))
+            Some((target, position, audio_at, shown_at, held, steady_window))
         } else {
             None
         };
@@ -5368,8 +5534,10 @@ impl App {
         let playing = has_current && media_step.as_ref().is_some_and(|s| !s.4);
         let mut media_visible = false;
         let mut stable_position = None;
-        let drawn = if let (Some(media), Some((target, position, audio_at, shown_at, held))) =
-            (self.playback.as_mut(), media_step)
+        let drawn = if let (
+            Some(media),
+            Some((target, position, audio_at, shown_at, held, steady_window)),
+        ) = (self.playback.as_mut(), media_step)
             && (has_current
                 || (media.leading_audio() && self.home.is_none() && self.pending_open.is_none()))
         {
@@ -5731,6 +5899,11 @@ impl App {
                     }
                     let interp = (&self.interp, self.settings.interp);
                     self.stats.display_sync = self.display_sync.status();
+                    self.stats.steady_oversample_active = self.interp.mode
+                        == rpv::interp::Mode::Steady
+                        && self.settings.steady_oversample
+                        && steady_window.is_some()
+                        && self.steady_oversample_seen;
                     fill_stats(&mut self.stats, &mut self.stats_said, interp, gpu);
                     if let Some(profile) = &mut self.interp_profile
                         && self.interp.mode != rpv::interp::Mode::Off
@@ -6507,6 +6680,9 @@ impl App {
                         && self.opts.dump_frame.is_none()
                         && self.proof_dump.is_none();
                     gpu.lock_shift = None;
+                    gpu.steady_mode_active = false;
+                    gpu.steady_next = None;
+                    gpu.steady_mix = None;
                     let overlay = self
                         .overlay
                         .as_deref()
@@ -6582,13 +6758,99 @@ impl App {
                         .map(rpv::interp::NextAhead::Borrowed)
                 };
                 let ab_active = gpu.ab_mode() != gpu::AbMode::Off;
+                let steady_oversample_mode = self.interp.mode == rpv::interp::Mode::Steady
+                    && self.settings.steady_oversample
+                    && !held
+                    && !ab_active
+                    && deint_request_data.is_none();
+                gpu.steady_mode_active = steady_oversample_mode && steady_window.is_some();
+                gpu.steady_next = None;
+                gpu.steady_mix = None;
+                let steady_next_candidate = media
+                    .upcoming()
+                    .next()
+                    .filter(|fb| fb.identity() != source.identity());
+                let mut steady_dump_tag: Option<(u64, i64, i64)> = None;
+                if steady_oversample_mode && let Some(fb) = steady_next_candidate {
+                    let a_ms = (rpv::playback::seconds(source.pts(), media.time_base) * 1e3).round()
+                        as i64;
+                    let b_ns =
+                        (rpv::playback::seconds(fb.pts(), media.time_base) * 1e9).round() as i64;
+                    let b_ms = (b_ns as f64 / 1e6).round() as i64;
+                    let b_shift = self.interp.steady_shift_for_frame(fb.identity(), b_ns);
+                    gpu.steady_next = Some((fb.identity(), b_shift));
+                    if let Some((t0_ns, t1_ns, step_ns)) = steady_window {
+                        let boundary_ns = self.even_pts.peek(b_ns, step_ns);
+                        let raw_w_b =
+                            rpv::display_sync::oversample_weight(t0_ns, t1_ns, boundary_ns);
+                        let dump_hit = self
+                            .steady_dump
+                            .as_ref()
+                            .is_some_and(|sd| sd.matches_target(source.identity(), a_ms, raw_w_b));
+                        let w_b = if dump_hit {
+                            steady_dump_tag = Some((source.identity(), a_ms, b_ms));
+                            self.steady_dump
+                                .as_ref()
+                                .and_then(|sd| sd.wb_override)
+                                .unwrap_or(raw_w_b)
+                        } else {
+                            raw_w_b
+                        };
+                        if w_b > 1e-3 && w_b < 0.999 {
+                            let env_pan =
+                                std::env::var_os("RPV_STEADY_PAN_ALIGN").is_none_or(|v| v != "0");
+                            let (mut pan_align, mut v_eff_px) = (false, [0.0f32; 2]);
+                            if env_pan
+                                && let Some(rep) = self
+                                    .interp
+                                    .steady_pair_info(source.identity(), fb.identity())
+                                && !rep.is_cut
+                                && !rep.is_dup
+                                && rep.confidence() >= 0.70
+                                && rep.follow >= 16
+                            {
+                                let shift_a = self.interp.lock_shift.unwrap_or_default();
+                                let v_eff_src = [
+                                    rep.global_xy[0] + b_shift[0] - shift_a[0],
+                                    rep.global_xy[1] + b_shift[1] - shift_a[1],
+                                ];
+                                let cam_mag = v_eff_src[0].hypot(v_eff_src[1]);
+                                if (0.25..=24.0).contains(&cam_mag) {
+                                    let [disp_w, disp_h] = rpv::display_shape::rotated_dimensions(
+                                        [source.width(), source.height()],
+                                        source.rotation_degrees(),
+                                    );
+                                    let shape = source.display_shape();
+                                    let [_, _, w_out, h_out] = rpv::display_shape::rect(
+                                        [screen.width, screen.height],
+                                        [disp_w, disp_h],
+                                        shape,
+                                    );
+                                    v_eff_px = [
+                                        v_eff_src[0] * w_out.max(1) as f32 / disp_w.max(1) as f32,
+                                        v_eff_src[1] * h_out.max(1) as f32 / disp_h.max(1) as f32,
+                                    ];
+                                    pan_align = true;
+                                }
+                            }
+                            gpu.steady_mix = Some((
+                                fb.identity(),
+                                rpv_image_vk::production::SteadyMix {
+                                    weight_b: w_b,
+                                    v_eff_px,
+                                    pan_align,
+                                },
+                            ));
+                        }
+                    }
+                }
                 gpu.set_next_frame(
                     if deint_request_data.is_some() {
                         None
                     } else {
                         next_ahead.as_ref().map(|n| (n.as_frame(), n.raw()))
                     },
-                    false,
+                    gpu.steady_mode_active,
                 );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
@@ -6684,11 +6946,7 @@ impl App {
                         None
                     } else if let Some(cs) = cr_synth.as_ref() {
                         let fa = find_frame(cs.pair.0);
-                        let fb = if cs.shift.is_some() {
-                            fa
-                        } else {
-                            find_frame(cs.pair.1)
-                        };
+                        let fb = find_frame(cs.pair.1);
                         fa.zip(fb)
                             .or_else(|| {
                                 gpu.camera_rife_has_cached_synth(cs.id).then(|| {
@@ -6712,6 +6970,9 @@ impl App {
                                 picture_id,
                             }
                         });
+                    let steady_next_ref = gpu.steady_mix.and_then(|(b_raw, _)| {
+                        steady_next_candidate.filter(|f| f.identity() == b_raw)
+                    });
                     gpu.draw_video_with_synth_and_deint(
                         frame,
                         synth_ref,
@@ -6719,15 +6980,68 @@ impl App {
                         deint_comb_probe,
                         overlay_slice,
                         self.settings.interp == rpv::interp::Mode::Off,
+                        steady_next_ref,
                     )
                 });
                 presentation_took = presentation_start.elapsed();
+                if result.is_ok() && gpu.steady_mix_used {
+                    self.steady_oversample_seen = true;
+                }
+                if result.is_ok() && self.opts.log_timing.is_some() && gpu.steady_mode_active {
+                    let w_b = gpu.steady_mix.map_or(0.0, |(_, m)| m.weight_b);
+                    let pan = gpu.steady_mix.is_some_and(|(_, m)| m.pan_align);
+                    if gpu.steady_mix.is_some() || self.steady_oversample_seen {
+                        eprintln!(
+                            "rpv: steady_mix seq={} w_b={w_b:.4} used={} pan_align={pan}",
+                            gpu.present_id, gpu.steady_mix_used
+                        );
+                    }
+                }
                 if result.is_ok() && self.home.is_none() {
                     let presented = gpu.accepted_present_id != before_present;
                     media_visible = presented || gpu.holds_presented_picture();
                     if media_visible {
                         stable_position =
                             stable_seek_position(media, presented.then_some(source_pts_us));
+                    }
+                }
+                if result.is_ok()
+                    && gpu.steady_mix_used
+                    && let Some((a_id, a_ms, b_ms)) = steady_dump_tag
+                    && let Some((_, mix)) = gpu.steady_mix
+                    && let Some(sd) = self.steady_dump.as_mut()
+                    && !sd.dumped_ids.contains(&a_id)
+                    && let Ok(Some((bytes, extent))) = gpu.interp_picture()
+                {
+                    let raw_path = sd
+                        .dir
+                        .join(format!("steady_{a_ms}_{}x{}.rgba", extent[0], extent[1]));
+                    if let Err(e) = std::fs::write(&raw_path, &bytes) {
+                        eprintln!("rpv: steady dump write: {e}");
+                    } else {
+                        sd.dumped_ids.insert(a_id);
+                        let csv_path = sd.dir.join("steady_dumps.csv");
+                        let need_hdr = !csv_path.exists();
+                        if let Ok(mut csv) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(csv_path)
+                        {
+                            if need_hdr {
+                                let _ =
+                                    writeln!(csv, "a_ms,b_ms,w,h,w_b,pan_align,v_eff_x,v_eff_y");
+                            }
+                            let _ = writeln!(
+                                csv,
+                                "{a_ms},{b_ms},{},{},{:.4},{},{:.4},{:.4}",
+                                extent[0],
+                                extent[1],
+                                mix.weight_b,
+                                mix.pan_align,
+                                mix.v_eff_px[0],
+                                mix.v_eff_px[1]
+                            );
+                        }
                     }
                 }
                 if result.is_ok()
@@ -6862,6 +7176,17 @@ impl App {
                         rpv::interp::RifeRunMode::Off => {
                             if post_steady_est && let Some(cur) = media.current.as_ref() {
                                 gpu.steady_est_submit(cur, media.upcoming(), media.time_base);
+                                let next_info = media.upcoming().next().and_then(|fb| {
+                                    (fb.identity() != cur.identity()).then(|| {
+                                        let b_ns =
+                                            (rpv::playback::seconds(fb.pts(), media.time_base)
+                                                * 1e9)
+                                                .round()
+                                                as i64;
+                                        (fb, b_ns)
+                                    })
+                                });
+                                gpu.steady_post_finalize(cur, next_info);
                             }
                             gpu.camera_rife_pump_restore();
                         }
@@ -6954,10 +7279,16 @@ impl App {
                 .map(|o| o.words.as_slice());
             if !gpu.output_hdr() && self.opts.dump_frame.is_none() && self.proof_dump.is_none() {
                 gpu.lock_shift = None;
+                gpu.steady_mode_active = false;
+                gpu.steady_next = None;
+                gpu.steady_mix = None;
                 gpu.draw_black_with_overlay(overlay_words)
             } else {
                 let black = self.black.get_or_insert_with(black_frame);
                 gpu.lock_shift = None;
+                gpu.steady_mode_active = false;
+                gpu.steady_next = None;
+                gpu.steady_mix = None;
                 gpu.draw_video(black, overlay_words, false)
             }
         } else if self.playback.is_some() || self.pending_open.is_some() {
@@ -6979,10 +7310,16 @@ impl App {
             }
             if !gpu.output_hdr() && self.opts.dump_frame.is_none() && self.proof_dump.is_none() {
                 gpu.lock_shift = None;
+                gpu.steady_mode_active = false;
+                gpu.steady_next = None;
+                gpu.steady_mix = None;
                 gpu.draw_black_with_overlay(None)
             } else {
                 let black = self.black.get_or_insert_with(black_frame);
                 gpu.lock_shift = None;
+                gpu.steady_mode_active = false;
+                gpu.steady_next = None;
+                gpu.steady_mix = None;
                 gpu.draw_video(black, None, false)
             }
         } else {
@@ -9040,6 +9377,7 @@ Options:
       --interp <off|steady|camera|all>
       --pacing <auto|nearest|exact>
       --cadence-dedup <auto|off>
+      --steady-oversample <auto|off>
       --deinterlace <auto|off>
       --hdr                 Enable HDR test/pipeline mode
       --hdr-output <auto|off>
@@ -9436,6 +9774,10 @@ fn main() -> ExitCode {
         selection_clock: Default::default(),
         display_sync: Default::default(),
         display_sync_logged: None,
+        even_pts: Default::default(),
+        live_step: Default::default(),
+        last_live_step_id: None,
+        steady_oversample_seen: false,
         pace: Default::default(),
         pace_exact: false,
         pace_screen: None,
@@ -9485,6 +9827,7 @@ fn main() -> ExitCode {
         woken: false,
         asked_redraw: false,
         proof_dump: ProofDump::from_env(),
+        steady_dump: SteadyDump::from_env(),
         updater: rpv::update::Updater::new(),
         relaunch_on_exit: None,
         keep_awake: Default::default(),
@@ -10009,6 +10352,29 @@ mod subtitle_clock_tests {
         assert!(run_settings(file.clone(), &args(&["m.mkv"])).cadence_dedup);
         assert!(!run_settings(file, &args(&["--cadence-dedup", "off", "m.mkv"])).cadence_dedup);
         assert!(parse_args_from(["--cadence-dedup", "x"].map(str::to_owned).into_iter()).is_err());
+    }
+    #[test]
+    fn steady_oversample_cli_defaults_auto_and_overrides_file() {
+        let args = |a: &[&str]| parse_args_from(a.iter().map(|s| s.to_string())).unwrap();
+        assert!(
+            run_settings(Default::default(), &args(&["--duration", "1", "m.mkv"]))
+                .steady_oversample
+        );
+        let file = rpv::settings::Settings::parse("steady-oversample=off");
+        assert!(!run_settings(file.clone(), &args(&["m.mkv"])).steady_oversample);
+        assert!(
+            run_settings(
+                file.clone(),
+                &args(&["--steady-oversample", "auto", "m.mkv"])
+            )
+            .steady_oversample
+        );
+        assert!(
+            !run_settings(file, &args(&["--steady-oversample", "off", "m.mkv"])).steady_oversample
+        );
+        assert!(
+            parse_args_from(["--steady-oversample", "x"].map(str::to_owned).into_iter()).is_err()
+        );
     }
     #[test]
     fn deinterlace_cli_defaults_auto_and_overrides_file() {

@@ -13,6 +13,8 @@ const ANIME_SOURCE_DETAIL: usize = 304;
 const ANIME_COMPRESSION: usize = 305;
 /// Camera-lock sampling shift of the scaler (two floats, scaler input pixels), in the same gap.
 const LOCK_SHIFT: usize = 306;
+/// Linear-light `Mode::Steady` temporal oversample parameters: `[weight_b, vx_px, vy_px, flags]`.
+const STEADY_MIX: usize = 292;
 /// The shift the separable scaler's tables were drawn for (host only, never read by a stage).
 const LOCK_TABLES: usize = 308;
 /// Per-16x16-block QP map descriptor in the legacy gap: `[base_word, cols, rows]`.
@@ -285,6 +287,14 @@ pub enum Input<'a> {
     CpuMapped(usize),
     Gpu(SourceViews),
 }
+/// Parameters for linear-light `Mode::Steady` temporal oversample (`modes 28u / 29u`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SteadyMix {
+    pub weight_b: f32,
+    pub v_eff_px: [f32; 2],
+    pub pan_align: bool,
+}
+
 const GUIDED_CONVERSION: usize = 18;
 const DIRECT_ENCODE_2X: usize = 19;
 const DEBLOCK_PASS: usize = 20;
@@ -294,7 +304,10 @@ const GUIDED_CONVERT_ENCODE: usize = 23;
 const POLAR_ENCODE: usize = 24;
 const SCALE_V_ENCODE: usize = 25;
 const TONE_ENCODE: usize = 26;
-const PIPELINE_COUNT: usize = 27;
+// Slot 27 is reserved for `feat/restore2x-anime-v4`.
+const STEADY_MIX_LINEAR: usize = 28;
+const STEADY_MIX_ENCODE: usize = 29;
+const PIPELINE_COUNT: usize = 30;
 const FRAME_SLOTS: usize = 2;
 const PIPELINE_SLOTS: usize = FRAME_SLOTS + 1;
 const NN_HOLD1_MODES: [usize; 4] = [14, 16, DIRECT_ENCODE_2X, NEURAL_CONVERT_SCALE_H];
@@ -375,7 +388,7 @@ fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> b
         0 | 8..=17 | DEBLOCK_PASS | NEURAL_CONVERT_SCALE_H => 0,
         1 => usize::from(polar_scale || horizontal || vertical),
         2 => usize::from(!horizontal || fuse_2x_h),
-        3 | 5 | 6 | 7 => linear_index,
+        3 | 5 | 6 | 7 | STEADY_MIX_LINEAR => linear_index,
         _ => usize::MAX,
     };
     out_index == linear_index
@@ -435,6 +448,9 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
         direct == Some(crate::graph::DirectEncodeKind::Polar), // 24: fused polar direct encode
         direct == Some(crate::graph::DirectEncodeKind::ScaleV), // 25: fused vertical scale encode
         direct == Some(crate::graph::DirectEncodeKind::Tone),  // 26: fused tone encode
+        false,                                                 // 27: reserved (v4 grain guard)
+        false,                                                 // 28: lazy steady mix linear
+        false,                                                 // 29: lazy steady mix encode
     ]
 }
 
@@ -447,6 +463,7 @@ pub struct PreparedShaders {
     /// By mode, then guided conversion (`GUIDED_CONVERSION`) and 2x direct encode (`DIRECT_ENCODE_2X`).
     pipelines: [vk::Pipeline; PIPELINE_COUNT],
     overlay: std::sync::Mutex<vk::Pipeline>,
+    steady_mix: std::sync::Mutex<[vk::Pipeline; 2]>,
 }
 impl PreparedShaders {
     fn empty(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Self {
@@ -457,6 +474,7 @@ impl PreparedShaders {
             layout: vk::PipelineLayout::null(),
             pipelines: [vk::Pipeline::null(); PIPELINE_COUNT],
             overlay: std::sync::Mutex::new(vk::Pipeline::null()),
+            steady_mix: std::sync::Mutex::new([vk::Pipeline::null(); 2]),
         }
     }
     pub fn settings(&self) -> &crate::graph::Settings {
@@ -715,7 +733,66 @@ impl PreparedShaders {
                 return p;
             }
         }
+        if index == STEADY_MIX_LINEAR || index == STEADY_MIX_ENCODE {
+            let p = self.steady_mix.lock().unwrap_or_else(|e| e.into_inner())
+                [index - STEADY_MIX_LINEAR];
+            if p != vk::Pipeline::null() {
+                return p;
+            }
+        }
         self.pipelines[index]
+    }
+    fn ensure_steady_mix(&self) -> Result<()> {
+        let mut guard = self.steady_mix.lock().unwrap_or_else(|e| e.into_inner());
+        if guard[0] != vk::Pipeline::null() && guard[1] != vk::Pipeline::null() {
+            return Ok(());
+        }
+        let lin_bytes = include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-28.spv.z"));
+        let mut lin_words = crate::decompress_spv(lin_bytes.as_slice())?;
+        if linear_fp16_for(&self.settings)
+            && pipeline_targets_linear(&self.settings, STEADY_MIX_LINEAR)
+        {
+            crate::patch_storage_format_rgba16f(&mut lin_words);
+        }
+        let enc_bytes = if self.settings.target.bit_depth <= 8 {
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-encode-steady-8.spv.z"
+            ))
+            .as_slice()
+        } else {
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-encode-steady-16.spv.z"
+            ))
+            .as_slice()
+        };
+        let enc_words = crate::decompress_spv(enc_bytes)?;
+        let built = unsafe {
+            compile_compute_pipelines_cached_cancellable(
+                &*self.owner,
+                &[
+                    ComputePipelineSpec {
+                        layout: self.layout,
+                        words: &lin_words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    },
+                    ComputePipelineSpec {
+                        layout: self.layout,
+                        words: &enc_words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    },
+                ],
+                false,
+                None,
+            )?
+        };
+        *guard = [built[0], built[1]];
+        Ok(())
     }
     fn ensure_overlay(&self) -> Result<()> {
         self.ensure_overlay_cancellable(None)
@@ -759,6 +836,12 @@ impl Drop for PreparedShaders {
             if overlay != vk::Pipeline::null() {
                 d.destroy_pipeline(overlay, None);
             }
+            let steady_mix = *self.steady_mix.get_mut().unwrap_or_else(|e| e.into_inner());
+            for p in steady_mix {
+                if p != vk::Pipeline::null() {
+                    d.destroy_pipeline(p, None);
+                }
+            }
             for p in self.pipelines {
                 d.destroy_pipeline(p, None);
             }
@@ -786,6 +869,8 @@ pub struct Pipeline {
     encode_sets: [vk::DescriptorSet; PIPELINE_SLOTS],
     encode_views: [vk::ImageView; PIPELINE_SLOTS],
     encode_ab_views: [vk::ImageView; PIPELINE_SLOTS],
+    mix_linear_sets: [vk::DescriptorSet; PIPELINE_SLOTS],
+    mix_linear_views: [(vk::ImageView, vk::ImageView); PIPELINE_SLOTS],
     nn_hold1_sets: [[vk::DescriptorSet; 4]; PIPELINE_SLOTS],
     slot: usize,
     params_buffers: [usize; PIPELINE_SLOTS],
@@ -911,6 +996,8 @@ impl Pipeline {
             encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
             encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
             encode_ab_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            mix_linear_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
+            mix_linear_views: [(vk::ImageView::null(), vk::ImageView::null()); PIPELINE_SLOTS],
             nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
             params_buffers: [0; PIPELINE_SLOTS],
@@ -1684,7 +1771,7 @@ impl Pipeline {
     fn create_descriptors(&mut self) -> Result<()> {
         let d = self.owner.device();
         let nn_hold1_count = PIPELINE_SLOTS * 4;
-        let extra = 1 + PIPELINE_SLOTS + nn_hold1_count;
+        let extra = 1 + PIPELINE_SLOTS * 2 + nn_hold1_count;
         let total = (PIPELINE_COUNT * PIPELINE_SLOTS + extra) as u32;
         unsafe {
             let sizes = [
@@ -1716,6 +1803,7 @@ impl Pipeline {
             let mut tail_iter = tail.into_iter();
             self.sliced_set = tail_iter.next().unwrap();
             self.encode_sets = std::array::from_fn(|_| tail_iter.next().unwrap());
+            self.mix_linear_sets = std::array::from_fn(|_| tail_iter.next().unwrap());
             self.nn_hold1_sets =
                 std::array::from_fn(|_| std::array::from_fn(|_| tail_iter.next().unwrap()));
         }
@@ -2225,6 +2313,17 @@ impl Pipeline {
             self.write_set(4, self.encode_sets[slot], source, upload_buf, params_buf);
             self.encode_views[slot] = self.images[self.plan.bindings(4).0].view;
             self.encode_ab_views[slot] = vk::ImageView::null();
+            self.write_set(
+                STEADY_MIX_LINEAR,
+                self.mix_linear_sets[slot],
+                source,
+                upload_buf,
+                params_buf,
+            );
+            self.mix_linear_views[slot] = (
+                self.images[self.plan.linear_index].view,
+                vk::ImageView::null(),
+            );
             if self.plan.neural() {
                 for (k, &mode) in NN_HOLD1_MODES.iter().enumerate() {
                     if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
@@ -3285,7 +3384,7 @@ impl Pipeline {
             return Ok(moved);
         }
         for (i, &word) in words.iter().enumerate() {
-            if self.params[LOCK_TABLES + i] == word {
+            if scaler[i] == output[i] || self.params[LOCK_TABLES + i] == word {
                 continue;
             }
             let shift_px = f64::from(f32::from_bits(word));
@@ -3418,6 +3517,164 @@ impl Pipeline {
             self.stage_with(
                 cb,
                 4,
+                self.encode_sets[self.slot],
+                self.plan.settings.canvas,
+            );
+            compute_to_external(self.owner.device(), cb);
+        }
+        Ok(())
+    }
+    fn encode_steady_mix_words(mix: SteadyMix) -> Result<([u32; 2], [u32; 2])> {
+        if !mix.weight_b.is_finite() || !mix.v_eff_px.iter().all(|v| v.is_finite()) {
+            return Err(Error::Invalid("steady mix params"));
+        }
+        let w_lo = [
+            mix.weight_b.clamp(0.0, 1.0).to_bits(),
+            (mix.v_eff_px[0] + 0.0).to_bits(),
+        ];
+        let w_hi = [(mix.v_eff_px[1] + 0.0).to_bits(), u32::from(mix.pan_align)];
+        Ok((w_lo, w_hi))
+    }
+    unsafe fn record_steady_mix_params(
+        &mut self,
+        cb: vk::CommandBuffer,
+        mix: SteadyMix,
+    ) -> Result<()> {
+        let (w_lo, w_hi) = Self::encode_steady_mix_words(mix)?;
+        if !(self.params[STEADY_MIX..STEADY_MIX + 2] == w_lo
+            && self.slot_params_shadow[self.slot].get(STEADY_MIX..STEADY_MIX + 2) == Some(&w_lo))
+        {
+            unsafe { self.record_words(cb, STEADY_MIX, w_lo)? };
+        }
+        if !(self.params[STEADY_MIX + 2..STEADY_MIX + 4] == w_hi
+            && self.slot_params_shadow[self.slot].get(STEADY_MIX + 2..STEADY_MIX + 4)
+                == Some(&w_hi))
+        {
+            unsafe { self.record_words(cb, STEADY_MIX + 2, w_hi)? };
+        }
+        Ok(())
+    }
+    /// Blends cached linear canvases `view_a` (binding 4) and `view_b` (binding 1) into this
+    /// pipeline's own linear target (`mode 28u`) so OSD/subtitles can draw on top before encode.
+    /// # Safety
+    /// Both views must be in `GENERAL` layout and stay valid until submission completes.
+    pub unsafe fn record_linear_mix(
+        &mut self,
+        cb: vk::CommandBuffer,
+        view_a: vk::ImageView,
+        view_b: vk::ImageView,
+        mix: SteadyMix,
+    ) -> Result<()> {
+        self.owner.check()?;
+        self.shaders.ensure_steady_mix()?;
+        unsafe { self.record_steady_mix_params(cb, mix)? };
+        let info_a = vk::DescriptorImageInfo::default()
+            .image_view(view_a)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let info_b = vk::DescriptorImageInfo::default()
+            .image_view(view_b)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let mut writes = [vk::WriteDescriptorSet::default(); 2];
+        let mut n = 0usize;
+        if self.mix_linear_views[self.slot].0 != view_a {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.mix_linear_sets[self.slot])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_a));
+            n += 1;
+            self.mix_linear_views[self.slot].0 = view_a;
+        }
+        if self.mix_linear_views[self.slot].1 != view_b {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.mix_linear_sets[self.slot])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_b));
+            n += 1;
+            self.mix_linear_views[self.slot].1 = view_b;
+        }
+        if n > 0 {
+            unsafe {
+                self.owner
+                    .device()
+                    .update_descriptor_sets(&writes[..n], &[])
+            };
+        }
+        unsafe {
+            image_barrier(
+                self.owner.device(),
+                cb,
+                self.linear().0,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+            );
+            self.stage_with(
+                cb,
+                STEADY_MIX_LINEAR as u32,
+                self.mix_linear_sets[self.slot],
+                self.plan.settings.canvas,
+            );
+            compute_to_external(self.owner.device(), cb);
+        }
+        Ok(())
+    }
+    /// Blends cached linear canvases `view_a` (binding 4) and `view_b` (binding 1) directly into
+    /// the encoded swapchain-ready output (`mode 29u`), fusing blend + transfer + dither.
+    /// # Safety
+    /// Both views must be in `GENERAL` layout and stay valid until submission completes.
+    pub unsafe fn record_encode_mix(
+        &mut self,
+        cb: vk::CommandBuffer,
+        view_a: vk::ImageView,
+        view_b: vk::ImageView,
+        mix: SteadyMix,
+    ) -> Result<()> {
+        self.owner.check()?;
+        self.shaders.ensure_steady_mix()?;
+        unsafe { self.record_steady_mix_params(cb, mix)? };
+        let info_a = vk::DescriptorImageInfo::default()
+            .image_view(view_a)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let info_b = vk::DescriptorImageInfo::default()
+            .image_view(view_b)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let mut writes = [vk::WriteDescriptorSet::default(); 2];
+        let mut n = 0usize;
+        if self.encode_views[self.slot] != view_a {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_a));
+            n += 1;
+            self.encode_views[self.slot] = view_a;
+        }
+        if self.encode_ab_views[self.slot] != view_b {
+            writes[n] = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info_b));
+            n += 1;
+            self.encode_ab_views[self.slot] = view_b;
+        }
+        if n > 0 {
+            unsafe {
+                self.owner
+                    .device()
+                    .update_descriptor_sets(&writes[..n], &[])
+            };
+        }
+        unsafe {
+            self.encoded_barrier(cb);
+            self.stage_with(
+                cb,
+                STEADY_MIX_ENCODE as u32,
                 self.encode_sets[self.slot],
                 self.plan.settings.canvas,
             );
@@ -4665,6 +4922,8 @@ mod tests {
             encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
             encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
             encode_ab_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            mix_linear_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
+            mix_linear_views: [(vk::ImageView::null(), vk::ImageView::null()); PIPELINE_SLOTS],
             nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
             params_buffers: [0; PIPELINE_SLOTS],
@@ -6344,5 +6603,49 @@ mod tests {
             compile_compute_pipelines_cached_cancellable(&owner, &[], false, Some(&stop))
         };
         assert!(empty_res.unwrap().is_empty());
+    }
+
+    #[test]
+    fn steady_mix_params_and_plan_binding_are_valid() {
+        let (_, p) = fixture();
+        let mut s = p.plan.settings.clone();
+        let r = required_passes(&s);
+        assert!(!r[27], "slot 27 stays reserved for restore2x-anime-v4");
+        s.canvas = [1280, 720];
+        let plan = Plan::new(s, 0).unwrap();
+        assert_eq!(
+            plan.bindings(STEADY_MIX_LINEAR),
+            (plan.linear_index, plan.linear_index)
+        );
+
+        // Verify encode_steady_mix_words encodes words 292..296 and rejects NaN.
+        let mix = SteadyMix {
+            weight_b: 0.5,
+            v_eff_px: [4.0, -0.0],
+            pan_align: true,
+        };
+        let (w_lo, w_hi) = Pipeline::encode_steady_mix_words(mix).unwrap();
+        assert_eq!(f32::from_bits(w_lo[0]), 0.5);
+        assert_eq!(f32::from_bits(w_lo[1]), 4.0);
+        assert_eq!(f32::from_bits(w_hi[0]), 0.0);
+        assert_eq!(w_hi[0], 0, "-0.0 normalized to +0.0");
+        assert_eq!(w_hi[1], 1);
+
+        let bad = SteadyMix {
+            weight_b: f32::NAN,
+            v_eff_px: [0.0, 0.0],
+            pan_align: false,
+        };
+        assert!(Pipeline::encode_steady_mix_words(bad).is_err());
+
+        // Verify weight clamping and pan_align = false encoding.
+        let clamped = SteadyMix {
+            weight_b: 1.5,
+            v_eff_px: [-2.0, 3.0],
+            pan_align: false,
+        };
+        let (c_lo, c_hi) = Pipeline::encode_steady_mix_words(clamped).unwrap();
+        assert_eq!(f32::from_bits(c_lo[0]), 1.0);
+        assert_eq!(c_hi[1], 0);
     }
 }

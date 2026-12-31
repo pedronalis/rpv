@@ -1072,7 +1072,7 @@ impl ConsumerRateStage {
                 ConsumerMode::Bypassed => {
                     (total_out + self.radius + 16).min(CONSUMER_SCRATCH_FRAMES)
                 }
-                ConsumerMode::Engaging { .. } => {
+                ConsumerMode::Engaging { .. } | ConsumerMode::Disengaging { .. } => {
                     let deficit = total_out.saturating_sub(self.out_len);
                     let raw_needed = if deficit == 0 {
                         0
@@ -1084,9 +1084,7 @@ impl ConsumerRateStage {
                     let max_by_raw = CONSUMER_RING_FRAMES.saturating_sub(self.raw_len);
                     raw_needed.min(room).min(max_by_raw)
                 }
-                ConsumerMode::Active
-                | ConsumerMode::Disengaging { .. }
-                | ConsumerMode::UnityHold => {
+                ConsumerMode::Active | ConsumerMode::UnityHold => {
                     let deficit = total_out.saturating_sub(self.out_len);
                     let raw_needed = if deficit == 0 {
                         0
@@ -1095,9 +1093,23 @@ impl ConsumerRateStage {
                             .min(CONSUMER_SCRATCH_FRAMES)
                     };
                     let room = CONSUMER_RING_FRAMES.saturating_sub(self.out_len + 64);
-                    raw_needed.min(room)
+                    if self.mode == ConsumerMode::UnityHold && target_nominal {
+                        raw_needed
+                            .min(room)
+                            .min(CONSUMER_RING_FRAMES.saturating_sub(self.raw_len))
+                    } else {
+                        raw_needed.min(room)
+                    }
                 }
-                ConsumerMode::RawDelay => total_out.min(CONSUMER_RING_FRAMES - self.raw_len),
+                ConsumerMode::RawDelay => {
+                    if target_nominal {
+                        total_out
+                            .saturating_sub(self.raw_len)
+                            .min(CONSUMER_SCRATCH_FRAMES)
+                    } else {
+                        total_out.min(CONSUMER_RING_FRAMES.saturating_sub(self.raw_len))
+                    }
+                }
             };
             self.in_scratch.clear();
             self.in_scratch.resize(need_in * ch, 0.0);
@@ -1183,7 +1195,7 @@ impl ConsumerRateStage {
                 }
             } else if matches!(
                 self.mode,
-                ConsumerMode::Active | ConsumerMode::Engaging { .. }
+                ConsumerMode::Active | ConsumerMode::Engaging { .. } | ConsumerMode::UnityHold
             ) {
                 self.speed = 1.0;
                 let _ = self.resampler.set_rate_scale(1.0);
@@ -1193,7 +1205,10 @@ impl ConsumerRateStage {
                 };
             }
             if pulled_frames > 0 {
-                if matches!(self.mode, ConsumerMode::Engaging { .. }) {
+                if matches!(
+                    self.mode,
+                    ConsumerMode::Engaging { .. } | ConsumerMode::Disengaging { .. }
+                ) {
                     self.raw_push_scratch(start_played);
                 }
                 let raw = std::mem::take(&mut self.in_scratch);
@@ -1236,46 +1251,104 @@ impl ConsumerRateStage {
                 }
                 ConsumerMode::UnityHold => {
                     eff_speed = 1.0;
-                    let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
-                    (wp, wet_slice)
+                    if let Some(wp) = self.out_pop(wet_slice) {
+                        (wp, wet_slice)
+                    } else if let Some(dp) = self.raw_pop(dry_slice) {
+                        if target_nominal && self.raw_len == 0 {
+                            self.mode = ConsumerMode::Bypassed;
+                        } else {
+                            self.mode = ConsumerMode::RawDelay;
+                        }
+                        (dp, dry_slice)
+                    } else {
+                        if target_nominal {
+                            self.mode = ConsumerMode::Bypassed;
+                        }
+                        wet_slice.fill(0.0);
+                        (last_pos, wet_slice)
+                    }
                 }
                 ConsumerMode::Disengaging { done, total } => {
-                    let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
-                    // Blend smoothly toward `raw_ring` only when aligned raw samples are available;
-                    // otherwise hold at unity rate (`scale = 1.0`) in `UnityHold` with zero gap.
-                    let has_raw = self.raw_len > 0;
-                    if has_raw {
-                        let _ = self.raw_pop(dry_slice);
-                        let mix = ((done + 1) as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                        for c in 0..dry_slice.len() {
-                            wet_slice[c] = wet_slice[c] * (1.0 - mix) + dry_slice[c] * mix;
+                    let out_p = (self.out_len > 0).then(|| self.out_pos_ring[self.out_head]);
+                    let raw_p = (self.raw_len > 0).then(|| self.raw_pos_ring[self.raw_head]);
+                    match (out_p, raw_p) {
+                        (Some(op), Some(rp)) if op + 0.5 < rp => {
+                            let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                            (wp, wet_slice)
                         }
-                    }
-                    if done + 1 >= total {
-                        if has_raw && self.raw_len > 0 {
+                        (Some(op), Some(_)) => {
+                            while self.raw_len > 0 && self.raw_pos_ring[self.raw_head] + 0.5 < op {
+                                let _ = self.raw_pop(dry_slice);
+                            }
+                            let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                            if self.raw_len > 0 {
+                                let _ = self.raw_pop(dry_slice);
+                                let mix = ((done + 1) as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                                for c in 0..dry_slice.len() {
+                                    wet_slice[c] = wet_slice[c] * (1.0 - mix) + dry_slice[c] * mix;
+                                }
+                                if done + 1 >= total {
+                                    self.mode = ConsumerMode::RawDelay;
+                                    self.out_head = 0;
+                                    self.out_len = 0;
+                                    self.resampler.reset();
+                                    eff_speed = 1.0;
+                                } else {
+                                    self.mode = ConsumerMode::Disengaging {
+                                        done: done + 1,
+                                        total,
+                                    };
+                                }
+                            }
+                            (wp, wet_slice)
+                        }
+                        (Some(_), None) => {
+                            let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                            (wp, wet_slice)
+                        }
+                        (None, Some(_)) => {
+                            let dp = self.raw_pop(dry_slice).unwrap_or(last_pos);
                             self.mode = ConsumerMode::RawDelay;
                             self.out_head = 0;
                             self.out_len = 0;
+                            self.resampler.reset();
                             eff_speed = 1.0;
-                        } else {
-                            self.mode = ConsumerMode::UnityHold;
-                            eff_speed = 1.0;
+                            (dp, dry_slice)
                         }
-                    } else {
-                        self.mode = ConsumerMode::Disengaging {
-                            done: done + 1,
-                            total,
-                        };
+                        (None, None) => {
+                            if target_nominal {
+                                self.mode = ConsumerMode::Bypassed;
+                                self.raw_head = 0;
+                                self.out_head = 0;
+                                self.out_len = 0;
+                                self.resampler.reset();
+                            }
+                            wet_slice.fill(0.0);
+                            (last_pos, wet_slice)
+                        }
                     }
-                    (wp, wet_slice)
                 }
                 ConsumerMode::RawDelay => {
                     eff_speed = 1.0;
                     if let Some(dp) = self.raw_pop(dry_slice) {
+                        if target_nominal && self.raw_len == 0 {
+                            self.mode = ConsumerMode::Bypassed;
+                            self.raw_head = 0;
+                            self.out_head = 0;
+                            self.out_len = 0;
+                        }
                         (dp, dry_slice)
-                    } else {
-                        let wp = self.out_pop(wet_slice).unwrap_or(last_pos);
+                    } else if let Some(wp) = self.out_pop(wet_slice) {
                         (wp, wet_slice)
+                    } else {
+                        if target_nominal {
+                            self.mode = ConsumerMode::Bypassed;
+                            self.raw_head = 0;
+                            self.out_head = 0;
+                            self.out_len = 0;
+                        }
+                        dry_slice.fill(0.0);
+                        (last_pos, dry_slice)
                     }
                 }
                 ConsumerMode::Bypassed => {
@@ -1303,10 +1376,17 @@ impl ConsumerRateStage {
         // Lock #2: publish exact emitted input position & anchor matching `fill()`'s convention.
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         if s.generation == generation {
-            s.display_sync_active = true;
-            s.display_sync_played = last_pos;
-            s.display_sync_delay_s = delay_s;
-            s.display_sync_speed = eff_speed;
+            if self.mode == ConsumerMode::Bypassed && target_nominal {
+                s.display_sync_active = false;
+                s.display_sync_played = 0.0;
+                s.display_sync_delay_s = 0.0;
+                s.display_sync_speed = 1.0;
+            } else {
+                s.display_sync_active = true;
+                s.display_sync_played = last_pos;
+                s.display_sync_delay_s = delay_s;
+                s.display_sync_speed = eff_speed;
+            }
             s.at_anchor = s.start + (start_pos / f64::from(self.rate.max(1))) * s.speed;
             s.anchor = Instant::now();
         }
@@ -3270,7 +3350,12 @@ fn clock_locked_state(s: &State, simulated: bool) -> f64 {
                 s.display_sync_played,
             )
         } else {
-            (s.speed, s.latency, s.played as f64)
+            let lat = if s.latency_filtered > 0.0 {
+                s.latency_filtered
+            } else {
+                s.latency
+            };
+            (s.speed, lat, s.played as f64)
         };
         let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - lat) * eff_speed;
         if !s.has_output || (s.eof && s.samples.is_empty()) {
@@ -4064,8 +4149,11 @@ mod display_sync_audio_tests {
             "click detected at frame {max_idx}: max |ds| = {max_step}"
         );
         assert!(
-            matches!(stage.mode, ConsumerMode::UnityHold | ConsumerMode::RawDelay),
-            "expected clean unity hold or raw delay after disengage, got {:?}",
+            matches!(
+                stage.mode,
+                ConsumerMode::UnityHold | ConsumerMode::RawDelay | ConsumerMode::Bypassed
+            ),
+            "expected clean unity hold, raw delay, or bypassed after disengage, got {:?}",
             stage.mode
         );
     }
@@ -4188,6 +4276,64 @@ mod display_sync_audio_tests {
         assert!(
             max_err_ms <= 1.0,
             "1h closed-loop A/V drift {max_err_ms:.4} ms exceeds 1 ms"
+        );
+    }
+
+    #[test]
+    fn display_sync_disengage_reaches_bypassed_without_click_or_clock_jump() {
+        let rate = 48_000u32;
+        let ch = 2usize;
+        let block = 480usize;
+        let audio = Audio::new(true);
+        audio.control().reset(0.0);
+        let mut stage = ConsumerRateStage::new(rate, ch as u16).expect("consumer rate stage");
+        let mut buf = vec![0.0f32; block * ch];
+        let mut next_pts = 0i64;
+        let mut phase = 0.0f64;
+        let omega = 2.0 * std::f64::consts::PI * 440.0 / f64::from(rate);
+        let max_step = (omega * 0.5 * 1.35) as f32;
+        let mut refill = |s: &mut State| {
+            while s.samples.len() / ch < rate as usize {
+                let mut chunk = Vec::with_capacity(block * ch);
+                for _ in 0..block {
+                    let v = (phase.sin() * 0.5) as f32;
+                    phase += omega;
+                    for _ in 0..ch {
+                        chunk.push(v);
+                    }
+                }
+                push(s, next_pts, &chunk, ch);
+                next_pts += block as i64;
+            }
+        };
+        let mut prev_l: Option<f32> = None;
+        let mut worst_jump = 0.0f32;
+        for cb in 0..80 {
+            {
+                let mut s = audio.state.lock().unwrap();
+                refill(&mut s);
+            }
+            let target = if cb < 30 { 1.001 } else { 1.0 };
+            stage.render(&mut buf, &audio.state, target, 0.01);
+            for i in 0..block {
+                let v = buf[i * ch];
+                if let Some(p) = prev_l {
+                    worst_jump = worst_jump.max((v - p).abs());
+                }
+                prev_l = Some(v);
+            }
+        }
+        assert!(
+            stage.is_bypassed(),
+            "expected ConsumerRateStage to reach Bypassed after returning to 1.0, got {:?}",
+            stage.mode
+        );
+        let s = audio.state.lock().unwrap();
+        assert!(!s.display_sync_active);
+        assert_eq!(s.display_sync_speed, 1.0);
+        assert!(
+            worst_jump <= max_step,
+            "click detected on disengage: worst_jump={worst_jump:.5} > max_step={max_step:.5}"
         );
     }
 }

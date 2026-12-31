@@ -37,6 +37,12 @@ fn main() {
             "video-scaled",
         ),
         (
+            "video",
+            naga::ShaderStage::Compute,
+            "steady_blend",
+            "video-steady-blend",
+        ),
+        (
             "deinterlace",
             naga::ShaderStage::Compute,
             "bwdif",

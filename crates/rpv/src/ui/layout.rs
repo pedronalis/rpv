@@ -2680,7 +2680,9 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::HdrOutput => &[Auto, OffFem],
         Key::Hwdec => &[Auto, Never],
-        Key::CadenceDedup | Key::Deinterlace | Key::MeasurePeak => &[Auto, OffMasc],
+        Key::SteadyOversample | Key::CadenceDedup | Key::Deinterlace | Key::MeasurePeak => {
+            &[Auto, OffMasc]
+        }
         Key::SubSize => &[Small, Medium, Large],
         Key::SubPosition => &[Bottom, Top],
         Key::AutoplayNext => &[AutoplayOn, OffMasc],

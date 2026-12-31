@@ -86,16 +86,12 @@ impl VrrWatch {
         std::thread::Builder::new()
             .name("rpv-vrr".into())
             .spawn(move || {
+                let mut hypr_vrr_mode = 0i64;
                 match &backend {
                     Backend::Hyprland(socket) => {
                         let option = query_hypr(socket, b"getoption misc:vrr");
-                        wanted_vrr.store(
-                            option
-                                .as_deref()
-                                .and_then(vrr_option)
-                                .is_some_and(|v| v != 0),
-                            Ordering::Relaxed,
-                        );
+                        hypr_vrr_mode = option.as_deref().and_then(vrr_option).unwrap_or(0);
+                        wanted_vrr.store(hypr_vrr_mode != 0, Ordering::Relaxed);
                     }
                     Backend::Sway(socket) => {
                         let outputs = query_sway(socket, SWAY_GET_OUTPUTS);
@@ -115,13 +111,24 @@ impl VrrWatch {
                     }
                     let (vrr, new_expects) = match (&backend, wanted.as_deref()) {
                         (Backend::Hyprland(socket), Some(m)) => {
-                            // VRR counts only while the player's window is on the monitor's shown
-                            // workspace: then it is the fullscreen window Hyprland turned VRR on for.
+                            // With `misc:vrr == 2` (fullscreen-only), check that our window on the
+                            // monitor's workspace is actually fullscreen before reporting VRR active.
                             let active = query_hypr(socket, b"monitors").is_some_and(|text| {
                                 monitor_vrr(&text, m) == Some(true)
                                     && query_hypr(socket, b"clients").is_some_and(|clients| {
-                                        let ours = client_workspace(&clients, std::process::id());
-                                        ours.is_some() && ours == monitor_workspace(&text, m)
+                                        let Some(mws) = monitor_workspace(&text, m) else {
+                                            return false;
+                                        };
+                                        let pid = std::process::id();
+                                        let ours = client_workspace(&clients, pid);
+                                        if ours != Some(mws) {
+                                            return false;
+                                        }
+                                        if hypr_vrr_mode == 2 {
+                                            client_fullscreen(&clients, pid, mws)
+                                        } else {
+                                            true
+                                        }
                                     })
                             });
                             (active, None)
@@ -284,6 +291,29 @@ fn client_workspace(text: &str, pid: u32) -> Option<i64> {
                 .parse()
                 .ok()
         })?
+    })
+}
+
+/// True when any window of `pid` on workspace `ws` is fullscreen (`fullscreen != 0`).
+fn client_fullscreen(text: &str, pid: u32, ws: i64) -> bool {
+    let pid_line = format!("pid: {pid}");
+    text.split("\nWindow ").any(|w| {
+        if !w.lines().any(|l| l.trim() == pid_line) {
+            return false;
+        }
+        let on_ws = w
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("workspace: "))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<i64>().ok())
+            == Some(ws);
+        if !on_ws {
+            return false;
+        }
+        w.lines()
+            .find_map(|l| l.trim().strip_prefix("fullscreen: "))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .is_some_and(|v| v != 0)
     })
 }
 

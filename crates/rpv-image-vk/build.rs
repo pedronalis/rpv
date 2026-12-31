@@ -228,7 +228,15 @@ fn main() {
             &shader_source::specialized(&production, 4, 1).replace("FORMAT", format),
             &format!("production-encode-{depth}"),
         );
+        compile(
+            &shader_source::specialized(&production, 29, 1).replace("FORMAT", format),
+            &format!("production-encode-steady-{depth}"),
+        );
     }
+    compile(
+        &shader_source::specialized(&production, 28, 1).replace("FORMAT", "rgba32float"),
+        "production-pass-28",
+    );
     let source = std::fs::read_to_string("src/store.wgsl").unwrap();
     for (name, format) in [("store16", "rgba16float"), ("store32", "rgba32float")] {
         compile(&source.replace("FORMAT", format), name);

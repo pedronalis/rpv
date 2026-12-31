@@ -38,6 +38,7 @@ pub enum Key {
     ClickPause,
     Pacing,
     Interp,
+    SteadyOversample,
     CadenceDedup,
     Deinterlace,
     StillLock,
@@ -48,7 +49,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 32] = [
+    pub const ALL: [Key; 33] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -74,6 +75,7 @@ impl Key {
         Key::ClickPause,
         Key::Pacing,
         Key::Interp,
+        Key::SteadyOversample,
         Key::CadenceDedup,
         Key::Deinterlace,
         Key::StillLock,
@@ -111,6 +113,7 @@ impl Key {
             Key::ClickPause => "click-pause",
             Key::Pacing => "pacing",
             Key::Interp => "interp",
+            Key::SteadyOversample => "steady-oversample",
             Key::CadenceDedup => "cadence-dedup",
             Key::Deinterlace => "deinterlace",
             Key::StillLock => "still-lock",
@@ -216,6 +219,9 @@ pub struct Settings {
     /// In-between pictures (`off`, `steady`, `camera`, `all`); `steady` until Pedro chooses;
     /// the last one chosen is written back.
     pub interp: crate::interp::Mode,
+    /// `auto`: linear-light temporal oversample inside `Mode::Steady` on fixed-rate fractional
+    /// or half-integer locks; config/CLI only.
+    pub steady_oversample: bool,
     /// `auto`: drop the repeated picture of 24 fps material stored at ~29.97 and re-time the
     /// rest; file only, outside the panel.
     pub cadence_dedup: bool,
@@ -261,6 +267,7 @@ impl Default for Settings {
             still_lock: false,
             pacing: crate::pacing::Mode::Auto,
             interp: crate::interp::Mode::Steady,
+            steady_oversample: true,
             cadence_dedup: false,
             deinterlace: true,
             ui_lang: None,
@@ -402,6 +409,9 @@ impl Settings {
                     s.interp =
                         crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
                 }
+                Key::SteadyOversample => {
+                    s.steady_oversample = auto(value).unwrap_or(s.steady_oversample)
+                }
                 Key::CadenceDedup => s.cadence_dedup = auto(value).unwrap_or(s.cadence_dedup),
                 Key::Deinterlace => s.deinterlace = auto(value).unwrap_or(s.deinterlace),
                 Key::UiLang => {
@@ -491,6 +501,12 @@ impl Settings {
             }
             .into(),
             Key::Interp => self.interp.name().into(),
+            Key::SteadyOversample => if self.steady_oversample {
+                "auto"
+            } else {
+                "off"
+            }
+            .into(),
             Key::CadenceDedup => if self.cadence_dedup { "auto" } else { "off" }.into(),
             Key::Deinterlace => if self.deinterlace { "auto" } else { "off" }.into(),
             Key::UiLang => self.ui_lang.map_or("auto", |l| l.code()).into(),
@@ -552,6 +568,7 @@ impl Settings {
             Key::StillLock => off(self.still_lock),
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
+            Key::SteadyOversample => off(self.steady_oversample),
             Key::CadenceDedup => off(self.cadence_dedup),
             Key::Deinterlace => off(self.deinterlace),
             Key::UiLang => self.ui_lang.unwrap_or_else(crate::ui::UiLang::from_env) as usize,
@@ -618,6 +635,7 @@ impl Settings {
                 self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
             }
             Key::Interp => self.interp = INTERP[index],
+            Key::SteadyOversample => self.steady_oversample = on,
             Key::CadenceDedup => self.cadence_dedup = on,
             Key::Deinterlace => self.deinterlace = on,
             Key::UiLang => self.ui_lang = Some(crate::ui::UiLang::ALL[index]),

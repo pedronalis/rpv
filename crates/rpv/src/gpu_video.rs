@@ -20,6 +20,10 @@ pub(super) struct VideoGpu {
     pipeline: vk::Pipeline,
     /// Draws the picture moved by the camera lock (`video.wgsl`, `scaled`).
     scaled: vk::Pipeline,
+    /// Linear-light temporal oversample blend (`video.wgsl`, `steady_blend`).
+    steady_blend: vk::Pipeline,
+    steady_a: Option<Buffer>,
+    steady_a_id: Option<u64>,
     layout: vk::PipelineLayout,
     descriptor_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
@@ -61,6 +65,8 @@ struct Composition {
     visible: Option<bool>,
     /// The lock shift it was drawn with.
     shift: Option<[f32; 2]>,
+    /// Bit pattern of the oversample blend weight last composited (`0` when unblended).
+    steady_weight: u32,
     /// The picture moved by the camera lock, drawn at the display rectangle before its 1:1 blit
     /// (a blit moves only by whole pixels).
     shifted: Option<Shifted>,
@@ -154,6 +160,7 @@ impl Gpu {
                 format,
                 visible: None,
                 shift: None,
+                steady_weight: 0,
                 shifted: None,
             })
         }
@@ -300,8 +307,10 @@ struct VideoBuildGuard<'a> {
     layout: vk::PipelineLayout,
     shader: vk::ShaderModule,
     scaled_shader: vk::ShaderModule,
+    steady_shader: vk::ShaderModule,
     pipeline: vk::Pipeline,
     scaled: vk::Pipeline,
+    steady_blend: vk::Pipeline,
     pool: vk::DescriptorPool,
 }
 
@@ -316,8 +325,10 @@ impl<'a> VideoBuildGuard<'a> {
             layout: vk::PipelineLayout::null(),
             shader: vk::ShaderModule::null(),
             scaled_shader: vk::ShaderModule::null(),
+            steady_shader: vk::ShaderModule::null(),
             pipeline: vk::Pipeline::null(),
             scaled: vk::Pipeline::null(),
+            steady_blend: vk::Pipeline::null(),
             pool: vk::DescriptorPool::null(),
         }
     }
@@ -341,6 +352,9 @@ impl<'a> VideoBuildGuard<'a> {
             memory: std::mem::replace(&mut self.memory, vk::DeviceMemory::null()),
             pipeline: std::mem::replace(&mut self.pipeline, vk::Pipeline::null()),
             scaled: std::mem::replace(&mut self.scaled, vk::Pipeline::null()),
+            steady_blend: std::mem::replace(&mut self.steady_blend, vk::Pipeline::null()),
+            steady_a: None,
+            steady_a_id: None,
             layout: std::mem::replace(&mut self.layout, vk::PipelineLayout::null()),
             descriptor_layout: std::mem::replace(
                 &mut self.descriptor_layout,
@@ -367,11 +381,17 @@ impl Drop for VideoBuildGuard<'_> {
             if self.scaled_shader != vk::ShaderModule::null() {
                 self.device.destroy_shader_module(self.scaled_shader, None);
             }
+            if self.steady_shader != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.steady_shader, None);
+            }
             if self.pipeline != vk::Pipeline::null() {
                 self.device.destroy_pipeline(self.pipeline, None);
             }
             if self.scaled != vk::Pipeline::null() {
                 self.device.destroy_pipeline(self.scaled, None);
+            }
+            if self.steady_blend != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.steady_blend, None);
             }
             if self.pool != vk::DescriptorPool::null() {
                 self.device.destroy_descriptor_pool(self.pool, None);
@@ -409,7 +429,7 @@ fn create_video_on(
     guard.image = image;
     guard.memory = memory;
     unsafe {
-        let bindings: Vec<_> = (0..5)
+        let bindings: Vec<_> = (0..6)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -442,10 +462,18 @@ fn create_video_on(
             env!("OUT_DIR"),
             "/video-scaled.spv.z"
         )))?;
+        let steady_words = rpv_image_vk::decompress_spv(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/video-steady-blend.spv.z"
+        )))?;
         guard.shader = device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
         guard.scaled_shader = device.create_shader_module(
             &vk::ShaderModuleCreateInfo::default().code(&scaled_words),
+            None,
+        )?;
+        guard.steady_shader = device.create_shader_module(
+            &vk::ShaderModuleCreateInfo::default().code(&steady_words),
             None,
         )?;
         let stage = |module, name| {
@@ -463,6 +491,7 @@ fn create_video_on(
             &[
                 stage(guard.shader, c"main"),
                 stage(guard.scaled_shader, c"scaled"),
+                stage(guard.steady_shader, c"steady_blend"),
             ],
             None,
         );
@@ -473,6 +502,10 @@ fn create_video_on(
         );
         device.destroy_shader_module(
             std::mem::replace(&mut guard.scaled_shader, vk::ShaderModule::null()),
+            None,
+        );
+        device.destroy_shader_module(
+            std::mem::replace(&mut guard.steady_shader, vk::ShaderModule::null()),
             None,
         );
         let pipelines = match result {
@@ -488,10 +521,11 @@ fn create_video_on(
         };
         guard.pipeline = pipelines[0];
         guard.scaled = pipelines[1];
+        guard.steady_blend = pipelines[2];
         let sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 2 * FRAMES_IN_FLIGHT as u32,
+                descriptor_count: 3 * FRAMES_IN_FLIGHT as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -517,10 +551,10 @@ fn create_video_on(
             offset: 0,
             range: out_buf.size,
         }];
-        let writes: [vk::WriteDescriptorSet<'_>; FRAMES_IN_FLIGHT] = std::array::from_fn(|i| {
+        let writes: [vk::WriteDescriptorSet<'_>; FRAMES_IN_FLIGHT * 2] = std::array::from_fn(|i| {
             vk::WriteDescriptorSet::default()
-                .dst_set(sets[i])
-                .dst_binding(3)
+                .dst_set(sets[i % FRAMES_IN_FLIGHT])
+                .dst_binding(if i < FRAMES_IN_FLIGHT { 3 } else { 5 })
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&out_info)
         });
@@ -723,9 +757,11 @@ impl Gpu {
             None,
             overlay,
             allow_gentle_cleanup,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_video_with_synth_and_deint(
         &mut self,
         frame: &Frame,
@@ -734,10 +770,12 @@ impl Gpu {
         comb_probe: Option<Option<&Frame>>,
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
+        steady_next_frame: Option<&Frame>,
     ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
         self.black_drawn = false;
+        self.steady_mix_used = false;
         if self.quality_enabled && frame.rotation_degrees() == 0 {
             self.poll_quality_shader_job();
             let inspected = self
@@ -815,6 +853,7 @@ impl Gpu {
                     overlay,
                     allow_gentle_cleanup,
                     hold,
+                    steady_next_frame,
                 );
                 if drawn.is_err()
                     && let Some(q) = self.quality.as_mut()
@@ -851,8 +890,7 @@ impl Gpu {
         self.prepare_subtitles();
         let cr_synth = match synth {
             Some(SynthDraw::CameraRife(cs, frame_a, frame_b))
-                if (cs.shift.is_some() && self.quality_neural.shared_rife.is_some())
-                    || self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
+                if self.camera_rife_can_synth((frame_a.identity(), frame_b.identity()))
                     || self
                         .quality_neural
                         .camera_rife
@@ -874,17 +912,83 @@ impl Gpu {
         self.prepare_classic_video(frame)?;
         let shape = self.video.as_ref().unwrap().shape;
         let deint_active = cr_synth.is_none() && deint.is_some();
-        let picture = match (cr_synth, deint.as_ref()) {
-            (Some((cs, _, _)), _) => (cs.id, true),
-            (None, Some(req)) => (req.picture_id, matches!(frame, Frame::Gpu(_))),
-            (None, None) => (frame.identity(), matches!(frame, Frame::Gpu(_))),
+        let mut active_video_mix: Option<rpv_image_vk::production::SteadyMix> = None;
+        let mut copy_a_before_convert = false;
+        let mut convert_frame = frame;
+        if let Some((b_raw, mix)) = self.steady_mix
+            && let Some(fb) = steady_next_frame.filter(|f| f.identity() == b_raw)
+            && cr_synth.is_none()
+            && !deint_active
+            && self.video_pts.is_some()
+        {
+            let v = self.video.as_ref().unwrap();
+            let a_id = frame.identity();
+            if v.steady_a_id == Some(a_id) && v.picture.map(|(id, _)| id) == Some(b_raw) {
+                active_video_mix = Some(mix);
+            } else if v.picture.map(|(id, _)| id) == Some(a_id)
+                && fb.width() == frame.width()
+                && fb.height() == frame.height()
+                && fb.rotation_degrees() == frame.rotation_degrees()
+            {
+                if v.steady_a.is_none() {
+                    let size = v.output.size;
+                    self.wait_all_fences()?;
+                    if let Ok(buf) = self.buffer_in(
+                        size,
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    ) {
+                        let v = self.video.as_mut().unwrap();
+                        let info = [vk::DescriptorBufferInfo {
+                            buffer: buf.handle,
+                            offset: 0,
+                            range: buf.size,
+                        }];
+                        let writes: [vk::WriteDescriptorSet<'_>; FRAMES_IN_FLIGHT] =
+                            std::array::from_fn(|i| {
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(v.sets[i])
+                                    .dst_binding(5)
+                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                    .buffer_info(&info)
+                            });
+                        unsafe {
+                            self.device.update_descriptor_sets(&writes, &[]);
+                        }
+                        v.steady_a = Some(buf);
+                    }
+                }
+                if self.video.as_ref().unwrap().steady_a.is_some() {
+                    copy_a_before_convert = true;
+                    convert_frame = fb;
+                    active_video_mix = Some(mix);
+                }
+            }
+        }
+        let picture = if copy_a_before_convert {
+            (
+                convert_frame.identity(),
+                matches!(convert_frame, Frame::Gpu(_)),
+            )
+        } else if active_video_mix.is_some() {
+            self.video.as_ref().unwrap().picture.unwrap()
+        } else {
+            match (cr_synth, deint.as_ref()) {
+                (Some((cs, _, _)), _) => (cs.id, true),
+                (None, Some(req)) => (req.picture_id, matches!(frame, Frame::Gpu(_))),
+                (None, None) => (frame.identity(), matches!(frame, Frame::Gpu(_))),
+            }
         };
-        let upload = needs_upload(
-            self.video.as_ref().unwrap().picture,
-            picture,
-            self.video_pts.is_none(),
-        );
-        let need_shifted = self.lock_shift.is_some()
+        let upload = if active_video_mix.is_some() && !copy_a_before_convert {
+            false
+        } else {
+            needs_upload(
+                self.video.as_ref().unwrap().picture,
+                picture,
+                self.video_pts.is_none(),
+            )
+        };
+        let need_shifted = (self.lock_shift.is_some() || active_video_mix.is_some())
             && self
                 .video
                 .as_ref()
@@ -922,9 +1026,11 @@ impl Gpu {
                 .unwrap()
                 .shifted = shifted;
         }
+        let active_weight_bits = active_video_mix.map_or(0, |m| m.weight_b.to_bits());
         let c = self.video.as_ref().unwrap().composition.as_ref().unwrap();
         let compose = needs_composition(upload, self.overlay_dirty, overlay.is_some(), c.visible)
-            || c.shift != self.lock_shift;
+            || c.shift != self.lock_shift
+            || c.steady_weight != active_weight_bits;
         // Held and unchanged: the screen already shows this picture.
         if hold && !upload && !compose && !self.must_present && !self.paired_engaged() {
             self.still = true;
@@ -932,14 +1038,14 @@ impl Gpu {
             return Ok(vec![]);
         }
         let cpu = if upload && cr_synth.is_none() && !deint_active {
-            match frame {
+            match convert_frame {
                 Frame::Cpu(f_cpu) => Some(rpv::planar::layout_of(f_cpu)?),
                 _ => None,
             }
         } else {
             None
         };
-        if let (Frame::Cpu(f_cpu), Some((u, total))) = (frame, &cpu) {
+        if let (Frame::Cpu(f_cpu), Some((u, total))) = (convert_frame, &cpu) {
             if self
                 .video
                 .as_ref()
@@ -1086,7 +1192,7 @@ impl Gpu {
                 ),
             }
         };
-        let resolved = frame.metadata().resolve_for(depth as u8, height);
+        let resolved = convert_frame.metadata().resolve_for(depth as u8, height);
         let mut color = resolved.metadata.color.value;
         let gbr_param = if cr_synth.is_some() && gbr {
             color.matrix = 1;
@@ -1139,19 +1245,19 @@ impl Gpu {
         if cr_synth.is_none() && (upload || (compose && self.lock_shift.is_some())) {
             let v = self.video.as_mut().unwrap();
             if upload {
-                v.latest = match frame {
+                v.latest = match convert_frame {
                     Frame::Gpu(g) => Some(g.clone()),
                     _ => None,
                 };
             }
-            v.retained[f] = match frame {
+            v.retained[f] = match convert_frame {
                 Frame::Gpu(g) => Some(g.clone()),
                 _ => v.latest.clone(),
             };
             let (views, layout) = if let Some(pd) = prepared_deint.as_ref() {
                 (pd.views, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             } else {
-                match frame {
+                match convert_frame {
                     Frame::Gpu(g) => ([g.luma, g.chroma, g.chroma], vk::ImageLayout::GENERAL),
                     Frame::Cpu(_) => (
                         v.upload.as_ref().unwrap().views,
@@ -1310,6 +1416,37 @@ impl Gpu {
                 if let Some(profile) = &self.profile {
                     profile.mark(&self.device, cb, f, 1);
                 }
+                if copy_a_before_convert && let Some(prev_buf) = v.steady_a.as_ref() {
+                    let copy_region = [vk::BufferCopy::default().size(v.output.size)];
+                    let before_copy = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(
+                            vk::AccessFlags2::SHADER_STORAGE_WRITE
+                                | vk::AccessFlags2::SHADER_STORAGE_READ,
+                        )
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(
+                            vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                        )];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&before_copy),
+                    );
+                    self.device
+                        .cmd_copy_buffer(cb, v.output.handle, prev_buf.handle, &copy_region);
+                    let after_copy = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(
+                            vk::AccessFlags2::SHADER_STORAGE_READ
+                                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        )];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&after_copy),
+                    );
+                }
                 if upload {
                     let before_compute = [vk::MemoryBarrier2::default()
                         .src_stage_mask(
@@ -1455,9 +1592,11 @@ impl Gpu {
                     let [x, y, w, h] =
                         rpv::display_shape::rect([e.width, e.height], [disp_w, disp_h], shape);
                     // The camera lock moves the picture by a fraction of a pixel: drawn at the
-                    // rectangle by the same bilinear filter, then blitted 1:1.
-                    let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
-                        (Some(shift), Some(moved)) => {
+                    // rectangle by the same bilinear filter, then blitted 1:1. Oversample reuses
+                    // the same staging surface to blend `steady_a` (A) and `output` (B) in linear light.
+                    let (source, size, filter) = match (active_video_mix, cached.shifted.as_ref()) {
+                        (Some(mix), Some(moved)) => {
+                            let shift = self.lock_shift.unwrap_or_default();
                             let mut words = params;
                             words[12..16].copy_from_slice(&[
                                 w as u32,
@@ -1465,10 +1604,24 @@ impl Gpu {
                                 (-shift[0]).to_bits(),
                                 (-shift[1]).to_bits(),
                             ]);
-                            self.draw_shifted(cb, v, f, moved, &words);
+                            words[19] = mix.weight_b.to_bits();
+                            self.draw_shifted_with(cb, v, v.steady_blend, f, moved, &words);
                             (moved.image, [w, h], vk::Filter::NEAREST)
                         }
-                        _ => (v.image, [disp_w as i32, disp_h as i32], vk::Filter::LINEAR),
+                        _ => match (self.lock_shift, cached.shifted.as_ref()) {
+                            (Some(shift), Some(moved)) => {
+                                let mut words = params;
+                                words[12..16].copy_from_slice(&[
+                                    w as u32,
+                                    h as u32,
+                                    (-shift[0]).to_bits(),
+                                    (-shift[1]).to_bits(),
+                                ]);
+                                self.draw_shifted_with(cb, v, v.scaled, f, moved, &words);
+                                (moved.image, [w, h], vk::Filter::NEAREST)
+                            }
+                            _ => (v.image, [disp_w as i32, disp_h as i32], vk::Filter::LINEAR),
+                        },
                     };
                     let blit = [vk::ImageBlit::default()
                         .src_subresource(layers)
@@ -1597,7 +1750,7 @@ impl Gpu {
                                     }
                                 }
                             }
-                        } else if let Frame::Gpu(frame) = frame {
+                        } else if let Frame::Gpu(frame) = convert_frame {
                             waits.push(
                                 vk::SemaphoreSubmitInfo::default()
                                     .semaphore(frame.ready.0)
@@ -1641,19 +1794,36 @@ impl Gpu {
         }
         self.overlay_dirty = false;
         self.commit_subtitle_uploads();
-        let c = self.video.as_mut().unwrap().composition.as_mut().unwrap();
+        let used_video_mix = active_video_mix.is_some()
+            && self
+                .video
+                .as_ref()
+                .and_then(|v| v.composition.as_ref())
+                .is_some_and(|c| c.shifted.is_some());
+        self.steady_mix_used = used_video_mix;
+        let v = self.video.as_mut().unwrap();
+        if copy_a_before_convert {
+            v.steady_a_id = Some(frame.identity());
+        }
+        let c = v.composition.as_mut().unwrap();
         c.visible = Some(overlay.is_some());
         c.shift = self.lock_shift;
-        self.video.as_mut().unwrap().picture = Some(picture);
+        c.steady_weight = if used_video_mix {
+            active_weight_bits
+        } else {
+            0
+        };
+        v.picture = Some(picture);
         self.video_pts = Some(pts);
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)
     }
-    /// Records the `scaled` pass into `moved`'s image (TRANSFER_SRC_OPTIMAL afterwards).
-    unsafe fn draw_shifted(
+    /// Records `pipeline` (`scaled` or `steady_blend`) into `moved`'s image (`TRANSFER_SRC_OPTIMAL` afterwards).
+    unsafe fn draw_shifted_with(
         &self,
         cb: vk::CommandBuffer,
         v: &VideoGpu,
+        pipeline: vk::Pipeline,
         slot: usize,
         moved: &Shifted,
         words: &[u32; PARAMS],
@@ -1672,7 +1842,7 @@ impl Gpu {
                     vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
                 )];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&memory));
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.scaled);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2493,6 +2663,11 @@ impl Gpu {
             unsafe {
                 self.device.destroy_pipeline(v.pipeline, None);
                 self.device.destroy_pipeline(v.scaled, None);
+                self.device.destroy_pipeline(v.steady_blend, None);
+                if let Some(b) = v.steady_a {
+                    self.device.destroy_buffer(b.handle, None);
+                    self.device.free_memory(b.memory, None);
+                }
                 self.device.destroy_pipeline_layout(v.layout, None);
                 self.device.destroy_descriptor_pool(v.pool, None);
                 self.device
@@ -2909,6 +3084,7 @@ mod tests {
                 unsafe {
                     device.destroy_pipeline(v.pipeline, None);
                     device.destroy_pipeline(v.scaled, None);
+                    device.destroy_pipeline(v.steady_blend, None);
                     device.destroy_pipeline_layout(v.layout, None);
                     device.destroy_descriptor_pool(v.pool, None);
                     device.destroy_descriptor_set_layout(v.descriptor_layout, None);
