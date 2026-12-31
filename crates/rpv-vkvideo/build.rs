@@ -49,6 +49,21 @@ fn main() {
     println!("cargo:rerun-if-changed=../rpv-image-vk/shader_source.rs");
     println!("cargo:rerun-if-changed=src/grain.wgsl");
     println!("cargo:rerun-if-changed=src/grain-storage.wgsl");
+    println!("cargo:rerun-if-changed=src/camera_est.wgsl");
+    let cam_src = std::fs::read_to_string("src/camera_est.wgsl").unwrap();
+    compile(
+        &cam_src,
+        "camera_est",
+        &[
+            "extract_luma",
+            "est_down",
+            "pair_stats",
+            "est_global",
+            "est_pick",
+            "est_settle",
+            "est_settle_finish",
+        ],
+    );
     let grain_src = std::fs::read_to_string("src/grain.wgsl").unwrap();
     compile(&grain_src, "grain", &["main"]);
     let start_marker = "// --- grain-math-start ---";

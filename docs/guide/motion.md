@@ -11,7 +11,7 @@ Open Settings from the gear icon and check the center **Motion** column (shown i
 | Mode | `rpv.conf` key | How it works |
 |---|---|---|
 | **Off** | `interp=off` | Presents decoded source frames at their original cadence, aligned cleanly to the monitor refresh rate. |
-| **Light** | `interp=steady` | Blends subtle intermediate steps to smooth cadence without warping hand-drawn lines. |
+| **Light** | `interp=steady` | Equalizes camera pans directly in the single scaler without blending frames, and automatically locks playback clock to fixed-rate monitors within ±0.15% when trusted scanout timestamps are available. |
 | **Camera** | `interp=camera` | Tracks global camera pans and moves only what follows the camera across intermediate frames, while drawings keep their own timing. |
 | **Full** | `interp=all` | Runs neural optical-flow interpolation using RIFE 4.26 weights on `rpv`'s own Vulkan compute engine (`rife2x`). |
 
@@ -40,7 +40,7 @@ Abra as Configurações pelo ícone de engrenagem para ajustar a coluna central 
 | Modo | Chave no `rpv.conf` | Como funciona |
 |---|---|---|
 | **Desligada** | `interp=off` | Exibe apenas os quadros originais do vídeo, alinhados à taxa do monitor. |
-| **Leve** | `interp=steady` | Suaviza trocas de ritmo sem deformar traços do desenho. |
+| **Leve** | `interp=steady` | Iguala panorâmicas de câmera direto no escalador único sem misturar quadros, e trava o relógio automaticamente em monitores de taxa fixa (±0,15%) quando há timestamps confiáveis por saída. |
 | **Câmera** | `interp=camera` | Mede o deslocamento global de câmera e move nos quadros intermediários apenas o que acompanha a câmera, deixando o desenho trocar no tempo original. |
 | **Completa** | `interp=all` | Roda interpolação neural usando os pesos do RIFE 4.26 no motor Vulkan próprio do `rpv` (`rife2x`). |
 

@@ -141,6 +141,12 @@ pub(super) struct NeuralState {
     pub(super) camera_rife_size: Option<[u32; 2]>,
     /// Current user interpolation setting (used to retain `shared_rife` across `Câmera ↔ Completa`).
     pub(super) interp_setting: rpv::interp::Mode,
+    /// Lightweight pyramidal camera estimator for `Mode::Steady` and `still-lock` (zero RIFE).
+    pub(super) camera_est: Option<rpv_vkvideo::camera_est::CameraEst>,
+    pub(super) camera_est_failed: bool,
+    pub(super) camera_est_fed_ns: Option<i64>,
+    pub(super) camera_est_dups: std::collections::VecDeque<u64>,
+    pub(super) camera_est_reports: std::collections::VecDeque<rpv::interp::RifeDetection>,
     /// In-flight post-present `RestoreFinalize` slice committed once its fence signals.
     pub(super) pending_restore_finalize: Option<(Restore, Option<i64>)>,
     /// Background cold-cache compiler for `PreparedShaders` so cold opens present via `VideoGpu`.
@@ -336,6 +342,11 @@ impl NeuralState {
             camera_rife_failed: None,
             camera_rife_size: None,
             interp_setting: rpv::interp::Mode::Off,
+            camera_est: None,
+            camera_est_failed: false,
+            camera_est_fed_ns: None,
+            camera_est_dups: std::collections::VecDeque::new(),
+            camera_est_reports: std::collections::VecDeque::new(),
             pending_restore_finalize: None,
             quality_shader_job: None,
             stale_shader_jobs: vec![],
@@ -346,6 +357,10 @@ impl NeuralState {
     pub(super) fn destroy_slices(&mut self, device: &ash::Device, pool: vk::CommandPool) {
         self.camera_rife.destroy(device);
         self.shared_rife = None;
+        self.camera_est = None;
+        self.camera_est_reports.clear();
+        self.camera_est_dups.clear();
+        self.camera_est_fed_ns = None;
         if let Some(slots) = self.slices.take() {
             unsafe {
                 device.free_command_buffers(pool, &slots.cmds);
@@ -2161,23 +2176,6 @@ impl Gpu {
         self.quality_neural.camera_rife_failed
     }
 
-    pub fn take_camera_rife_detections(&mut self) -> Vec<rpv::interp::RifeDetection> {
-        self.quality_neural
-            .camera_rife
-            .completed_detections
-            .drain(..)
-            .map(|r| rpv::interp::RifeDetection {
-                a_id: r.a_id,
-                b_id: r.b_id,
-                a_ns: r.a_ns,
-                b_ns: r.b_ns,
-                global_xy: r.global_xy,
-                is_cut: r.is_cut,
-                is_dup: r.is_dup,
-            })
-            .collect()
-    }
-
     /// Tracks consecutive late pairs for `Completa` beside an active restoration network;
     /// after 3 in a row, releases coexistence so `Completa` falls back to `Câmera` while
     /// keeping restoration running.
@@ -2459,6 +2457,156 @@ impl Gpu {
         }
         let shared = self.quality_neural.shared_rife.as_mut();
         self.quality_neural.camera_rife.reset_state(shared);
+        self.steady_est_reset();
+    }
+
+    /// Resets lightweight `CameraEst` tracking on file change or seek.
+    pub fn steady_est_reset(&mut self) {
+        if let Some(est) = self.quality_neural.camera_est.as_mut() {
+            est.reset();
+        }
+        self.quality_neural.camera_est_fed_ns = None;
+        self.quality_neural.camera_est_dups.clear();
+        self.quality_neural.camera_est_reports.clear();
+    }
+
+    /// Lazily initializes/polls the lightweight `CameraEst` engine used by `Mode::Steady` and
+    /// `still-lock` (zero `SharedRife`, zero `shaderInt8`, zero `.rpvnn`).
+    pub fn steady_est_pre_draw(&mut self, active: bool) {
+        if !active {
+            if self.quality_neural.camera_est.is_some() {
+                self.steady_est_reset();
+                self.quality_neural.camera_est = None;
+            }
+            return;
+        }
+        if self.quality_neural.camera_est_failed {
+            return;
+        }
+        if self.quality_neural.camera_est.is_none() {
+            let Some(ctx) = self.decode_context.clone() else {
+                return;
+            };
+            match rpv_vkvideo::camera_est::CameraEst::new(&ctx) {
+                Ok(est) => self.quality_neural.camera_est = Some(est),
+                Err(e) => {
+                    eprintln!("rpv: camera-est off: {e}");
+                    self.quality_neural.camera_est_failed = true;
+                    return;
+                }
+            }
+        }
+        if let Some(est) = self.quality_neural.camera_est.as_mut() {
+            match est.poll() {
+                Ok(Some(r)) => {
+                    if r.is_dup {
+                        self.quality_neural.camera_est_dups.push_back(r.b_id);
+                        while self.quality_neural.camera_est_dups.len() > 32 {
+                            self.quality_neural.camera_est_dups.pop_front();
+                        }
+                    }
+                    self.quality_neural
+                        .camera_est_reports
+                        .push_back(rpv::interp::RifeDetection {
+                            a_id: r.a_id,
+                            b_id: r.b_id,
+                            a_ns: r.a_ns,
+                            b_ns: r.b_ns,
+                            global_xy: r.global_xy,
+                            is_cut: r.is_cut,
+                            is_dup: r.is_dup,
+                        });
+                    while self.quality_neural.camera_est_reports.len() > 32 {
+                        self.quality_neural.camera_est_reports.pop_front();
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("rpv: camera-est poll failed: {e}");
+                    self.quality_neural.camera_est = None;
+                    self.quality_neural.camera_est_failed = true;
+                }
+            }
+        }
+    }
+
+    pub fn take_steady_est_detections(&mut self) -> Vec<rpv::interp::RifeDetection> {
+        self.quality_neural.camera_est_reports.drain(..).collect()
+    }
+
+    pub fn steady_est_failure(&self) -> Option<rpv::stats::EngineReason> {
+        self.quality_neural
+            .camera_est_failed
+            .then_some(rpv::stats::EngineReason::Failed)
+    }
+
+    /// Submits at most one distinct frame pair `(A, B)` to `CameraEst` without blocking the
+    /// render loop or competing with restoration slices.
+    pub fn steady_est_submit<'a>(
+        &mut self,
+        current: &'a Frame,
+        upcoming: impl Iterator<Item = &'a Frame>,
+        time_base: rpv_core::Rational,
+    ) {
+        if self.quality_neural.camera_est_failed {
+            return;
+        }
+        let Some(est) = self.quality_neural.camera_est.as_mut() else {
+            return;
+        };
+        if est.is_busy() {
+            return;
+        }
+        let to_ns = |f: &Frame| (rpv::playback::seconds(f.pts(), time_base) * 1e9).round() as i64;
+        let frames: Vec<&Frame> = std::iter::once(current).chain(upcoming.take(8)).collect();
+        let fed = self.quality_neural.camera_est_fed_ns;
+        let dups = &self.quality_neural.camera_est_dups;
+        // Skip frames already known to be duplicates so we do not re-prime across 2s/3s runs.
+        let mut prev_distinct: Option<&Frame> = None;
+        let mut chosen: Option<(&Frame, &Frame)> = None;
+        for f in frames {
+            if let Some(a) = prev_distinct {
+                let b_ns = to_ns(f);
+                let is_known_dup = dups.contains(&f.identity());
+                if !is_known_dup && fed.is_none_or(|fns| b_ns > fns) {
+                    chosen = Some((a, f));
+                    break;
+                }
+                if !is_known_dup {
+                    prev_distinct = Some(f);
+                }
+            } else {
+                prev_distinct = Some(f);
+            }
+        }
+        let Some((target_a, target_b)) = chosen else {
+            return;
+        };
+        let (a_ns, b_ns) = (to_ns(target_a), to_ns(target_b));
+        let gpu_ready = |f: &Frame| match f {
+            Frame::Gpu(g) => unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
+                .is_ok_and(|v| v >= g.ready.1),
+            Frame::Cpu(_) => true,
+        };
+        if !gpu_ready(target_a) || !gpu_ready(target_b) {
+            return;
+        }
+        let submitted = match (target_a, target_b) {
+            (Frame::Gpu(ga), Frame::Gpu(gb)) => est.submit_gpu_pair(ga, a_ns, gb, b_ns),
+            (Frame::Cpu(ca), Frame::Cpu(cb)) => {
+                est.submit_cpu_pair(ca, target_a.identity(), a_ns, cb, target_b.identity(), b_ns)
+            }
+            _ => return,
+        };
+        match submitted {
+            Ok(true) => self.quality_neural.camera_est_fed_ns = Some(b_ns),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("rpv: camera-est submit failed: {e}");
+                self.quality_neural.camera_est = None;
+                self.quality_neural.camera_est_failed = true;
+            }
+        }
     }
 
     fn camera_rife_poll_job(&mut self) {
@@ -2494,14 +2642,14 @@ impl Gpu {
     }
 
     /// Pre-draw hook for unified `RIFE-Canvas`: selects the active `RifeRunMode`
-    /// (`Off`, `LockOnly`, `Steady`, `Camera`, `All`), retains `SharedRife` across mode
-    /// switches at the same source size, and polls completed slices.
+    /// (`Off`, `Camera`, `All`), retains `SharedRife` across mode switches at the same source
+    /// size, and polls completed slices. `Mode::Steady` and `still-lock` run on `CameraEst`.
     pub fn camera_rife_pre_draw(
         &mut self,
         setting: rpv::interp::Mode,
         effective: rpv::interp::Mode,
         rife2x: bool,
-        lock_on: bool,
+        _lock_on: bool,
         frame: &Frame,
     ) -> camera_rife::RifeRunMode {
         use camera_rife::RifeRunMode;
@@ -2513,10 +2661,6 @@ impl Gpu {
             RifeRunMode::All
         } else if effective == rpv::interp::Mode::Camera {
             RifeRunMode::Camera
-        } else if effective == rpv::interp::Mode::Steady {
-            RifeRunMode::Steady
-        } else if effective == rpv::interp::Mode::Off && lock_on {
-            RifeRunMode::LockOnly
         } else {
             RifeRunMode::Off
         };
@@ -2661,214 +2805,6 @@ impl Gpu {
             }
         }
         want_mode
-    }
-
-    /// Post-present lookahead for `LockOnly` and `Steady`: runs `PrimeA -> Detect` only (no
-    /// `FinishAnchor`, no `InstantHalf1`), feeding `completed_detections` for `CameraPath`.
-    pub fn camera_rife_submit_detect_only<'a>(
-        &mut self,
-        current: &'a Frame,
-        upcoming: impl Iterator<Item = &'a Frame>,
-        time_base: rpv_core::Rational,
-    ) {
-        let _new_picture = std::mem::take(&mut self.quality_neural.new_picture);
-        let seq = self.present_id;
-        self.poll_slices(seq, "post");
-        if self
-            .quality_neural
-            .slices
-            .as_ref()
-            .is_some_and(|s| s.pending.is_some())
-        {
-            return;
-        }
-        let restoring = self
-            .restore_quality()
-            .and_then(|q| q.slicer.as_ref())
-            .is_some();
-        if restoring && self.quality_neural.camera_rife.engaged {
-            self.start_ahead();
-            if self
-                .restore_quality()
-                .and_then(|q| q.slicer.as_ref())
-                .is_some_and(neural_slices::Scheduler::has_step)
-            {
-                unsafe { self.submit_slice_checked() };
-                return;
-            }
-        }
-        if !self.quality_neural.camera_rife.engaged || !self.camera_rife_ready() {
-            return;
-        }
-        let to_ns = |f: &Frame| (rpv::playback::seconds(f.pts(), time_base) * 1e9).round() as i64;
-        let frames: Vec<&Frame> = std::iter::once(current).chain(upcoming.take(6)).collect();
-        let fed = self.quality_neural.camera_rife.detect_fed_ns;
-        let pair = frames.windows(2).find(|w| {
-            let b_ns = to_ns(w[1]);
-            fed.is_none_or(|f_ns| b_ns > f_ns)
-        });
-        let Some(pair) = pair else {
-            return;
-        };
-        let (target_a, target_b) = (pair[0], pair[1]);
-        let (a_ns, b_ns) = (to_ns(target_a), to_ns(target_b));
-        let need_prime = self.quality_neural.camera_rife.primed_id != Some(target_a.identity());
-        let check_frames: &[&Frame] = if need_prime {
-            &[target_a]
-        } else {
-            &[target_a, target_b]
-        };
-        for f in check_frames {
-            if let Frame::Gpu(g) = f {
-                let done = unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
-                    .is_ok_and(|v| v >= g.ready.1);
-                if !done {
-                    return;
-                }
-            }
-        }
-        let res: Res<Option<(camera_rife::PendingSliceKind, u64)>> = (|| {
-            let (slot, cb, fence) = unsafe { self.slice_begin() }?;
-            let device = self.device.clone();
-            let mem_props = unsafe {
-                self.instance
-                    .get_physical_device_memory_properties(self.pdev)
-            };
-            let mem_type = move |bits: u32, flags: vk::MemoryPropertyFlags| -> Res<u32> {
-                mem_props
-                    .memory_types
-                    .iter()
-                    .enumerate()
-                    .take(mem_props.memory_type_count as usize)
-                    .find(|(i, mt)| (bits & (1 << i)) != 0 && mt.property_flags.contains(flags))
-                    .map(|(i, _)| i as u32)
-                    .ok_or_else(|| "no matching memory type".into())
-            };
-            let mut waits = Vec::new();
-            let (kind, generation) = {
-                let shared = self
-                    .quality_neural
-                    .shared_rife
-                    .as_mut()
-                    .ok_or("missing shared rife")?;
-                let cr = &mut self.quality_neural.camera_rife;
-                let protect = cr.protect_ids();
-                let ep_a = unsafe {
-                    camera_rife::resolve_pair_ep(
-                        &device,
-                        cb,
-                        &mut cr.planar,
-                        protect,
-                        target_a,
-                        mem_type,
-                    )?
-                };
-                if need_prime {
-                    if let Some(g) = &ep_a.gpu {
-                        waits.push(decode_wait(g));
-                        cr.retained_gpu.push(g.clone());
-                    }
-                    shared
-                        .rife
-                        .set_color(ep_a.spec.matrix, ep_a.spec.full_range);
-                    camera_rife::bind_rife_frame_in(
-                        &mut shared.rife,
-                        ep_a.views,
-                        ep_a.layout,
-                        ep_a.spec,
-                        ep_a.is_cpu,
-                    )?;
-                    let (run_gen, steps) = shared.rife.push(true);
-                    let push_end = steps.start + shared.rife.pair_steps().start;
-                    unsafe {
-                        shared
-                            .rife
-                            .record(run_gen, cb, steps.start..push_end, None)?;
-                    }
-                    cr.generation = run_gen;
-                    cr.pair_a = Some(ep_a.clone());
-                    cr.pair_b = None;
-                    cr.pair_a_ns = Some(a_ns);
-                    cr.pair_b_ns = None;
-                    cr.stage = camera_rife::PairStage::Idle;
-                    (
-                        camera_rife::PendingSliceKind::PrimeA { a_id: ep_a.id },
-                        run_gen,
-                    )
-                } else {
-                    let ep_b = unsafe {
-                        camera_rife::resolve_pair_ep(
-                            &device,
-                            cb,
-                            &mut cr.planar,
-                            [Some(ep_a.id), Some(target_b.identity())],
-                            target_b,
-                            mem_type,
-                        )?
-                    };
-                    if let Some(g) = &ep_b.gpu {
-                        waits.push(decode_wait(g));
-                        cr.retained_gpu.push(g.clone());
-                    }
-                    cr.ensure_coarse_buffer(&device, &shared.rife, mem_type)?;
-                    cr.active_coarse_size = shared.rife.coarse_flow_size();
-                    let src_size = self
-                        .quality_neural
-                        .camera_rife_size
-                        .unwrap_or(ep_b.spec.extent);
-                    cr.update_sizes(src_size, shared.rife.internal_size());
-                    shared
-                        .rife
-                        .set_color(ep_b.spec.matrix, ep_b.spec.full_range);
-                    camera_rife::bind_rife_frame_in(
-                        &mut shared.rife,
-                        ep_b.views,
-                        ep_b.layout,
-                        ep_b.spec,
-                        ep_b.is_cpu,
-                    )?;
-                    let (run_gen, _) = shared.rife.push(false);
-                    unsafe {
-                        shared.rife.record_detect(run_gen, cb)?;
-                        cr.record_coarse_copy(&device, cb, &shared.rife)?;
-                    }
-                    cr.generation = run_gen;
-                    cr.pair_a = Some(ep_a.clone());
-                    cr.pair_b = Some(ep_b.clone());
-                    cr.pair_a_ns = Some(a_ns);
-                    cr.pair_b_ns = Some(b_ns);
-                    cr.detect_fed_ns = Some(b_ns);
-                    cr.stage = camera_rife::PairStage::Detecting;
-                    (
-                        camera_rife::PendingSliceKind::Detect {
-                            pair: (ep_a.id, ep_b.id),
-                            bundled_anchor: false,
-                        },
-                        run_gen,
-                    )
-                }
-            };
-            unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::CameraRife)? };
-            Ok(Some((kind, generation)))
-        })();
-        match res {
-            Ok(Some((kind, generation))) => {
-                if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
-                    shared.rife.confirm(generation);
-                }
-                self.quality_neural.camera_rife.pending_slice = Some(kind);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                if let Some(shared) = self.quality_neural.shared_rife.as_mut() {
-                    shared.rife.abandon();
-                }
-                self.quality_neural.camera_rife.planar.invalidate_all();
-                eprintln!("rpv: camera-rife detect-only failed: {e}");
-                self.quality_neural.camera_rife_failed =
-                    Some(rpv::stats::EngineReason::classify(&e.to_string()));
-            }
-        }
     }
 
     /// Post-present arbiter for `Mode::Camera` (`RIFE-Canvas`): Priority 1 is `Restore`,

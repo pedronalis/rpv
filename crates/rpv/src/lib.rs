@@ -5,6 +5,7 @@ pub mod crash_win32;
 pub mod dbus;
 pub mod deinterlace;
 pub mod display_shape;
+pub mod display_sync;
 pub mod ed25519;
 mod ffmpeg;
 pub mod file_picker;
@@ -58,3 +59,5 @@ pub mod dnd;
 pub mod hdr_wayland;
 #[cfg(unix)]
 pub mod hypr_vrr;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub mod wayland_present;

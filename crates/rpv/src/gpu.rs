@@ -266,6 +266,10 @@ pub struct Gpu {
     aim_bias_ns: i64,
     pub mode: &'static str,
     safe_mode: u8,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    wayland_present: Option<rpv::wayland_present::WaylandPresent>,
+    #[cfg(windows)]
+    win32_output_timing: rpv::hdr_win32::OutputTiming,
     driver_id: rpv::crash_win32::DriverId,
     safe_from_env: bool,
 }
@@ -910,8 +914,30 @@ impl Gpu {
             safe_mode,
             driver_id,
             safe_from_env,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            wayland_present: None,
+            #[cfg(windows)]
+            win32_output_timing: Default::default(),
         };
         gpu.recreate(size.width, size.height)?;
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if !matches!(
+            gpu.clock,
+            Clock::PresentTiming {
+                monotonic: true,
+                ..
+            }
+        ) && let (Ok(d), Ok(w)) = (window.display_handle(), window.window_handle())
+            && let (RawDisplayHandle::Wayland(wd), RawWindowHandle::Wayland(ws)) =
+                (d.as_raw(), w.as_raw())
+        {
+            gpu.wayland_present = unsafe {
+                rpv::wayland_present::WaylandPresent::attach(
+                    wd.display.as_ptr(),
+                    ws.surface.as_ptr(),
+                )
+            };
+        }
         gpu.osd = Some(gpu.create_osd()?);
         // Prewarm the bounded mask store before the media clock starts. Failures
         // degrade subtitles, never video playback or the presentation loop.
@@ -1990,6 +2016,37 @@ impl Gpu {
             .then_some(self.refresh_ns)
             .or_else(|| self.observed_refresh.observed_ns())
     }
+    /// True when the active scanout timestamps come from a trusted per-output monotonic clock
+    /// (`VK_EXT_present_timing`, Wayland `wp_presentation` `CLOCK_MONOTONIC`, or DXGI per-output
+    /// `IDXGIOutput::GetFrameStatistics`).
+    pub fn scanout_timestamps_trusted(&self) -> bool {
+        if matches!(
+            self.clock,
+            Clock::PresentTiming {
+                monotonic: true,
+                ..
+            }
+        ) {
+            return true;
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if self.wayland_present.is_some() {
+            return true;
+        }
+        #[cfg(windows)]
+        if self.win32_output_timing.trusted() {
+            return true;
+        }
+        false
+    }
+
+    /// Updates the Windows `HMONITOR` used by the per-output `IDXGIOutput::GetFrameStatistics`
+    /// fallback.
+    #[cfg(windows)]
+    pub fn set_win32_hmonitor(&mut self, hmonitor: isize) {
+        self.win32_output_timing.set_hmonitor(hmonitor);
+    }
+
     /// What the swapchain can do about target times (see [`rpv::pacing::PresentCaps`]).
     pub fn present_caps(&self) -> rpv::pacing::PresentCaps {
         let monotonic = matches!(
@@ -2092,6 +2149,17 @@ impl Gpu {
             info = info.push(&mut timings);
         }
         rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFramePresent);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if !matches!(
+            self.clock,
+            Clock::PresentTiming {
+                monotonic: true,
+                ..
+            }
+        ) && let Some(wp) = self.wayland_present.as_mut()
+        {
+            wp.request_feedback(self.present_id);
+        }
         let submit_ns = rpv_core::clock::monotonic_ns();
         let result = {
             let _lock = self
@@ -2173,29 +2241,96 @@ impl Gpu {
 
     fn collect(&mut self) -> Res<Vec<Row>> {
         rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameCollect);
-        let row = |seq, actual_ns, refresh_ns| Row {
+        let row = |seq, actual_ns, refresh_ns, trusted_scanout| Row {
             seq,
             source_pts_us: -1,
             target_ns: 0,
             actual_ns,
             refresh_ns,
             audio_clock_ns: -1,
+            trusted_scanout,
         };
         let result: Res<Option<Vec<Row>>> = match &mut self.clock {
-            Clock::Cpu => Ok(Some(vec![row(self.present_id, self.cpu_ns(), 0)])),
-            Clock::Wait2(fp) => {
-                let prev = self.present_id - 1;
-                if prev == 0 {
-                    Ok(Some(vec![]))
+            Clock::Cpu => {
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if let Some(wp) = self.wayland_present.as_mut() {
+                    let fb = wp.poll();
+                    if !fb.is_empty() {
+                        let out = fb
+                            .into_iter()
+                            .map(|f| {
+                                if f.refresh_ns > 0 {
+                                    self.refresh_ns = f.refresh_ns;
+                                }
+                                row(f.seq, f.actual_ns, f.refresh_ns, true)
+                            })
+                            .collect();
+                        Ok(Some(out))
+                    } else {
+                        Ok(Some(vec![row(self.present_id, self.cpu_ns(), 0, false)]))
+                    }
                 } else {
-                    let wait = vk::PresentWait2InfoKHR::default()
-                        .present_id(prev)
-                        .timeout(100_000_000);
-                    match unsafe { fp.wait_for_present2(self.sc.handle, &wait) } {
-                        Ok(()) => Ok(Some(vec![row(prev, self.cpu_ns(), 0)])),
-                        Err(vk::Result::TIMEOUT) => Ok(Some(vec![])),
-                        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
-                        Err(e) => Err(e.into()),
+                    Ok(Some(vec![row(self.present_id, self.cpu_ns(), 0, false)]))
+                }
+                #[cfg(windows)]
+                if let Some((_, ns)) = self.win32_output_timing.poll() {
+                    Ok(Some(vec![row(
+                        self.present_id.saturating_sub(1),
+                        ns,
+                        self.refresh_ns,
+                        true,
+                    )]))
+                } else {
+                    Ok(Some(vec![row(self.present_id, self.cpu_ns(), 0, false)]))
+                }
+                #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
+                Ok(Some(vec![row(self.present_id, self.cpu_ns(), 0, false)]))
+            }
+            Clock::Wait2(fp) => {
+                let mut fb_rows: Option<Vec<Row>> = None;
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if let Some(wp) = self.wayland_present.as_mut() {
+                    let fb = wp.poll();
+                    if !fb.is_empty() {
+                        fb_rows = Some(
+                            fb.into_iter()
+                                .map(|f| {
+                                    if f.refresh_ns > 0 {
+                                        self.refresh_ns = f.refresh_ns;
+                                    }
+                                    row(f.seq, f.actual_ns, f.refresh_ns, true)
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                #[cfg(windows)]
+                if fb_rows.is_none()
+                    && let Some((_, ns)) = self.win32_output_timing.poll()
+                {
+                    fb_rows = Some(vec![row(
+                        self.present_id.saturating_sub(1),
+                        ns,
+                        self.refresh_ns,
+                        true,
+                    )]);
+                }
+                if let Some(rows) = fb_rows {
+                    Ok(Some(rows))
+                } else {
+                    let prev = self.present_id - 1;
+                    if prev == 0 {
+                        Ok(Some(vec![]))
+                    } else {
+                        let wait = vk::PresentWait2InfoKHR::default()
+                            .present_id(prev)
+                            .timeout(100_000_000);
+                        match unsafe { fp.wait_for_present2(self.sc.handle, &wait) } {
+                            Ok(()) => Ok(Some(vec![row(prev, self.cpu_ns(), 0, false)])),
+                            Err(vk::Result::TIMEOUT) => Ok(Some(vec![])),
+                            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
+                            Err(e) => Err(e.into()),
+                        }
                     }
                 }
             }
@@ -2338,7 +2473,7 @@ impl Gpu {
                                 find_present_stage_time(stage_buf, t.present_stage_count, *stage)
                             {
                                 // 0: the image never reached the screen.
-                                let monotonic = match raw_time {
+                                let monotonic_ns = match raw_time {
                                     0 => 0,
                                     t => present_time_to_monotonic_ns(
                                         *domain,
@@ -2347,7 +2482,12 @@ impl Gpu {
                                         rpv_core::clock::qpc_frequency(),
                                     ),
                                 };
-                                rows.push(row(t.present_id, monotonic, self.refresh_ns));
+                                rows.push(row(
+                                    t.present_id,
+                                    monotonic_ns,
+                                    self.refresh_ns,
+                                    *monotonic && monotonic_ns > 0,
+                                ));
                             }
                         }
                         Ok(Some(rows))

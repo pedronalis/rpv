@@ -1224,6 +1224,7 @@ mod hevc_validate;
 mod video_session;
 
 mod av1_decoder;
+pub mod camera_est;
 mod grain;
 pub mod pan_detect;
 

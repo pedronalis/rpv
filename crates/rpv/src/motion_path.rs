@@ -523,6 +523,52 @@ impl CameraPath {
         }
         out
     }
+
+    /// Shift for `Mode::Steady` at `pts_ns` (source pixels), preserving the shift of repeated
+    /// drawings (`push_repeat` frames on 2s/3s) instead of snapping to zero.
+    pub fn steady_shift(&self, pts_ns: i64, keep_shake: bool) -> [f32; 2] {
+        self.steady_shift_with(pts_ns, keep_shake, lock_on())
+    }
+
+    pub(crate) fn steady_shift_with(
+        &self,
+        pts_ns: i64,
+        keep_shake: bool,
+        lock_on: bool,
+    ) -> [f32; 2] {
+        if let Some(ia) = self.points.iter().position(|&(p, ..)| p == pts_ns) {
+            let shot = self.points[ia].2;
+            if let Some(&(b_pts, _, b_shot)) = self.points.get(ia + 1)
+                && b_shot == shot
+            {
+                return self.shift(pts_ns, b_pts, pts_ns, keep_shake);
+            }
+            return if lock_on {
+                self.offset(pts_ns)
+            } else {
+                [0.0; 2]
+            };
+        }
+        // Duplicate frame (`kept == false`): map to its canonical preceding distinct picture.
+        if let Some(rep) = self.frames.iter().rfind(|f| f.pts == pts_ns && !f.kept)
+            && let Some(ia) = self
+                .points
+                .iter()
+                .rposition(|&(p, _, shot)| shot == rep.shot && p < pts_ns)
+        {
+            let (a_pts, _, shot) = self.points[ia];
+            if let Some(&(b_pts, _, b_shot)) = self.points.get(ia + 1)
+                && b_shot == shot
+            {
+                return self.shift(a_pts, b_pts, a_pts, keep_shake);
+            }
+        }
+        if lock_on {
+            self.offset(pts_ns)
+        } else {
+            [0.0; 2]
+        }
+    }
 }
 
 #[cfg(test)]
@@ -883,5 +929,53 @@ mod tests {
         path.push(8 * STEP, None);
         // Five pictures: a shot.
         assert!(!path.brief(3 * STEP));
+    }
+
+    #[test]
+    fn steady_shift_preserves_shift_across_2s_and_3s_repeats() {
+        // Inner uneven pan (~12 distinct steps alternating 2.0 / 8.0 px) with 2s and 3s repeats
+        // in the middle of the pan, away from endpoints where the smooth line hugs F0/Fend.
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        let mut k = 1i64;
+        let mut k_2s = 0i64;
+        let mut k_3s = 0i64;
+        for step_idx in 0..12 {
+            let dx = if step_idx % 2 == 0 { 2.0 } else { 8.0 };
+            path.push(k * STEP, Some([dx, 0.0]));
+            if step_idx == 5 {
+                k_2s = k;
+                path.push_repeat((k + 1) * STEP, [0.0, 0.0]);
+                k += 1;
+            } else if step_idx == 7 {
+                k_3s = k;
+                path.push_repeat((k + 1) * STEP, [0.0, 0.0]);
+                path.push_repeat((k + 2) * STEP, [0.0, 0.0]);
+                k += 2;
+            }
+            k += 1;
+        }
+        path.settle((k - 1) * STEP);
+
+        let s_2s = path.steady_shift_with(k_2s * STEP, true, false);
+        let s_2s_dup = path.steady_shift_with((k_2s + 1) * STEP, true, false);
+        assert!(
+            s_2s[0].abs() > 0.1,
+            "expected non-zero uneven-pan shift at 2s frame, got {s_2s:?}"
+        );
+        assert_eq!(
+            s_2s_dup, s_2s,
+            "2s repeat must keep preceding distinct frame's shift instead of snapping to zero"
+        );
+
+        let s_3s = path.steady_shift_with(k_3s * STEP, true, false);
+        let s_3s_dup1 = path.steady_shift_with((k_3s + 1) * STEP, true, false);
+        let s_3s_dup2 = path.steady_shift_with((k_3s + 2) * STEP, true, false);
+        assert!(
+            s_3s[0].abs() > 0.1,
+            "expected non-zero uneven-pan shift at 3s frame, got {s_3s:?}"
+        );
+        assert_eq!(s_3s_dup1, s_3s, "3s repeat 1 must keep preceding shift");
+        assert_eq!(s_3s_dup2, s_3s, "3s repeat 2 must keep preceding shift");
     }
 }
