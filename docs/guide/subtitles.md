@@ -30,7 +30,7 @@ Go to **Settings -> Subtitles -> Style** to open the subtitle style editor. Plai
 - **Copy from this episode's subtitles:** when watching an ASS/SSA file, extracts the episode's primary subtitle typography and colors into an editable custom look.
 - **Font picker:** click **Font** to browse system fonts with smooth scrolling and live **Search** typing (`Esc` clears the search box first before closing).
 - **Formatting controls:** adjust **Weight** (`Regular` / `Bold`), **Italic**, **Size** (`Small` / `Medium` / `Large`), text **Color**, **Outline** thickness and color, **Shadow** (`None` / `Soft` / `Strong`), **Background** (`None` / `Box`), and **Position** (`Bottom` / `Top`).
-- **Apply to styled subtitles (`sub-style-ass`)** applies your look to the dialogue family of ASS/WebVTT tracks. In ASS/SSA, simple captions centered at the top or bottom can also use your font while keeping their colors, borders and alignment. Precisely positioned or animated signs keep their own font. The setting defaults to `Off`.
+- **Apply to styled subtitles (`sub-style-ass`)** applies your look to the dialogue family of ASS/WebVTT tracks. In ASS/SSA, plain edge-band captions, lyrics, notes, and titles also receive the full theme (font, weight, size, color, outline, shadow, and backdrop) while keeping their position and alignment. Positioned, animated, drawn, or karaoke signs keep their original look untouched. The setting defaults to `Off`.
 
 ---
 
@@ -56,4 +56,4 @@ Em **Configurações -> Legenda -> Estilo**, você edita a aparência usada por 
 - **Copiar da legenda do episódio:** em arquivos ASS/SSA, copia fonte, tamanho e cores do estilo principal do episódio para um estilo editável.
 - **Lista de fontes:** clique em **Fonte** para navegar pelas fontes instaladas no sistema com busca ao vivo (`Esc` limpa a busca antes de fechar).
 - **Ajustes visuais:** **Peso** (`Normal` / `Negrito`), **Itálico**, **Tamanho** (`Pequeno` / `Médio` / `Grande`), **Cor**, **Contorno** (espessura e cor), **Sombra** (`Nenhuma` / `Suave` / `Forte`), **Fundo** (`Nenhum` / `Caixa`) e **Posição** (`Embaixo` / `Em cima`).
-- **Aplicar em legendas estilizadas (`sub-style-ass`)** aplica o estilo escolhido às falas e suas variantes em faixas ASS e WebVTT. Em ASS/SSA, textos simples centralizados no topo ou no rodapé também podem usar a fonte escolhida e manter as cores, o contorno e o alinhamento originais. Placas posicionadas com precisão ou animadas mantêm a própria fonte. A opção vem desligada.
+- **Aplicar em legendas estilizadas (`sub-style-ass`)** aplica o estilo escolhido às falas e suas variantes em faixas ASS e WebVTT. Em ASS/SSA, legendas simples nas bordas (letras, notas, títulos e textos planos no topo ou rodapé) também recebem o tema completo (fonte, peso, tamanho, cor, contorno, sombra e fundo) mantendo posição e alinhamento. Placas posicionadas, animadas, desenhadas ou karaokê mantêm o visual original intacto. A opção vem desligada.
