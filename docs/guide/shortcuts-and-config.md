@@ -27,6 +27,9 @@
 | `I` | Show or hide the diagnostic Info overlay |
 | `#` / `J` | Cycle audio track / cycle subtitle track |
 | `V` | Show or hide subtitles |
+| `Ctrl+Left` / `Ctrl+Right` | Jump to previous / next subtitle cue |
+| `G` / `Shift+G` | Subtitle scale +5% / -5% |
+| `R` / `Shift+R` | Subtitle vertical offset +2% / -2% |
 | `U` | Cycle motion mode (`Off`, `Light`, `Camera`, `Full`) |
 | `M` | Mute or unmute |
 | `9` / `0` | Volume down / up |
@@ -67,7 +70,14 @@ Settings changed in the UI are written back while preserving your comments and f
 | `audio-lang` | comma list (`jpn,pt,eng`) | OS / list default | Preferred audio language order. |
 | `sub-lang` | comma list (`por,pt,eng`) | OS / list default | Preferred subtitle language order. |
 | `sub-style` | style name | `default` (`Crunchyroll` in installers) | Active subtitle look for plain text subtitles. |
-| `sub-style-ass` | `on`, `off` | `off` | Apply the look to ASS/WebVTT dialogue and plain edge ASS captions while keeping signs untouched. |
+| `sub-style-ass` | `on`, `off` | `off` | Apply the look to ASS/WebVTT dialogue and plain edge ASS captions while keeping signs untouched. Can also be remembered per folder in `series.conf` (`sub-ass-on`/`sub-ass-off`). |
+| `sub-scale` | `50`–`200` | `100` | Continuous subtitle scale percentage. |
+| `sub-offset` | `-20`–`20` | `0` | Vertical subtitle offset percentage. |
+| `sub-use-margins` | `yes`, `no` | `no` | Place edge-aligned subtitles in letterbox black bars while keeping positioned ASS signs anchored to the video frame. |
+| `sub-hdr-nits` | `50`–`400` (`100`/`150`/`203` in UI) | `203` | Subtitle reference white luminance on HDR displays. |
+| `sub-secondary-mode` | `same`, `smaller`, `subtle` | `same` | Relative size and opacity for the secondary subtitle track. |
+| `sub-secondary-style` | style name | empty (uses `sub-style`) | Optional separate subtitle look name for the secondary track. |
+| `sub-strip-sdh` | `yes`, `no` | `no` | Strip CC/SDH markers (`[...]`, `♪`, conservative `(...)`, ALL-CAPS `NAME:`) from dialogue. |
 | `autoplay-next` | `yes`, `no` | `yes` | Autoplay countdown at end of episode. |
 | `resume` | `yes`, `no` | `yes` | Resume playback from last saved position. |
 | `ui-lang` | `auto`, `pt`, `en`, `zh`, `ja` | `auto` | Interface language (`--ui-lang` overrides). |
@@ -112,6 +122,9 @@ Official releases (`v2026.12.3` and later) check stable GitHub Releases automati
 | `I` | Liga ou desliga o painel de diagnóstico |
 | `#` / `J` | Alterna faixa de áudio / faixa de legenda |
 | `V` | Mostra ou oculta a legenda |
+| `Ctrl+Seta Esquerda` / `Direita` | Pula para a legenda anterior / próxima |
+| `G` / `Shift+G` | Escala da legenda +5% / -5% |
+| `R` / `Shift+R` | Altura da legenda +2% / -2% |
 | `U` | Troca o modo de movimento (`Desligado`, `Leve`, `Câmera`, `Completa`) |
 | `M` | Silencia ou restaura o som |
 | `9` / `0` | Diminui ou aumenta o volume |
@@ -128,7 +141,7 @@ A janela não usa barra de título do sistema: conta com botões de minimizar (`
 
 ## Arquivo `rpv.conf` e chaves
 
-As alterações feitas no painel são salvas preservando comentários e ordem original em `~/.config/rpv/rpv.conf` (Linux) ou `%APPDATA%\rpv\rpv.conf` (Windows). Veja na tabela acima todas as chaves aceitas (`image-quality`, `image-neural`, `interp`, `pacing`, `hwdec`, `sub-style`, `auto-update` e demais opções).
+As alterações feitas no painel são salvas preservando comentários e ordem original em `~/.config/rpv/rpv.conf` (Linux) ou `%APPDATA%\rpv\rpv.conf` (Windows). Veja na tabela acima todas as chaves aceitas (`image-quality`, `image-neural`, `interp`, `pacing`, `hwdec`, `sub-style`, `sub-scale`, `sub-offset`, `sub-use-margins`, `sub-hdr-nits`, `sub-secondary-mode`, `sub-secondary-style`, `sub-strip-sdh`, `auto-update` e demais opções). Regras por pasta ficam em `series.conf` (`anime`, `film`, `sub-ass-on`, `sub-ass-off`).
 
 ## Atualização automática
 

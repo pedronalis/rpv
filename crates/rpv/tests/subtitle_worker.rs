@@ -20,6 +20,8 @@ fn scene(id: u64) -> Arc<Scene> {
         generation: id,
         header: HEADER.to_string(),
         forced: None,
+        adjust: rpv::sub_style::SubAdjust::default(),
+        use_margins: false,
         attachments: Arc::default(),
         cues: vec![
             rpv::subtitle::ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 }).unwrap(),
@@ -436,6 +438,8 @@ fn ruby_scene(text: &str, css: &str) -> Arc<Scene> {
         generation: 80,
         header: rpv::subtitle_vtt::HEADER.to_owned(),
         forced: None,
+        adjust: rpv::sub_style::SubAdjust::default(),
+        use_margins: false,
         attachments: Arc::default(),
         cues: vec![cue],
         screen: [1920, 1080],

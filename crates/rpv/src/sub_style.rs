@@ -62,12 +62,67 @@ pub enum Backdrop {
     Full,
 }
 
+/// Style-level Gaussian blur softness behind text and outline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Blur {
+    #[default]
+    None,
+    Soft,
+    Strong,
+}
+
+/// Real TrueType weights exposed in the subtitle style editor.
+pub const WEIGHTS: [u16; 4] = [400, 500, 600, 700];
+
+/// Snaps any numeric font weight to the nearest supported editor weight (`400..=700`).
+pub fn snap_weight(w: u32) -> u16 {
+    WEIGHTS
+        .into_iter()
+        .min_by_key(|&c| (i64::from(w) - i64::from(c)).abs())
+        .unwrap_or(400)
+}
+
+/// Continuous scale, vertical offset, opacity and tint adjustments applied to subtitle layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubAdjust {
+    /// Continuous scale percent (`50..=200`, default `100`).
+    pub scale_pct: u16,
+    /// Vertical offset percent of frame height (`-20..=20`, default `0`; positive moves up).
+    pub offset_pct: i8,
+    /// Opacity multiplier (`0..=255`, default `255`).
+    pub alpha_scale: u8,
+    /// Desaturated cool tint for subtle secondary subtitles.
+    pub subtle_tint: bool,
+}
+
+impl Default for SubAdjust {
+    fn default() -> Self {
+        Self {
+            scale_pct: 100,
+            offset_pct: 0,
+            alpha_scale: 255,
+            subtle_tint: false,
+        }
+    }
+}
+
+impl SubAdjust {
+    pub fn is_identity(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn scale(self) -> f64 {
+        f64::from(self.scale_pct.clamp(50, 200)) / 100.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SubStyle {
     pub name: String,
     /// Font family; the renderer's fallback when the system lacks it.
     pub family: String,
-    pub bold: bool,
+    /// Numeric font weight (`400`, `500`, `600`, or `700`).
+    pub weight: u16,
     pub italic: bool,
     pub size: SubSize,
     pub color: Rgb,
@@ -75,6 +130,7 @@ pub struct SubStyle {
     pub outline_color: Rgb,
     pub shadow: Shadow,
     pub backdrop: Backdrop,
+    pub blur: Blur,
 }
 
 const WHITE: Rgb = Rgb(0xFF, 0xFF, 0xFF);
@@ -86,10 +142,10 @@ pub const FACTORY: [&str; 4] = [DEFAULT, "classic", "black-box", "yellow"];
 
 /// The looks the player ships, in the panel's order. Their size is `sub-size`.
 pub fn factory(size: SubSize) -> Vec<SubStyle> {
-    let look = |name: &str, family: &str, bold, color, outline, shadow, backdrop| SubStyle {
+    let look = |name: &str, family: &str, weight, color, outline, shadow, backdrop| SubStyle {
         name: name.into(),
         family: family.into(),
-        bold,
+        weight,
         italic: false,
         size,
         color,
@@ -97,12 +153,13 @@ pub fn factory(size: SubSize) -> Vec<SubStyle> {
         outline_color: BLACK,
         shadow,
         backdrop,
+        blur: Blur::None,
     };
     vec![
         look(
             DEFAULT,
             "Noto Sans",
-            true,
+            700,
             WHITE,
             Outline::Thin,
             Shadow::None,
@@ -111,7 +168,7 @@ pub fn factory(size: SubSize) -> Vec<SubStyle> {
         look(
             "classic",
             "Noto Sans",
-            true,
+            700,
             WHITE,
             Outline::Thick,
             Shadow::Soft,
@@ -120,7 +177,7 @@ pub fn factory(size: SubSize) -> Vec<SubStyle> {
         look(
             "black-box",
             "Noto Sans",
-            false,
+            400,
             WHITE,
             Outline::None,
             Shadow::None,
@@ -129,7 +186,7 @@ pub fn factory(size: SubSize) -> Vec<SubStyle> {
         look(
             "yellow",
             "Noto Sans",
-            true,
+            700,
             Rgb(0xFF, 0xE1, 0x4D),
             Outline::Thin,
             Shadow::Soft,
@@ -145,6 +202,10 @@ impl SubStyle {
     /// Plain text keeps the player's plain path in this look.
     pub fn is_plain(&self) -> bool {
         self.name == DEFAULT
+    }
+    /// Whether the style's numeric weight counts as bold (`>= 600`).
+    pub fn is_bold(&self) -> bool {
+        self.weight >= 600
     }
 }
 
@@ -229,10 +290,10 @@ fn size_text(size: SubSize) -> &'static str {
 /// One line of the file, without its line ending.
 pub fn line(style: &SubStyle) -> String {
     format!(
-        "{}\tfamily={}\tweight={}\titalic={}\tsize={}\tcolor={}\toutline={}\toutline-color={}\tshadow={}\tbox={}",
+        "{}\tfamily={}\tweight={}\titalic={}\tsize={}\tcolor={}\toutline={}\toutline-color={}\tshadow={}\tbox={}\tblur={}",
         escape(&style.name),
         escape(&style.family),
-        if style.bold { 700 } else { 400 },
+        snap_weight(u32::from(style.weight)),
         if style.italic { "yes" } else { "no" },
         size_text(style.size),
         style.color.hex(),
@@ -251,6 +312,11 @@ pub fn line(style: &SubStyle) -> String {
             Backdrop::None => "none",
             Backdrop::Half => "half",
             Backdrop::Full => "full",
+        },
+        match style.blur {
+            Blur::None => "none",
+            Blur::Soft => "soft",
+            Blur::Strong => "strong",
         },
     )
 }
@@ -279,7 +345,7 @@ pub fn parse_line(line: &str) -> Option<SubStyle> {
         };
         match key {
             "family" => style.family = unescape(value),
-            "weight" => style.bold = value.parse::<u32>().map_or(style.bold, |w| w >= 600),
+            "weight" => style.weight = value.parse::<u32>().map_or(style.weight, snap_weight),
             "italic" => style.italic = crate::settings::auto(value).unwrap_or(style.italic),
             "size" => {
                 style.size = match value {
@@ -315,6 +381,14 @@ pub fn parse_line(line: &str) -> Option<SubStyle> {
                     "half" => Backdrop::Half,
                     "full" => Backdrop::Full,
                     _ => style.backdrop,
+                }
+            }
+            "blur" => {
+                style.blur = match value {
+                    "none" => Blur::None,
+                    "soft" => Blur::Soft,
+                    "strong" => Blur::Strong,
+                    _ => style.blur,
                 }
             }
             _ => {}
@@ -498,6 +572,7 @@ pub enum Field {
     OutlineColor,
     Shadow,
     Backdrop,
+    Blur,
 }
 
 /// The swatch of `color`; a colour none of them is (a copied one) comes after the six.
@@ -513,7 +588,13 @@ impl Field {
     /// the sizes, the swatches, None/Thin/Thick, None/Soft/Strong, None/Box.
     pub fn active(self, style: &SubStyle) -> usize {
         match self {
-            Field::Weight => usize::from(style.bold),
+            Field::Weight => WEIGHTS
+                .iter()
+                .position(|&w| w == style.weight)
+                .unwrap_or_else(|| {
+                    let snapped = snap_weight(u32::from(style.weight));
+                    WEIGHTS.iter().position(|&w| w == snapped).unwrap_or(0)
+                }),
             Field::Italic => usize::from(!style.italic),
             Field::Size => match style.size {
                 SubSize::Small => 0,
@@ -532,18 +613,27 @@ impl Field {
                 Shadow::Soft => 1,
                 Shadow::Strong => 2,
             },
-            Field::Backdrop => usize::from(style.backdrop != Backdrop::None),
+            Field::Backdrop => match style.backdrop {
+                Backdrop::None => 0,
+                Backdrop::Half => 1,
+                Backdrop::Full => 2,
+            },
+            Field::Blur => match style.blur {
+                Blur::None => 0,
+                Blur::Soft => 1,
+                Blur::Strong => 2,
+            },
         }
     }
 
-    /// Sets choice `i` of the field on `style`. A choice past the field's, the copied colour
-    /// and "Caixa" on a box already there change nothing, so a half box stays half.
+    /// Sets choice `i` of the field on `style`. A choice past the field's or the copied colour
+    /// changes nothing.
     pub fn set(self, style: &mut SubStyle, i: usize) {
         if i == self.active(style) {
             return;
         }
         match (self, i) {
-            (Field::Weight, 0 | 1) => style.bold = i == 1,
+            (Field::Weight, 0..=3) => style.weight = WEIGHTS[i],
             (Field::Italic, 0 | 1) => style.italic = i == 0,
             (Field::Size, 0..=2) => {
                 style.size = [SubSize::Small, SubSize::Medium, SubSize::Large][i]
@@ -556,8 +646,10 @@ impl Field {
             (Field::Shadow, 0..=2) => {
                 style.shadow = [Shadow::None, Shadow::Soft, Shadow::Strong][i]
             }
-            (Field::Backdrop, 0) => style.backdrop = Backdrop::None,
-            (Field::Backdrop, 1) => style.backdrop = Backdrop::Full,
+            (Field::Backdrop, 0..=2) => {
+                style.backdrop = [Backdrop::None, Backdrop::Half, Backdrop::Full][i]
+            }
+            (Field::Blur, 0..=2) => style.blur = [Blur::None, Blur::Soft, Blur::Strong][i],
             _ => {}
         }
     }
@@ -585,6 +677,7 @@ const SHADOWS: [(Shadow, f64); 3] = [
     (Shadow::Soft, 2.0),
     (Shadow::Strong, 3.5),
 ];
+const BLURS: [(Blur, f64); 3] = [(Blur::None, 0.0), (Blur::Soft, 0.6), (Blur::Strong, 1.2)];
 /// The box's room around the text.
 const BOX_PAD: f64 = 10.0;
 
@@ -604,7 +697,9 @@ pub fn apply(style: &mut rpv_ass::Style, look: &SubStyle, play_res_y: f64) {
     }
     style.font_size = MEDIUM * scale_of(look.size) * unit;
     style.primary_color = look.color.ass(0);
-    style.bold = look.bold;
+    let weight = snap_weight(u32::from(look.weight));
+    style.font_weight = Some(weight);
+    style.bold = weight >= 600;
     style.italic = look.italic;
     style.scale_x = 1.0;
     style.scale_y = 1.0;
@@ -618,6 +713,11 @@ pub fn apply(style: &mut rpv_ass::Style, look: &SubStyle, play_res_y: f64) {
         .iter()
         .find(|(s, _)| *s == look.shadow)
         .map_or(0.0, |(_, w)| *w);
+    style.blur = BLURS
+        .iter()
+        .find(|(b, _)| *b == look.blur)
+        .map_or(0.0, |(_, v)| *v)
+        * unit;
     match look.backdrop {
         Backdrop::None => {
             style.border_style = 1;
@@ -640,6 +740,77 @@ pub fn apply(style: &mut rpv_ass::Style, look: &SubStyle, play_res_y: f64) {
             style.outline_color = look.outline_color.ass(alpha);
             style.shadow = 0.0;
             style.back_color = look.outline_color.ass(alpha);
+        }
+    }
+}
+
+fn dim_ass_color(color: &mut rpv_ass::Color, alpha_scale: u8, subtle_tint: bool) {
+    if subtle_tint {
+        let luma = 0.299 * f64::from(color.red)
+            + 0.587 * f64::from(color.green)
+            + 0.114 * f64::from(color.blue);
+        let mix = |c: u8, t: f64| -> u8 {
+            ((f64::from(c) * 0.55 + luma * 0.45) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        color.red = mix(color.red, 0.90);
+        color.green = mix(color.green, 0.92);
+        color.blue = mix(color.blue, 0.96);
+    }
+    if alpha_scale < 255 {
+        let opacity = u16::from(255 - color.alpha);
+        let scaled = (opacity * u16::from(alpha_scale) + 127) / 255;
+        color.alpha = (255 - scaled.min(255)) as u8;
+    }
+}
+
+/// Applies continuous scale, vertical offset, opacity and subtle tint to dialogue styles of
+/// `script`. Original sign clones, excluded sign/song styles and rotated styles stay untouched.
+pub fn apply_script_adjustments(script: &mut rpv_ass::Script, adjust: SubAdjust) {
+    if adjust.is_identity() {
+        return;
+    }
+    let play_res_y = f64::from(script.info.play_res().1);
+    let scale = adjust.scale();
+    let offset_y = play_res_y * f64::from(adjust.offset_pct.clamp(-20, 20)) / 100.0;
+    let format = script.format;
+    for style in &mut script.styles {
+        if style.name.starts_with(ORIG_STYLE_PREFIX) {
+            continue;
+        }
+        let is_themed_clone = style.name.starts_with(THEME_STYLE_PREFIX);
+        if !is_themed_clone
+            && (is_excluded_style_name(&style.name) || style.angle.abs() > 1.0)
+        {
+            continue;
+        }
+        if (scale - 1.0).abs() > 1e-6 {
+            style.font_size *= scale;
+            style.outline *= scale;
+            style.shadow *= scale;
+            style.blur *= scale;
+        }
+        if offset_y.abs() > 1e-6 {
+            let align = match format {
+                rpv_ass::ScriptFormat::Ass => style.alignment,
+                rpv_ass::ScriptFormat::Ssa => match style.alignment {
+                    5..=7 => style.alignment + 2,
+                    9..=11 => style.alignment - 5,
+                    other => other,
+                },
+            };
+            if (1..=3).contains(&align) {
+                style.margin_v = (f64::from(style.margin_v) + offset_y).round().max(0.0) as i32;
+            } else if (7..=9).contains(&align) {
+                style.margin_v = (f64::from(style.margin_v) - offset_y).round().max(0.0) as i32;
+            }
+        }
+        if adjust.subtle_tint || adjust.alpha_scale < 255 {
+            dim_ass_color(&mut style.primary_color, adjust.alpha_scale, adjust.subtle_tint);
+            dim_ass_color(&mut style.secondary_color, adjust.alpha_scale, adjust.subtle_tint);
+            dim_ass_color(&mut style.outline_color, adjust.alpha_scale, adjust.subtle_tint);
+            dim_ass_color(&mut style.back_color, adjust.alpha_scale, adjust.subtle_tint);
         }
     }
 }
@@ -1648,6 +1819,7 @@ pub fn force(script: &mut rpv_ass::Script, forced: &Forced) {
             }
             if keep_bold {
                 style.bold = true;
+                style.font_weight = Some(forced.look.weight.max(700));
             }
         } else {
             let mut themed = style.clone();
@@ -1719,7 +1891,7 @@ fn strip_in_family(
 
 /// An event placed by hand (`\pos`, `\move`), drawn (`\p`), sung (`\k`) or tagged with an
 /// effect (e.g. `fx` karaoke): a sign or a song, not dialogue.
-fn is_sign(event: &rpv_ass::Event) -> bool {
+pub fn is_sign(event: &rpv_ass::Event) -> bool {
     use rpv_ass::{Span, Tag};
     !event.effect.trim().is_empty()
         || event.spans.iter().any(|s| {
@@ -2344,7 +2516,11 @@ pub fn copy_with_detected(
     Some(SubStyle {
         name: name.into(),
         family: style.font_name.trim_start_matches('@').into(),
-        bold: style.bold,
+        weight: snap_weight(u32::from(
+            style
+                .font_weight
+                .unwrap_or(if style.bold { 700 } else { 400 }),
+        )),
         italic: style.italic,
         size: nearest(&SIZES, style.font_size * unit / MEDIUM),
         color: Rgb::of(style.primary_color),
@@ -2352,6 +2528,7 @@ pub fn copy_with_detected(
         outline_color: Rgb::of(style.outline_color),
         shadow: nearest(&SHADOWS, style.shadow * unit),
         backdrop,
+        blur: Blur::None,
     })
 }
 
@@ -2466,7 +2643,7 @@ mod tests {
         SubStyle {
             name: "Meu anime".into(),
             family: "Open Sans".into(),
-            bold: true,
+            weight: 700,
             italic: false,
             size: SubSize::Large,
             color: Rgb(0xF4, 0xF1, 0xE6),
@@ -2474,6 +2651,7 @@ mod tests {
             outline_color: Rgb(0x1B, 0x24, 0x40),
             shadow: Shadow::Strong,
             backdrop: Backdrop::Half,
+            blur: Blur::None,
         }
     }
 
@@ -2532,7 +2710,7 @@ mod tests {
             parse_line("A\tcolor=zz\tweight=bold\tsize=huge\tnew-field=1\toutline=thick").unwrap();
         let default = factory(SubSize::Medium).remove(0);
         assert_eq!(style.color, default.color);
-        assert_eq!(style.bold, default.bold);
+        assert_eq!(style.weight, default.weight);
         assert_eq!(style.size, default.size);
         assert_eq!(style.outline, Outline::Thick);
     }
@@ -2665,7 +2843,7 @@ mod tests {
             SubStyle {
                 name: "Bokurano".into(),
                 family: "Open Sans".into(),
-                bold: true,
+                weight: 700,
                 italic: false,
                 // 78 px over a 1080 script against Medium's ~61.
                 size: SubSize::Large,
@@ -2674,6 +2852,7 @@ mod tests {
                 outline_color: Rgb(0x1B, 0x24, 0x40),
                 shadow: Shadow::Strong,
                 backdrop: Backdrop::None,
+                blur: Blur::None,
             }
         );
         // One each: "Default" wins the tie.
@@ -2802,8 +2981,8 @@ mod tests {
             )
         );
         assert_eq!(
-            (english.bold, english.color, english.shadow),
-            (false, Rgb(0xC8, 0xD0, 0xDE), Shadow::None)
+            (english.weight, english.color, english.shadow),
+            (400, Rgb(0xC8, 0xD0, 0xDE), Shadow::None)
         );
         let portuguese = [
             sign,
@@ -2816,7 +2995,7 @@ mod tests {
             SubStyle {
                 name: "Bokurano".into(),
                 family: "Trebuchet MS".into(),
-                bold: true,
+                weight: 700,
                 italic: false,
                 size: SubSize::Medium,
                 color: Rgb(0xFF, 0xFF, 0xFF),
@@ -2824,6 +3003,7 @@ mod tests {
                 outline_color: Rgb(0, 0, 0),
                 shadow: Shadow::Soft,
                 backdrop: Backdrop::None,
+                blur: Blur::None,
             }
         );
     }
@@ -2953,7 +3133,7 @@ mod tests {
         );
         let renamed = SubStyle {
             name: "Novo\tnome".into(),
-            bold: false,
+            weight: 400,
             ..mine()
         };
         let text = rewrite_one(&original, Some("Meu anime"), Some(&renamed));
@@ -3030,7 +3210,9 @@ mod tests {
             SWATCHES.len(),
             "a copied colour"
         );
-        assert_eq!(Field::Weight.active(&look), 1);
+        assert_eq!(Field::Weight.active(&look), 3);
+        Field::Weight.set(&mut look, 1);
+        assert_eq!(look.weight, 500);
         assert_eq!(Field::Italic.active(&look), 1, "Desligado");
         Field::Color.set(&mut look, SWATCHES.len());
         assert_eq!(look.color, mine().color, "the copied swatch keeps it");
@@ -3040,11 +3222,11 @@ mod tests {
         assert!(look.italic);
         Field::Size.set(&mut look, 0);
         assert_eq!(look.size, SubSize::Small);
-        look.backdrop = Backdrop::Half;
-        Field::Backdrop.set(&mut look, 1);
-        assert_eq!(look.backdrop, Backdrop::Half, "Caixa keeps a half box");
         Field::Backdrop.set(&mut look, 0);
+        assert_eq!(look.backdrop, Backdrop::None);
         Field::Backdrop.set(&mut look, 1);
+        assert_eq!(look.backdrop, Backdrop::Half);
+        Field::Backdrop.set(&mut look, 2);
         assert_eq!(look.backdrop, Backdrop::Full);
         Field::Shadow.set(&mut look, 9);
         assert_eq!(look.shadow, mine().shadow, "a choice past the field's");
@@ -3317,7 +3499,7 @@ Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
         let look = SubStyle {
             name: "Eternal".into(),
             family: "Literata SemiBold".into(),
-            bold: false,
+            weight: 400,
             italic: false,
             size: SubSize::Large,
             color: Rgb(0xFF, 0xF1, 0xA0),
@@ -3325,6 +3507,7 @@ Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
             outline_color: BLACK,
             shadow: Shadow::Strong,
             backdrop: Backdrop::Half,
+            blur: Blur::None,
         };
         let mut script = rpv_ass::parse_script(PREFIXED);
         force(
@@ -3373,7 +3556,7 @@ Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
                 look: SubStyle {
                     name: "Theme".into(),
                     family: "Chosen".into(),
-                    bold: true,
+                    weight: 700,
                     italic: false,
                     size: SubSize::Large,
                     color: Rgb(0xFF, 0xF1, 0xA0),
@@ -3381,6 +3564,7 @@ Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
                     outline_color: BLACK,
                     shadow: Shadow::Strong,
                     backdrop: Backdrop::None,
+                    blur: Blur::None,
                 },
             },
         );
@@ -3560,8 +3744,8 @@ Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
             assert_eq!(italics_style.font_name, look.family);
             assert_eq!(Rgb::of(default_style.primary_color), look.color);
             assert_eq!(Rgb::of(italics_style.primary_color), look.color);
-            assert_eq!(default_style.bold, look.bold);
-            assert_eq!(italics_style.bold, look.bold);
+            assert_eq!(default_style.bold, look.is_bold());
+            assert_eq!(italics_style.bold, look.is_bold());
             assert!(!default_style.italic);
             assert!(italics_style.italic, "thought line must stay italic");
             assert_eq!(
@@ -3835,7 +4019,7 @@ Style: Main_Bold,Open Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0
 [Events]
 ";
         let black_box = find(&[], SubSize::Medium, "black-box");
-        assert!(!black_box.bold);
+        assert!(!black_box.is_bold());
         let mut script = rpv_ass::parse_script(SCRIPT_WITH_MAIN);
         // Anchored on `Main_Italic`: must promote to `Main` (not dummy 20px `Default`) and
         // preserve relative italic on `Main_Italic` and relative bold on `Main_Bold`.
@@ -4239,7 +4423,7 @@ Style: OS,Impact,50,&H0000FFFF,&H000000FF,&H00201000,&H00000000,0,0,0,0,100,100,
         // not fall back to `Padrão CR`.
         let copied = copy_with_detected(MULTI_HEAD, tracked.as_deref(), &[], "Bokurano").unwrap();
         assert_eq!(copied.family, "Continuum Bold");
-        assert!(!copied.bold);
+        assert_eq!(copied.weight, 400);
     }
 
     #[test]
@@ -4481,7 +4665,7 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
             SubStyle {
                 name: "Crunchyroll".into(),
                 family: "DejaVu Sans".into(),
-                bold: true,
+                weight: 700,
                 italic: false,
                 size: SubSize::Medium,
                 color: Rgb(0xFF, 0xFF, 0xFF),
@@ -4489,11 +4673,12 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
                 outline_color: BLACK,
                 shadow: Shadow::Strong,
                 backdrop: Backdrop::None,
+                blur: Blur::None,
             },
             SubStyle {
                 name: "Eternal".into(),
                 family: "DejaVu Serif".into(),
-                bold: false,
+                weight: 400,
                 italic: false,
                 size: SubSize::Large,
                 color: Rgb(0xFF, 0xF1, 0xA0),
@@ -4501,6 +4686,7 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
                 outline_color: BLACK,
                 shadow: Shadow::Strong,
                 backdrop: Backdrop::None,
+                blur: Blur::None,
             },
         ] {
             let mut script = rpv_ass::parse_script(MUSHOKU);
@@ -4531,7 +4717,7 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
             assert!(op_ev.rect.y < 120, "EndCima OP must remain at top: {:?}", op_ev.rect);
             let glyph = &op_ev.glyphs[0];
             assert_eq!(Rgb::of(glyph.colors[0]), look.color);
-            assert_eq!(glyph.bold_weight >= 700, look.bold);
+            assert_eq!(glyph.bold_weight >= 700, look.is_bold());
             let expected_size = MEDIUM * scale_of(look.size) * (720.0 / PLAY_RES_Y);
             assert!(
                 (glyph.size - expected_size).abs() < 1.5,
@@ -4799,5 +4985,54 @@ Style: OP,Arial,44,&H00FFEEAA,&H00000000,0,0,100,100,0,1,2,0,2,20,20,20
         assert!(moved[1].ass.as_ref().unwrap().event.spans.iter().any(|s| {
             matches!(s, rpv_ass::Span::Tags(tags) if tags.contains(&rpv_ass::Tag::Alignment(Some(rpv_ass::Alignment::Numpad(8)))))
         }));
+    }
+
+    #[test]
+    fn weight_blur_half_backdrop_roundtrip_and_script_adjustments() {
+        for weight in WEIGHTS {
+            let look = SubStyle {
+                weight,
+                blur: Blur::Strong,
+                backdrop: Backdrop::Half,
+                ..mine()
+            };
+            let parsed = parse_line(&line(&look)).expect("saved look parses");
+            assert_eq!(parsed.weight, weight);
+            assert_eq!(parsed.blur, Blur::Strong);
+            assert_eq!(parsed.backdrop, Backdrop::Half);
+            assert_eq!(Field::Weight.active(&parsed), WEIGHTS.iter().position(|&w| w == weight).unwrap());
+            assert_eq!(Field::Blur.active(&parsed), 2);
+            assert_eq!(Field::Backdrop.active(&parsed), 1);
+        }
+        let legacy = parse_line("Legacy\tfamily=Noto Sans\tweight=bold\tsize=medium\tcolor=FFFFFF\toutline=thin\toutline-color=000000\tshadow=none\tbackdrop=none").unwrap();
+        assert_eq!(legacy.weight, 700);
+        assert!(legacy.is_bold());
+
+        let orig_name = format!("{ORIG_STYLE_PREFIX}Default");
+        let ass = format!(
+            "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n\n\
+[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,Noto Sans,60,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,40,1\n\
+Style: Sign,Noto Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,40,1\n\
+Style: {orig_name},Noto Sans,60,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,40,1\n\
+Style: Rotated,Noto Sans,50,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,12,1,2,1,2,20,20,40,1\n"
+        );
+        let mut script = rpv_ass::parse_script(&ass);
+        apply_script_adjustments(
+            &mut script,
+            SubAdjust {
+                scale_pct: 120,
+                offset_pct: 10,
+                alpha_scale: 204,
+                subtle_tint: true,
+            },
+        );
+        let style = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+        assert!((style("Default").font_size - 72.0).abs() < 1e-6);
+        assert_eq!(style("Default").margin_v, 148);
+        assert!((style("Sign").font_size - 40.0).abs() < 1e-6);
+        assert!((style(&orig_name).font_size - 60.0).abs() < 1e-6);
+        assert!((style("Rotated").font_size - 50.0).abs() < 1e-6);
     }
 }

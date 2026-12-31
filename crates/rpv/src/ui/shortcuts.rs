@@ -114,6 +114,9 @@ pub const SHORTCUTS: &[Shortcut] = {
             &[K("Z"), K("X"), K("Shift+Z")],
             HelpSubDelay,
         ),
+        row(AudioSubtitles, &[K("Ctrl+←"), K("Ctrl+→")], HelpSubJump),
+        row(AudioSubtitles, &[K("G"), K("Shift+G")], HelpSubScale),
+        row(AudioSubtitles, &[K("R"), K("Shift+R")], HelpSubOffset),
         row(
             AudioSubtitles,
             &[K("Ctrl+\u{2212}"), K("Ctrl+="), K("Ctrl+0")],

@@ -52,7 +52,9 @@ pub(super) fn layout(
             p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
         }
         p.set_layer(super::draw::LAYER_PANEL);
-        super::layout::panel_dim(p);
+        let under_subtitles = state.panel == super::data::Panel::Settings
+            && state.looks != super::data::LooksPage::Closed;
+        super::layout::panel_dim(p, under_subtitles);
         let top = p.rect(0.0, 0.0, w, p.v(220.0));
         p.vignette(top, &[(0.0, 0.50), (1.0, 0.0)], FULL);
         chrome(p, state, data);

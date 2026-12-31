@@ -305,6 +305,13 @@ pub enum FolderContentUi {
     Remembered(crate::neural::Content),
 }
 
+/// Folder-level `sub-ass-on`/`sub-ass-off` memory state shown beneath `ApplyStyled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSubAssUi {
+    CanRemember,
+    Remembered(bool),
+}
+
 /// What the settings panel shows (mockup 7).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsView {
@@ -322,6 +329,8 @@ pub struct SettingsView {
     pub can_copy: bool,
     /// Optional 1-click folder memory toggle beneath the neural kind choices.
     pub folder_content: Option<FolderContentUi>,
+    /// Optional 1-click folder `sub-ass-on`/`sub-ass-off` toggle beneath `ApplyStyled`.
+    pub folder_sub_ass: Option<FolderSubAssUi>,
 }
 
 /// The languages of `list`, then those of the file's `kind` streams that it lacks.
@@ -376,6 +385,7 @@ impl SettingsView {
             families: Vec::new(),
             can_copy: false,
             folder_content: None,
+            folder_sub_ass: None,
         }
     }
     /// The active look and where it is in [`SettingsView::looks`].
@@ -519,6 +529,10 @@ pub enum Notice {
     CannotOpen,
     /// Subtitle delay adjustment in milliseconds (`z`/`x`/`Shift+Z`).
     SubDelay(i32),
+    /// Subtitle continuous scale percentage (`G`/`Shift+G`).
+    SubScale(u16),
+    /// Subtitle vertical offset percentage (`R`/`Shift+R`).
+    SubOffset(i8),
     /// Audio delay adjustment in milliseconds (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`).
     AudioDelay(i32),
     /// Playback speed in hundredths (`100` = `1.0×`, `[`/`]`/`Backspace`).

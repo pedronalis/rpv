@@ -2051,8 +2051,8 @@ fn rasterize_clip(
     let shift = drawing.scale.saturating_sub(1).min(60);
     let unit = 1.0 / (1u64 << shift) as f64;
     let matrix = [
-        [scales.screen_x * unit, 0.0, 0.0],
-        [0.0, scales.screen_y * unit, 0.0],
+        [scales.screen_x * unit, 0.0, scales.offset_x],
+        [0.0, scales.screen_y * unit, scales.offset_y],
         [0.0, 0.0, 1.0],
     ];
     let transformed = parsed.outline.transform(&matrix);
@@ -2583,5 +2583,73 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(950,300)}Dense overlapp
                 );
             }
         }
+    }
+
+    #[test]
+    fn letterbox_margins_drop_dialogue_into_bar_while_keeping_pos_on_video() {
+        let ass = format!(
+            "{HEADER}\
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Dialogue\n\
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{{\\an7\\pos(10,10)}}Sign\n"
+        );
+        let script = parse_script(&ass);
+        let fonts = FontSelector::new(&[], &script.fonts);
+
+        let mut plain = Renderer::new(&script, fonts.clone());
+        plain.set_frame_size(1280, 536, 1280, 536);
+        let plain_frame = plain.render(500);
+        let plain_max_y = plain_frame
+            .images
+            .iter()
+            .map(|i| i.y + i.h as i32)
+            .max()
+            .unwrap();
+        let plain_sign_y = plain_frame.images.iter().map(|i| i.y).min().unwrap();
+
+        let mut margined = Renderer::new(&script, fonts);
+        margined.set_frame_size(1280, 720, 1280, 536);
+        let margined_frame = margined.render(500);
+        let margined_max_y = margined_frame
+            .images
+            .iter()
+            .map(|i| i.y + i.h as i32)
+            .max()
+            .unwrap();
+        let margined_sign_y = margined_frame.images.iter().map(|i| i.y).min().unwrap();
+
+        let expected_bar_offset = (720 - 536) / 2;
+        assert!(
+            margined_max_y > 536 + expected_bar_offset,
+            "edge dialogue should drop into bottom black bar: max_y={margined_max_y}, plain_max_y={plain_max_y}"
+        );
+        assert!(
+            (margined_sign_y - (plain_sign_y + expected_bar_offset)).abs() <= 2,
+            "positioned sign should stay anchored to video: got {margined_sign_y}, expected ~{}",
+            plain_sign_y + expected_bar_offset
+        );
+    }
+
+    #[test]
+    fn style_level_blur_widens_rendered_mask() {
+        let mut plain = parse_script(&format!(
+            "{HEADER}Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello\n"
+        ));
+        let mut blurred = plain.clone();
+        blurred.styles[0].blur = 1.6;
+        plain.styles[0].blur = 0.0;
+        let fonts = FontSelector::new(&[], &plain.fonts);
+        let mut r_plain = Renderer::new(&plain, fonts.clone());
+        r_plain.set_frame_size(640, 360, 640, 360);
+        let mut r_blur = Renderer::new(&blurred, fonts);
+        r_blur.set_frame_size(640, 360, 640, 360);
+        let f_plain = r_plain.render(500);
+        let f_blur = r_blur.render(500);
+        let area = |f: &Frame| f.images.iter().map(|i| i.w * i.h).sum::<u32>();
+        assert!(
+            area(&f_blur) > area(&f_plain),
+            "style blur should enlarge raster bounds: {} vs {}",
+            area(&f_blur),
+            area(&f_plain)
+        );
     }
 }

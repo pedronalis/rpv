@@ -476,7 +476,17 @@ fn parse_style(value: &str, format: &[StyleField], script_format: ScriptFormat) 
             StyleField::SecondaryColour => style.secondary_color = parse_color_header(token),
             StyleField::OutlineColour => style.outline_color = parse_color_header(token),
             StyleField::BackColour => style.back_color = parse_color_header(token),
-            StyleField::Bold => style.bold = parse_int_header(token) != 0,
+            StyleField::Bold => {
+                let raw = parse_int_header(token);
+                if raw >= 100 {
+                    let weight = raw.clamp(100, 900) as u16;
+                    style.font_weight = Some(weight);
+                    style.bold = weight >= 600;
+                } else {
+                    style.font_weight = None;
+                    style.bold = raw != 0;
+                }
+            }
             StyleField::Italic => style.italic = parse_int_header(token) != 0,
             StyleField::Underline => style.underline = parse_int_header(token) != 0,
             StyleField::StrikeOut => style.strikeout = parse_int_header(token) != 0,
@@ -767,5 +777,28 @@ mod collisions_tests {
         assert_eq!(norm.info.collisions, Some(Collisions::Normal));
         let none = parse_script("[Script Info]\nPlayResX: 1280\n");
         assert_eq!(none.info.collisions, None);
+    }
+
+    #[test]
+    fn parses_numeric_font_weights_and_legacy_bold_flags() {
+        let script = parse_script(
+            "[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: W400,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,400,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\
+Style: W500,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,500,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\
+Style: W600,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,600,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\
+Style: W700,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,700,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\
+Style: LegacyOn,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\
+Style: LegacyOff,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n",
+        );
+        let style = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(style("W400").font_weight, Some(400));
+        assert_eq!(style("W500").font_weight, Some(500));
+        assert_eq!(style("W600").font_weight, Some(600));
+        assert_eq!(style("W700").font_weight, Some(700));
+        assert!(style("LegacyOn").bold);
+        assert_eq!(style("LegacyOn").font_weight, None);
+        assert!(!style("LegacyOff").bold);
+        assert_eq!(style("LegacyOff").font_weight, None);
     }
 }

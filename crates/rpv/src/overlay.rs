@@ -16,11 +16,26 @@ pub struct UiFrame {
     pub data: crate::ui::UiData,
 }
 
-/// Size and side of plain-text subtitles (`sub-size`, `sub-position`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Size and side of plain-text subtitles (`sub-size`, `sub-position`, scale, offset, margins).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
     pub size: crate::settings::SubSize,
     pub position: crate::settings::SubPosition,
+    pub scale_pct: u16,
+    pub offset_pct: i8,
+    pub use_margins: bool,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            size: crate::settings::SubSize::Medium,
+            position: crate::settings::SubPosition::Bottom,
+            scale_pct: 100,
+            offset_pct: 0,
+            use_margins: false,
+        }
+    }
 }
 
 impl Placement {
@@ -28,6 +43,9 @@ impl Placement {
         Self {
             size: settings.sub_size,
             position: settings.sub_position,
+            scale_pct: settings.sub_scale,
+            offset_pct: settings.sub_offset,
+            use_margins: settings.sub_use_margins,
         }
     }
 }
@@ -86,19 +104,40 @@ impl TextRenderer {
         let words = if text.is_empty() {
             None
         } else {
-            let size = (video_height as f32 / 24.0).max(12.0) * self.placement.size.scale();
+            let area_h = if self.placement.use_margins {
+                height
+            } else {
+                video_height
+            };
+            let size = (video_height as f32 / 24.0).max(12.0)
+                * self.placement.size.scale()
+                * (f32::from(self.placement.scale_pct.clamp(50, 200)) / 100.0);
             let margin = (video_height / 12).max(16) as i32;
+            let offset = (area_h as f32 * f32::from(self.placement.offset_pct.clamp(-20, 20))
+                / 100.0)
+                .round() as i32;
             let lines = text.lines().count().max(1);
-            // The baseline of the last line: a margin over the picture's bottom edge, or the
-            // first line a margin under its top edge.
+            // The baseline of the last line: a margin over the picture's bottom edge (or
+            // screen bottom when `use_margins` is enabled), or the first line a margin under
+            // its top edge.
             let baseline = |size: f32| match self.placement.position {
                 crate::settings::SubPosition::Bottom => {
-                    ((height + video_height) / 2) as i32 - margin
+                    let base = if self.placement.use_margins {
+                        height as i32 - margin
+                    } else {
+                        ((height + video_height) / 2) as i32 - margin
+                    };
+                    (base - offset).clamp(size.ceil() as i32, height as i32)
                 }
                 crate::settings::SubPosition::Top => {
-                    (height.saturating_sub(video_height) / 2) as i32
-                        + margin
-                        + (size * 1.4 * (lines - 1) as f32).ceil() as i32
+                    let base = if self.placement.use_margins {
+                        margin + (size * 1.4 * (lines - 1) as f32).ceil() as i32
+                    } else {
+                        (height.saturating_sub(video_height) / 2) as i32
+                            + margin
+                            + (size * 1.4 * (lines - 1) as f32).ceil() as i32
+                    };
+                    (base - offset).clamp(size.ceil() as i32, height as i32)
                 }
             };
             let catalog = self.catalog.get_or_insert_with(|| {
@@ -604,7 +643,13 @@ mod placement_tests {
     fn plain_subtitles_grow_and_move_to_the_top_with_the_settings() {
         let mut renderer = TextRenderer::new(&[], None);
         let mut at = |size, position| {
-            renderer.placement = Placement { size, position };
+            renderer.placement = Placement {
+                size,
+                position,
+                scale_pct: 100,
+                offset_pct: 0,
+                use_margins: false,
+            };
             extent(
                 &renderer
                     .pack("Olá, mundo", 1280, 720, 720, None)
@@ -628,6 +673,9 @@ mod placement_tests {
         renderer.placement = Placement {
             size: SubSize::Medium,
             position: SubPosition::Top,
+            scale_pct: 100,
+            offset_pct: 0,
+            use_margins: false,
         };
         let two = extent(
             &renderer

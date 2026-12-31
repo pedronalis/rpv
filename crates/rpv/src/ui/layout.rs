@@ -124,6 +124,10 @@ pub enum Action {
     Setting(Key, Option<u8>),
     /// Save or remove the current file's folder rule in `series.conf`.
     RememberFolderContent,
+    /// Save or remove the current file's `sub-ass-on`/`sub-ass-off` rule in `series.conf`.
+    RememberFolderSubAss,
+    /// Step a numeric setting (`-1` down, `0` reset, `+1` up).
+    Step(Key, i8),
     /// A one-column panel's section name: open that section.
     Section(u8),
     /// The visible room of a panel that scrolls, by at most this many pixels, and how far it
@@ -697,7 +701,9 @@ pub fn layout(
     }
     if panel {
         p.set_layer(super::draw::LAYER_PANEL);
-        panel_dim(&mut p);
+        let under_subtitles =
+            state.panel == Panel::Settings && state.looks != super::data::LooksPage::Closed;
+        panel_dim(&mut p, under_subtitles);
     }
     let bar_from = p.items.len();
     let chips = place_chips(&p, data, measure);
@@ -1144,9 +1150,15 @@ pub(super) fn open_mark(p: &mut Page, cx: f32, cy: f32, side: f32) {
 }
 
 /// `.dim.deep`: an open panel sets the picture well back; a click outside it closes it.
-pub(super) fn panel_dim(p: &mut Page) {
+/// When `under_subtitles` is true, it draws in the `SHAPE_SHADE` layer so live subtitle
+/// previews remain crisp above the dim.
+pub(super) fn panel_dim(p: &mut Page, under_subtitles: bool) {
     let all = p.rect(0.0, 0.0, p.width, p.height);
-    p.shape(Shape::solid(all, 0.0, rgba(6, 6, 9, 0.72)));
+    let mut shape = Shape::solid(all, 0.0, rgba(6, 6, 9, 0.72));
+    if under_subtitles {
+        shape.flags = SHAPE_SHADE;
+    }
+    p.shape(shape);
     p.hits.push(HitRect {
         rect: all,
         action: Action::ClosePanel,
@@ -2233,6 +2245,18 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, panel: bool, measur
             Notice::speed_text(hundredths, lang).into(),
         ),
         Notice::SubDelay(ms) => (Msg::HelpSubDelay.text(lang), Notice::delay_text(ms).into()),
+        Notice::SubScale(pct) => (Msg::HelpSubScale.text(lang), format!("{pct}%").into()),
+        Notice::SubOffset(pct) => (
+            Msg::HelpSubOffset.text(lang),
+            if pct > 0 {
+                format!("+{pct}%")
+            } else if pct < 0 {
+                format!("\u{2212}{}%", pct.unsigned_abs())
+            } else {
+                "0%".into()
+            }
+            .into(),
+        ),
         Notice::AudioDelay(ms) => (
             Msg::HelpAudioDelay.text(lang),
             Notice::delay_text(ms).into(),
@@ -2661,7 +2685,13 @@ pub(super) fn wrap_parts(
 pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
     use Msg::*;
     let msgs: &[Msg] = match key {
-        Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => &[],
+        Key::AudioLang
+        | Key::SubLang
+        | Key::SubStyle
+        | Key::SubSecondaryStyle
+        | Key::SubScale
+        | Key::SubOffset
+        | Key::Volume => &[],
         Key::UiLang => return UiLang::ALL.iter().map(|l| l.endonym()).collect(),
         Key::ImageQuality => &[Original, Basic, Debanded, Restored, Redrawn],
         Key::ImageDeband => &[Full, BandsOnly, OffFem],
@@ -2675,8 +2705,12 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ClickPause
         | Key::StillLock
         | Key::SubStyleAss
+        | Key::SubUseMargins
+        | Key::SubStripSdh
         | Key::KeepOpen
         | Key::NightMode => &[OnMasc, OffMasc],
+        Key::SubHdrNits => &[Nits100, Nits150, Nits203],
+        Key::SubSecondaryMode => &[SubSecSame, SubSecSmaller, SubSecSubtle],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::HdrOutput => &[Auto, OffFem],
         Key::Hwdec => &[Auto, Never],
@@ -5227,6 +5261,84 @@ mod tests {
                 "副字幕",
                 "副字幕"
             ]
+        );
+    }
+
+    #[test]
+    fn looks_page_dims_under_subtitles_and_keeps_heading_visible_across_sizes() {
+        for lang in UiLang::ALL {
+            assert!(!Msg::SubPreviewSample.text(lang).is_empty());
+            assert!(!Msg::BlurRow.text(lang).is_empty());
+            assert!(!Msg::HalfBox.text(lang).is_empty());
+        }
+        let state = UiState {
+            panel: Panel::Settings,
+            section: 3,
+            looks: crate::ui::LooksPage::Open,
+            ..Default::default()
+        };
+        let data = crate::ui::Screen::Leg
+            .fixture_in((2560, 1440), UiLang::Pt)
+            .unwrap()
+            .1;
+        for size in [(2560, 1440), (1920, 1080), (1280, 900), (960, 720)] {
+            let (items, hits) = layout(&state, &data, size, &mut fixed);
+            assert!(
+                items
+                    .iter()
+                    .any(|i| matches!(i, DrawItem::Shape(s) if s.flags & SHAPE_SHADE != 0)),
+                "looks backdrop must draw on SHAPE_SHADE layer at {size:?}"
+            );
+            let style_headings = texts(&items)
+                .into_iter()
+                .filter(|(t, _, _, _)| t == "Estilo")
+                .count();
+            assert!(
+                style_headings >= 1,
+                "\"Estilo\" heading must stay visible at {size:?}"
+            );
+            let has_blur = |hs: &[HitRect]| {
+                hs.iter()
+                    .any(|h| matches!(h.action, Action::Field(crate::sub_style::Field::Blur, _)))
+            };
+            if size.0 < 1280 && !has_blur(&hits) {
+                let mut scrolled = state.clone();
+                scrolled.scroll = scroll_room(&hits, None)
+                    .unwrap_or_else(|| panic!("blur row unreachable at {size:?}"));
+                let (_, scrolled_hits) = layout(&scrolled, &data, size, &mut fixed);
+                assert!(has_blur(&scrolled_hits), "blur row must be clickable after scrolling at {size:?}");
+            } else {
+                assert!(has_blur(&hits), "blur row must be clickable at {size:?}");
+            }
+        }
+        // Stepper buttons appear on Wide LooksPage column 3 and on the one-column Subtitles tab.
+        let (_, wide_hits) = layout(&state, &data, (1920, 1080), &mut fixed);
+        assert!(
+            wide_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubScale, -1)))
+        );
+        assert!(
+            wide_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubOffset, 1)))
+        );
+        let sub_state = UiState {
+            panel: Panel::Settings,
+            section: 3,
+            looks: crate::ui::LooksPage::Closed,
+            ..Default::default()
+        };
+        let (_, sub_hits) = layout(&sub_state, &data, (1080, 1920), &mut fixed);
+        assert!(
+            sub_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubScale, -1)))
+        );
+        assert!(
+            sub_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubOffset, 1)))
         );
     }
 }
