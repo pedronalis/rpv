@@ -6371,14 +6371,13 @@ impl App {
                             } else {
                                 None
                             };
-                            if let Some(look) = &revision.5 {
-                                let (base, cues) = rpv::sub_style::resolve_forced_with_font(
+                            if revision.5.is_some() {
+                                let (base, cues) = rpv::sub_style::resolve_forced_for(
                                     &header,
                                     detected.as_deref(),
                                     media.subtitle_cues(),
                                     previous,
-                                    (media.subtitle_codec() == Some(&rpv_core::Codec::Ass))
-                                        .then_some(look.family.as_str()),
+                                    media.subtitle_codec() == Some(&rpv_core::Codec::Ass),
                                 );
                                 (header, Some(base), cues)
                             } else {
@@ -6447,15 +6446,14 @@ impl App {
                                 } else {
                                     None
                                 };
-                                if let Some(look) = &revision.6 {
-                                    let (base, cues) = rpv::sub_style::resolve_forced_with_font(
+                                if revision.6.is_some() {
+                                    let (base, cues) = rpv::sub_style::resolve_forced_for(
                                         &sec_header,
                                         sec_detected.as_deref(),
                                         media.secondary_subtitle_cues(),
                                         sec_previous,
-                                        (media.secondary_subtitle_codec()
-                                            == Some(&rpv_core::Codec::Ass))
-                                        .then_some(look.family.as_str()),
+                                        media.secondary_subtitle_codec()
+                                            == Some(&rpv_core::Codec::Ass),
                                     );
                                     let cues = rpv::sub_style::reposition_cues(
                                         &cues,
