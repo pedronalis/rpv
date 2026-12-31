@@ -448,9 +448,9 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
         direct == Some(crate::graph::DirectEncodeKind::Polar), // 24: fused polar direct encode
         direct == Some(crate::graph::DirectEncodeKind::ScaleV), // 25: fused vertical scale encode
         direct == Some(crate::graph::DirectEncodeKind::Tone),  // 26: fused tone encode
-        false,                                                   // 27: reserved (v4 grain guard)
-        false,                                                   // 28: lazy steady mix linear
-        false,                                                   // 29: lazy steady mix encode
+        false,                                                 // 27: reserved (v4 grain guard)
+        false,                                                 // 28: lazy steady mix linear
+        false,                                                 // 29: lazy steady mix encode
     ]
 }
 
@@ -734,8 +734,8 @@ impl PreparedShaders {
             }
         }
         if index == STEADY_MIX_LINEAR || index == STEADY_MIX_ENCODE {
-            let p =
-                self.steady_mix.lock().unwrap_or_else(|e| e.into_inner())[index - STEADY_MIX_LINEAR];
+            let p = self.steady_mix.lock().unwrap_or_else(|e| e.into_inner())
+                [index - STEADY_MIX_LINEAR];
             if p != vk::Pipeline::null() {
                 return p;
             }
@@ -755,7 +755,11 @@ impl PreparedShaders {
             crate::patch_storage_format_rgba16f(&mut lin_words);
         }
         let enc_bytes = if self.settings.target.bit_depth <= 8 {
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-steady-8.spv.z")).as_slice()
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-encode-steady-8.spv.z"
+            ))
+            .as_slice()
         } else {
             include_bytes!(concat!(
                 env!("OUT_DIR"),
@@ -3528,13 +3532,14 @@ impl Pipeline {
             mix.weight_b.clamp(0.0, 1.0).to_bits(),
             (mix.v_eff_px[0] + 0.0).to_bits(),
         ];
-        let w_hi = [
-            (mix.v_eff_px[1] + 0.0).to_bits(),
-            u32::from(mix.pan_align),
-        ];
+        let w_hi = [(mix.v_eff_px[1] + 0.0).to_bits(), u32::from(mix.pan_align)];
         Ok((w_lo, w_hi))
     }
-    unsafe fn record_steady_mix_params(&mut self, cb: vk::CommandBuffer, mix: SteadyMix) -> Result<()> {
+    unsafe fn record_steady_mix_params(
+        &mut self,
+        cb: vk::CommandBuffer,
+        mix: SteadyMix,
+    ) -> Result<()> {
         let (w_lo, w_hi) = Self::encode_steady_mix_words(mix)?;
         if !(self.params[STEADY_MIX..STEADY_MIX + 2] == w_lo
             && self.slot_params_shadow[self.slot].get(STEADY_MIX..STEADY_MIX + 2) == Some(&w_lo))
@@ -6608,7 +6613,10 @@ mod tests {
         assert!(!r[27], "slot 27 stays reserved for restore2x-anime-v4");
         s.canvas = [1280, 720];
         let plan = Plan::new(s, 0).unwrap();
-        assert_eq!(plan.bindings(STEADY_MIX_LINEAR), (plan.linear_index, plan.linear_index));
+        assert_eq!(
+            plan.bindings(STEADY_MIX_LINEAR),
+            (plan.linear_index, plan.linear_index)
+        );
 
         // Verify encode_steady_mix_words encodes words 292..296 and rejects NaN.
         let mix = SteadyMix {

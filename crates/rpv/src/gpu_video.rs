@@ -551,14 +551,13 @@ fn create_video_on(
             offset: 0,
             range: out_buf.size,
         }];
-        let writes: [vk::WriteDescriptorSet<'_>; FRAMES_IN_FLIGHT * 2] =
-            std::array::from_fn(|i| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(sets[i % FRAMES_IN_FLIGHT])
-                    .dst_binding(if i < FRAMES_IN_FLIGHT { 3 } else { 5 })
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&out_info)
-            });
+        let writes: [vk::WriteDescriptorSet<'_>; FRAMES_IN_FLIGHT * 2] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(sets[i % FRAMES_IN_FLIGHT])
+                .dst_binding(if i < FRAMES_IN_FLIGHT { 3 } else { 5 })
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&out_info)
+        });
         device.update_descriptor_sets(&writes, &[]);
         Ok(guard.finish(sets, width, height))
     }
@@ -967,7 +966,10 @@ impl Gpu {
             }
         }
         let picture = if copy_a_before_convert {
-            (convert_frame.identity(), matches!(convert_frame, Frame::Gpu(_)))
+            (
+                convert_frame.identity(),
+                matches!(convert_frame, Frame::Gpu(_)),
+            )
         } else if active_video_mix.is_some() {
             self.video.as_ref().unwrap().picture.unwrap()
         } else {
@@ -1414,9 +1416,7 @@ impl Gpu {
                 if let Some(profile) = &self.profile {
                     profile.mark(&self.device, cb, f, 1);
                 }
-                if copy_a_before_convert
-                    && let Some(prev_buf) = v.steady_a.as_ref()
-                {
+                if copy_a_before_convert && let Some(prev_buf) = v.steady_a.as_ref() {
                     let copy_region = [vk::BufferCopy::default().size(v.output.size)];
                     let before_copy = [vk::MemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
