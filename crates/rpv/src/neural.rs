@@ -2360,20 +2360,20 @@ mod effective_tests {
 
     #[test]
     fn series_sub_style_ass_coexists_with_content_and_comments() {
-        let folder = std::path::Path::new("/media/shows/Frieren");
+        let folder = std::env::temp_dir().join("Frieren");
         let ep = folder.join("ep01.mkv");
-        let orig = "# keep comment\nanime /media/shows/Frieren\n";
-        let with_on = set_series_sub_style_ass(orig, folder, Some(true)).unwrap();
+        let orig = format!("# keep comment\nanime {}\n", folder.display());
+        let with_on = set_series_sub_style_ass(&orig, &folder, Some(true)).unwrap();
         assert!(with_on.contains("# keep comment"));
         assert_eq!(series_content(&with_on, &ep), Some(Content::Anime));
         assert_eq!(series_sub_style_ass(&with_on, &ep), Some(true));
         assert_eq!(exact_series_sub_style_ass(&with_on, &ep), Some(true));
 
-        let with_off = set_series_sub_style_ass(&with_on, folder, Some(false)).unwrap();
+        let with_off = set_series_sub_style_ass(&with_on, &folder, Some(false)).unwrap();
         assert_eq!(series_content(&with_off, &ep), Some(Content::Anime));
         assert_eq!(series_sub_style_ass(&with_off, &ep), Some(false));
 
-        let cleared = set_series_sub_style_ass(&with_off, folder, None).unwrap();
+        let cleared = set_series_sub_style_ass(&with_off, &folder, None).unwrap();
         assert_eq!(series_content(&cleared, &ep), Some(Content::Anime));
         assert_eq!(series_sub_style_ass(&cleared, &ep), None);
     }
