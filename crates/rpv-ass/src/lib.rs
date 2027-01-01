@@ -105,6 +105,8 @@ pub struct Style {
     pub outline_color: Color,
     pub back_color: Color,
     pub bold: bool,
+    /// Optional numeric TrueType weight (`100..=900`) when set explicitly.
+    pub font_weight: Option<u16>,
     pub italic: bool,
     pub underline: bool,
     pub strikeout: bool,
@@ -117,6 +119,8 @@ pub struct Style {
     pub border_style: i32,
     pub outline: f64,
     pub shadow: f64,
+    /// Style-level Gaussian blur radius in script pixels (runtime/theme extension).
+    pub blur: f64,
     /// Raw alignment value as written in the file.
     pub alignment: i32,
     pub margin_l: i32,
@@ -136,6 +140,7 @@ impl Default for Style {
             outline_color: Color::default(),
             back_color: Color::default(),
             bold: false,
+            font_weight: None,
             italic: false,
             underline: false,
             strikeout: false,
@@ -146,6 +151,7 @@ impl Default for Style {
             border_style: 0,
             outline: 0.0,
             shadow: 0.0,
+            blur: 0.0,
             alignment: 0,
             margin_l: 0,
             margin_r: 0,

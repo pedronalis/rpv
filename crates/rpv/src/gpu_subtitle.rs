@@ -132,7 +132,7 @@ struct SubtitleQuad {
 struct SubtitleGlobal {
     screen: [f32; 2],
     primaries: u32,
-    pad: u32,
+    hdr_nits: f32,
 }
 const SUBTITLE_QUAD_BUFFER_SIZE: u64 =
     (rpv_assrender::MAX_IMAGES * std::mem::size_of::<SubtitleQuad>()) as u64;
@@ -327,6 +327,13 @@ impl Gpu {
         if !frame.same_images(&self.subtitle_frame) || new_rejection {
             self.subtitle_frame = frame;
             self.subtitle_dirty = true;
+            self.overlay_dirty = true;
+        }
+    }
+    pub fn set_subtitle_hdr_nits(&mut self, nits: f32) {
+        let clamped = nits.clamp(50.0, 400.0);
+        if (self.subtitle_hdr_nits - clamped).abs() > 0.01 {
+            self.subtitle_hdr_nits = clamped;
             self.overlay_dirty = true;
         }
     }
@@ -796,7 +803,7 @@ impl Gpu {
             let global = SubtitleGlobal {
                 screen: [self.sc.extent.width as f32, self.sc.extent.height as f32],
                 primaries: u32::from(self.quality_options.target.primaries),
-                pad: 0,
+                hdr_nits: self.subtitle_hdr_nits,
             };
             self.device.cmd_push_constants(
                 cb,
@@ -1708,7 +1715,7 @@ mod tests {
             let global = SubtitleGlobal {
                 screen: [4.0, 2.0],
                 primaries: 1,
-                pad: 0,
+                hdr_nits: 203.0,
             };
             device.cmd_push_constants(
                 cb,
@@ -1810,5 +1817,10 @@ mod tests {
             0,
             "Vulkan validation findings"
         );
+    }
+
+    #[test]
+    fn subtitle_global_push_constant_stays_16_bytes() {
+        assert_eq!(std::mem::size_of::<SubtitleGlobal>(), 16);
     }
 }

@@ -7,7 +7,8 @@
 //! left out whole and the rows near a cut edge fade, row by row.
 
 use super::data::{
-    FolderContentUi, LanguageChoice, LooksPage, SettingsView, TrackItem, UiData, UiState, UpdateUi,
+    FolderContentUi, FolderSubAssUi, LanguageChoice, LooksPage, SettingsView, TrackItem, UiData,
+    UiState, UpdateUi,
 };
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
@@ -267,6 +268,7 @@ pub(super) fn hovered(state: &UiState, rect: super::draw::Rect) -> bool {
 
 /// A line of names that wraps, the active one white after a dot: the sections of a
 /// one-column panel (`.secs`), the network's kinds (`.kind`) and the information's labels.
+#[derive(Clone)]
 pub(super) struct Names {
     pub(super) style: TextStyle,
     pub(super) gap: f32,
@@ -435,6 +437,8 @@ enum Block {
     Op(Key, Msg),
     /// The subtitle looks: the row that opens their page, or on a one-column panel the page.
     Looks,
+    /// Numeric stepper row (`− value +`, click value to reset).
+    Stepper(Key, Msg),
     /// Installed version and update check/apply action row.
     Update,
 }
@@ -489,8 +493,19 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
     ),
 ];
 
+/// Additional subtitle adjustment controls shown in `LooksPage` column 3 on Wide windows and
+/// inline inside the Subtitles section on Medium / one-column layouts.
+const SUBTITLE_EXTRAS: &[Block] = &[
+    Block::Stepper(Key::SubScale, Msg::SubScaleRow),
+    Block::Stepper(Key::SubOffset, Msg::SubOffsetRow),
+    Block::Op(Key::SubUseMargins, Msg::SubMarginsRow),
+    Block::Op(Key::SubHdrNits, Msg::SubHdrNitsRow),
+    Block::Op(Key::SubSecondaryMode, Msg::SubSecondaryRow),
+    Block::Op(Key::SubStripSdh, Msg::SubStripSdhRow),
+];
+
 /// The subtitle section.
-const SUBTITLES: usize = 3;
+pub(super) const SUBTITLES: usize = 3;
 /// The playback section, whose choices are longer.
 const PLAYBACK: usize = 4;
 /// "Completa", the last step of motion: struck through while the engine refuses it.
@@ -499,6 +514,7 @@ const FULL_MOTION: usize = 3;
 const REDRAWN: usize = 4;
 
 /// The sizes of the panel's text and the grid of its rows.
+#[derive(Clone)]
 pub(super) struct Cfg {
     pub(super) head: TextStyle,
     pub(super) name: TextStyle,
@@ -521,7 +537,7 @@ pub(super) struct Cfg {
 }
 
 impl Cfg {
-    fn new(p: &Page, one: bool) -> Self {
+    pub(super) fn new(p: &Page, one: bool) -> Self {
         let target = FLOOR_TARGET * p.density();
         let choice = p.style_min(
             if one { 29.0 } else { 27.0 },
@@ -588,11 +604,81 @@ pub(super) fn rule(p: &mut Page, left: f32, right: f32, top: f32) {
 /// A column's left edge, width, where its choices start, and its sections.
 type Column = (f32, f32, f32, Vec<usize>);
 
+/// Computes column choice alignment and width for `SUBTITLE_EXTRAS`.
+pub(super) fn fit_subtitle_extras(
+    cfg: &mut Cfg,
+    lang: UiLang,
+    (width, opts): (f32, f32),
+    measure: &mut Measure,
+) {
+    let s = cfg.s();
+    let (mut name, mut cell, mut second, mut last) = (0.0f32, 130.0 * s, 0.0f32, 0.0f32);
+    for block in SUBTITLE_EXTRAS {
+        let (title, choices): (Msg, Vec<&'static str>) = match block {
+            Block::Op(key, title) => (*title, choice_names(*key, lang)),
+            Block::Stepper(Key::SubScale, title) => (*title, vec!["−", "100%", "+"]),
+            Block::Stepper(Key::SubOffset, title) => (*title, vec!["−", "−20%", "+"]),
+            _ => continue,
+        };
+        name = name.max(measure(&cfg.name, title.text(lang), 0.0));
+        if let [a, b] = choices[..] {
+            cell = cell.max(measure(&cfg.choice, a, 0.0) + 40.0 * s);
+            second = second.max(measure(&cfg.choice, b, 0.0));
+        } else if choices.len() == 3 {
+            let ink: f32 = choices.iter().map(|w| measure(&cfg.choice, w, 0.0)).sum();
+            last = last.max(ink + cfg.gap * 2.0);
+        }
+    }
+    last = last.max(cell + second);
+    cfg.cell = cell;
+    cfg.opts = opts.max(name + 27.0 * s).min((width - last).max(0.0));
+}
+
+/// Draws `SUBTITLE_EXTRAS` starting at `y`. Returns the bottom.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn subtitle_extras(
+    p: &mut Page,
+    rows: &mut Rows,
+    state: &UiState,
+    view: &SettingsView,
+    cfg: &Cfg,
+    (x, width, mut y): (f32, f32, f32),
+    measure: &mut Measure,
+) -> f32 {
+    for block in SUBTITLE_EXTRAS {
+        let place = (x, width, y);
+        y = match *block {
+            Block::Op(key, name) => op(
+                p,
+                rows,
+                state,
+                view,
+                cfg,
+                (key, name.text(p.lang)),
+                place,
+                measure,
+            ),
+            Block::Stepper(key, name) => stepper_row(
+                p,
+                rows,
+                state,
+                view,
+                cfg,
+                (key, name.text(p.lang)),
+                place,
+                measure,
+            ),
+            _ => y,
+        };
+    }
+    y
+}
+
 /// Sets where the choices of a column start: past its longest name, and early enough for its
 /// longest pair of choices. Returns each section's step between two choices, and the width.
 fn fit_column(
     cfg: &mut Cfg,
-    (lang, one): (UiLang, bool),
+    (lang, one, include_sub_extras): (UiLang, bool, bool),
     sections: &[usize],
     (width, room, opts): (f32, f32, f32),
     measure: &mut Measure,
@@ -607,14 +693,25 @@ fn fit_column(
             _ => 130.0,
         };
         let (mut cell, mut second) = (base * s, 0.0f32);
-        for block in SECTIONS[section].1 {
-            let Block::Op(key, title) = block else {
-                continue;
+        let extra: &[Block] = if section == SUBTITLES && include_sub_extras {
+            SUBTITLE_EXTRAS
+        } else {
+            &[]
+        };
+        for block in SECTIONS[section].1.iter().chain(extra) {
+            let (title, choices): (Msg, Vec<&'static str>) = match block {
+                Block::Op(key, title) => (*title, choice_names(*key, lang)),
+                Block::Stepper(Key::SubScale, title) => (*title, vec!["−", "100%", "+"]),
+                Block::Stepper(Key::SubOffset, title) => (*title, vec!["−", "−20%", "+"]),
+                _ => continue,
             };
             name = name.max(measure(&cfg.name, title.text(lang), 0.0));
-            if let [a, b] = choice_names(*key, lang)[..] {
+            if let [a, b] = choices[..] {
                 cell = cell.max(measure(&cfg.choice, a, 0.0) + 40.0 * s);
                 second = second.max(measure(&cfg.choice, b, 0.0));
+            } else if choices.len() == 3 {
+                let ink: f32 = choices.iter().map(|w| measure(&cfg.choice, w, 0.0)).sum();
+                last = last.max(ink + cfg.gap * 2.0);
             }
         }
         last = last.max(cell + second);
@@ -688,17 +785,30 @@ pub(super) fn settings(
     let (w, u) = (p.width, p.v(1.0));
     let (start, bottom) = (p.panel_top(), panel_bottom(p, state));
     let edge = p.v(EDGE);
-    let (columns, first, top): (Vec<Column>, f32, f32) = if one {
+    let (columns, first, top, content_bottom): (Vec<Column>, f32, f32, f32) = if one {
         let width = w - 2.0 * edge;
         let open = usize::from(state.section).min(SECTIONS.len() - 1);
         let titles = SECTIONS.map(|(name, _)| name.text(p.lang));
         let top = tabs(p, state, &cfg, &titles, open, start, measure);
+        let (content_bottom, has_preview) = if open == SUBTITLES {
+            super::layout::one_column_preview_bottom(p, top, bottom)
+        } else {
+            (bottom, false)
+        };
+        if has_preview {
+            rule(p, edge, edge + width, content_bottom);
+        }
         if open == SUBTITLES && state.looks == LooksPage::Fonts {
             let first = top + cfg.head.size + cfg.rise();
-            let place = (edge, width, first, bottom);
+            let place = (edge, width, first, content_bottom);
             return super::looks::font_list(p, state, view, &cfg, place, measure);
         }
-        (vec![(edge, width, width / 2.0, vec![open])], top, top)
+        (
+            vec![(edge, width, width / 2.0, vec![open])],
+            top,
+            top,
+            content_bottom,
+        )
     } else {
         let first = (291.0 * u).max(start + cfg.head.size + cfg.rise());
         if state.looks != LooksPage::Closed {
@@ -719,12 +829,13 @@ pub(super) fn settings(
                 (edge + column + gap, column, 384.0 * u, vec![1, 3, 4]),
             ]
         };
-        (columns, first, first - cfg.rise() - cfg.head.size)
+        (columns, first, first - cfg.rise() - cfg.head.size, bottom)
     };
     let row = cfg.row;
     // The next line of the grid at or under `y`.
     let line = |y: f32| first + ((y - first) / row - 0.01).ceil().max(0.0) * row;
-    let mut rows = Rows::new_scrolled(p, top, bottom, state.scroll);
+    let include_sub_extras = one || p.class != Class::Wide;
+    let mut rows = Rows::new_scrolled(p, top, content_bottom, state.scroll);
     let (mut left, mut right) = (w, 0.0f32);
     for (c, (x, width, opts, sections)) in columns.iter().enumerate() {
         let room = columns
@@ -732,7 +843,7 @@ pub(super) fn settings(
             .map_or(*width, |next| next.0 - x - 48.0 * u);
         let (cells, width) = fit_column(
             &mut cfg,
-            (p.lang, one),
+            (p.lang, one, include_sub_extras),
             sections,
             (*width, room, *opts),
             measure,
@@ -778,10 +889,36 @@ pub(super) fn settings(
                     }
                     Block::Op(key, name) => {
                         let named = (key, name.text(p.lang));
-                        op(p, &mut rows, state, view, &cfg, named, place, measure)
+                        let end = op(p, &mut rows, state, view, &cfg, named, place, measure);
+                        if key == Key::SubStyleAss && include_sub_extras {
+                            folder_sub_ass_row(
+                                p,
+                                &mut rows,
+                                state,
+                                view,
+                                &cfg,
+                                (*x, width, end),
+                                measure,
+                            )
+                        } else {
+                            end
+                        }
                     }
+                    Block::Stepper(key, name) => stepper_row(
+                        p,
+                        &mut rows,
+                        state,
+                        view,
+                        &cfg,
+                        (key, name.text(p.lang)),
+                        place,
+                        measure,
+                    ),
                     Block::Update => update_row(p, &mut rows, state, data, &cfg, place, measure),
                 };
+            }
+            if section == SUBTITLES && include_sub_extras {
+                y = subtitle_extras(p, &mut rows, state, view, &cfg, (*x, width, y), measure);
             }
         }
     }
@@ -965,6 +1102,163 @@ fn ladder(
         rows.end(p, y, baseline, below);
     }
     below
+}
+
+/// 1-click folder rule row for `sub-ass-on`/`sub-ass-off`, shown under `ApplyStyled`.
+pub(super) fn folder_sub_ass_row(
+    p: &mut Page,
+    rows: &mut Rows,
+    state: &UiState,
+    view: &SettingsView,
+    cfg: &Cfg,
+    (x, width, top): (f32, f32, f32),
+    measure: &mut Measure,
+) -> f32 {
+    let Some(folder) = view.folder_sub_ass else {
+        return top;
+    };
+    let s = cfg.s();
+    let row_h = cfg.kinds.line;
+    let below = top + row_h;
+    rule(p, x, x + width, top);
+    let area = p.rect(x, top, x + width, below);
+    let (label, mark, alpha) = match folder {
+        FolderSubAssUi::CanRemember => (
+            Msg::RememberFolderSub.text(p.lang).to_owned(),
+            0.0,
+            if rows.hovered(state, area) {
+                DIM
+            } else {
+                FAINT
+            },
+        ),
+        FolderSubAssUi::Remembered(on) => {
+            let state_word = if on { Msg::OnMasc } else { Msg::OffMasc };
+            (
+                Msg::RememberedFolderSub.fill(p.lang, state_word.text(p.lang)),
+                18.0 * s,
+                1.0,
+            )
+        }
+    };
+    let style = TextStyle {
+        color: white(alpha),
+        ..cfg.choice
+    };
+    let baseline = baseline_in(top, row_h, style.size);
+    if mark > 0.0 {
+        dot(p, x + 3.0 * s, baseline - 7.0 * s, 9.0 * s, white(1.0));
+    }
+    let room = (width - mark).max(0.0);
+    let shown = fit(&label, &style, room, measure);
+    p.text(style, &shown, x + mark, baseline, 0.0);
+    p.hits.push(HitRect {
+        rect: area,
+        action: Action::RememberFolderSubAss,
+    });
+    rows.end(p, top, baseline, below);
+    below
+}
+
+/// Numeric stepper row (`−  100%  +`): click value to reset to default.
+#[allow(clippy::too_many_arguments)]
+fn stepper_row(
+    p: &mut Page,
+    rows: &mut Rows,
+    state: &UiState,
+    view: &SettingsView,
+    cfg: &Cfg,
+    (key, name): (Key, &str),
+    (x, width, top): (f32, f32, f32),
+    measure: &mut Measure,
+) -> f32 {
+    let right = x + width;
+    let bottom = top + cfg.row;
+    rule(p, x, right, top);
+    let (name_base, base) = cfg.baselines(top);
+    let shown_name = fit(name, &cfg.name, cfg.opts, measure);
+    p.text(cfg.name, &shown_name, x, name_base, 0.0);
+    let value_text = match key {
+        Key::SubScale => format!("{}%", view.values.sub_scale),
+        Key::SubOffset => {
+            let v = view.values.sub_offset;
+            if v > 0 {
+                format!("+{v}%")
+            } else if v < 0 {
+                format!("\u{2212}{}%", v.unsigned_abs())
+            } else {
+                "0%".into()
+            }
+        }
+        _ => String::new(),
+    };
+    let s = cfg.s();
+    let min_hit = FLOOR_TARGET * p.density();
+    let minus_w = measure(&cfg.choice, "\u{2212}", 0.0);
+    let val_w = measure(&cfg.choice, &value_text, 0.0).max(measure(&cfg.choice, "100%", 0.0));
+    let plus_w = measure(&cfg.choice, "+", 0.0);
+    let minus_slot = (minus_w + 16.0 * s).max(min_hit);
+    let val_slot = (val_w + 24.0 * s).max(min_hit);
+    let plus_slot = (plus_w + 16.0 * s).max(min_hit);
+    let gap = 8.0 * s;
+    let mut cx = x + cfg.opts;
+    let minus_rect = p.rect(cx, top, cx + minus_slot, bottom);
+    let minus_style = TextStyle {
+        color: white(if rows.hovered(state, minus_rect) {
+            1.0
+        } else {
+            SOFT
+        }),
+        ..cfg.choice
+    };
+    p.text(
+        minus_style,
+        "\u{2212}",
+        cx + (minus_slot - minus_w) / 2.0,
+        base,
+        0.0,
+    );
+    p.hits.push(HitRect {
+        rect: minus_rect,
+        action: Action::Step(key, -1),
+    });
+    cx += minus_slot + gap;
+
+    let val_rect = p.rect(cx, top, cx + val_slot, bottom);
+    let val_style = TextStyle {
+        color: white(1.0),
+        ..cfg.choice
+    };
+    let actual_w = measure(&val_style, &value_text, 0.0);
+    p.text(
+        val_style,
+        &value_text,
+        cx + (val_slot - actual_w) / 2.0,
+        base,
+        0.0,
+    );
+    p.hits.push(HitRect {
+        rect: val_rect,
+        action: Action::Step(key, 0),
+    });
+    cx += val_slot + gap;
+
+    let plus_rect = p.rect(cx, top, cx + plus_slot, bottom);
+    let plus_style = TextStyle {
+        color: white(if rows.hovered(state, plus_rect) {
+            1.0
+        } else {
+            SOFT
+        }),
+        ..cfg.choice
+    };
+    p.text(plus_style, "+", cx + (plus_slot - plus_w) / 2.0, base, 0.0);
+    p.hits.push(HitRect {
+        rect: plus_rect,
+        action: Action::Step(key, 1),
+    });
+    rows.end(p, top, base.max(name_base), bottom);
+    bottom
 }
 
 /// Installed release version + check/update row under Reprodução.

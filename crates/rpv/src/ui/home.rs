@@ -48,11 +48,16 @@ pub(super) fn layout(
 ) {
     if panel {
         let (w, h) = (p.width, p.height);
+        let under_subtitles = super::layout::subtitle_preview_open(p, state);
         if home.recents.is_empty() {
-            p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
+            let mut bg = Shape::solid(p.rect(0.0, 0.0, w, h), 0.0, super::draw::black(1.0));
+            if under_subtitles {
+                bg.flags = super::draw::SHAPE_SHADE;
+            }
+            p.shape(bg);
         }
         p.set_layer(super::draw::LAYER_PANEL);
-        super::layout::panel_dim(p);
+        super::layout::panel_dim(p, under_subtitles);
         let top = p.rect(0.0, 0.0, w, p.v(220.0));
         p.vignette(top, &[(0.0, 0.50), (1.0, 0.0)], FULL);
         chrome(p, state, data);

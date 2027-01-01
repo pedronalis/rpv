@@ -30,6 +30,13 @@ pub enum Key {
     Hwdec,
     SubSize,
     SubPosition,
+    SubScale,
+    SubOffset,
+    SubUseMargins,
+    SubHdrNits,
+    SubSecondaryMode,
+    SubSecondaryStyle,
+    SubStripSdh,
     AutoplayNext,
     KeepOpen,
     Volume,
@@ -49,7 +56,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 33] = [
+    pub const ALL: [Key; 40] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -67,6 +74,13 @@ impl Key {
         Key::Hwdec,
         Key::SubSize,
         Key::SubPosition,
+        Key::SubScale,
+        Key::SubOffset,
+        Key::SubUseMargins,
+        Key::SubHdrNits,
+        Key::SubSecondaryMode,
+        Key::SubSecondaryStyle,
+        Key::SubStripSdh,
         Key::AutoplayNext,
         Key::KeepOpen,
         Key::Volume,
@@ -105,6 +119,13 @@ impl Key {
             Key::Hwdec => "hwdec",
             Key::SubSize => "sub-size",
             Key::SubPosition => "sub-position",
+            Key::SubScale => "sub-scale",
+            Key::SubOffset => "sub-offset",
+            Key::SubUseMargins => "sub-use-margins",
+            Key::SubHdrNits => "sub-hdr-nits",
+            Key::SubSecondaryMode => "sub-secondary-mode",
+            Key::SubSecondaryStyle => "sub-secondary-style",
+            Key::SubStripSdh => "sub-strip-sdh",
             Key::AutoplayNext => "autoplay-next",
             Key::KeepOpen => "keep-open",
             Key::Volume => "volume",
@@ -166,6 +187,34 @@ impl SubPosition {
     }
 }
 
+/// Visual treatment for the secondary subtitle layer (`sub-secondary-mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubSecondaryMode {
+    #[default]
+    Same,
+    Smaller,
+    Subtle,
+}
+
+impl SubSecondaryMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            SubSecondaryMode::Same => "same",
+            SubSecondaryMode::Smaller => "smaller",
+            SubSecondaryMode::Subtle => "subtle",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "same" => Some(Self::Same),
+            "smaller" => Some(Self::Smaller),
+            "subtle" => Some(Self::Subtle),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Preferred audio languages, first wins: `jpn,ja,por,pt`.
@@ -200,6 +249,20 @@ pub struct Settings {
     pub hwdec: bool,
     pub sub_size: SubSize,
     pub sub_position: SubPosition,
+    /// Continuous subtitle scale percent (`50..=200`, default `100`).
+    pub sub_scale: u16,
+    /// Vertical offset percent of frame height (`-20..=20`, default `0`; positive moves up).
+    pub sub_offset: i8,
+    /// Place edge-aligned subtitles in black bars while keeping positioned signs on the video.
+    pub sub_use_margins: bool,
+    /// HDR diffuse white luminance for subtitles in cd/m² (`50..=400`, default `203`).
+    pub sub_hdr_nits: u16,
+    /// Visual treatment for the secondary subtitle track.
+    pub sub_secondary_mode: SubSecondaryMode,
+    /// Optional saved look name for the secondary subtitle track (`None` follows primary).
+    pub sub_secondary_style: Option<String>,
+    /// Strip CC/SDH cues (`[...]`, `♪`, conservative `(...)`, ALL-CAPS speaker prefixes).
+    pub sub_strip_sdh: bool,
     /// Count down to the next file of the folder at the end of one.
     pub autoplay_next: bool,
     /// Hold the last frame open at EOF instead of closing the window.
@@ -258,6 +321,13 @@ impl Default for Settings {
             hwdec: true,
             sub_size: SubSize::Medium,
             sub_position: SubPosition::Bottom,
+            sub_scale: 100,
+            sub_offset: 0,
+            sub_use_margins: false,
+            sub_hdr_nits: 203,
+            sub_secondary_mode: SubSecondaryMode::Same,
+            sub_secondary_style: None,
+            sub_strip_sdh: false,
             autoplay_next: true,
             keep_open: true,
             volume: 100,
@@ -388,6 +458,37 @@ impl Settings {
                         _ => s.sub_position,
                     }
                 }
+                Key::SubScale => {
+                    if let Ok(v) = value.trim_end_matches('%').parse::<u16>() {
+                        s.sub_scale = v.clamp(50, 200);
+                    }
+                }
+                Key::SubOffset => {
+                    if let Ok(v) = value.trim_end_matches('%').parse::<i16>() {
+                        s.sub_offset = v.clamp(-20, 20) as i8;
+                    }
+                }
+                Key::SubUseMargins => s.sub_use_margins = flag(value).unwrap_or(s.sub_use_margins),
+                Key::SubHdrNits => {
+                    if let Ok(v) = value.parse::<u16>() {
+                        s.sub_hdr_nits = v.clamp(50, 400);
+                    }
+                }
+                Key::SubSecondaryMode => {
+                    s.sub_secondary_mode =
+                        SubSecondaryMode::parse(value).unwrap_or(s.sub_secondary_mode);
+                }
+                Key::SubSecondaryStyle => {
+                    if value.is_empty() || value.eq_ignore_ascii_case("same") {
+                        s.sub_secondary_style = None;
+                    } else {
+                        let name = crate::sub_style::unescape(value);
+                        if !name.trim().is_empty() {
+                            s.sub_secondary_style = Some(name);
+                        }
+                    }
+                }
+                Key::SubStripSdh => s.sub_strip_sdh = flag(value).unwrap_or(s.sub_strip_sdh),
                 Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
                 Key::KeepOpen => s.keep_open = flag(value).unwrap_or(s.keep_open),
                 Key::Volume => {
@@ -487,6 +588,16 @@ impl Settings {
                 SubPosition::Top => "top",
             }
             .into(),
+            Key::SubScale => self.sub_scale.to_string(),
+            Key::SubOffset => self.sub_offset.to_string(),
+            Key::SubUseMargins => flag_text(self.sub_use_margins).into(),
+            Key::SubHdrNits => self.sub_hdr_nits.to_string(),
+            Key::SubSecondaryMode => self.sub_secondary_mode.name().into(),
+            Key::SubSecondaryStyle => self
+                .sub_secondary_style
+                .as_deref()
+                .map_or_else(String::new, crate::sub_style::escape),
+            Key::SubStripSdh => flag_text(self.sub_strip_sdh).into(),
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
             Key::KeepOpen => flag_text(self.keep_open).into(),
             Key::Volume => self.volume.to_string(),
@@ -519,8 +630,14 @@ impl Settings {
     /// How many choices `key` offers in the panel, in its order; 0 for the language lists.
     pub fn choices(key: Key) -> usize {
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => 0,
-            Key::SubSize | Key::ImageDeband => 3,
+            Key::AudioLang
+            | Key::SubLang
+            | Key::SubStyle
+            | Key::SubSecondaryStyle
+            | Key::SubScale
+            | Key::SubOffset
+            | Key::Volume => 0,
+            Key::SubSize | Key::ImageDeband | Key::SubHdrNits | Key::SubSecondaryMode => 3,
             Key::Interp | Key::ImageNeural | Key::UiLang => 4,
             Key::ImageQuality => IMAGE_STEPS,
             _ => 2,
@@ -532,7 +649,13 @@ impl Settings {
     pub fn active(&self, key: Key) -> usize {
         let off = |on: bool| usize::from(!on);
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => 0,
+            Key::AudioLang
+            | Key::SubLang
+            | Key::SubStyle
+            | Key::SubSecondaryStyle
+            | Key::SubScale
+            | Key::SubOffset
+            | Key::Volume => 0,
             // The image ladder: Original, Basic, Without bands, Restored, Redrawn. A hand-edited
             // mix lands on the step its network and debanding say.
             Key::ImageQuality => match (self.image_quality, self.image_neural) {
@@ -560,6 +683,14 @@ impl Settings {
             Key::Hwdec => off(self.hwdec),
             Key::SubSize => self.sub_size as usize,
             Key::SubPosition => self.sub_position as usize,
+            Key::SubUseMargins => off(self.sub_use_margins),
+            Key::SubHdrNits => match self.sub_hdr_nits {
+                ..=124 => 0,
+                125..=176 => 1,
+                _ => 2,
+            },
+            Key::SubSecondaryMode => self.sub_secondary_mode as usize,
+            Key::SubStripSdh => off(self.sub_strip_sdh),
             Key::AutoplayNext => off(self.autoplay_next),
             Key::KeepOpen => off(self.keep_open),
             Key::NightMode => off(self.night_mode),
@@ -585,7 +716,13 @@ impl Settings {
         }
         let on = index == 0;
         match key {
-            Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => {}
+            Key::AudioLang
+            | Key::SubLang
+            | Key::SubStyle
+            | Key::SubSecondaryStyle
+            | Key::SubScale
+            | Key::SubOffset
+            | Key::Volume => {}
             Key::ImageQuality => {
                 // Original only turns the image graph off: going back keeps the rest.
                 self.image_quality = index > 0;
@@ -625,6 +762,13 @@ impl Settings {
                 self.sub_size = [SubSize::Small, SubSize::Medium, SubSize::Large][index]
             }
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
+            Key::SubUseMargins => self.sub_use_margins = on,
+            Key::SubHdrNits => self.sub_hdr_nits = [100, 150, 203][index],
+            Key::SubSecondaryMode => {
+                use SubSecondaryMode::*;
+                self.sub_secondary_mode = [Same, Smaller, Subtle][index];
+            }
+            Key::SubStripSdh => self.sub_strip_sdh = on,
             Key::AutoplayNext => self.autoplay_next = on,
             Key::KeepOpen => self.keep_open = on,
             Key::NightMode => self.night_mode = on,
@@ -1714,5 +1858,32 @@ mod tests {
         assert_eq!(parsed.value(Key::NightMode), "yes");
         let off = Settings::parse(&format!("night-mode={}", defaults.value(Key::NightMode)));
         assert!(!off.night_mode);
+    }
+
+    #[test]
+    fn subtitle_polish_keys_parse_clamp_and_round_trip() {
+        assert_eq!(Key::ALL.len(), 40);
+        let parsed = Settings::parse(
+            "sub-scale=999\nsub-offset=-99\nsub-use-margins=yes\nsub-hdr-nits=900\nsub-secondary-mode=subtle\nsub-secondary-style=Classic\nsub-strip-sdh=yes\n",
+        );
+        assert_eq!(parsed.sub_scale, 200);
+        assert_eq!(parsed.sub_offset, -20);
+        assert!(parsed.sub_use_margins);
+        assert_eq!(parsed.sub_hdr_nits, 400);
+        assert_eq!(parsed.sub_secondary_mode, SubSecondaryMode::Subtle);
+        assert_eq!(parsed.sub_secondary_style.as_deref(), Some("Classic"));
+        assert!(parsed.sub_strip_sdh);
+        for key in [
+            Key::SubScale,
+            Key::SubOffset,
+            Key::SubUseMargins,
+            Key::SubHdrNits,
+            Key::SubSecondaryMode,
+            Key::SubSecondaryStyle,
+            Key::SubStripSdh,
+        ] {
+            let round = Settings::parse(&format!("{}={}", key.name(), parsed.value(key)));
+            assert_eq!(round.value(key), parsed.value(key), "{key:?}");
+        }
     }
 }

@@ -62,6 +62,7 @@ pub(crate) struct StyleData {
     pub border_style: i32,
     pub outline: f64,
     pub shadow: f64,
+    pub blur: f64,
     pub alignment: i32,
     pub margin_l: i32,
     pub margin_r: i32,
@@ -89,7 +90,16 @@ impl StyleData {
                 style.outline_color,
                 style.back_color,
             ],
-            bold: if style.bold { 700 } else { 400 },
+            bold: match style.font_weight {
+                Some(w) => i32::from(w.clamp(100, 900)),
+                None => {
+                    if style.bold {
+                        700
+                    } else {
+                        400
+                    }
+                }
+            },
             italic: i32::from(style.italic),
             flags: Flags {
                 underline: style.underline,
@@ -102,6 +112,7 @@ impl StyleData {
             border_style: style.border_style,
             outline: style.outline,
             shadow: style.shadow,
+            blur: style.blur,
             alignment,
             margin_l: style.margin_l,
             margin_r: style.margin_r,
@@ -146,6 +157,7 @@ pub(crate) fn default_style() -> StyleData {
         border_style: 1,
         outline: 2.0,
         shadow: 3.0,
+        blur: 0.0,
         alignment: 2,
         margin_l: 20,
         margin_r: 20,
@@ -245,7 +257,7 @@ impl RenderState {
             scale_y: style.scale_y,
             spacing: style.spacing,
             be: 0,
-            blur: 0.0,
+            blur: style.blur,
             shadow_x: style.shadow,
             shadow_y: style.shadow,
             frx: 0.0,
@@ -350,7 +362,7 @@ impl RenderState {
         self.scale_y = style.scale_y;
         self.spacing = style.spacing;
         self.be = 0;
-        self.blur = 0.0;
+        self.blur = style.blur;
         self.shadow_x = style.shadow;
         self.shadow_y = style.shadow;
         self.frx = 0.0;

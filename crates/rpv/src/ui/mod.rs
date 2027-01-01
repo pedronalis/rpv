@@ -101,11 +101,11 @@ pub enum Screen {
 /// The fixtures' saved looks: the mockup's "Meu anime", and the one copied from Bokurano 18.
 fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
     use crate::settings::SubSize;
-    use crate::sub_style::{Backdrop, Outline, Rgb, Shadow, SubStyle};
+    use crate::sub_style::{Backdrop, Blur, Outline, Rgb, Shadow, SubStyle};
     let mine = SubStyle {
         name: "Meu anime".into(),
         family: "Noto Sans".into(),
-        bold: true,
+        weight: 700,
         italic: false,
         size: SubSize::Medium,
         color: Rgb(0xFF, 0xF1, 0xA0),
@@ -113,13 +113,14 @@ fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
         outline_color: Rgb(0, 0, 0),
         shadow: Shadow::Soft,
         backdrop: Backdrop::None,
+        blur: Blur::None,
     };
     let mut looks = vec![mine];
     if copied {
         looks.push(SubStyle {
             name: "Bokurano".into(),
             family: "Open Sans".into(),
-            bold: true,
+            weight: 700,
             italic: false,
             size: SubSize::Large,
             color: Rgb(0xF4, 0xF1, 0xE6),
@@ -127,6 +128,7 @@ fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
             outline_color: Rgb(0x1B, 0x24, 0x40),
             shadow: Shadow::Strong,
             backdrop: Backdrop::None,
+            blur: Blur::None,
         });
     }
     looks
@@ -361,6 +363,13 @@ impl Screen {
                         "Meu anime".into()
                     },
                     sub_style_ass: false,
+                    sub_scale: 100,
+                    sub_offset: 0,
+                    sub_use_margins: false,
+                    sub_hdr_nits: 203,
+                    sub_secondary_mode: Default::default(),
+                    sub_secondary_style: None,
+                    sub_strip_sdh: false,
                     auto_update: true,
                     keep_open: true,
                     night_mode: false,
@@ -389,6 +398,7 @@ impl Screen {
                     .into(),
                     can_copy: true,
                     folder_content: Some(data::FolderContentUi::CanRemember),
+                    folder_sub_ass: Some(data::FolderSubAssUi::CanRemember),
                 }
             }),
             next: (self == Screen::Proximo).then(|| NextUp {

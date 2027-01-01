@@ -124,6 +124,10 @@ pub enum Action {
     Setting(Key, Option<u8>),
     /// Save or remove the current file's folder rule in `series.conf`.
     RememberFolderContent,
+    /// Save or remove the current file's `sub-ass-on`/`sub-ass-off` rule in `series.conf`.
+    RememberFolderSubAss,
+    /// Step a numeric setting (`-1` down, `0` reset, `+1` up).
+    Step(Key, i8),
     /// A one-column panel's section name: open that section.
     Section(u8),
     /// The visible room of a panel that scrolls, by at most this many pixels, and how far it
@@ -697,7 +701,8 @@ pub fn layout(
     }
     if panel {
         p.set_layer(super::draw::LAYER_PANEL);
-        panel_dim(&mut p);
+        let under_subtitles = subtitle_preview_open(&p, state);
+        panel_dim(&mut p, under_subtitles);
     }
     let bar_from = p.items.len();
     let chips = place_chips(&p, data, measure);
@@ -1143,10 +1148,98 @@ pub(super) fn open_mark(p: &mut Page, cx: f32, cy: f32, side: f32) {
     p.fill(x, top, x + width, bottom, white(1.0));
 }
 
+/// Whether the settings panel uses the single-column layout for `screen` and `density`.
+pub fn is_one_column(screen: (u32, u32), density: f64) -> bool {
+    super::panels::one_column(&Page::new(screen, density))
+}
+
+/// True when the subtitle editor (either the multi-column looks page or the one-column Subtitles
+/// section) is visible and dims into `SHAPE_SHADE` so live previews render above it.
+pub(super) fn subtitle_preview_open(p: &Page, state: &UiState) -> bool {
+    state.panel == Panel::Settings
+        && (state.looks != super::data::LooksPage::Closed
+            || (super::panels::one_column(p)
+                && usize::from(state.section) == super::panels::SUBTITLES))
+}
+
+/// Public check matching [`subtitle_preview_open`] for live subtitle preview activation.
+pub fn subtitle_editor_open(state: &UiState, screen: (u32, u32), density: f64) -> bool {
+    subtitle_preview_open(&Page::new(screen, density), state)
+}
+
+/// Shared bottom reservation for the one-column Subtitles tab and Font list preview strip.
+pub(super) fn one_column_preview_bottom(p: &Page, top: f32, bottom: f32) -> (f32, bool) {
+    let avail = (bottom - top).max(0.0);
+    let want = (p.height * 0.13).clamp(110.0 * p.density(), 196.0 * p.density());
+    let preview_h = if avail >= want + 460.0 * p.density() {
+        want
+    } else {
+        0.0
+    };
+    (bottom - preview_h, preview_h > 0.0)
+}
+
+/// Shared bottom reservation for the multi-column looks page preview strip.
+pub(super) fn looks_preview_bottom(
+    p: &Page,
+    first: f32,
+    bottom: f32,
+    has_folder_row: bool,
+) -> (f32, bool) {
+    let u = p.v(1.0);
+    let min_row = FLOOR_TARGET * p.density();
+    let folder_h = if has_folder_row {
+        super::panels::Cfg::new(p, false).kinds.line
+    } else {
+        0.0
+    };
+    let min_col2 = 12.0 * min_row + folder_h;
+    let total_avail = (bottom - first).max(0.0);
+    let preview_h = if total_avail >= min_col2 + 120.0 * u {
+        (total_avail - min_col2).min(168.0 * u)
+    } else {
+        0.0
+    };
+    (bottom - preview_h, preview_h > 0.0)
+}
+
+/// Top Y coordinate (in physical pixels) of the live subtitle preview strip below the editor
+/// hairline, matching [`looks_preview_bottom`] and [`one_column_preview_bottom`].
+pub fn subtitle_preview_top(
+    state: &UiState,
+    screen: (u32, u32),
+    density: f64,
+    bar_top: Option<i32>,
+    has_folder_row: bool,
+) -> Option<i32> {
+    let p = Page::new(screen, density);
+    if !subtitle_preview_open(&p, state) {
+        return None;
+    }
+    let bottom = bar_top.map_or(p.height, |t| t as f32) - p.f(24.0, 16.0);
+    let pad = (8.0 * p.density()).round();
+    if super::panels::one_column(&p) {
+        let top = p.panel_top() + super::panels::names_line(&p) + p.f(42.0, 14.0);
+        let (content_bottom, has_preview) = one_column_preview_bottom(&p, top, bottom);
+        has_preview.then_some((content_bottom + pad).round() as i32)
+    } else {
+        let cfg = super::panels::Cfg::new(&p, false);
+        let first = (291.0 * p.v(1.0)).max(p.panel_top() + cfg.head.size + cfg.rise());
+        let (content_bottom, has_preview) = looks_preview_bottom(&p, first, bottom, has_folder_row);
+        has_preview.then_some((content_bottom + pad).round() as i32)
+    }
+}
+
 /// `.dim.deep`: an open panel sets the picture well back; a click outside it closes it.
-pub(super) fn panel_dim(p: &mut Page) {
+/// When `under_subtitles` is true, it draws in the `SHAPE_SHADE` layer so live subtitle
+/// previews remain crisp above the dim.
+pub(super) fn panel_dim(p: &mut Page, under_subtitles: bool) {
     let all = p.rect(0.0, 0.0, p.width, p.height);
-    p.shape(Shape::solid(all, 0.0, rgba(6, 6, 9, 0.72)));
+    let mut shape = Shape::solid(all, 0.0, rgba(6, 6, 9, 0.72));
+    if under_subtitles {
+        shape.flags = SHAPE_SHADE;
+    }
+    p.shape(shape);
     p.hits.push(HitRect {
         rect: all,
         action: Action::ClosePanel,
@@ -2233,6 +2326,18 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, panel: bool, measur
             Notice::speed_text(hundredths, lang).into(),
         ),
         Notice::SubDelay(ms) => (Msg::HelpSubDelay.text(lang), Notice::delay_text(ms).into()),
+        Notice::SubScale(pct) => (Msg::HelpSubScale.text(lang), format!("{pct}%").into()),
+        Notice::SubOffset(pct) => (
+            Msg::HelpSubOffset.text(lang),
+            if pct > 0 {
+                format!("+{pct}%")
+            } else if pct < 0 {
+                format!("\u{2212}{}%", pct.unsigned_abs())
+            } else {
+                "0%".into()
+            }
+            .into(),
+        ),
         Notice::AudioDelay(ms) => (
             Msg::HelpAudioDelay.text(lang),
             Notice::delay_text(ms).into(),
@@ -2661,7 +2766,13 @@ pub(super) fn wrap_parts(
 pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
     use Msg::*;
     let msgs: &[Msg] = match key {
-        Key::AudioLang | Key::SubLang | Key::SubStyle | Key::Volume => &[],
+        Key::AudioLang
+        | Key::SubLang
+        | Key::SubStyle
+        | Key::SubSecondaryStyle
+        | Key::SubScale
+        | Key::SubOffset
+        | Key::Volume => &[],
         Key::UiLang => return UiLang::ALL.iter().map(|l| l.endonym()).collect(),
         Key::ImageQuality => &[Original, Basic, Debanded, Restored, Redrawn],
         Key::ImageDeband => &[Full, BandsOnly, OffFem],
@@ -2675,8 +2786,12 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ClickPause
         | Key::StillLock
         | Key::SubStyleAss
+        | Key::SubUseMargins
+        | Key::SubStripSdh
         | Key::KeepOpen
         | Key::NightMode => &[OnMasc, OffMasc],
+        Key::SubHdrNits => &[Nits100, Nits150, Nits203],
+        Key::SubSecondaryMode => &[SubSecSame, SubSecSmaller, SubSecSubtle],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::HdrOutput => &[Auto, OffFem],
         Key::Hwdec => &[Auto, Never],
@@ -5227,6 +5342,241 @@ mod tests {
                 "副字幕",
                 "副字幕"
             ]
+        );
+    }
+
+    #[test]
+    fn looks_page_dims_under_subtitles_and_keeps_heading_visible_across_sizes() {
+        for lang in UiLang::ALL {
+            assert!(!Msg::SubPreviewSample.text(lang).is_empty());
+            assert!(!Msg::BlurRow.text(lang).is_empty());
+            assert!(!Msg::HalfBox.text(lang).is_empty());
+        }
+        let state = UiState {
+            panel: Panel::Settings,
+            section: 3,
+            looks: crate::ui::LooksPage::Open,
+            ..Default::default()
+        };
+        let data = crate::ui::Screen::Leg
+            .fixture_in((2560, 1440), UiLang::Pt)
+            .unwrap()
+            .1;
+        for size in [(2560, 1440), (1920, 1080), (1280, 900), (960, 720)] {
+            let (items, hits) = layout(&state, &data, size, &mut fixed);
+            assert!(
+                items
+                    .iter()
+                    .any(|i| matches!(i, DrawItem::Shape(s) if s.flags & SHAPE_SHADE != 0)),
+                "looks backdrop must draw on SHAPE_SHADE layer at {size:?}"
+            );
+            let style_headings = texts(&items)
+                .into_iter()
+                .filter(|(t, _, _, _)| t == "Estilo")
+                .count();
+            assert!(
+                style_headings >= 1,
+                "\"Estilo\" heading must stay visible at {size:?}"
+            );
+            let has_blur = |hs: &[HitRect]| {
+                hs.iter()
+                    .any(|h| matches!(h.action, Action::Field(crate::sub_style::Field::Blur, _)))
+            };
+            if size.0 < 1280 && !has_blur(&hits) {
+                let mut scrolled = state.clone();
+                scrolled.scroll = scroll_room(&hits, None)
+                    .unwrap_or_else(|| panic!("blur row unreachable at {size:?}"));
+                let (_, scrolled_hits) = layout(&scrolled, &data, size, &mut fixed);
+                assert!(
+                    has_blur(&scrolled_hits),
+                    "blur row must be clickable after scrolling at {size:?}"
+                );
+            } else {
+                assert!(has_blur(&hits), "blur row must be clickable at {size:?}");
+            }
+        }
+        // Stepper buttons appear on Wide LooksPage column 3 and on the one-column Subtitles tab.
+        let (_, wide_hits) = layout(&state, &data, (1920, 1080), &mut fixed);
+        assert!(
+            wide_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubScale, -1)))
+        );
+        assert!(
+            wide_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubOffset, 1)))
+        );
+        let sub_state = UiState {
+            panel: Panel::Settings,
+            section: 3,
+            looks: crate::ui::LooksPage::Closed,
+            ..Default::default()
+        };
+        let (_, sub_hits) = layout(&sub_state, &data, (1080, 1920), &mut fixed);
+        assert!(
+            sub_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubScale, -1)))
+        );
+        assert!(
+            sub_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Step(Key::SubOffset, 1)))
+        );
+    }
+
+    #[test]
+    fn option_a_font_picker_keeps_columns_bright_and_highlights_font_row() {
+        let state = UiState {
+            panel: Panel::Settings,
+            section: 3,
+            looks: crate::ui::LooksPage::Fonts,
+            ..Default::default()
+        };
+        let data = crate::ui::Screen::Leg
+            .fixture_in((1920, 1080), UiLang::Pt)
+            .unwrap()
+            .1;
+        for size in [(1920, 1080), (2560, 1440)] {
+            let (items, _) = layout(&state, &data, size, &mut fixed);
+            let all_texts = texts(&items);
+            assert!(
+                all_texts.iter().any(|(t, _, _, _)| t == "‹ Fonte"),
+                "Col 3 heading must read '‹ Fonte' at {size:?}"
+            );
+            assert!(
+                all_texts.iter().any(|(t, _, _, _)| t == "‹"),
+                "Active Font row must flip chevron to '‹' at {size:?}"
+            );
+            // Option A: zero BACK = 0.42 dimming on Col 1 & Col 2 headings or Font/Style labels.
+            for label in ["‹ Legenda", "Estilo", "Fonte", "Peso", "Cor"] {
+                let alpha = items
+                    .iter()
+                    .find_map(|i| match i {
+                        DrawItem::Text { text, style, .. } if text == label => {
+                            Some(((style.color >> 24) & 0xFF) as f32 / 255.0)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing label {label} at {size:?}"));
+                assert!(
+                    alpha > 0.70,
+                    "label {label} must remain bright (not dimmed to 0.42), got alpha={alpha:.2} at {size:?}"
+                );
+            }
+            // Subtle tonal highlight pill behind active Font row (white at 0.08 alpha).
+            assert!(
+                items.iter().any(|i| matches!(
+                    i,
+                    DrawItem::Shape(s) if s.flags & SHAPE_SHADE == 0 && s.color_a == white(0.08)
+                )),
+                "active Font row must draw subtle white(0.08) highlight pill at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tall_subtitles_and_fonts_reserve_preview_strip_and_home_empty_shades() {
+        let data = crate::ui::Screen::Leg
+            .fixture_in((1264, 1386), UiLang::Pt)
+            .unwrap()
+            .1;
+        for looks in [crate::ui::LooksPage::Closed, crate::ui::LooksPage::Fonts] {
+            let state = UiState {
+                panel: Panel::Settings,
+                section: 3,
+                looks,
+                ..Default::default()
+            };
+            let (items, hits) = layout(&state, &data, (1264, 1386), &mut fixed);
+            assert!(
+                items
+                    .iter()
+                    .any(|i| matches!(i, DrawItem::Shape(s) if s.flags & SHAPE_SHADE != 0)),
+                "Tall subtitles/fonts must draw backdrop on SHAPE_SHADE for {looks:?}"
+            );
+            let bar_top = hits
+                .iter()
+                .filter(|h| {
+                    matches!(
+                        h.action,
+                        Action::PlayPause | Action::Seek | Action::Settings
+                    )
+                })
+                .map(|h| h.rect.y)
+                .min();
+            let preview_top =
+                subtitle_preview_top(&state, (1264, 1386), 1.0, bar_top, true).unwrap();
+            if looks == crate::ui::LooksPage::Fonts {
+                assert!(texts(&items).iter().any(|(t, _, _, _)| t == "‹ Fonte"));
+                for h in &hits {
+                    if matches!(h.action, Action::Family(_) | Action::ScrollFontsTrack(_)) {
+                        assert!(
+                            h.rect.y + h.rect.h as i32 <= preview_top,
+                            "font hit overlapped preview strip: {h:?} > {preview_top}"
+                        );
+                    }
+                }
+            }
+        }
+        // Bug 7: Empty Home puts full-screen black backdrop on SHAPE_SHADE when subtitle editor is open.
+        for (size, looks) in [
+            ((1920, 1080), crate::ui::LooksPage::Open),
+            ((1264, 1386), crate::ui::LooksPage::Closed),
+        ] {
+            let mut home_data = data.clone();
+            home_data.home = Some(crate::ui::HomeView::default());
+            let state = UiState {
+                panel: Panel::Settings,
+                section: 3,
+                looks,
+                ..Default::default()
+            };
+            let (items, _) = layout(&state, &home_data, size, &mut fixed);
+            let full_shapes: Vec<_> = items
+                .iter()
+                .filter_map(|i| match i {
+                    DrawItem::Shape(s) if s.rect.w == size.0 && s.rect.h == size.1 => Some(s),
+                    _ => None,
+                })
+                .collect();
+            assert!(!full_shapes.is_empty());
+            for s in full_shapes {
+                assert!(
+                    s.flags & SHAPE_SHADE != 0,
+                    "empty Home full-screen shape must use SHAPE_SHADE at {size:?}: {s:?}"
+                );
+            }
+        }
+        // Bug 12: pt-BR gender agreement and folder rule hairline.
+        assert_eq!(Msg::HalfBox.text(UiLang::Pt), "Meio");
+        let state = UiState {
+            panel: Panel::Settings,
+            section: 3,
+            looks: crate::ui::LooksPage::Open,
+            ..Default::default()
+        };
+        let mut with_folder = data;
+        with_folder.settings.as_mut().unwrap().folder_sub_ass =
+            Some(crate::ui::data::FolderSubAssUi::CanRemember);
+        let (items, hits) = layout(&state, &with_folder, (1920, 1080), &mut fixed);
+        assert!(texts(&items).iter().any(|(t, _, _, _)| t == "Nenhuma"));
+        let folder_hit = hits
+            .iter()
+            .find(|h| h.action == Action::RememberFolderSubAss)
+            .expect("folder rule row hit")
+            .rect;
+        assert!(
+            items.iter().any(|i| match i {
+                DrawItem::Shape(s) => {
+                    s.rect.h <= 2
+                        && s.rect.x <= folder_hit.x + 2
+                        && (s.rect.y - folder_hit.y).abs() <= 2
+                }
+                _ => false,
+            }),
+            "folder rule row must have a hairline rule along its top edge"
         );
     }
 }

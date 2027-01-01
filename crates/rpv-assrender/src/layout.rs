@@ -213,6 +213,8 @@ pub struct LayoutEngine {
     height: u32,
     screen_scale_x: f64,
     screen_scale_y: f64,
+    video_offset_x: f64,
+    video_offset_y: f64,
     border_scale_x: f64,
     border_scale_y: f64,
     blur_scale_x: f64,
@@ -1098,6 +1100,8 @@ impl FontManager {
 pub struct Scales {
     pub screen_x: f64,
     pub screen_y: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
     pub border_x: f64,
     pub border_y: f64,
     pub blur_x: f64,
@@ -1170,6 +1174,8 @@ impl LayoutEngine {
             height: play_res.1,
             screen_scale_x: 1.0,
             screen_scale_y: 1.0,
+            video_offset_x: 0.0,
+            video_offset_y: 0.0,
             border_scale_x: 1.0,
             border_scale_y: 1.0,
             blur_scale_x: 1.0,
@@ -1202,6 +1208,16 @@ impl LayoutEngine {
         self.settled_cache.clear();
         self.screen_scale_x = video_w / f64::from(self.play_res.0.max(1));
         self.screen_scale_y = video_h / f64::from(self.play_res.1.max(1));
+        self.video_offset_x = if self.width as f64 > video_w {
+            (f64::from(self.width) - video_w) / 2.0
+        } else {
+            0.0
+        };
+        self.video_offset_y = if self.height as f64 > video_h {
+            (f64::from(self.height) - video_h) / 2.0
+        } else {
+            0.0
+        };
         if self.has_layout_res {
             self.blur_scale_x = video_w / f64::from(self.layout_res.0.max(1));
             self.blur_scale_y = video_h / f64::from(self.layout_res.1.max(1));
@@ -1226,6 +1242,8 @@ impl LayoutEngine {
         Scales {
             screen_x: self.screen_scale_x,
             screen_y: self.screen_scale_y,
+            offset_x: self.video_offset_x,
+            offset_y: self.video_offset_y,
             border_x: self.border_scale_x,
             border_y: self.border_scale_y,
             blur_x: self.blur_scale_x,
@@ -1628,20 +1646,21 @@ impl LayoutEngine {
         let (mut device_x, mut device_y) = if let Some((pos_x, pos_y)) = state.pos {
             let (base_x, base_y) = base_point(&bbox, alignment);
             (
-                pos_x * self.screen_scale_x - base_x,
-                pos_y * self.screen_scale_y - base_y,
+                pos_x * self.screen_scale_x + self.video_offset_x - base_x,
+                pos_y * self.screen_scale_y + self.video_offset_y - base_y,
             )
         } else {
             let device_x = f64::from(margin_l) * self.screen_scale_x;
+            let frame_h_scaled = if self.video_offset_y != 0.0 {
+                f64::from(self.height)
+            } else {
+                f64::from(self.play_res.1) * self.screen_scale_y
+            };
             let device_y = match valign {
                 4 => f64::from(margin_v) * self.screen_scale_y + line_asc[0],
-                8 => {
-                    f64::from(self.play_res.1) / 2.0 * self.screen_scale_y
-                        - (bbox.y_max + bbox.y_min) / 2.0
-                }
+                8 => frame_h_scaled / 2.0 - (bbox.y_max + bbox.y_min) / 2.0,
                 _ => {
-                    (f64::from(self.play_res.1) - f64::from(margin_v)) * self.screen_scale_y
-                        - text_height
+                    frame_h_scaled - f64::from(margin_v) * self.screen_scale_y - text_height
                         + line_asc[0]
                 }
             };
@@ -1652,18 +1671,22 @@ impl LayoutEngine {
             match scroll {
                 ScrollEffect::Banner { left_to_right, .. } => {
                     device_x = if left_to_right {
-                        shift * self.screen_scale_x - (bbox.x_max - bbox.x_min)
+                        shift * self.screen_scale_x + self.video_offset_x
+                            - (bbox.x_max - bbox.x_min)
                     } else {
                         (f64::from(self.play_res.0) - shift) * self.screen_scale_x
+                            + self.video_offset_x
                     };
                 }
                 ScrollEffect::Vertical {
                     top, bottom, up, ..
                 } => {
                     device_y = if up {
-                        (f64::from(bottom) - shift) * self.screen_scale_y - bbox.y_min
+                        (f64::from(bottom) - shift) * self.screen_scale_y + self.video_offset_y
+                            - bbox.y_min
                     } else {
-                        (f64::from(top) + shift) * self.screen_scale_y - bbox.y_max
+                        (f64::from(top) + shift) * self.screen_scale_y + self.video_offset_y
+                            - bbox.y_max
                     };
                 }
             }
@@ -1685,8 +1708,8 @@ impl LayoutEngine {
 
         let mut clip = self.device_clip(&state.clip, state.clip_active);
         if let Some((top, bottom)) = scroll.and_then(ScrollEffect::vertical_clip) {
-            let y0 = (f64::from(top) * self.screen_scale_y).round() as i32;
-            let y1 = (f64::from(bottom) * self.screen_scale_y).round() as i32;
+            let y0 = (f64::from(top) * self.screen_scale_y + self.video_offset_y).round() as i32;
+            let y1 = (f64::from(bottom) * self.screen_scale_y + self.video_offset_y).round() as i32;
             match &mut clip {
                 Some(Clip {
                     rect: Some(rect), ..
@@ -1718,7 +1741,10 @@ impl LayoutEngine {
             }
         }
         let center = match state.origin {
-            Some((x, y)) => (x * self.screen_scale_x, y * self.screen_scale_y),
+            Some((x, y)) => (
+                x * self.screen_scale_x + self.video_offset_x,
+                y * self.screen_scale_y + self.video_offset_y,
+            ),
             None => {
                 let (bx, by) = base_point(&bbox, alignment);
                 (device_x + bx, device_y + by)
@@ -2094,10 +2120,14 @@ impl LayoutEngine {
             commands: drawing.commands.clone(),
         });
         let rect = clip.drawing.is_none().then(|| {
-            let x0 = (f64::from(clip.x0) * self.screen_scale_x).round() as i32;
-            let y0 = (f64::from(clip.y0) * self.screen_scale_y).round() as i32;
-            let x1 = (f64::from(clip.x1) * self.screen_scale_x).round() as i32;
-            let y1 = (f64::from(clip.y1) * self.screen_scale_y).round() as i32;
+            let x0 =
+                (f64::from(clip.x0) * self.screen_scale_x + self.video_offset_x).round() as i32;
+            let y0 =
+                (f64::from(clip.y0) * self.screen_scale_y + self.video_offset_y).round() as i32;
+            let x1 =
+                (f64::from(clip.x1) * self.screen_scale_x + self.video_offset_x).round() as i32;
+            let y1 =
+                (f64::from(clip.y1) * self.screen_scale_y + self.video_offset_y).round() as i32;
             let x0 = x0.clamp(0, self.width as i32);
             let y0 = y0.clamp(0, self.height as i32);
             let x1 = x1.clamp(0, self.width as i32);

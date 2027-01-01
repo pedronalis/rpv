@@ -10,6 +10,7 @@ pub struct SecondaryScene {
     pub generation: u64,
     pub header: String,
     pub forced: Option<crate::sub_style::Forced>,
+    pub adjust: crate::sub_style::SubAdjust,
     pub cues: Vec<crate::subtitle::Cue>,
     pub position: crate::settings::SubPosition,
 }
@@ -21,6 +22,8 @@ pub struct Scene {
     pub header: String,
     /// A subtitle look put on one style of `header` before drawing.
     pub forced: Option<crate::sub_style::Forced>,
+    pub adjust: crate::sub_style::SubAdjust,
+    pub use_margins: bool,
     pub attachments: Arc<[(String, Arc<[u8]>)]>,
     pub cues: Vec<crate::subtitle::Cue>,
     pub screen: [u32; 2],
@@ -29,6 +32,8 @@ pub struct Scene {
     pub shape: Option<[u32; 2]>,
     /// Target video YCbCr matrix for ASS `YCbCr Matrix` color conversion.
     pub video_matrix: Option<rpv_ass::YcbcrMatrix>,
+    /// Optional reposition target applied to primary non-sign dialogue/bitmap cues.
+    pub reposition: Option<crate::settings::SubPosition>,
     /// Optional secondary subtitle layer rendered simultaneously on the opposite edge.
     pub secondary: Option<Box<SecondaryScene>>,
 }
@@ -235,6 +240,9 @@ impl SubtitleWorker {
                 old.generation == scene.generation
                     && old.header == scene.header
                     && old.forced == scene.forced
+                    && old.adjust == scene.adjust
+                    && old.use_margins == scene.use_margins
+                    && old.reposition == scene.reposition
                     && old.video_matrix == scene.video_matrix
                     && Arc::ptr_eq(&old.attachments, &scene.attachments)
                     && active_cues(&old.cues, time) == active_cues(&scene.cues, time)
@@ -244,6 +252,7 @@ impl SubtitleWorker {
                             a.generation == b.generation
                                 && a.header == b.header
                                 && a.forced == b.forced
+                                && a.adjust == b.adjust
                                 && a.position == b.position
                                 && active_cues(&a.cues, time) == active_cues(&b.cues, time)
                         }
@@ -407,10 +416,88 @@ pub fn lift_above(frame: Frame, limit: i32, screen_height: i32) -> Frame {
         packed: frame.packed,
     }
 }
+/// Clamps a rendered subtitle preview frame into `[min_y, max_y]`. Shifts cleanly when the frame
+/// fits in the band, and scales proportionally around the horizontal center when taller than it.
+pub fn clamp_to_band(frame: Frame, min_y: i32, max_y: i32) -> Frame {
+    if frame.images.is_empty() || max_y <= min_y {
+        return frame;
+    }
+    let min_x = frame.images.iter().map(|i| i.x).min().unwrap_or(0);
+    let max_x = frame
+        .images
+        .iter()
+        .map(|i| i.x + i.display[0] as i32)
+        .max()
+        .unwrap_or(0);
+    let top = frame.images.iter().map(|i| i.y).min().unwrap_or(0);
+    let bottom = frame
+        .images
+        .iter()
+        .map(|i| i.y + i.display[1] as i32)
+        .max()
+        .unwrap_or(0);
+    let bbox_h = bottom - top;
+    let band_h = max_y - min_y;
+    if top >= min_y && bottom <= max_y {
+        return frame;
+    }
+    if bbox_h <= band_h {
+        let shift = if bottom > max_y {
+            max_y - bottom
+        } else {
+            min_y - top
+        };
+        if shift == 0 {
+            return frame;
+        }
+        return Frame {
+            images: Arc::new(
+                frame
+                    .images
+                    .iter()
+                    .map(|i| Image {
+                        y: i.y + shift,
+                        ..i.clone()
+                    })
+                    .collect(),
+            ),
+            packed: frame.packed,
+        };
+    }
+    let scale = band_h as f64 / bbox_h.max(1) as f64;
+    let cx = (min_x + max_x) as f64 / 2.0;
+    let images = frame
+        .images
+        .iter()
+        .map(|i| Image {
+            x: (cx + (i.x as f64 - cx) * scale).round() as i32,
+            y: min_y + ((i.y - top) as f64 * scale).round() as i32,
+            display: [
+                (i.display[0] as f64 * scale).round().max(1.0) as u32,
+                (i.display[1] as f64 * scale).round().max(1.0) as u32,
+            ],
+            ..i.clone()
+        })
+        .collect();
+    Frame {
+        images: Arc::new(images),
+        packed: frame.packed,
+    }
+}
 /// Fit in precisely the same rounded rectangle used by the video blit. ASS script
 /// coordinates and bitmap canvases stretch with the picture (VSFilter, mpv's default).
 pub fn video_rect(scene: &Scene) -> [i32; 4] {
     crate::display_shape::rect(scene.screen, scene.video, scene.shape)
+}
+/// Canvas rectangle used when `use_margins` expands vertically into letterbox black bars.
+pub fn canvas_rect(scene: &Scene) -> [i32; 4] {
+    let v = video_rect(scene);
+    let sh = scene.screen[1] as i32;
+    if scene.use_margins && v[3] < sh {
+        [v[0], 0, v[2], sh]
+    } else {
+        v
+    }
 }
 type SharedAttachments = Arc<[(String, Arc<[u8]>)]>;
 type SubtitleConfig = (
@@ -418,6 +505,7 @@ type SubtitleConfig = (
     Option<crate::sub_style::Forced>,
     SharedAttachments,
     Option<crate::settings::SubPosition>,
+    crate::sub_style::SubAdjust,
 );
 type CachedFonts = (
     SharedAttachments,
@@ -429,7 +517,7 @@ type CachedFonts = (
 struct LayerState {
     renderer: Option<rpv_assrender::Renderer>,
     config: Option<SubtitleConfig>,
-    frame_size: Option<[u32; 2]>,
+    frame_size: Option<([u32; 2], [u32; 2])>,
     generation: Option<u64>,
     scene: Option<u64>,
     bounds: Vec<i64>,
@@ -458,15 +546,21 @@ impl LayerState {
         source_gen: u64,
         header: &str,
         forced: &Option<crate::sub_style::Forced>,
+        adjust: crate::sub_style::SubAdjust,
         attachments: &SharedAttachments,
         cues: &[crate::subtitle::Cue],
-        rect: [i32; 4],
+        canvas: [i32; 4],
+        video: [i32; 4],
         video_matrix: Option<rpv_ass::YcbcrMatrix>,
         reposition: Option<crate::settings::SubPosition>,
         cached_fonts: &mut Option<CachedFonts>,
     ) -> bool {
-        let same_config = self.config.as_ref().is_some_and(|(h, f, a, p)| {
-            h == header && f == forced && Arc::ptr_eq(a, attachments) && *p == reposition
+        let same_config = self.config.as_ref().is_some_and(|(h, f, a, p, adj)| {
+            h == header
+                && f == forced
+                && Arc::ptr_eq(a, attachments)
+                && *p == reposition
+                && *adj == adjust
         });
         if !same_config {
             let mut script = rpv_ass::parse_script(header);
@@ -476,6 +570,7 @@ impl LayerState {
             if let Some(pos) = reposition {
                 crate::sub_style::reposition_script(&mut script, pos);
             }
+            crate::sub_style::apply_script_adjustments(&mut script, adjust);
             let fonts = match cached_fonts.as_ref() {
                 Some((a, embedded, selector))
                     if Arc::ptr_eq(a, attachments) && *embedded == script.fonts =>
@@ -496,16 +591,18 @@ impl LayerState {
                 forced.clone(),
                 attachments.clone(),
                 reposition,
+                adjust,
             ));
             self.generation = None;
             self.frame_size = None;
         }
         let r = self.renderer.as_mut().unwrap();
         r.set_video_matrix(video_matrix);
-        let size = [rect[2].max(1) as u32, rect[3].max(1) as u32];
-        if self.frame_size != Some(size) {
-            r.set_frame_size(size[0], size[1], size[0], size[1]);
-            self.frame_size = Some(size);
+        let canvas_size = [canvas[2].max(1) as u32, canvas[3].max(1) as u32];
+        let video_size = [video[2].max(1) as u32, video[3].max(1) as u32];
+        if self.frame_size != Some((canvas_size, video_size)) {
+            r.set_frame_size(canvas_size[0], canvas_size[1], video_size[0], video_size[1]);
+            self.frame_size = Some((canvas_size, video_size));
         }
         if self.generation != Some(source_gen) {
             r.clear_events();
@@ -513,7 +610,7 @@ impl LayerState {
             self.generation = Some(source_gen);
             self.scene = None;
         }
-        if self.ruby.set_frame_size(size) {
+        if self.ruby.set_frame_size(canvas_size) {
             self.scene = None;
         }
         if self.scene != Some(scene_id) {
@@ -537,12 +634,15 @@ impl LayerState {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_into(
         &mut self,
         cursor: i64,
         cues: &[crate::subtitle::Cue],
-        rect: [i32; 4],
+        canvas: [i32; 4],
+        video: [i32; 4],
         bitmap_edge: Option<crate::settings::SubPosition>,
+        adjust: crate::sub_style::SubAdjust,
         out: &mut Vec<Image>,
     ) -> Option<i64> {
         let r = self.renderer.as_mut()?;
@@ -554,7 +654,7 @@ impl LayerState {
             self.ruby.paint(&mut layout, cursor);
             r.render_layout(&layout)
         };
-        let [x, y, _, _] = rect;
+        let [x, y, _, _] = canvas;
         out.extend(ass.images.iter().map(|i| Image {
             x: x + i.x,
             y: y + i.y,
@@ -577,7 +677,13 @@ impl LayerState {
                 })
                 .and_then(|c| c.bitmap.as_ref())
         {
-            out.extend(place_bitmap_images(bitmap, rect, bitmap_edge));
+            out.extend(place_bitmap_images_adjusted(
+                bitmap,
+                canvas,
+                video,
+                bitmap_edge,
+                adjust,
+            ));
         }
         if self.ruby.is_empty() {
             r.valid_until_ms().filter(|&vu| vu > cursor)
@@ -595,52 +701,160 @@ pub fn place_bitmap_images(
     rect: [i32; 4],
     edge: Option<crate::settings::SubPosition>,
 ) -> Vec<Image> {
-    let [x, y, w, h] = rect;
-    let sx = w as f64 / bitmap.canvas[0].max(1) as f64;
-    let sy = h as f64 / bitmap.canvas[1].max(1) as f64;
+    place_bitmap_images_adjusted(
+        bitmap,
+        rect,
+        rect,
+        edge,
+        crate::sub_style::SubAdjust::default(),
+    )
+}
+
+/// Projects a bitmap subtitle cue onto `video_rect` inside `canvas_rect`, applying continuous
+/// scale, black-bar anchoring, vertical offset, and optional opacity/subtle tint dimming.
+pub fn place_bitmap_images_adjusted(
+    bitmap: &crate::subtitle::Bitmap,
+    canvas_rect: [i32; 4],
+    video_rect: [i32; 4],
+    edge: Option<crate::settings::SubPosition>,
+    adjust: crate::sub_style::SubAdjust,
+) -> Vec<Image> {
+    let [vx, vy, vw, vh] = video_rect;
+    let [cx, cy, cw, ch] = canvas_rect;
+    let sx = vw as f64 / bitmap.canvas[0].max(1) as f64;
+    let sy = vh as f64 / bitmap.canvas[1].max(1) as f64;
     let mut placed: Vec<Image> = bitmap
         .images
         .iter()
         .map(|i| {
             let mut i = i.clone();
-            i.x = x + (i.x as f64 * sx).round() as i32;
-            i.y = y + (i.y as f64 * sy).round() as i32;
+            i.x = vx + (i.x as f64 * sx).round() as i32;
+            i.y = vy + (i.y as f64 * sy).round() as i32;
             i.display = [
-                (i.width as f64 * sx).round() as u32,
-                (i.height as f64 * sy).round() as u32,
+                (i.width as f64 * sx).round().max(1.0) as u32,
+                (i.height as f64 * sy).round().max(1.0) as u32,
             ];
             i
         })
         .collect();
-    if let Some(target_edge) = edge
-        && !placed.is_empty()
-    {
-        let min_y = placed.iter().map(|i| i.y).min().unwrap_or(y);
-        let max_y = placed
-            .iter()
-            .map(|i| i.y + i.display[1] as i32)
-            .max()
-            .unwrap_or(y);
-        let group_center = (min_y + max_y) / 2;
-        let video_mid = y + h / 2;
-        let margin = (h as f64 * 0.04).round() as i32;
-        let shift = match target_edge {
-            crate::settings::SubPosition::Top if group_center >= video_mid => (y + margin) - min_y,
-            crate::settings::SubPosition::Bottom if group_center < video_mid => {
-                (y + h - margin) - max_y
+    if placed.is_empty() {
+        return placed;
+    }
+
+    let min_x = placed.iter().map(|i| i.x).min().unwrap_or(vx);
+    let max_x = placed
+        .iter()
+        .map(|i| i.x + i.display[0] as i32)
+        .max()
+        .unwrap_or(vx);
+    let min_y = placed.iter().map(|i| i.y).min().unwrap_or(vy);
+    let max_y = placed
+        .iter()
+        .map(|i| i.y + i.display[1] as i32)
+        .max()
+        .unwrap_or(vy);
+    let group_cx = (min_x + max_x) as f64 / 2.0;
+    let group_cy = (min_y + max_y) as f64 / 2.0;
+    let video_mid = vy as f64 + vh as f64 / 2.0;
+
+    let scale = adjust.scale();
+    if (scale - 1.0).abs() > 1e-4 {
+        let anchor_y = if group_cy >= video_mid {
+            max_y as f64
+        } else {
+            min_y as f64
+        };
+        for img in &mut placed {
+            let dx = (img.x as f64 - group_cx) * scale;
+            let dy = (img.y as f64 - anchor_y) * scale;
+            img.x = (group_cx + dx).round() as i32;
+            img.y = (anchor_y + dy).round() as i32;
+            img.display = [
+                (img.display[0] as f64 * scale).round().max(1.0) as u32,
+                (img.display[1] as f64 * scale).round().max(1.0) as u32,
+            ];
+        }
+    }
+
+    let min_y = placed.iter().map(|i| i.y).min().unwrap_or(cy);
+    let max_y = placed
+        .iter()
+        .map(|i| i.y + i.display[1] as i32)
+        .max()
+        .unwrap_or(cy);
+    let group_h = max_y - min_y;
+    let group_center = (min_y + max_y) / 2;
+    let canvas_mid = cy + ch / 2;
+    let mut shift = 0i32;
+
+    if let Some(target_edge) = edge {
+        let margin = (ch as f64 * 0.04).round() as i32;
+        shift = match target_edge {
+            crate::settings::SubPosition::Top if group_center >= canvas_mid || ch > vh => {
+                (cy + margin) - min_y
+            }
+            crate::settings::SubPosition::Bottom if group_center < canvas_mid || ch > vh => {
+                (cy + ch - margin) - max_y
             }
             _ => 0,
         };
-        if shift != 0 {
-            let max_bottom = y + h;
-            let clamped = if shift < 0 {
-                shift.max(y - min_y)
-            } else {
-                shift.min(max_bottom - max_y)
-            };
-            for img in &mut placed {
-                img.y = (img.y + clamped).clamp(y, (max_bottom - img.display[1] as i32).max(y));
+    } else if ch > vh {
+        // Place bottom/top cues into letterbox bars while keeping mid-screen signs on the video.
+        let bar_margin = (vh as f64 * 0.03).round() as i32;
+        let rel_center = (group_cy - vy as f64) / vh.max(1) as f64;
+        if rel_center > 0.72 {
+            shift = (cy + ch - bar_margin) - max_y;
+        } else if rel_center < 0.28 {
+            shift = (cy + bar_margin) - min_y;
+        }
+    }
+
+    let offset_px =
+        -(ch as f64 * f64::from(adjust.offset_pct.clamp(-20, 20)) / 100.0).round() as i32;
+    shift = shift.saturating_add(offset_px);
+    if shift != 0 {
+        let max_bottom = cy + ch;
+        let clamped = if shift < 0 {
+            shift.max(cy - min_y)
+        } else {
+            shift.min(max_bottom - max_y)
+        };
+        for img in &mut placed {
+            img.y = (img.y + clamped).clamp(cy, (max_bottom - img.display[1] as i32).max(cy));
+        }
+    }
+    if (scale - 1.0).abs() > 1e-4 && group_h > 0 {
+        let max_right = cx + cw;
+        for img in &mut placed {
+            img.x = img.x.clamp(cx, (max_right - img.display[0] as i32).max(cx));
+        }
+    }
+    if adjust.alpha_scale < 255 || adjust.subtle_tint {
+        for img in &mut placed {
+            if img.format != Format::Rgba {
+                continue;
             }
+            let mut bytes = (*img.bytes).clone();
+            for px in bytes.as_chunks_mut::<4>().0 {
+                if adjust.subtle_tint {
+                    let luma = 0.299 * f64::from(px[0])
+                        + 0.587 * f64::from(px[1])
+                        + 0.114 * f64::from(px[2]);
+                    px[0] = ((f64::from(px[0]) * 0.55 + luma * 0.45) * 0.90)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    px[1] = ((f64::from(px[1]) * 0.55 + luma * 0.45) * 0.92)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    px[2] = ((f64::from(px[2]) * 0.55 + luma * 0.45) * 0.96)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                if adjust.alpha_scale < 255 {
+                    px[3] = ((u16::from(px[3]) * u16::from(adjust.alpha_scale) + 127) / 255) as u8;
+                }
+            }
+            img.bytes = Arc::new(bytes);
         }
     }
     placed
@@ -691,17 +905,20 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     let mut previous = Frame::default();
     loop {
         let s = &job.scene;
-        let rect = video_rect(s);
+        let vrect = video_rect(s);
+        let crect = canvas_rect(s);
         let mut changed = primary.sync(
             s.id,
             s.generation,
             &s.header,
             &s.forced,
+            s.adjust,
             &s.attachments,
             &s.cues,
-            rect,
+            crect,
+            vrect,
             s.video_matrix,
-            None,
+            s.reposition,
             &mut cached_fonts,
         );
         if let Some(sec) = &s.secondary {
@@ -710,9 +927,11 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
                 sec.generation,
                 &sec.header,
                 &sec.forced,
+                sec.adjust,
                 &s.attachments,
                 &sec.cues,
-                rect,
+                crect,
+                vrect,
                 s.video_matrix,
                 Some(sec.position),
                 &mut cached_fonts,
@@ -749,9 +968,25 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
         last_job_time = Some(job.time);
         if cursor <= job.time + 200 {
             let mut images: Vec<Image> = Vec::new();
-            let p_static = primary.render_into(cursor, &s.cues, rect, None, &mut images);
+            let p_static = primary.render_into(
+                cursor,
+                &s.cues,
+                crect,
+                vrect,
+                s.reposition,
+                s.adjust,
+                &mut images,
+            );
             let s_static = if let Some(sec) = &s.secondary {
-                secondary.render_into(cursor, &sec.cues, rect, Some(sec.position), &mut images)
+                secondary.render_into(
+                    cursor,
+                    &sec.cues,
+                    crect,
+                    vrect,
+                    Some(sec.position),
+                    sec.adjust,
+                    &mut images,
+                )
             } else {
                 None
             };
@@ -940,6 +1175,8 @@ mod boundary_tests {
             generation: 1,
             header: String::new(),
             forced: None,
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: Arc::default(),
             cues: vec![crate::subtitle::Cue {
                 start: 1.0,
@@ -954,6 +1191,7 @@ mod boundary_tests {
             video: [384, 288],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: None,
         });
         let mask: Arc<Vec<u8>> = Arc::new(vec![255; 180 * 120]);
@@ -1054,11 +1292,14 @@ mod boundary_tests {
             generation: 1,
             header: String::new(),
             forced: None,
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: Arc::default(),
             screen: [100, 100],
             video: [100, 100],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: None,
             cues: vec![crate::subtitle::Cue {
                 start: 1.0,
@@ -1167,12 +1408,15 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             generation: 1,
             header: HEADER.into(),
             forced: None,
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: Arc::default(),
             cues: cues.clone(),
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: None,
         });
         let f_initial = poll(&mut worker, &scene1, 18_400);
@@ -1212,12 +1456,15 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
                 style: "Default".into(),
                 look: yellow,
             }),
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: scene1.attachments.clone(),
             cues,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: None,
         });
         let f_yellow = poll(&mut worker, &scene2, 18_400);
@@ -1248,12 +1495,15 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
                 style: "Default".into(),
                 look: crate::sub_style::find(&[], crate::settings::SubSize::Medium, "yellow"),
             }),
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: scene1.attachments.clone(),
             cues: boundary_cues.clone(),
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: None,
         });
         let f_start = poll(&mut worker, &scene3, 236_775);
@@ -1282,12 +1532,15 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             generation: 3,
             header: HEADER.into(),
             forced: scene3.forced.clone(),
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: scene1.attachments.clone(),
             cues: replacement_cues,
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: None,
         });
         let f_replaced = poll(&mut worker, &scene4, 237_500);
@@ -1340,6 +1593,8 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
                 style: "Default".into(),
                 look: crate::sub_style::find(&[], crate::settings::SubSize::Medium, "yellow"),
             }),
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: Arc::default(),
             cues: vec![
                 mk_cue(
@@ -1356,6 +1611,7 @@ Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,
             video: [1920, 1080],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: None,
         });
         let start_cursor = |s: &Scene, time: i64, step: i64| -> i64 {
@@ -1559,12 +1815,15 @@ mod packing_tests {
                 generation,
                 header: "[Script Info]\nPlayResX: 640\nPlayResY: 360\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n[Events]\n".into(),
                 forced: None,
+                adjust: crate::sub_style::SubAdjust::default(),
+                use_margins: false,
                 attachments: Arc::default(),
                 cues,
                 screen: [640, 360],
                 video: [640, 360],
                 shape: None,
                 video_matrix: None,
+                reposition: None,
                 secondary: None,
             })
         };
@@ -1610,12 +1869,15 @@ mod packing_tests {
             generation: 1,
             header: String::new(),
             forced: None,
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: Arc::default(),
             cues: vec![],
             screen: [1920, 1080],
             video: [1920, 1080],
             shape: None,
             video_matrix: Some(rpv_ass::YcbcrMatrix::Tv709),
+            reposition: None,
             secondary: None,
         });
         let frame = worker.request(scene, 0, 16);
@@ -1644,16 +1906,20 @@ mod packing_tests {
             generation: 1,
             header: HEADER.into(),
             forced: None,
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
             attachments: Arc::default(),
             cues: vec![mk(1, "Legenda principal")],
             screen: [1280, 720],
             video: [1280, 720],
             shape: None,
             video_matrix: None,
+            reposition: None,
             secondary: Some(Box::new(SecondaryScene {
                 generation: 1,
                 header: HEADER.into(),
                 forced: None,
+                adjust: crate::sub_style::SubAdjust::default(),
                 cues: vec![mk(2, "Secondary top")],
                 position: crate::settings::SubPosition::Top,
             })),
@@ -1750,5 +2016,179 @@ mod packing_tests {
             .max()
             .unwrap();
         assert_eq!(bottom_edge, 720 - 29);
+    }
+
+    #[test]
+    fn canvas_rect_and_bitmap_adjustments_scale_anchor_and_dim() {
+        let scene = Scene {
+            id: 1,
+            generation: 1,
+            header: String::new(),
+            forced: None,
+            adjust: crate::sub_style::SubAdjust {
+                scale_pct: 120,
+                offset_pct: 5,
+                alpha_scale: 204,
+                subtle_tint: true,
+            },
+            use_margins: true,
+            attachments: Arc::from([]),
+            cues: vec![],
+            screen: [1920, 1080],
+            video: [1920, 800],
+            shape: None,
+            video_matrix: None,
+            reposition: None,
+            secondary: None,
+        };
+        assert_eq!(canvas_rect(&scene), [0, 0, 1920, 1080]);
+        let no_margins = Scene {
+            use_margins: false,
+            ..scene.clone()
+        };
+        assert_eq!(canvas_rect(&no_margins), [0, 140, 1920, 800]);
+
+        let bitmap = crate::subtitle::Bitmap {
+            canvas: [1920, 800],
+            images: Arc::new(vec![Image {
+                x: 860,
+                y: 700,
+                width: 200,
+                height: 60,
+                stride: 800,
+                display: [200, 60],
+                bytes: Arc::new(vec![255u8; 200 * 60 * 4]),
+                color: 0,
+                format: Format::Rgba,
+            }]),
+        };
+        let placed = place_bitmap_images_adjusted(
+            &bitmap,
+            [0, 0, 1920, 1080],
+            [0, 140, 1920, 800],
+            Some(crate::settings::SubPosition::Bottom),
+            scene.adjust,
+        );
+        assert_eq!(placed[0].display, [240, 72]);
+        assert!(placed[0].y + placed[0].display[1] as i32 > 800 + 140);
+        // Subtle mode dims alpha to 204 and cools RGB slightly.
+        assert_eq!(placed[0].bytes[3], 204);
+        assert!(placed[0].bytes[0] < 255);
+
+        let primary_placed = place_bitmap_images_adjusted(
+            &bitmap,
+            [0, 0, 1920, 1080],
+            [0, 140, 1920, 800],
+            None,
+            crate::sub_style::SubAdjust::default(),
+        );
+        assert!(primary_placed[0].y + primary_placed[0].display[1] as i32 > 800 + 140);
+
+        let sign = crate::subtitle::Bitmap {
+            canvas: [1920, 800],
+            images: Arc::new(vec![Image {
+                x: 860,
+                y: 370,
+                width: 200,
+                height: 60,
+                stride: 800,
+                display: [200, 60],
+                bytes: Arc::new(vec![255u8; 200 * 60 * 4]),
+                color: 0,
+                format: Format::Rgba,
+            }]),
+        };
+        let sign_placed = place_bitmap_images_adjusted(
+            &sign,
+            [0, 0, 1920, 1080],
+            [0, 140, 1920, 800],
+            None,
+            crate::sub_style::SubAdjust::default(),
+        );
+        assert_eq!(sign_placed[0].y, 140 + 370);
+    }
+
+    #[test]
+    fn clamp_to_band_shifts_and_scales_oversized_preview_frames() {
+        let packed = Arc::new(PackedMasks {
+            bytes: Arc::new(vec![255u8; 4]),
+            offsets: vec![0],
+            dropped: 0,
+        });
+        let make = |y: i32, h: u32| Frame {
+            images: Arc::new(vec![Image {
+                x: 500,
+                y,
+                width: 400,
+                height: h,
+                stride: 400,
+                display: [400, h],
+                bytes: Arc::new(vec![255u8; 400 * h as usize]),
+                color: 0xFFFF_FFFF,
+                format: Format::R8,
+            }]),
+            packed: Some(packed.clone()),
+        };
+        let shifted_up = clamp_to_band(make(920, 80), 800, 960);
+        assert_eq!(shifted_up.images[0].y, 880);
+        assert!(Arc::ptr_eq(shifted_up.packed.as_ref().unwrap(), &packed));
+        let shifted_down = clamp_to_band(make(600, 80), 800, 960);
+        assert_eq!(shifted_down.images[0].y, 800);
+        assert!(Arc::ptr_eq(shifted_down.packed.as_ref().unwrap(), &packed));
+        let scaled = clamp_to_band(make(650, 320), 800, 960);
+        assert_eq!(scaled.images[0].y, 800);
+        assert_eq!(scaled.images[0].display[1], 160);
+        assert_eq!(scaled.images[0].display[0], 200);
+        assert!(Arc::ptr_eq(scaled.packed.as_ref().unwrap(), &packed));
+    }
+
+    #[test]
+    fn request_ref_invalidates_cache_when_adjust_margins_or_reposition_changes() {
+        let header = crate::sub_style::header(crate::settings::SubPosition::Bottom, 16.0 / 9.0);
+        let cue = crate::subtitle::Cue {
+            start: 0.0,
+            end: 10.0,
+            text: "Hello".into(),
+            styled_text: None,
+            ass: None,
+            webvtt: None,
+            bitmap: None,
+        };
+        let cues = crate::sub_style::plain_as_ass(&[cue], &[]);
+        let base = Scene {
+            id: 1,
+            generation: 1,
+            header,
+            forced: None,
+            adjust: crate::sub_style::SubAdjust::default(),
+            use_margins: false,
+            attachments: Arc::default(),
+            cues,
+            screen: [1280, 720],
+            video: [1280, 720],
+            shape: None,
+            video_matrix: None,
+            reposition: None,
+            secondary: None,
+        };
+        let mut worker = SubtitleWorker::new();
+        let seed = Arc::new(base.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.request_ref(&seed, 500, 16).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut adjusted = base.clone();
+        adjusted.id = 2;
+        adjusted.adjust.scale_pct = 150;
+        assert!(worker.request_ref(&Arc::new(adjusted), 500, 16).is_none());
+        let mut margined = base.clone();
+        margined.id = 3;
+        margined.use_margins = true;
+        assert!(worker.request_ref(&Arc::new(margined), 500, 16).is_none());
+        let mut top = base;
+        top.id = 4;
+        top.reposition = Some(crate::settings::SubPosition::Top);
+        assert!(worker.request_ref(&Arc::new(top), 500, 16).is_none());
     }
 }

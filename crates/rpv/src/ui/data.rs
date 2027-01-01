@@ -305,6 +305,13 @@ pub enum FolderContentUi {
     Remembered(crate::neural::Content),
 }
 
+/// Folder-level `sub-ass-on`/`sub-ass-off` memory state shown beneath `ApplyStyled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSubAssUi {
+    CanRemember,
+    Remembered(bool),
+}
+
 /// What the settings panel shows (mockup 7).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsView {
@@ -322,6 +329,8 @@ pub struct SettingsView {
     pub can_copy: bool,
     /// Optional 1-click folder memory toggle beneath the neural kind choices.
     pub folder_content: Option<FolderContentUi>,
+    /// Optional 1-click folder `sub-ass-on`/`sub-ass-off` toggle beneath `ApplyStyled`.
+    pub folder_sub_ass: Option<FolderSubAssUi>,
 }
 
 /// The languages of `list`, then those of the file's `kind` streams that it lacks.
@@ -376,6 +385,7 @@ impl SettingsView {
             families: Vec::new(),
             can_copy: false,
             folder_content: None,
+            folder_sub_ass: None,
         }
     }
     /// The active look and where it is in [`SettingsView::looks`].
@@ -519,6 +529,10 @@ pub enum Notice {
     CannotOpen,
     /// Subtitle delay adjustment in milliseconds (`z`/`x`/`Shift+Z`).
     SubDelay(i32),
+    /// Subtitle continuous scale percentage (`G`/`Shift+G`).
+    SubScale(u16),
+    /// Subtitle vertical offset percentage (`R`/`Shift+R`).
+    SubOffset(i8),
     /// Audio delay adjustment in milliseconds (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`).
     AudioDelay(i32),
     /// Playback speed in hundredths (`100` = `1.0×`, `[`/`]`/`Backspace`).
@@ -772,8 +786,9 @@ impl UiState {
         self.font_preedit.clear();
     }
     /// Esc on the page of looks: drops the name being typed, clears font search, closes the
-    /// font list, then the page. `false` when there is nothing of it open.
-    pub fn back(&mut self) -> bool {
+    /// font list (returning straight to `Closed` on one-column layouts), then the page. `false`
+    /// when there is nothing of it open.
+    pub fn back_in(&mut self, one_column: bool) -> bool {
         if self.name_edit.take().is_some() {
             return true;
         }
@@ -784,10 +799,15 @@ impl UiState {
                 self.font_preedit.clear();
                 self.font_scroll = -1.0;
             }
+            LooksPage::Fonts if one_column => self.open_looks(LooksPage::Closed),
             LooksPage::Fonts => self.open_looks(LooksPage::Open),
             LooksPage::Open => self.open_looks(LooksPage::Closed),
         }
         true
+    }
+    /// Esc on the page of looks for multi-column layouts.
+    pub fn back(&mut self) -> bool {
+        self.back_in(false)
     }
     /// Scrolls the font list, which the layout shows scrolled by `now`, by `by` pixels
     /// within `max`.
@@ -1083,7 +1103,10 @@ pub fn track_items(
             id: None,
             name: Msg::NoSubtitles.text(lang).to_owned(),
             detail: None,
-            active: active.is_none() && !any_sidecar_active,
+            active: active.is_none()
+                && !any_sidecar_active
+                && secondary_active.is_none()
+                && secondary_sidecar.is_none(),
             secondary: false,
             external: false,
         });
@@ -2629,5 +2652,28 @@ mod tests {
                 Msg::SecondarySubtitle.text(UiLang::En)
             );
         }
+    }
+
+    #[test]
+    fn back_in_one_column_closes_fonts_directly_after_clearing_query() {
+        let mut state = UiState {
+            panel: Panel::Settings,
+            section: 3,
+            looks: LooksPage::Fonts,
+            font_query: "noto".into(),
+            ..Default::default()
+        };
+        assert!(state.back_in(true));
+        assert!(state.font_query.is_empty());
+        assert_eq!(state.looks, LooksPage::Fonts);
+        assert!(state.back_in(true));
+        assert_eq!(state.looks, LooksPage::Closed);
+        assert!(!state.back_in(true));
+
+        state.open_looks(LooksPage::Fonts);
+        assert!(state.back_in(false));
+        assert_eq!(state.looks, LooksPage::Open);
+        assert!(state.back_in(false));
+        assert_eq!(state.looks, LooksPage::Closed);
     }
 }

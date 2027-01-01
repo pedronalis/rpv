@@ -1164,6 +1164,680 @@ pub(crate) fn prune(cues: &mut Vec<Cue>, time: f64) {
         }
     }
 }
+
+/// Returns the start time of the previous (`dir < 0`) or next (`dir > 0`) cue relative to
+/// `current_s`, preferring non-sign dialogue cues, deduplicating nearly simultaneous starts
+/// (`< 0.08 s`), and applying a `0.15 s` backward guard so repeated presses always step back.
+pub fn adjacent_cue_start(cues: &[Cue], current_s: f64, dir: i8) -> Option<f64> {
+    if cues.is_empty() || dir == 0 {
+        return None;
+    }
+    let collect = |only_dialogue: bool| -> Vec<f64> {
+        let mut starts: Vec<f64> = cues
+            .iter()
+            .filter(|c| c.start.is_finite() && c.end > c.start)
+            .filter(|c| {
+                !only_dialogue
+                    || c.ass
+                        .as_ref()
+                        .is_none_or(|a| !crate::sub_style::is_sign(&a.event))
+            })
+            .map(|c| c.start)
+            .collect();
+        starts.sort_by(f64::total_cmp);
+        starts.dedup_by(|a, b| (*a - *b).abs() < 0.08);
+        starts
+    };
+    let mut starts = collect(true);
+    if starts.is_empty() {
+        starts = collect(false);
+    }
+    if dir > 0 {
+        starts.into_iter().find(|&t| t > current_s + 0.05)
+    } else {
+        starts.into_iter().rev().find(|&t| t < current_s - 0.15)
+    }
+}
+
+fn is_all_caps_label(prefix: &str) -> bool {
+    let trimmed = prefix.trim().trim_start_matches('-').trim();
+    if trimmed.is_empty() || trimmed.len() > 28 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http") || lower.starts_with("www") {
+        return false;
+    }
+    let mut letters = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_alphabetic() {
+            if !ch.is_uppercase() {
+                return false;
+            }
+            letters += 1;
+        } else if !matches!(ch, ' ' | '.' | '\'' | '-' | '0'..='9' | '/') {
+            return false;
+        }
+    }
+    letters >= 2
+}
+
+fn is_sdh_paren(content: &str, whole_line: bool, at_edge: bool) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('♪') || trimmed.contains('♫') {
+        return true;
+    }
+    if whole_line {
+        return true;
+    }
+    let letters: Vec<char> = trimmed.chars().filter(|c| c.is_alphabetic()).collect();
+    if !letters.is_empty() && letters.iter().all(|c| c.is_uppercase()) && letters.len() >= 2 {
+        return true;
+    }
+    if at_edge {
+        let lower = trimmed.to_lowercase();
+        const CUE_WORDS: &[&str] = &[
+            "music",
+            "música",
+            "musica",
+            "sigh",
+            "suspir",
+            "laugh",
+            "ris",
+            "cough",
+            "toss",
+            "gasp",
+            "sob",
+            "cry",
+            "chor",
+            "groan",
+            "gem",
+            "pant",
+            "ofeg",
+            "whisper",
+            "sussur",
+            "scream",
+            "grit",
+            "applause",
+            "aplaus",
+            "door",
+            "porta",
+            "phone",
+            "telefon",
+            "bell",
+            "sino",
+            "knock",
+            "batid",
+            "thunder",
+            "trov",
+            "rain",
+            "chuv",
+            "footstep",
+            "passos",
+            "snicker",
+            "chuckle",
+            "snort",
+            "yawn",
+            "bocej",
+            "exhale",
+            "inhale",
+            "cheering",
+            "crowd",
+            "multid",
+            "gunshot",
+            "tiro",
+            "explosion",
+            "explos",
+            "engine",
+            "motor",
+            "siren",
+            "sirene",
+            "alarm",
+            "alarme",
+            "beep",
+            "static",
+            "ruído",
+            "ruido",
+            "silence",
+            "silêncio",
+            "silencio",
+            "speaking",
+            "falando",
+        ];
+        if CUE_WORDS.iter().any(|w| lower.contains(w)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_edge_punctuation(s: &str) -> bool {
+    s.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!' | '?' | ',' | ';' | ':' | '…' | '"' | '\'' | '”' | '’'
+            )
+    })
+}
+
+/// Returns byte ranges of paired `♪...♪` / `♫...♫` music spans to drop, or `None` when an
+/// unpaired note indicates a pure sung-lyric line that should be dropped whole.
+fn music_drop_ranges(s: &str) -> Option<Vec<(usize, usize)>> {
+    let mut ranges = Vec::new();
+    let mut open: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if ch == '♪' || ch == '♫' {
+            if let Some(start) = open.take() {
+                ranges.push((start, idx + ch.len_utf8()));
+            } else {
+                open = Some(idx);
+            }
+        }
+    }
+    if open.is_some() { None } else { Some(ranges) }
+}
+
+fn in_ranges(ranges: &[(usize, usize)], pos: usize) -> bool {
+    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
+/// Strips CC/SDH markers from a single plain text line while preserving timestamps (`10:30`),
+/// URLs, and normal mid-sentence parentheses.
+fn strip_sdh_line(raw: &str) -> String {
+    let trimmed_full = raw.trim();
+    if trimmed_full.is_empty() {
+        return String::new();
+    }
+    let Some(music_ranges) = music_drop_ranges(raw) else {
+        return String::new();
+    };
+    // Remove [...] blocks and paired ♪...♪ / ♫...♫ music spans unconditionally.
+    let mut no_brackets = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        if in_ranges(&music_ranges, idx) {
+            continue;
+        }
+        match ch {
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            _ if depth == 0 => no_brackets.push(ch),
+            _ => {}
+        }
+    }
+    // Strip leading ALL-CAPS speaker label like `JOHN:` or `- MARCO:` before evaluating
+    // edge `(...)` cues so leading `(sighs)` after a speaker label is detected at the start.
+    let mut result = no_brackets.trim().to_owned();
+    let had_dash = result.starts_with("- ") || result.starts_with("— ");
+    let body = if had_dash {
+        result.chars().skip(2).collect::<String>()
+    } else {
+        result.clone()
+    };
+    if let Some((prefix, rest)) = body.split_once(':') {
+        let rest_first = rest.chars().next();
+        let is_time = prefix.chars().all(|c| c.is_ascii_digit())
+            && rest_first.is_some_and(|c| c.is_ascii_digit());
+        if !is_time && is_all_caps_label(prefix) {
+            let cleaned = rest.trim();
+            result = if cleaned.is_empty() {
+                String::new()
+            } else if had_dash {
+                format!("- {cleaned}")
+            } else {
+                cleaned.to_owned()
+            };
+        }
+    }
+    // Remove conservative (...) blocks at line start or end in a bounded fixpoint loop so
+    // chained edge cues like `(coughing) (sighs)` are both stripped cleanly.
+    loop {
+        let trimmed_body = result
+            .trim()
+            .strip_prefix("- ")
+            .or_else(|| result.trim().strip_prefix("— "))
+            .unwrap_or_else(|| result.trim());
+        let whole_paren = trimmed_body.starts_with('(')
+            && trimmed_body.ends_with(')')
+            && trimmed_body.chars().filter(|&c| c == '(').count() == 1
+            && trimmed_body.chars().filter(|&c| c == ')').count() == 1;
+        let mut out = String::with_capacity(result.len());
+        let mut idx = 0usize;
+        let mut removed = false;
+        let bytes = result.as_bytes();
+        while idx < bytes.len() {
+            if bytes[idx] == b'('
+                && let Some(rel_end) = result[idx + 1..].find(')')
+            {
+                let inner = &result[idx + 1..idx + 1 + rel_end];
+                let before = out.trim();
+                let after = &result[idx + 1 + rel_end + 1..];
+                let at_start = before.is_empty() || before == "-" || before == "—";
+                let at_end = is_edge_punctuation(after);
+                if is_sdh_paren(inner, whole_paren, at_start || at_end) {
+                    idx += rel_end + 2;
+                    removed = true;
+                    continue;
+                }
+            }
+            let ch = result[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+        result = out.trim().to_owned();
+        if !removed || result.is_empty() {
+            break;
+        }
+    }
+    // Collapse repeated spaces left behind by removals.
+    let mut collapsed = String::with_capacity(result.len());
+    let mut prev_space = false;
+    for ch in result.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    collapsed.trim().to_owned()
+}
+
+/// Strips CC/SDH markers from plain multi-line subtitle text.
+pub fn strip_sdh_text(text: &str) -> String {
+    let kept: Vec<String> = text
+        .lines()
+        .map(strip_sdh_line)
+        .filter(|l| !l.is_empty() && l != "-" && l != "—")
+        .collect();
+    kept.join("\n")
+}
+
+/// Strips CC/SDH markers outside ASS `{...}` override blocks while keeping tags intact.
+/// Skips lines containing vector drawings, karaoke tags, or sign placement (`\pos`/`\move`).
+pub fn strip_sdh_ass_text(text: &str) -> String {
+    if text.contains("\\pos(")
+        || text.contains("\\move(")
+        || text.contains("\\p1")
+        || text.contains("\\p2")
+        || text.contains("\\p3")
+        || text.contains("\\p4")
+        || text.contains("\\k")
+        || text.contains("\\K")
+    {
+        return text.to_owned();
+    }
+    // Split on `\N`/`\n` outside `{...}` tags.
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_brace = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                in_brace = true;
+                current.push(ch);
+            }
+            '}' => {
+                in_brace = false;
+                current.push(ch);
+            }
+            '\\' if !in_brace && matches!(chars.peek(), Some('N' | 'n')) => {
+                chars.next();
+                lines.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    lines.push(current);
+
+    let mut out_lines = Vec::new();
+    for line in lines {
+        // Split into alternating tag ({...}) and visible text segments.
+        let mut segments: Vec<(bool, String)> = Vec::new();
+        let mut cur = String::new();
+        let mut brace = false;
+        for ch in line.chars() {
+            if ch == '{' {
+                if !cur.is_empty() {
+                    segments.push((brace, std::mem::take(&mut cur)));
+                }
+                brace = true;
+                cur.push(ch);
+            } else if ch == '}' {
+                cur.push(ch);
+                segments.push((true, std::mem::take(&mut cur)));
+                brace = false;
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            segments.push((brace, cur));
+        }
+
+        let mut visible = String::new();
+        for (is_tag, seg) in &segments {
+            if !*is_tag {
+                visible.push_str(seg);
+            }
+        }
+        let visible_trimmed = visible.trim();
+        let Some(music_ranges) = (if visible_trimmed.is_empty() {
+            None
+        } else {
+            music_drop_ranges(&visible)
+        }) else {
+            continue;
+        };
+        // Check whole-line (...) removal across tags.
+        let whole_paren = visible_trimmed.starts_with('(')
+            && visible_trimmed.ends_with(')')
+            && visible_trimmed.chars().filter(|&c| c == '(').count() == 1
+            && visible_trimmed.chars().filter(|&c| c == ')').count() == 1;
+        if whole_paren {
+            continue;
+        }
+
+        // First find [...], paired ♪...♪ / ♫...♫, and leading ALL-CAPS speaker label ranges on
+        // visible text, then strip conservative edge (...) spans in a bounded fixpoint loop while
+        // keeping every {...} block in its exact original position.
+        let mut cleaned_segs: Vec<(bool, String)> = Vec::with_capacity(segments.len());
+        let mut bracket_depth = 0usize;
+        let mut bracket_ranges: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut idx = 0usize;
+            let mut bstart: Option<usize> = None;
+            let mut bdepth = 0usize;
+            let vbytes = visible.as_bytes();
+            while idx < vbytes.len() {
+                let ch = visible[idx..].chars().next().unwrap();
+                if in_ranges(&music_ranges, idx) {
+                    idx += ch.len_utf8();
+                    continue;
+                }
+                if ch == '[' {
+                    if bdepth == 0 {
+                        bstart = Some(idx);
+                    }
+                    bdepth += 1;
+                    idx += ch.len_utf8();
+                    continue;
+                }
+                if ch == ']' && bdepth > 0 {
+                    bdepth -= 1;
+                    let end = idx + ch.len_utf8();
+                    if bdepth == 0
+                        && let Some(start) = bstart.take()
+                    {
+                        bracket_ranges.push((start, end));
+                    }
+                    idx = end;
+                    continue;
+                }
+                idx += ch.len_utf8();
+            }
+            if let Some(start) = bstart {
+                bracket_ranges.push((start, visible.len()));
+            }
+        }
+        // Compute optional leading ALL-CAPS speaker label removal range starting from the first
+        // byte in `visible` that is neither whitespace nor already inside a dropped music/bracket span.
+        let speaker_drop: Option<(usize, usize, usize)> = {
+            let mut first_active = visible.len();
+            for (i, ch) in visible.char_indices() {
+                if in_ranges(&music_ranges, i)
+                    || in_ranges(&bracket_ranges, i)
+                    || ch.is_whitespace()
+                {
+                    continue;
+                }
+                first_active = i;
+                break;
+            }
+            let after_ws = &visible[first_active..];
+            let dash_len = if after_ws.starts_with("- ") {
+                2
+            } else if after_ws.starts_with("— ") {
+                "— ".len()
+            } else {
+                0
+            };
+            let body_start = first_active + dash_len;
+            let body = &visible[body_start..];
+            body.split_once(':').and_then(|(prefix, rest)| {
+                let rest_first = rest.chars().next();
+                let is_time = prefix.chars().all(|c| c.is_ascii_digit())
+                    && rest_first.is_some_and(|c| c.is_ascii_digit());
+                if !is_time && is_all_caps_label(prefix) {
+                    let colon_end = body_start + prefix.len() + 1;
+                    let mut end = colon_end;
+                    for ch in visible[colon_end..].chars() {
+                        if ch.is_whitespace() {
+                            end += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    Some((first_active, dash_len, end))
+                } else {
+                    None
+                }
+            })
+        };
+        let is_speaker_dropped = |pos: usize| -> bool {
+            speaker_drop.is_some_and(|(lead, dash_len, sp_end)| {
+                pos >= lead && pos < sp_end && !(dash_len > 0 && pos < lead + dash_len)
+            })
+        };
+        let mut sdh_paren_ranges: Vec<(usize, usize)> = Vec::new();
+        loop {
+            let mut added = false;
+            let mut idx = 0usize;
+            while idx < visible.len() {
+                let ch = visible[idx..].chars().next().unwrap();
+                if in_ranges(&music_ranges, idx)
+                    || in_ranges(&bracket_ranges, idx)
+                    || in_ranges(&sdh_paren_ranges, idx)
+                    || is_speaker_dropped(idx)
+                {
+                    idx += ch.len_utf8();
+                    continue;
+                }
+                if ch == '('
+                    && let Some(rel_end) = visible[idx + 1..].find(')')
+                {
+                    let end = idx + 1 + rel_end + 1;
+                    let inner = &visible[idx + 1..idx + 1 + rel_end];
+                    let before_rem: String = visible[..idx]
+                        .char_indices()
+                        .filter(|&(i, _)| {
+                            !in_ranges(&music_ranges, i)
+                                && !in_ranges(&bracket_ranges, i)
+                                && !in_ranges(&sdh_paren_ranges, i)
+                                && !is_speaker_dropped(i)
+                        })
+                        .map(|(_, c)| c)
+                        .collect();
+                    let after_rem: String = visible[end..]
+                        .char_indices()
+                        .filter(|&(i, _)| {
+                            let pos = end + i;
+                            !in_ranges(&music_ranges, pos)
+                                && !in_ranges(&bracket_ranges, pos)
+                                && !in_ranges(&sdh_paren_ranges, pos)
+                                && !is_speaker_dropped(pos)
+                        })
+                        .map(|(_, c)| c)
+                        .collect();
+                    let bt = before_rem.trim();
+                    let at_start = bt.is_empty() || bt == "-" || bt == "—";
+                    let at_end = is_edge_punctuation(&after_rem);
+                    let whole_line = at_start && after_rem.trim().is_empty();
+                    if is_sdh_paren(inner, whole_line, at_start || at_end) {
+                        sdh_paren_ranges.push((idx, end));
+                        added = true;
+                        idx = end;
+                        continue;
+                    }
+                }
+                idx += ch.len_utf8();
+            }
+            if !added {
+                break;
+            }
+        }
+
+        let mut vis_offset = 0usize;
+        let mut prev_space = false;
+        let mut emitted_visible = false;
+        for (is_tag, seg) in segments {
+            if is_tag {
+                cleaned_segs.push((true, seg));
+                continue;
+            }
+            let mut out = String::with_capacity(seg.len());
+            for ch in seg.chars() {
+                let byte_pos = vis_offset;
+                let ch_len = ch.len_utf8();
+                vis_offset += ch_len;
+                if in_ranges(&music_ranges, byte_pos) {
+                    continue;
+                }
+                if ch == '[' {
+                    bracket_depth += 1;
+                    continue;
+                }
+                if ch == ']' && bracket_depth > 0 {
+                    bracket_depth -= 1;
+                    continue;
+                }
+                if bracket_depth > 0 {
+                    continue;
+                }
+                if in_ranges(&sdh_paren_ranges, byte_pos) {
+                    continue;
+                }
+                if let Some((lead, dash_len, sp_end)) = speaker_drop
+                    && byte_pos >= lead
+                    && byte_pos < sp_end
+                {
+                    let in_prefix_dash = dash_len > 0 && byte_pos < lead + dash_len;
+                    if !in_prefix_dash {
+                        continue;
+                    }
+                }
+                if ch.is_whitespace() {
+                    if emitted_visible && !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    emitted_visible = true;
+                    prev_space = false;
+                }
+            }
+            if !out.is_empty() {
+                cleaned_segs.push((false, out));
+            }
+        }
+
+        // Trim trailing whitespace from the last non-tag segment.
+        for (is_tag, seg) in cleaned_segs.iter_mut().rev() {
+            if !*is_tag {
+                let trimmed_len = seg.trim_end().len();
+                seg.truncate(trimmed_len);
+                if !seg.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let remaining_vis: String = cleaned_segs
+            .iter()
+            .filter(|(is_tag, _)| !*is_tag)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        let remaining_trimmed = remaining_vis.trim();
+        if remaining_trimmed.is_empty() || remaining_trimmed == "-" || remaining_trimmed == "—" {
+            continue;
+        }
+        let rebuilt: String = cleaned_segs.into_iter().map(|(_, s)| s).collect();
+        out_lines.push(rebuilt);
+    }
+    out_lines.join("\\N")
+}
+
+/// Applies CC/SDH stripping to a slice of cues, dropping cues that become empty while leaving
+/// bitmap cues and sign/karaoke/lyrics ASS events untouched.
+pub fn strip_sdh_cues(cues: &[Cue]) -> Vec<Cue> {
+    let mut out = Vec::with_capacity(cues.len());
+    for cue in cues {
+        if cue.bitmap.is_some() {
+            out.push(cue.clone());
+            continue;
+        }
+        if let Some(ass) = &cue.ass {
+            if crate::sub_style::is_sign(&ass.event)
+                || crate::sub_style::is_excluded_style_name(&ass.event.style)
+            {
+                out.push(cue.clone());
+                continue;
+            }
+            let cleaned_ass = strip_sdh_ass_text(&ass.event.text);
+            let cleaned_plain = strip_sdh_text(&cue.text);
+            if cleaned_ass.trim().is_empty() && cleaned_plain.is_empty() {
+                continue;
+            }
+            if cleaned_ass == ass.event.text && cleaned_plain == cue.text {
+                out.push(cue.clone());
+                continue;
+            }
+            let mut next = cue.clone();
+            next.text = cleaned_plain;
+            next.styled_text = cue
+                .styled_text
+                .as_deref()
+                .map(strip_sdh_ass_text)
+                .filter(|s| !s.is_empty());
+            if let Some(rich) = next.ass.as_mut() {
+                let event = &mut std::sync::Arc::make_mut(rich).event;
+                if cleaned_ass != event.text {
+                    event.text = cleaned_ass.clone();
+                    event.spans = rpv_ass::parse_text(&cleaned_ass);
+                }
+            }
+            out.push(next);
+            continue;
+        }
+        let cleaned_plain = strip_sdh_text(&cue.text);
+        if cleaned_plain.is_empty() {
+            continue;
+        }
+        if cleaned_plain == cue.text {
+            out.push(cue.clone());
+            continue;
+        }
+        let mut next = cue.clone();
+        next.text = cleaned_plain;
+        next.styled_text = cue
+            .styled_text
+            .as_deref()
+            .map(strip_sdh_ass_text)
+            .filter(|s| !s.is_empty());
+        out.push(next);
+    }
+    out
+}
+
 #[cfg(test)]
 mod bitmap_budget_tests {
     use super::*;
@@ -1325,5 +1999,98 @@ mod bitmap_budget_tests {
         assert_eq!(bm.images[0].format, Format::Rgba);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adjacent_cue_start_prefers_dialogue_dedups_and_guards_back_seek() {
+        let cues = vec![
+            Cue {
+                start: 1.0,
+                end: 2.0,
+                text: "First".into(),
+                styled_text: None,
+                ass: None,
+                webvtt: None,
+                bitmap: None,
+            },
+            Cue {
+                start: 1.04,
+                end: 2.0,
+                text: "Layer2".into(),
+                styled_text: None,
+                ass: None,
+                webvtt: None,
+                bitmap: None,
+            },
+            Cue {
+                start: 5.0,
+                end: 7.0,
+                text: "Second".into(),
+                styled_text: None,
+                ass: None,
+                webvtt: None,
+                bitmap: None,
+            },
+        ];
+        assert_eq!(adjacent_cue_start(&cues, 0.0, 1), Some(1.0));
+        assert_eq!(adjacent_cue_start(&cues, 1.0, 1), Some(5.0));
+        assert_eq!(adjacent_cue_start(&cues, 5.05, -1), Some(1.0));
+        assert_eq!(adjacent_cue_start(&cues, 1.05, -1), None);
+    }
+
+    #[test]
+    fn strip_sdh_cleans_markers_and_preserves_inline_ass_tags() {
+        assert_eq!(
+            strip_sdh_text("[laughs]\n♪ music ♪\nJOHN: Meet at 10:30 (really) https://example.com"),
+            "Meet at 10:30 (really) https://example.com"
+        );
+        assert_eq!(
+            strip_sdh_text("[laughs] ♪ music ♪ JOHN: Meet at 10:30"),
+            "Meet at 10:30"
+        );
+        assert_eq!(strip_sdh_text("♪ Never gonna give you up"), "");
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}Hello{\i0} [laughs]"),
+            r"{\i1}Hello{\i0}"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"{\an8\pos(10,20)}[Sign]"),
+            r"{\an8\pos(10,20)}[Sign]"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}(sighs){\i0} Fine"),
+            r"{\i1}{\i0}Fine"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"JOHN: {\i1}Wait{\i0}"),
+            r"{\i1}Wait{\i0}"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"[laughs] ♪ music ♪ JOHN: Meet at 10:30\N{\i1}Hello{\i0} [sighs]"),
+            r"Meet at 10:30\N{\i1}Hello{\i0}"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}♪ soft jazz ♪{\i0} Hello"),
+            r"{\i1}{\i0}Hello"
+        );
+        assert_eq!(strip_sdh_ass_text(r"{\k50}La [music]"), r"{\k50}La [music]");
+        // Bug 8: trailing and speaker-adjacent SDH cues in plain text and ASS.
+        assert_eq!(
+            strip_sdh_text("[dramatic music] JOHN: Hello world (sighs)"),
+            "Hello world"
+        );
+        assert_eq!(
+            strip_sdh_text("[dramatic music] JOHN: ♪ Hello world ♪ (sighs)"),
+            ""
+        );
+        assert_eq!(strip_sdh_text("JOHN: (sighs) Let's go"), "Let's go");
+        assert_eq!(strip_sdh_text("- MARCO: Wait (coughing) (sighs)"), "- Wait");
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}[music] JOHN: Hello world (sighs){\i0}"),
+            r"{\i1}Hello world{\i0}"
+        );
+        assert_eq!(strip_sdh_text("He (probably) left"), "He (probably) left");
+        assert_eq!(strip_sdh_text("Meet me at 10:30"), "Meet me at 10:30");
+        assert_eq!(strip_sdh_text("Hello (to John)"), "Hello (to John)");
     }
 }

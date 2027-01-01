@@ -70,6 +70,9 @@ fn bitmap_worker_scales_source_canvas_into_letterboxed_video() {
         generation: 1,
         header: String::new(),
         forced: None,
+        adjust: rpv::sub_style::SubAdjust::default(),
+        use_margins: false,
+        reposition: None,
         attachments: Arc::default(),
         cues: vec![cue],
         screen: [3840, 2400],
@@ -422,12 +425,15 @@ fn vtt_visibility_colors(style: &str, text: &str, time: i64) -> Vec<u32> {
         generation: 1,
         header: rpv::subtitle_vtt::HEADER.to_owned(),
         forced: None,
+        adjust: rpv::sub_style::SubAdjust::default(),
+        use_margins: false,
         attachments: std::sync::Arc::default(),
         cues: vec![cue],
         screen: [1920, 1080],
         video: [1920, 1080],
         shape: None,
         video_matrix: None,
+        reposition: None,
         secondary: None,
     });
     let mut worker = rpv::rich_subtitle::SubtitleWorker::new();
@@ -611,12 +617,14 @@ fn projection_child_status(test: &str, variable: &str, mode: &str) -> std::proce
         }
     }
     let mut child = command.spawn().unwrap();
-    // Linux enforces 2 seconds of actual CPU work, independent of nice19
-    // scheduler waits. A separate watchdog still terminates blocked children.
+    // Linux enforces 2 seconds of actual CPU work via RLIMIT_CPU, independent
+    // of scheduler waits. Non-Linux runners lack setrlimit and use wall-clock
+    // time, so give Windows debug + Defender spawn overhead 10 s (quadratic
+    // matching regressions still take well over a minute).
     let seconds = if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
         30
     } else {
-        2
+        10
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     loop {

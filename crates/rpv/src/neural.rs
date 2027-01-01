@@ -129,6 +129,83 @@ pub fn set_series_content(
     }
 }
 
+fn parse_series_sub_style_ass(line: &str) -> Option<(bool, &Path)> {
+    let (name, root) = line.trim().split_once(char::is_whitespace)?;
+    let on = match name {
+        "sub-ass-on" => true,
+        "sub-ass-off" => false,
+        _ => return None,
+    };
+    let root = Path::new(root.trim());
+    root.is_absolute().then_some((on, root))
+}
+
+/// Optional `sub-ass-on /abs/folder` or `sub-ass-off /abs/folder` rows in `series.conf`.
+/// Most specific matching ancestor wins.
+pub fn series_sub_style_ass(rules: &str, media: &Path) -> Option<bool> {
+    if rules.is_empty() {
+        return None;
+    }
+    let path = std::path::absolute(media).ok()?;
+    let folder = path.parent()?;
+    rules
+        .lines()
+        .filter_map(parse_series_sub_style_ass)
+        .filter(|&(_, root)| folder.starts_with(root))
+        .max_by_key(|&(_, root)| root.components().count())
+        .map(|(on, _)| on)
+}
+
+/// Returns the `sub-ass-on`/`sub-ass-off` rule matching the exact parent folder of `media`.
+pub fn exact_series_sub_style_ass(rules: &str, media: &Path) -> Option<bool> {
+    if rules.is_empty() {
+        return None;
+    }
+    let path = std::path::absolute(media).ok()?;
+    let folder = path.parent()?;
+    rules
+        .lines()
+        .filter_map(parse_series_sub_style_ass)
+        .filter(|&(_, root)| root == folder)
+        .map(|(on, _)| on)
+        .next_back()
+}
+
+/// Updates `sub-ass-on`/`sub-ass-off` rules for `folder` (`Some(true/false)` sets/replaces,
+/// `None` removes), preserving comments, `anime`/`film` lines, and sibling rules.
+pub fn set_series_sub_style_ass(
+    rules: &str,
+    folder: &Path,
+    on: Option<bool>,
+) -> std::io::Result<String> {
+    let normalized = std::path::absolute(folder)?;
+    let folder_str = normalized.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 folder path")
+    })?;
+    if folder_str.contains(['\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "folder path contains newline",
+        ));
+    }
+    let mut lines: Vec<String> = rules
+        .lines()
+        .filter(|line| {
+            parse_series_sub_style_ass(line).is_none_or(|(_, root)| root != normalized.as_path())
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Some(enabled) = on {
+        let word = if enabled { "sub-ass-on" } else { "sub-ass-off" };
+        lines.push(format!("{word} {folder_str}"));
+    }
+    if lines.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", lines.join("\n")))
+    }
+}
+
 #[test]
 fn folder_preference_uses_component_boundaries_and_the_closest_series() {
     let base = std::env::temp_dir().join("Series folder");
@@ -2279,5 +2356,25 @@ mod effective_tests {
         assert_eq!(rife2x_beside_unified(Some(true), None), Beside::Wait);
         assert_eq!(rife2x_beside_unified(Some(true), Some(true)), Beside::Go);
         assert_eq!(rife2x_beside_unified(Some(true), Some(false)), Beside::Off);
+    }
+
+    #[test]
+    fn series_sub_style_ass_coexists_with_content_and_comments() {
+        let folder = std::env::temp_dir().join("Frieren");
+        let ep = folder.join("ep01.mkv");
+        let orig = format!("# keep comment\nanime {}\n", folder.display());
+        let with_on = set_series_sub_style_ass(&orig, &folder, Some(true)).unwrap();
+        assert!(with_on.contains("# keep comment"));
+        assert_eq!(series_content(&with_on, &ep), Some(Content::Anime));
+        assert_eq!(series_sub_style_ass(&with_on, &ep), Some(true));
+        assert_eq!(exact_series_sub_style_ass(&with_on, &ep), Some(true));
+
+        let with_off = set_series_sub_style_ass(&with_on, &folder, Some(false)).unwrap();
+        assert_eq!(series_content(&with_off, &ep), Some(Content::Anime));
+        assert_eq!(series_sub_style_ass(&with_off, &ep), Some(false));
+
+        let cleared = set_series_sub_style_ass(&with_off, &folder, None).unwrap();
+        assert_eq!(series_content(&cleared, &ep), Some(Content::Anime));
+        assert_eq!(series_sub_style_ass(&cleared, &ep), None);
     }
 }
