@@ -595,7 +595,9 @@ mod tests {
     #[test]
     fn tagged_underscore_anime_names_strip_group_and_underscores() {
         assert_eq!(
-            parse("[EA]Mushoku_Tensei_-_Isekai_Ittara_Honki_Dasu_06_[1920x1080][BDRIP][HEVC][10Bits][DUAL-AUDIO][AC3-FLAC][SUBS-PTBR-ENG].mkv"),
+            parse(
+                "[EA]Mushoku_Tensei_-_Isekai_Ittara_Honki_Dasu_06_[1920x1080][BDRIP][HEVC][10Bits][DUAL-AUDIO][AC3-FLAC][SUBS-PTBR-ENG].mkv"
+            ),
             ep("Mushoku Tensei - Isekai Ittara Honki Dasu", 6, None)
         );
         assert_eq!(

@@ -707,7 +707,10 @@ pub fn find_adjacent_cue(
                         cues.push(cue);
                     }
                 }
-                if cues.iter().any(|c| is_dialogue(c) && c.start < current_s - 0.15) {
+                if cues
+                    .iter()
+                    .any(|c| is_dialogue(c) && c.start < current_s - 0.15)
+                {
                     return crate::subtitle::adjacent_cue_start(&cues, current_s, -1);
                 }
                 if fallback.is_none() {
@@ -741,10 +744,9 @@ pub fn find_adjacent_cue(
             if packet.stream != stream_index {
                 continue;
             }
-            if packet
-                .pts
-                .is_some_and(|pts| crate::playback::seconds(pts, info.time_base) > current_s + 300.0)
-            {
+            if packet.pts.is_some_and(|pts| {
+                crate::playback::seconds(pts, info.time_base) > current_s + 300.0
+            }) {
                 break;
             }
             if let Some(cue) = decoder.decode(&info, &packet) {
@@ -785,7 +787,10 @@ pub fn find_adjacent_cue(
                     cues.push(cue);
                 }
             }
-            if cues.iter().any(|c| is_dialogue(c) && c.start < current_s - 0.15) {
+            if cues
+                .iter()
+                .any(|c| is_dialogue(c) && c.start < current_s - 0.15)
+            {
                 return crate::subtitle::adjacent_cue_start(&cues, current_s, -1);
             }
             if fallback.is_none() {

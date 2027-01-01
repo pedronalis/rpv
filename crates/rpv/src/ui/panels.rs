@@ -648,10 +648,26 @@ pub(super) fn subtitle_extras(
     for block in SUBTITLE_EXTRAS {
         let place = (x, width, y);
         y = match *block {
-            Block::Op(key, name) => op(p, rows, state, view, cfg, (key, name.text(p.lang)), place, measure),
-            Block::Stepper(key, name) => {
-                stepper_row(p, rows, state, view, cfg, (key, name.text(p.lang)), place, measure)
-            }
+            Block::Op(key, name) => op(
+                p,
+                rows,
+                state,
+                view,
+                cfg,
+                (key, name.text(p.lang)),
+                place,
+                measure,
+            ),
+            Block::Stepper(key, name) => stepper_row(
+                p,
+                rows,
+                state,
+                view,
+                cfg,
+                (key, name.text(p.lang)),
+                place,
+                measure,
+            ),
             _ => y,
         };
     }
@@ -888,18 +904,16 @@ pub(super) fn settings(
                             end
                         }
                     }
-                    Block::Stepper(key, name) => {
-                        stepper_row(
-                            p,
-                            &mut rows,
-                            state,
-                            view,
-                            &cfg,
-                            (key, name.text(p.lang)),
-                            place,
-                            measure,
-                        )
-                    }
+                    Block::Stepper(key, name) => stepper_row(
+                        p,
+                        &mut rows,
+                        state,
+                        view,
+                        &cfg,
+                        (key, name.text(p.lang)),
+                        place,
+                        measure,
+                    ),
                     Block::Update => update_row(p, &mut rows, state, data, &cfg, place, measure),
                 };
             }
@@ -1238,13 +1252,7 @@ fn stepper_row(
         }),
         ..cfg.choice
     };
-    p.text(
-        plus_style,
-        "+",
-        cx + (plus_slot - plus_w) / 2.0,
-        base,
-        0.0,
-    );
+    p.text(plus_style, "+", cx + (plus_slot - plus_w) / 2.0, base, 0.0);
     p.hits.push(HitRect {
         rect: plus_rect,
         action: Action::Step(key, 1),

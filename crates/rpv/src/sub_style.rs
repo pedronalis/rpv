@@ -785,9 +785,7 @@ pub fn apply_script_adjustments(script: &mut rpv_ass::Script, adjust: SubAdjust)
             continue;
         }
         let is_themed_clone = style.name.starts_with(THEME_STYLE_PREFIX);
-        if !is_themed_clone
-            && (is_excluded_style_name(&style.name) || style.angle.abs() > 1.0)
-        {
+        if !is_themed_clone && (is_excluded_style_name(&style.name) || style.angle.abs() > 1.0) {
             continue;
         }
         if (scale - 1.0).abs() > 1e-6 {
@@ -812,10 +810,26 @@ pub fn apply_script_adjustments(script: &mut rpv_ass::Script, adjust: SubAdjust)
             }
         }
         if adjust.subtle_tint || adjust.alpha_scale < 255 {
-            dim_ass_color(&mut style.primary_color, adjust.alpha_scale, adjust.subtle_tint);
-            dim_ass_color(&mut style.secondary_color, adjust.alpha_scale, adjust.subtle_tint);
-            dim_ass_color(&mut style.outline_color, adjust.alpha_scale, adjust.subtle_tint);
-            dim_ass_color(&mut style.back_color, adjust.alpha_scale, adjust.subtle_tint);
+            dim_ass_color(
+                &mut style.primary_color,
+                adjust.alpha_scale,
+                adjust.subtle_tint,
+            );
+            dim_ass_color(
+                &mut style.secondary_color,
+                adjust.alpha_scale,
+                adjust.subtle_tint,
+            );
+            dim_ass_color(
+                &mut style.outline_color,
+                adjust.alpha_scale,
+                adjust.subtle_tint,
+            );
+            dim_ass_color(
+                &mut style.back_color,
+                adjust.alpha_scale,
+                adjust.subtle_tint,
+            );
         }
     }
 }
@@ -1901,13 +1915,12 @@ fn strip_in_family(
 /// effect (e.g. `fx` karaoke): a sign or a song, not dialogue.
 pub fn is_sign(event: &rpv_ass::Event) -> bool {
     use rpv_ass::{Span, Tag};
-    !event.effect.trim().is_empty()
-        || event.spans.iter().any(|s| {
-            matches!(s, Span::Tags(tags) if tags.iter().any(|t| matches!(
-                t,
-                Tag::Position { .. } | Tag::Move { .. } | Tag::DrawingScale(1..) | Tag::Karaoke { .. }
-            )))
-        })
+    !event.effect.trim().is_empty() || event.spans.iter().any(|s| {
+        matches!(s, Span::Tags(tags) if tags.iter().any(|t| matches!(
+            t,
+            Tag::Position { .. } | Tag::Move { .. } | Tag::DrawingScale(1..) | Tag::Karaoke { .. }
+        )))
+    })
 }
 
 fn has_visible_text(event: &rpv_ass::Event) -> bool {
@@ -2524,11 +2537,11 @@ pub fn copy_with_detected(
     Some(SubStyle {
         name: name.into(),
         family: style.font_name.trim_start_matches('@').into(),
-        weight: snap_weight(u32::from(
-            style
-                .font_weight
-                .unwrap_or(if style.bold { 700 } else { 400 }),
-        )),
+        weight: snap_weight(u32::from(style.font_weight.unwrap_or(if style.bold {
+            700
+        } else {
+            400
+        }))),
         italic: style.italic,
         size: nearest(&SIZES, style.font_size * unit / MEDIUM),
         color: Rgb::of(style.primary_color),
@@ -3396,8 +3409,12 @@ Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
             }
             assert_eq!(main_style(&cues).as_deref(), Some("Nova 2-Main"));
         }
-        let (_, with_placed) =
-            resolve_forced(PREFIXED, Some("Nova 2-Main"), std::slice::from_ref(&placed), &[]);
+        let (_, with_placed) = resolve_forced(
+            PREFIXED,
+            Some("Nova 2-Main"),
+            std::slice::from_ref(&placed),
+            &[],
+        );
         assert!(std::sync::Arc::ptr_eq(
             with_placed[0].ass.as_ref().unwrap(),
             placed.ass.as_ref().unwrap()
@@ -3628,8 +3645,7 @@ Style: Orchid,Arial,22,&H00FFAA00,&H00000000,0,0,2
             "",
             r"{\pos(20,20)}X{\rNova 2-Main}Y{\t(0,500,\rNova 2-Flashback-Italics)}Z",
         )];
-        let (_, nr_out) =
-            resolve_forced_for(&header, Some("Nova 2-Main"), &named_reset, &[], true);
+        let (_, nr_out) = resolve_forced_for(&header, Some("Nova 2-Main"), &named_reset, &[], true);
         let nr_event = &nr_out[0].ass.as_ref().unwrap().event;
         assert_eq!(nr_event.style, "Signs");
         let nr_resets: Vec<String> = nr_event
@@ -4558,18 +4574,8 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
         let empty_end_2 = ass_packet_cue_full(1, 3000, 5000, "EndBaixo", "", 0, 0, 0, "", "   ");
         let tradu = ass_packet_cue_full(2, 5000, 8000, "Tradu", "", 0, 0, 0, "", "Olá!");
         let tradu_copy = ass_packet_cue_full(3, 8000, 11000, "Tradu - Copy", "", 0, 0, 0, "", "Ei");
-        let tradu_an1 = ass_packet_cue_full(
-            4,
-            11000,
-            14000,
-            "Tradu",
-            "",
-            0,
-            0,
-            0,
-            "",
-            r"{\an1}No canto",
-        );
+        let tradu_an1 =
+            ass_packet_cue_full(4, 11000, 14000, "Tradu", "", 0, 0, 0, "", r"{\an1}No canto");
         let end_cima_op = ass_packet_cue_full(
             5,
             327_000,
@@ -4594,8 +4600,9 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
             "fx",
             r"{\an5\pos(640,100)\move(640,100,640,90)\fry20\t(0,200,\fscx120)\p1}m 0 0 l 10 10",
         );
-        let end_baixo_ed =
-            ass_packet_cue_full(7, 1_352_000, 1_355_000, "EndBaixo", "", 0, 0, 0, "", "Ending");
+        let end_baixo_ed = ass_packet_cue_full(
+            7, 1_352_000, 1_355_000, "EndBaixo", "", 0, 0, 0, "", "Ending",
+        );
         let titulo_mid =
             ass_packet_cue_full(8, 20000, 23000, "Titulo", "", 0, 0, 260, "", "Episódio 6");
         let ea_pos = ass_packet_cue_full(
@@ -4637,7 +4644,8 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
             "Tradu - Copy must join dialogue family: {family:?}"
         );
 
-        let (resolved_base, out) = resolve_forced_for(MUSHOKU, detected.as_deref(), &cues, &[], true);
+        let (resolved_base, out) =
+            resolve_forced_for(MUSHOKU, detected.as_deref(), &cues, &[], true);
         assert_eq!(resolved_base, "Tradu");
         assert_eq!(out[2].ass.as_ref().unwrap().event.style, "Tradu");
         assert_eq!(out[3].ass.as_ref().unwrap().event.style, "Tradu - Copy");
@@ -4721,8 +4729,15 @@ Style: EA,Impact,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,
             let op_layout = renderer.layout(328_000);
             assert_eq!(op_layout.events.len(), 1);
             let op_ev = &op_layout.events[0];
-            assert_eq!(op_ev.alignment, 6, "top-center alignment (VALIGN_TOP | HALIGN_CENTER)");
-            assert!(op_ev.rect.y < 120, "EndCima OP must remain at top: {:?}", op_ev.rect);
+            assert_eq!(
+                op_ev.alignment, 6,
+                "top-center alignment (VALIGN_TOP | HALIGN_CENTER)"
+            );
+            assert!(
+                op_ev.rect.y < 120,
+                "EndCima OP must remain at top: {:?}",
+                op_ev.rect
+            );
             let glyph = &op_ev.glyphs[0];
             assert_eq!(Rgb::of(glyph.colors[0]), look.color);
             assert_eq!(glyph.bold_weight >= 700, look.is_bold());
@@ -4763,7 +4778,12 @@ Style: Default,Arial,60,&H00FFFFFF,&H00000000,-1,0,100,100,0,1,2,1,2,20,20,50
         let kite_ev = &kite_out[0].ass.as_ref().unwrap().event;
         assert_eq!(kite_ev.style, "Default");
         assert_eq!(kite_ev.margin_v, 50);
-        assert!(kite_ev.spans.iter().all(|s| !matches!(s, rpv_ass::Span::Tags(_))));
+        assert!(
+            kite_ev
+                .spans
+                .iter()
+                .all(|s| !matches!(s, rpv_ass::Span::Tags(_)))
+        );
 
         // Black Clover: Black-Opening themed, Black-Flashback-Inside in dialogue family,
         // narrow margin boxes (>50% width), an=4/6 and MarginV > 18% untouched.
@@ -4949,11 +4969,15 @@ Style: OP,Arial,44,&H00FFEEAA,&H00000000,0,0,100,100,0,1,2,0,2,20,20,20
             .flatten()
             .collect();
         assert!(tags.iter().any(|t| matches!(t, rpv_ass::Tag::Alignment(_))));
-        assert!(tags.iter().any(|t| matches!(t, rpv_ass::Tag::Position { .. })));
-        assert!(!tags.iter().any(|t| matches!(
-            t,
-            rpv_ass::Tag::Color { .. } | rpv_ass::Tag::FontSize(_)
-        )));
+        assert!(
+            tags.iter()
+                .any(|t| matches!(t, rpv_ass::Tag::Position { .. }))
+        );
+        assert!(
+            !tags
+                .iter()
+                .any(|t| matches!(t, rpv_ass::Tag::Color { .. } | rpv_ass::Tag::FontSize(_)))
+        );
 
         // Dual subtitle: themed clone flips to Top, while orig clone stays Bottom.
         let mut dual = rpv_ass::parse_script(VTT);
@@ -4982,7 +5006,14 @@ Style: OP,Arial,44,&H00FFEEAA,&H00000000,0,0,100,100,0,1,2,0,2,20,20,20
             2
         );
         let dual_cues = [
-            ass_packet_cue(1, 0, 2000, &orig_style_name("Default"), "", r"{\an2}Keep me"),
+            ass_packet_cue(
+                1,
+                0,
+                2000,
+                &orig_style_name("Default"),
+                "",
+                r"{\an2}Keep me",
+            ),
             ass_packet_cue(2, 0, 2000, &themed_style_name("OP"), "", r"{\an2}Flip me"),
         ];
         let moved = reposition_cues(&dual_cues, SubPosition::Top, &[]);
@@ -5008,7 +5039,10 @@ Style: OP,Arial,44,&H00FFEEAA,&H00000000,0,0,100,100,0,1,2,0,2,20,20,20
             assert_eq!(parsed.weight, weight);
             assert_eq!(parsed.blur, Blur::Strong);
             assert_eq!(parsed.backdrop, Backdrop::Half);
-            assert_eq!(Field::Weight.active(&parsed), WEIGHTS.iter().position(|&w| w == weight).unwrap());
+            assert_eq!(
+                Field::Weight.active(&parsed),
+                WEIGHTS.iter().position(|&w| w == weight).unwrap()
+            );
             assert_eq!(Field::Blur.active(&parsed), 2);
             assert_eq!(Field::Backdrop.active(&parsed), 1);
         }
@@ -5070,11 +5104,38 @@ Style: OP,Noto Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,1
             look.backdrop = backdrop;
             look.outline = outline;
             apply(style, &look, 1080.0);
-            assert_eq!(style.blur, 0.0, "blur must be 0 for {backdrop:?}/{outline:?}");
+            assert_eq!(
+                style.blur, 0.0,
+                "blur must be 0 for {backdrop:?}/{outline:?}"
+            );
         }
         reposition_script(&mut script, SubPosition::Top);
-        assert_eq!(script.styles.iter().find(|s| s.name == "Default").unwrap().alignment, 8);
-        assert_eq!(script.styles.iter().find(|s| s.name == "Sign").unwrap().alignment, 2);
-        assert_eq!(script.styles.iter().find(|s| s.name == "OP").unwrap().alignment, 2);
+        assert_eq!(
+            script
+                .styles
+                .iter()
+                .find(|s| s.name == "Default")
+                .unwrap()
+                .alignment,
+            8
+        );
+        assert_eq!(
+            script
+                .styles
+                .iter()
+                .find(|s| s.name == "Sign")
+                .unwrap()
+                .alignment,
+            2
+        );
+        assert_eq!(
+            script
+                .styles
+                .iter()
+                .find(|s| s.name == "OP")
+                .unwrap()
+                .alignment,
+            2
+        );
     }
 }

@@ -5387,7 +5387,10 @@ mod tests {
                 scrolled.scroll = scroll_room(&hits, None)
                     .unwrap_or_else(|| panic!("blur row unreachable at {size:?}"));
                 let (_, scrolled_hits) = layout(&scrolled, &data, size, &mut fixed);
-                assert!(has_blur(&scrolled_hits), "blur row must be clickable after scrolling at {size:?}");
+                assert!(
+                    has_blur(&scrolled_hits),
+                    "blur row must be clickable after scrolling at {size:?}"
+                );
             } else {
                 assert!(has_blur(&hits), "blur row must be clickable at {size:?}");
             }
@@ -5495,7 +5498,12 @@ mod tests {
             );
             let bar_top = hits
                 .iter()
-                .filter(|h| matches!(h.action, Action::PlayPause | Action::Seek | Action::Settings))
+                .filter(|h| {
+                    matches!(
+                        h.action,
+                        Action::PlayPause | Action::Seek | Action::Settings
+                    )
+                })
                 .map(|h| h.rect.y)
                 .min();
             let preview_top =
@@ -5529,11 +5537,7 @@ mod tests {
             let full_shapes: Vec<_> = items
                 .iter()
                 .filter_map(|i| match i {
-                    DrawItem::Shape(s)
-                        if s.rect.w == size.0 && s.rect.h == size.1 =>
-                    {
-                        Some(s)
-                    }
+                    DrawItem::Shape(s) if s.rect.w == size.0 && s.rect.h == size.1 => Some(s),
                     _ => None,
                 })
                 .collect();

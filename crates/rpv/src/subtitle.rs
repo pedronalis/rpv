@@ -1193,14 +1193,9 @@ pub fn adjacent_cue_start(cues: &[Cue], current_s: f64, dir: i8) -> Option<f64> 
         starts = collect(false);
     }
     if dir > 0 {
-        starts
-            .into_iter()
-            .find(|&t| t > current_s + 0.05)
+        starts.into_iter().find(|&t| t > current_s + 0.05)
     } else {
-        starts
-            .into_iter()
-            .rev()
-            .find(|&t| t < current_s - 0.15)
+        starts.into_iter().rev().find(|&t| t < current_s - 0.15)
     }
 }
 
@@ -1245,14 +1240,72 @@ fn is_sdh_paren(content: &str, whole_line: bool, at_edge: bool) -> bool {
     if at_edge {
         let lower = trimmed.to_lowercase();
         const CUE_WORDS: &[&str] = &[
-            "music", "música", "musica", "sigh", "suspir", "laugh", "ris", "cough", "toss",
-            "gasp", "sob", "cry", "chor", "groan", "gem", "pant", "ofeg", "whisper", "sussur",
-            "scream", "grit", "applause", "aplaus", "door", "porta", "phone", "telefon", "bell",
-            "sino", "knock", "batid", "thunder", "trov", "rain", "chuv", "footstep", "passos",
-            "snicker", "chuckle", "snort", "yawn", "bocej", "exhale", "inhale", "cheering",
-            "crowd", "multid", "gunshot", "tiro", "explosion", "explos", "engine", "motor",
-            "siren", "sirene", "alarm", "alarme", "beep", "static", "ruído", "ruido", "silence",
-            "silêncio", "silencio", "speaking", "falando",
+            "music",
+            "música",
+            "musica",
+            "sigh",
+            "suspir",
+            "laugh",
+            "ris",
+            "cough",
+            "toss",
+            "gasp",
+            "sob",
+            "cry",
+            "chor",
+            "groan",
+            "gem",
+            "pant",
+            "ofeg",
+            "whisper",
+            "sussur",
+            "scream",
+            "grit",
+            "applause",
+            "aplaus",
+            "door",
+            "porta",
+            "phone",
+            "telefon",
+            "bell",
+            "sino",
+            "knock",
+            "batid",
+            "thunder",
+            "trov",
+            "rain",
+            "chuv",
+            "footstep",
+            "passos",
+            "snicker",
+            "chuckle",
+            "snort",
+            "yawn",
+            "bocej",
+            "exhale",
+            "inhale",
+            "cheering",
+            "crowd",
+            "multid",
+            "gunshot",
+            "tiro",
+            "explosion",
+            "explos",
+            "engine",
+            "motor",
+            "siren",
+            "sirene",
+            "alarm",
+            "alarme",
+            "beep",
+            "static",
+            "ruído",
+            "ruido",
+            "silence",
+            "silêncio",
+            "silencio",
+            "speaking",
+            "falando",
         ];
         if CUE_WORDS.iter().any(|w| lower.contains(w)) {
             return true;
@@ -1285,11 +1338,7 @@ fn music_drop_ranges(s: &str) -> Option<Vec<(usize, usize)>> {
             }
         }
     }
-    if open.is_some() {
-        None
-    } else {
-        Some(ranges)
-    }
+    if open.is_some() { None } else { Some(ranges) }
 }
 
 fn in_ranges(ranges: &[(usize, usize)], pos: usize) -> bool {
@@ -1991,18 +2040,39 @@ mod bitmap_budget_tests {
 
     #[test]
     fn strip_sdh_cleans_markers_and_preserves_inline_ass_tags() {
-        assert_eq!(strip_sdh_text("[laughs]\n♪ music ♪\nJOHN: Meet at 10:30 (really) https://example.com"), "Meet at 10:30 (really) https://example.com");
-        assert_eq!(strip_sdh_text("[laughs] ♪ music ♪ JOHN: Meet at 10:30"), "Meet at 10:30");
+        assert_eq!(
+            strip_sdh_text("[laughs]\n♪ music ♪\nJOHN: Meet at 10:30 (really) https://example.com"),
+            "Meet at 10:30 (really) https://example.com"
+        );
+        assert_eq!(
+            strip_sdh_text("[laughs] ♪ music ♪ JOHN: Meet at 10:30"),
+            "Meet at 10:30"
+        );
         assert_eq!(strip_sdh_text("♪ Never gonna give you up"), "");
-        assert_eq!(strip_sdh_ass_text(r"{\i1}Hello{\i0} [laughs]"), r"{\i1}Hello{\i0}");
-        assert_eq!(strip_sdh_ass_text(r"{\an8\pos(10,20)}[Sign]"), r"{\an8\pos(10,20)}[Sign]");
-        assert_eq!(strip_sdh_ass_text(r"{\i1}(sighs){\i0} Fine"), r"{\i1}{\i0}Fine");
-        assert_eq!(strip_sdh_ass_text(r"JOHN: {\i1}Wait{\i0}"), r"{\i1}Wait{\i0}");
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}Hello{\i0} [laughs]"),
+            r"{\i1}Hello{\i0}"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"{\an8\pos(10,20)}[Sign]"),
+            r"{\an8\pos(10,20)}[Sign]"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}(sighs){\i0} Fine"),
+            r"{\i1}{\i0}Fine"
+        );
+        assert_eq!(
+            strip_sdh_ass_text(r"JOHN: {\i1}Wait{\i0}"),
+            r"{\i1}Wait{\i0}"
+        );
         assert_eq!(
             strip_sdh_ass_text(r"[laughs] ♪ music ♪ JOHN: Meet at 10:30\N{\i1}Hello{\i0} [sighs]"),
             r"Meet at 10:30\N{\i1}Hello{\i0}"
         );
-        assert_eq!(strip_sdh_ass_text(r"{\i1}♪ soft jazz ♪{\i0} Hello"), r"{\i1}{\i0}Hello");
+        assert_eq!(
+            strip_sdh_ass_text(r"{\i1}♪ soft jazz ♪{\i0} Hello"),
+            r"{\i1}{\i0}Hello"
+        );
         assert_eq!(strip_sdh_ass_text(r"{\k50}La [music]"), r"{\k50}La [music]");
         // Bug 8: trailing and speaker-adjacent SDH cues in plain text and ASS.
         assert_eq!(

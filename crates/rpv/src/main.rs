@@ -3151,8 +3151,8 @@ impl App {
             KeyAction::SubSeek(dir) => {
                 if let Some(p) = &self.playback {
                     let base_pos = p.seeking().unwrap_or_else(|| p.presentation_position());
-                    let sub_pos = (base_pos - f64::from(self.session.sub_delay_ms) / 1000.0)
-                        .max(0.0);
+                    let sub_pos =
+                        (base_pos - f64::from(self.session.sub_delay_ms) / 1000.0).max(0.0);
                     let cue_start =
                         rpv::subtitle::adjacent_cue_start(p.subtitle_cues(), sub_pos, dir).or_else(
                             || {
@@ -3173,8 +3173,8 @@ impl App {
                 None
             }
             KeyAction::SubScale(delta) => {
-                let next = (i32::from(self.settings.sub_scale) + i32::from(delta)).clamp(50, 200)
-                    as u16;
+                let next =
+                    (i32::from(self.settings.sub_scale) + i32::from(delta)).clamp(50, 200) as u16;
                 self.settings.sub_scale = next;
                 self.sub_save_due = Some(Instant::now() + std::time::Duration::from_millis(500));
                 Some(Notice::SubScale(next))
@@ -4368,18 +4368,20 @@ impl App {
         let series_path = self.settings_path.with_file_name("series.conf");
         let mut updated_rules = String::new();
         let mut edit_err: Option<std::io::Error> = None;
-        let write_res = rpv::settings::replace(&series_path, |orig| {
-            match rpv::neural::set_series_sub_style_ass(orig, &folder, Some(value)) {
-                Ok(next) => {
-                    updated_rules = next.clone();
-                    next
-                }
-                Err(e) => {
-                    edit_err = Some(e);
-                    orig.to_owned()
-                }
-            }
-        });
+        let write_res =
+            rpv::settings::replace(
+                &series_path,
+                |orig| match rpv::neural::set_series_sub_style_ass(orig, &folder, Some(value)) {
+                    Ok(next) => {
+                        updated_rules = next.clone();
+                        next
+                    }
+                    Err(e) => {
+                        edit_err = Some(e);
+                        orig.to_owned()
+                    }
+                },
+            );
         if let Some(e) = edit_err.or_else(|| write_res.err()) {
             eprintln!("rpv: series.conf: {e}");
             self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
@@ -4397,13 +4399,12 @@ impl App {
         let Some(folder) = media_path.parent().map(std::path::Path::to_path_buf) else {
             return;
         };
-        let target = if rpv::neural::exact_series_sub_style_ass(&self.series_rules, &media_path)
-            .is_some()
-        {
-            None
-        } else {
-            Some(self.effective_sub_style_ass())
-        };
+        let target =
+            if rpv::neural::exact_series_sub_style_ass(&self.series_rules, &media_path).is_some() {
+                None
+            } else {
+                Some(self.effective_sub_style_ass())
+            };
         if let Err(e) = rpv::neural::set_series_sub_style_ass(&self.series_rules, &folder, target) {
             eprintln!("rpv: series.conf: {e}");
             self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
@@ -4412,18 +4413,20 @@ impl App {
         let series_path = self.settings_path.with_file_name("series.conf");
         let mut updated_rules = String::new();
         let mut edit_err: Option<std::io::Error> = None;
-        let write_res = rpv::settings::replace(&series_path, |orig| {
-            match rpv::neural::set_series_sub_style_ass(orig, &folder, target) {
-                Ok(next) => {
-                    updated_rules = next.clone();
-                    next
-                }
-                Err(e) => {
-                    edit_err = Some(e);
-                    orig.to_owned()
-                }
-            }
-        });
+        let write_res =
+            rpv::settings::replace(
+                &series_path,
+                |orig| match rpv::neural::set_series_sub_style_ass(orig, &folder, target) {
+                    Ok(next) => {
+                        updated_rules = next.clone();
+                        next
+                    }
+                    Err(e) => {
+                        edit_err = Some(e);
+                        orig.to_owned()
+                    }
+                },
+            );
         if let Some(e) = edit_err.or_else(|| write_res.err()) {
             eprintln!("rpv: series.conf: {e}");
             self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
@@ -6525,7 +6528,8 @@ impl App {
                         });
                         let folder_sub_ass = self.opts.file.as_deref().map(|path| {
                             use rpv::ui::data::FolderSubAssUi;
-                            match rpv::neural::exact_series_sub_style_ass(&self.series_rules, path) {
+                            match rpv::neural::exact_series_sub_style_ass(&self.series_rules, path)
+                            {
                                 Some(v) => FolderSubAssUi::Remembered(v),
                                 None => FolderSubAssUi::CanRemember,
                             }
@@ -6803,9 +6807,8 @@ impl App {
                                     webvtt: None,
                                     bitmap: None,
                                 };
-                                let aspect =
-                                    f64::from(revision.screen[0].max(1))
-                                        / f64::from(revision.screen[1].max(1));
+                                let aspect = f64::from(revision.screen[0].max(1))
+                                    / f64::from(revision.screen[1].max(1));
                                 let header = rpv::sub_style::header(
                                     rpv::settings::SubPosition::Bottom,
                                     aspect,
@@ -7120,8 +7123,7 @@ impl App {
                                     || preview_text.is_some())
                         });
                     let ready = if preview_text.is_some() {
-                        let strip_bottom = bar_top
-                            .unwrap_or(screen.height as i32)
+                        let strip_bottom = bar_top.unwrap_or(screen.height as i32)
                             - (16.0 * scale_factor).round() as i32;
                         let has_folder_row = self.home.is_none() && self.opts.file.is_some();
                         let strip_top = rpv::ui::layout::subtitle_preview_top(
@@ -7893,8 +7895,7 @@ impl App {
                         bitmap: None,
                     };
                     let aspect = f64::from(screen.width.max(1)) / f64::from(screen.height.max(1));
-                    let header =
-                        rpv::sub_style::header(rpv::settings::SubPosition::Bottom, aspect);
+                    let header = rpv::sub_style::header(rpv::settings::SubPosition::Bottom, aspect);
                     let cues = rpv::sub_style::plain_as_ass(&[cue], &[]);
                     self.subtitle_scene = Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                         id,

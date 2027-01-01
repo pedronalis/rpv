@@ -1660,9 +1660,7 @@ impl LayoutEngine {
                 4 => f64::from(margin_v) * self.screen_scale_y + line_asc[0],
                 8 => frame_h_scaled / 2.0 - (bbox.y_max + bbox.y_min) / 2.0,
                 _ => {
-                    frame_h_scaled
-                        - f64::from(margin_v) * self.screen_scale_y
-                        - text_height
+                    frame_h_scaled - f64::from(margin_v) * self.screen_scale_y - text_height
                         + line_asc[0]
                 }
             };
@@ -2122,10 +2120,14 @@ impl LayoutEngine {
             commands: drawing.commands.clone(),
         });
         let rect = clip.drawing.is_none().then(|| {
-            let x0 = (f64::from(clip.x0) * self.screen_scale_x + self.video_offset_x).round() as i32;
-            let y0 = (f64::from(clip.y0) * self.screen_scale_y + self.video_offset_y).round() as i32;
-            let x1 = (f64::from(clip.x1) * self.screen_scale_x + self.video_offset_x).round() as i32;
-            let y1 = (f64::from(clip.y1) * self.screen_scale_y + self.video_offset_y).round() as i32;
+            let x0 =
+                (f64::from(clip.x0) * self.screen_scale_x + self.video_offset_x).round() as i32;
+            let y0 =
+                (f64::from(clip.y0) * self.screen_scale_y + self.video_offset_y).round() as i32;
+            let x1 =
+                (f64::from(clip.x1) * self.screen_scale_x + self.video_offset_x).round() as i32;
+            let y1 =
+                (f64::from(clip.y1) * self.screen_scale_y + self.video_offset_y).round() as i32;
             let x0 = x0.clamp(0, self.width as i32);
             let y0 = y0.clamp(0, self.height as i32);
             let x1 = x1.clamp(0, self.width as i32);

@@ -809,7 +809,8 @@ pub fn place_bitmap_images_adjusted(
         }
     }
 
-    let offset_px = -(ch as f64 * f64::from(adjust.offset_pct.clamp(-20, 20)) / 100.0).round() as i32;
+    let offset_px =
+        -(ch as f64 * f64::from(adjust.offset_pct.clamp(-20, 20)) / 100.0).round() as i32;
     shift = shift.saturating_add(offset_px);
     if shift != 0 {
         let max_bottom = cy + ch;
