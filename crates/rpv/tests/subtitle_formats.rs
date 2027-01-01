@@ -617,12 +617,14 @@ fn projection_child_status(test: &str, variable: &str, mode: &str) -> std::proce
         }
     }
     let mut child = command.spawn().unwrap();
-    // Linux enforces 2 seconds of actual CPU work, independent of nice19
-    // scheduler waits. A separate watchdog still terminates blocked children.
+    // Linux enforces 2 seconds of actual CPU work via RLIMIT_CPU, independent
+    // of scheduler waits. Non-Linux runners lack setrlimit and use wall-clock
+    // time, so give Windows debug + Defender spawn overhead 10 s (quadratic
+    // matching regressions still take well over a minute).
     let seconds = if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
         30
     } else {
-        2
+        10
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     loop {
